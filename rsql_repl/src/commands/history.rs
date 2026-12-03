@@ -5,7 +5,7 @@ use colored::Colorize;
 use rsql_drivers::ValueFormatter;
 use rust_i18n::t;
 
-/// Show the history of the shell
+/// Show the history of the shell.
 #[derive(Debug, Default)]
 pub struct Command;
 

@@ -52,7 +52,7 @@ impl Connection {
     ///
     /// # Errors
     /// if the connection to the database fails.
-    pub async fn new(url: &str, password: Option<String>) -> Result<Connection> {
+    pub async fn new(url: &str, password: Option<String>) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let query_parameters: HashMap<String, String> =
             parsed_url.query_pairs().into_owned().collect();
@@ -106,7 +106,7 @@ impl Connection {
         let pool = PgPool::connect_with(options)
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let connection = Connection {
+        let connection = Self {
             url: url.to_string(),
             postgresql,
             pool,
@@ -148,15 +148,12 @@ impl rsql_driver::Connection for Connection {
             .fetch_all(&self.pool)
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let columns: Vec<String> = query_rows
-            .first()
-            .map(|row| {
-                row.columns()
-                    .iter()
-                    .map(|column| column.name().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let columns: Vec<String> = query_rows.first().map_or_default(|row| {
+            row.columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect()
+        });
 
         let query_result = PostgreSqlQueryResult::new(columns, query_rows);
         Ok(Box::new(query_result))

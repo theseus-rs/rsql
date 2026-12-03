@@ -1,6 +1,6 @@
 use crate::commands::{CommandOptions, ToggleShellCommand};
 use async_trait::async_trait;
-/// Command to enable or disable smart completions
+/// Command to enable or disable smart completions.
 #[derive(Debug, Default)]
 pub struct Command;
 

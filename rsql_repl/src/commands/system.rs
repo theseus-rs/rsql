@@ -2,7 +2,7 @@ use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
 use rust_i18n::t;
 
-/// Run command in a system shell
+/// Run command in a system shell.
 #[derive(Debug, Default)]
 pub struct Command;
 

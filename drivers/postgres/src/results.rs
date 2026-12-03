@@ -9,7 +9,7 @@ use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{Column, Row};
 use uuid::Uuid;
 
-/// Query result that converts tokio-postgres rows to values on demand
+/// Query result that converts tokio-postgres rows to values on demand.
 pub(crate) struct PostgresQueryResult {
     columns: Vec<String>,
     rows: Vec<Row>,
@@ -29,7 +29,7 @@ impl std::fmt::Debug for PostgresQueryResult {
 }
 
 impl PostgresQueryResult {
-    pub(crate) fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
         Self {
             columns,
             rows,

@@ -38,6 +38,10 @@ pub(crate) fn values_to_cql(
     clippy::too_many_lines,
     reason = "the match intentionally enumerates every CQL type"
 )]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "the match intentionally enumerates every CQL type"
+)]
 pub(crate) fn value_to_cql(value: &Value, column_type: &ColumnType<'_>) -> Result<CqlValue> {
     if value.is_null() {
         return Err(ConversionError(
@@ -588,9 +592,7 @@ mod tests {
             ),
         };
         let map_value = Value::Map(
-            [(Value::String("one".to_string()), Value::I32(1))]
-                .into_iter()
-                .collect(),
+            std::iter::once((Value::String("one".to_string()), Value::I32(1))).collect(),
         );
         assert_eq!(
             value_to_cql(&map_value, &map_type)?,
@@ -632,11 +634,10 @@ mod tests {
             }),
         };
         let udt_value = Value::Map(
-            [(
+            std::iter::once((
                 Value::String("street".to_string()),
                 Value::String("Main".to_string()),
-            )]
-            .into_iter()
+            ))
             .collect(),
         );
         assert_eq!(
@@ -791,11 +792,7 @@ mod tests {
                 CqlValue::Text("a".to_string()),
                 CqlValue::Int(1)
             )])),
-            Value::Map(
-                [(Value::String("a".to_string()), Value::I32(1))]
-                    .into_iter()
-                    .collect()
-            )
+            Value::Map(std::iter::once((Value::String("a".to_string()), Value::I32(1))).collect())
         );
         Ok(())
     }
@@ -829,16 +826,14 @@ mod tests {
                 fields: vec![("street".to_string(), None)],
             }),
             Value::Map(
-                [(Value::String("street".to_string()), Value::Null)]
-                    .into_iter()
-                    .collect()
+                std::iter::once((Value::String("street".to_string()), Value::Null)).collect()
             )
         );
         assert_eq!(
             cql_to_value(CqlValue::Varint(CqlVarint::from(BigInt::from(9)))),
             Value::I128(9)
         );
-        let large = BigInt::from(i128::MAX) + BigInt::from(1_u8);
+        let large = BigInt::from(i128::MAX) + BigInt::from(1u8);
         assert!(matches!(
             cql_to_value(CqlValue::Varint(CqlVarint::from(large))),
             Value::String(_)

@@ -6,7 +6,7 @@ use sqlx::mysql::{MySqlColumn, MySqlRow};
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Column, Row};
 
-/// Query result that converts `MySQL` rows to values on demand
+/// Query result that converts `MySQL` rows to values on demand.
 pub(crate) struct MySqlQueryResult {
     columns: Vec<String>,
     rows: Vec<MySqlRow>,
@@ -26,7 +26,7 @@ impl std::fmt::Debug for MySqlQueryResult {
 }
 
 impl MySqlQueryResult {
-    pub(crate) fn new(columns: Vec<String>, rows: Vec<MySqlRow>) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, rows: Vec<MySqlRow>) -> Self {
         Self {
             columns,
             rows,
@@ -62,7 +62,14 @@ impl QueryResult for MySqlQueryResult {
     }
 }
 
-#[expect(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every MySQL column type to an rsql Value"
+)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "sequential type probes across all MySQL column types"
+)]
 fn convert_to_value(row: &MySqlRow, column: &MySqlColumn) -> Result<Value> {
     let column_name = column.name();
 

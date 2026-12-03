@@ -137,7 +137,7 @@ impl Connection {
                 .bind(&statement, i32::try_from(index + 1)?, value)
                 .await
             {
-                let _ = invoke(&self.vm, &statement, "close()V", &[]).await;
+                drop(invoke(&self.vm, &statement, "close()V", &[]).await);
                 return Err(error);
             }
         }
@@ -328,7 +328,7 @@ pub(crate) async fn invoke(
     method: &str,
     arguments: &[JavaValue],
 ) -> Result<JavaValue> {
-    let mut class = object.as_object_ref().map_err(jdbc_error)?.class().clone();
+    let mut class = Arc::clone(object.as_object_ref().map_err(jdbc_error)?.class());
     let (name, descriptor) = method
         .split_once('(')
         .ok_or_else(|| jdbc_error("Invalid method signature"))?;
@@ -357,6 +357,6 @@ fn local_future<F: Future>(future: F) -> send_wrapper::SendWrapper<F> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn local_future<F: Future>(future: F) -> F {
+const fn local_future<F: Future>(future: F) -> F {
     future
 }

@@ -50,12 +50,12 @@ impl rsql_driver::Driver for Driver {
         };
         let skip_rows = query_parameters
             .get("skip_rows")
-            .unwrap_or(&"0".to_string())
+            .map_or("0", String::as_str)
             .parse::<usize>()
             .map_err(|error| ConversionError(error.to_string()))?;
         let skip_rows_after_header = query_parameters
             .get("skip_rows_after_header")
-            .unwrap_or(&"0".to_string())
+            .map_or("0", String::as_str)
             .parse::<usize>()
             .map_err(|error| ConversionError(error.to_string()))?;
 
@@ -109,7 +109,10 @@ impl rsql_driver::Driver for Driver {
     }
 }
 
-#[expect(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "whole-number spreadsheet float cells are converted to i64"
+)]
 fn range_to_json(
     range: &Range<Data>,
     has_header: bool,
@@ -121,7 +124,7 @@ fn range_to_json(
     let headers = if has_header {
         let headers = rows
             .next()
-            .ok_or(ConversionError("No header row found".to_string()))?;
+            .ok_or_else(|| ConversionError("No header row found".to_string()))?;
         headers
             .iter()
             .map(ToString::to_string)
@@ -137,17 +140,17 @@ fn range_to_json(
             let column_name = headers
                 .get(column)
                 .ok_or_else(|| ConversionError(format!("Column {column} not found in headers")))?;
-            let column_value = match *cell {
-                Data::Bool(ref boolean) => Value::Bool(*boolean),
+            let column_value = match cell {
+                Data::Bool(boolean) => Value::Bool(*boolean),
                 Data::Empty => Value::Null,
-                Data::Float(ref float) => {
+                Data::Float(float) => {
                     if float.fract() == 0.0 {
                         json!(*float as i64)
                     } else {
                         json!(float)
                     }
                 }
-                Data::Int(ref integer) => json!(integer),
+                Data::Int(integer) => json!(integer),
                 _ => Value::String(cell.to_string()),
             };
             json_row.insert(column_name, column_value);
@@ -158,7 +161,10 @@ fn range_to_json(
     Ok(json)
 }
 
-#[expect(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "column % 26 is always in 0..26 and fits in u8"
+)]
 /// Generate column names the same as Spreadsheets, A-Z, AA-AZ, BA-BZ, etc.
 fn column_name(mut column: usize) -> String {
     let mut name = String::new();

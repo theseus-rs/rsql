@@ -44,6 +44,10 @@ ignore = [
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained" },
     { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar: unmaintained" },
     { id = "RUSTSEC-2026-0441", reason = "pin-utils: unmaintained" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys: sqlx 0.9 requires libsqlite3-sys <0.38" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained" },
 ]
 
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html

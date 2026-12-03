@@ -6,7 +6,6 @@ description = "rsql is a CLI for CockroachDB, DuckDB, H2, JDBC, MariaDB, MySQL, 
 documentation = "https://theseus-rs.github.io/rsql/rsql_cli/"
 edition.workspace = true
 exclude = ["docs/*", "resources/*", "create-demos.sh", "oranda.json"]
-homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
 keywords.workspace = true
 license.workspace = true
 name = "rsql_cli"
@@ -20,10 +19,8 @@ path-guid = "551FFEF3-89DA-490E-BC41-A0E866DEF5EE"
 license = false
 eula = false
 
-[build-dependencies]
-anyhow = { workspace = true }
-
 [target."cfg(windows)".build-dependencies]
+anyhow = { workspace = true }
 static_vcruntime = { workspace = true }
 winres = { workspace = true }
 

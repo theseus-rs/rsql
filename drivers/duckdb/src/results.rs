@@ -6,7 +6,7 @@ use rsql_driver::Error::{IoError, UnsupportedColumnType};
 use rsql_driver::{QueryResult, Result, Row, Value};
 use std::time::Duration;
 
-/// Query result for the duckdb driver
+/// Query result for the duckdb driver.
 #[derive(Debug)]
 pub(crate) struct DuckDbQueryResult {
     columns: Vec<String>,
@@ -15,7 +15,7 @@ pub(crate) struct DuckDbQueryResult {
 }
 
 impl DuckDbQueryResult {
-    pub(crate) fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
         Self {
             columns,
             rows,
@@ -40,7 +40,7 @@ impl QueryResult for DuckDbQueryResult {
     }
 }
 
-/// Convert a duckdb row value at the given column index to an rsql Value
+/// Convert a duckdb row value at the given column index to an rsql Value.
 pub(crate) fn convert_to_value(
     row: &duckdb::Row,
     column_name: &str,

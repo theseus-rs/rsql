@@ -6,7 +6,7 @@ use crate::writers::Output;
 use async_trait::async_trait;
 use csv::QuoteStyle;
 
-/// A formatter for Tab Separated Values (TSV)
+/// A formatter for Tab Separated Values (TSV).
 #[derive(Debug, Default)]
 pub struct Formatter;
 

@@ -20,7 +20,7 @@ const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
 /// Driver that connects to a Simple Storage Service (S3).
 ///
 /// For a list of supported environment variables, see:
-/// <https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html#EVarSettings>
+/// <https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html#EVarSettings>.
 #[derive(Debug)]
 pub struct Driver;
 
@@ -132,7 +132,7 @@ impl Driver {
 
         let content_type = object
             .content_type
-            .unwrap_or("application/octet-stream".to_string());
+            .unwrap_or_else(|| "application/octet-stream".to_string());
         let file_type = Self::file_type(content_type.as_str(), &file_path)?;
         Ok((file_path, file_type))
     }
@@ -187,7 +187,7 @@ impl Driver {
             let scheme = parameters
                 .get("scheme")
                 .cloned()
-                .unwrap_or("https".to_string());
+                .unwrap_or_else(|| "https".to_string());
             let endpoint_url = format!("{scheme}://{host}:{port}");
             Some(endpoint_url)
         } else {

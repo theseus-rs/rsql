@@ -9,7 +9,7 @@ const JDBC_VERSION: &str = "42.7.13";
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn postgresql_jdbc() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    drop(rustls::crypto::ring::default_provider().install_default());
     let settings = Settings {
         version: "=18.6.1".parse()?,
         timeout: Some(Duration::from_secs(60)),
@@ -121,6 +121,10 @@ async fn scalar(
     Ok(value)
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "integration test verifies multiple SQL queries and value types sequentially"
+)]
 async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
     assert!(matches!(
         connection.parse_sql("CREATE TABLE sample(id INT)"),
@@ -147,7 +151,7 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
         connection
             .execute(
                 "INSERT INTO sample VALUES (?, ?)",
-                &[&1_i32, &"O'Reilly 🦀 ?"]
+                &[&1i32, &"O'Reilly 🦀 ?"]
             )
             .await?,
         1
@@ -188,14 +192,14 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
         connection
             .execute(
                 "UPDATE sample SET name = ? WHERE id = ?",
-                &[&"updated", &2_i32]
+                &[&"updated", &2i32]
             )
             .await?,
         1
     );
     assert_eq!(
         connection
-            .execute("DELETE FROM sample WHERE id > ?", &[&1_i32])
+            .execute("DELETE FROM sample WHERE id > ?", &[&1i32])
             .await?,
         2
     );
@@ -846,7 +850,7 @@ async fn errors(connection: &mut dyn Connection) -> Result<()> {
             .await
             .is_err()
     );
-    assert!(connection.query("SELECT 1", &[&1_i32]).await.is_err());
+    assert!(connection.query("SELECT 1", &[&1i32]).await.is_err());
     assert_eq!(scalar(connection, "SELECT 42", None).await?, Value::I32(42));
     Ok(())
 }

@@ -1,4 +1,4 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![cfg_attr(
     test,
     expect(
@@ -39,28 +39,31 @@ enum Color {
 }
 
 #[derive(Debug, Default, Parser)]
-#[expect(clippy::struct_field_names)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches clap CLI argument naming"
+)]
 pub(crate) struct Args {
-    /// The shell arguments
+    /// The shell arguments.
     #[clap(flatten)]
-    pub shell_args: ShellArgs,
+    shell_args: ShellArgs,
 
-    /// Enable or disable color output
+    /// Enable or disable color output.
     #[arg(long, env = "COLOR", default_value_t, value_enum)]
     color: Color,
 
-    /// Disable the update check
+    /// Disable the update check.
     #[arg(long, env = "DISABLE_UPDATE_CHECK")]
     disable_update_check: bool,
 
-    /// Display the version of this tool
+    /// Display the version of this tool.
     #[arg(long)]
     version: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = dotenvy::dotenv();
+    drop(dotenvy::dotenv());
     let args = Args::try_parse()?;
 
     let program_name = "rsql";

@@ -8,13 +8,13 @@ use std::str::FromStr;
 
 #[derive(Debug)]
 pub(crate) struct ColumnDefinition {
-    pub name: String,
+    name: String,
     snowflake_type: String,
     scale: Option<u64>,
 }
 
 impl ColumnDefinition {
-    pub(crate) fn new(name: String, snowflake_type: String, scale: Option<u64>) -> Self {
+    pub(crate) const fn new(name: String, snowflake_type: String, scale: Option<u64>) -> Self {
         Self {
             name,
             snowflake_type,
@@ -22,12 +22,16 @@ impl ColumnDefinition {
         }
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     fn translate_error(value: &str, error: impl Display) -> SnowflakeError {
         SnowflakeError::ResponseContent(format!("could not parse {value}: {error}"))
     }
 
     pub(crate) fn convert_to_value(&self, value: &serde_json::Value) -> Result<Value> {
-        if let serde_json::Value::Null = value {
+        if matches!(value, serde_json::Value::Null) {
             return Ok(Value::Null);
         }
         let value = value
@@ -91,7 +95,7 @@ impl ColumnDefinition {
     }
 }
 
-/// Query result that converts Snowflake JSON rows to values on demand
+/// Query result that converts Snowflake JSON rows to values on demand.
 #[derive(Debug)]
 pub(crate) struct SnowflakeQueryResult {
     columns: Vec<String>,
@@ -102,7 +106,7 @@ pub(crate) struct SnowflakeQueryResult {
 }
 
 impl SnowflakeQueryResult {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         columns: Vec<String>,
         column_definitions: Vec<ColumnDefinition>,
         data_rows: Vec<serde_json::Value>,

@@ -6,7 +6,7 @@ use crate::writers::Output;
 use async_trait::async_trait;
 use csv::QuoteStyle;
 
-/// A formatter for Column Separated Values (CSV)
+/// A formatter for Column Separated Values (CSV).
 #[derive(Debug, Default)]
 pub struct Formatter;
 

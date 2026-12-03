@@ -4,7 +4,7 @@ use polars::frame::DataFrame;
 use rsql_driver::QueryResult;
 use std::fmt::{Debug, Formatter};
 
-/// Query result that converts Polars `DataFrame` rows to values on demand
+/// Query result that converts Polars `DataFrame` rows to values on demand.
 pub(crate) struct PolarsQueryResult {
     columns: Vec<String>,
     data_frame: DataFrame,
@@ -24,7 +24,7 @@ impl Debug for PolarsQueryResult {
 }
 
 impl PolarsQueryResult {
-    pub(crate) fn new(columns: Vec<String>, data_frame: DataFrame) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, data_frame: DataFrame) -> Self {
         Self {
             columns,
             data_frame,

@@ -25,7 +25,10 @@ impl rsql_driver::Driver for Driver {
         "orc"
     }
 
-    #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles ORC schema conversion and batch loading in one connect flow"
+    )]
     async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
         let parsed_url = Url::parse(url)?;
         let file_name = parsed_url.to_file()?.to_string_lossy().to_string();

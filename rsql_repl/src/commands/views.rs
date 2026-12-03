@@ -4,7 +4,7 @@ use rsql_drivers::{MemoryQueryResult, Value};
 use rsql_formatters::Results;
 use rust_i18n::t;
 
-/// List the views in the schema
+/// List the views in the schema.
 #[derive(Debug, Default)]
 pub struct Command;
 

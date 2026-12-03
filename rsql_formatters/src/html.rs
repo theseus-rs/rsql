@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
-/// A formatter for HTML
+/// A formatter for HTML.
 #[derive(Debug, Default)]
 pub struct Formatter;
 

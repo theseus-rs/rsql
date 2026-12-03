@@ -28,7 +28,7 @@ impl<'a> Executor<'a> {
         history: &'a DefaultHistory,
         connection: &'a mut dyn Connection,
         output: &'a mut Output,
-    ) -> Executor<'a> {
+    ) -> Self {
         Self {
             configuration,
             command_manager,

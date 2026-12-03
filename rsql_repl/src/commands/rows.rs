@@ -1,7 +1,7 @@
 use crate::commands::{CommandOptions, ToggleShellCommand};
 use async_trait::async_trait;
 
-/// Command to enable or disable the result rows
+/// Command to enable or disable the result rows.
 #[derive(Debug, Default)]
 pub struct Command;
 

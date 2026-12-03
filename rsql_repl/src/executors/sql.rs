@@ -26,7 +26,7 @@ impl<'a> SqlExecutor<'a> {
         formatter_manager: &'a FormatterManager,
         connection: &'a mut dyn Connection,
         output: &'a mut Output,
-    ) -> SqlExecutor<'a> {
+    ) -> Self {
         Self {
             configuration,
             formatter_manager,

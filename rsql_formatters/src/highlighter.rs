@@ -19,7 +19,7 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
-    /// Create a new highlighter
+    /// Create a new highlighter.
     ///
     #[must_use]
     pub fn new(options: &FormatterOptions, syntax_name: &str) -> Self {
@@ -45,11 +45,11 @@ impl Highlighter {
         }
     }
 
-    /// Highlight the content
+    /// Highlight the content.
     ///
     /// # Errors
     ///
-    /// Returns an error if the content cannot be highlighted
+    /// Returns an error if the content cannot be highlighted.
     ///
     pub fn highlight<'l>(&self, content: &'l str) -> Result<Cow<'l, str>> {
         if !self.color {
@@ -66,7 +66,9 @@ impl Highlighter {
             .map_err(|error| Error::IoError(error.into()))?;
 
         if color_level.has_16m {
-            return Ok((as_24_bit_terminal_escaped(&ranges[..], false) + RESET).into());
+            let mut escaped = as_24_bit_terminal_escaped(&ranges, false);
+            escaped.push_str(RESET);
+            return Ok(escaped.into());
         } else if color_level.has_256 || color_level.has_basic {
             // Mac terminal.app - reports as 256 color support; works with 256 color
             // iTerm2 - reports as 256 color support; works with 24-bit color
@@ -84,8 +86,8 @@ impl Highlighter {
         reason = "keeps both terminal color encoding paths on the same result interface"
     )]
     fn as_256_color_terminal_escaped<'l>(ranges: &[(Style, &'l str)]) -> Result<Cow<'l, str>> {
-        let mut color_line: String = String::new();
-        for &(ref style, text) in ranges {
+        let mut color_line = String::new();
+        for (style, text) in ranges {
             let foreground =
                 ansi256_from_rgb([style.foreground.r, style.foreground.g, style.foreground.b]);
             write!(color_line, "\x1b[38;5;{foreground}m{text}").unwrap_or_default();

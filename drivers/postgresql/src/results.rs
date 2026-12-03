@@ -9,7 +9,7 @@ use sqlx::postgres::{PgColumn, PgRow};
 use sqlx::{Column, ColumnIndex, Decode, Row, Type};
 use uuid::Uuid;
 
-/// Query result that converts `PostgreSQL` rows to values on demand
+/// Query result that converts `PostgreSQL` rows to values on demand.
 pub(crate) struct PostgreSqlQueryResult {
     columns: Vec<String>,
     rows: Vec<PgRow>,
@@ -29,7 +29,7 @@ impl std::fmt::Debug for PostgreSqlQueryResult {
 }
 
 impl PostgreSqlQueryResult {
-    pub(crate) fn new(columns: Vec<String>, rows: Vec<PgRow>) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, rows: Vec<PgRow>) -> Self {
         Self {
             columns,
             rows,
@@ -65,7 +65,10 @@ impl QueryResult for PostgreSqlQueryResult {
     }
 }
 
-#[expect(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every PostgreSQL column type to an rsql Value"
+)]
 pub(crate) fn convert_to_value(row: &PgRow, column: &PgColumn) -> Result<Value> {
     let column_type = column.type_info();
     let postgresql_type = &**column_type;
@@ -93,9 +96,9 @@ pub(crate) fn convert_to_value(row: &PgRow, column: &PgColumn) -> Result<Value> 
                 Value::Array(v.into_iter().map(Value::String).collect())
             })?
         }
-        "Bytea" => get_value(row, column_name, |v: Vec<u8>| Value::Bytes(v.clone()))?,
+        "Bytea" => get_value(row, column_name, |v: Vec<u8>| Value::Bytes(v))?,
         "ByteaArray" => get_value(row, column_name, |v: Vec<Vec<u8>>| {
-            Value::Array(v.into_iter().map(|v| Value::Bytes(v.clone())).collect())
+            Value::Array(v.into_iter().map(Value::Bytes).collect())
         })?,
         "Int2" => get_value(row, column_name, |v: i16| Value::I16(v))?,
         "Int2Array" => get_value(row, column_name, |v: Vec<i16>| {

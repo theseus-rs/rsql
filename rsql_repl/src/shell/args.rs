@@ -9,50 +9,50 @@ const DEFAULT_URL: &str = "";
 
 #[derive(Debug, Parser)]
 pub struct ShellArgs {
-    /// The output format
+    /// The output format.
     #[arg(long)]
     pub format: Option<String>,
 
-    /// Display the header
+    /// Display the header.
     #[arg(long)]
     pub header: Option<bool>,
 
-    /// Display the footer
+    /// Display the footer.
     #[arg(long)]
     pub footer: Option<bool>,
 
-    /// Display the execution time
+    /// Display the execution time.
     #[arg(long)]
     pub timer: Option<bool>,
 
-    /// Display the rows
+    /// Display the rows.
     #[arg(long)]
     pub rows: Option<bool>,
 
-    /// Display the changes
+    /// Display the changes.
     #[arg(long)]
     pub changes: Option<bool>,
 
-    /// Limit the number of rows returned
+    /// Limit the number of rows returned.
     #[arg(long)]
     pub limit: Option<usize>,
 
-    /// The url of the database
+    /// The url of the database.
     #[arg(short, long, default_value = DEFAULT_URL, env = "DATABASE_URL")]
     pub url: String,
 
-    /// The input file to execute
+    /// The input file to execute.
     #[arg(short, long)]
     pub file: Option<FileOrStdin>,
 
-    /// Sequential list of commands to execute
+    /// Sequential list of commands to execute.
     #[arg(last = true)]
     pub commands: Vec<String>,
 }
 
 impl Default for ShellArgs {
     fn default() -> Self {
-        ShellArgs {
+        Self {
             format: None,
             header: None,
             footer: None,

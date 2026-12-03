@@ -8,17 +8,17 @@ use rsql_formatters::writers::Output;
 use rustyline::history::DefaultHistory;
 use std::fmt::Debug;
 
-/// Loop condition for commands
+/// Loop condition for commands.
 ///
 /// `Continue`: Continue the loop
-/// `Exit`: Exit the loop with the specified exit code
+/// `Exit`: Exit the loop with the specified exit code.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoopCondition {
     Continue,
     Exit(i32),
 }
 
-/// Options for commands
+/// Options for commands.
 pub struct CommandOptions<'a> {
     pub configuration: &'a mut Configuration,
     pub command_manager: &'a CommandManager,
@@ -118,27 +118,27 @@ impl<T: ToggleShellCommand> ShellCommand for T {
     }
 }
 
-/// Manages the active commands
+/// Manages the active commands.
 #[derive(Debug)]
 pub struct CommandManager {
     commands: Vec<Box<dyn ShellCommand>>,
 }
 
 impl CommandManager {
-    /// Create a new instance of the `CommandManager` struct
+    /// Create a new instance of the `CommandManager` struct.
     #[must_use]
     pub fn new() -> Self {
-        CommandManager {
+        Self {
             commands: Vec::new(),
         }
     }
 
-    /// Add a new command to the list of available commands
+    /// Add a new command to the list of available commands.
     pub fn add(&mut self, command: Box<dyn ShellCommand>) {
         let () = &self.commands.push(command);
     }
 
-    /// Get a command by name
+    /// Get a command by name.
     #[must_use]
     pub fn get(&self, locale: &str, name: &str) -> Option<&dyn ShellCommand> {
         for command in &self.commands {
@@ -149,7 +149,7 @@ impl CommandManager {
         None
     }
 
-    /// Gets a command by starts with prefix if it is unique
+    /// Gets a command by starts with prefix if it is unique.
     #[must_use]
     pub fn get_starts_with(&self, locale: &str, prefix: &str) -> Option<&dyn ShellCommand> {
         let mut result: Option<&dyn ShellCommand> = None;
@@ -165,16 +165,16 @@ impl CommandManager {
         result
     }
 
-    /// Get an iterator over the available commands
+    /// Get an iterator over the available commands.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &dyn ShellCommand> {
         self.commands.iter().map(AsRef::as_ref)
     }
 }
 
-/// Default implementation for the `CommandManager` struct
+/// Default implementation for the `CommandManager` struct.
 impl Default for CommandManager {
     fn default() -> Self {
-        let mut commands = CommandManager::new();
+        let mut commands = Self::new();
 
         commands.add(Box::new(crate::commands::bail::Command));
         commands.add(Box::new(crate::commands::catalogs::Command));

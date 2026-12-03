@@ -123,7 +123,9 @@ impl Shell {
         editor.set_helper(Some(helper));
 
         if self.configuration.history {
-            let _ = editor.load_history(history_file);
+            if let Err(error) = editor.load_history(history_file) {
+                tracing::debug!("Failed to load history: {error}");
+            }
             editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
 
             if self.configuration.history_limit > 0 {
@@ -136,8 +138,8 @@ impl Shell {
 
     /// Run the Read-Eval-Print Loop (REPL) for the shell.
     async fn repl(&mut self, connection: &mut dyn Connection) -> Result<i32> {
-        let history_file = match self.configuration.history_file {
-            Some(ref file) => String::from(file.to_string_lossy()),
+        let history_file = match &self.configuration.history_file {
+            Some(file) => String::from(file.to_string_lossy()),
             None => String::new(),
         };
         loop {
@@ -162,7 +164,9 @@ impl Shell {
                     };
 
                     if self.configuration.history {
-                        let _ = editor.add_history_entry(line.as_str());
+                        if let Err(error) = editor.add_history_entry(line.as_str()) {
+                            tracing::debug!("Failed to add history entry: {error}");
+                        }
                         editor.save_history(history_file.as_str())?;
                     }
 
@@ -177,6 +181,10 @@ impl Shell {
         }
     }
 
+    #[expect(
+        clippy::print_stderr,
+        reason = "REPL writes user-facing readline errors to stderr"
+    )]
     fn handle_readline_error(&self, error: &ReadlineError) -> LoopCondition {
         if matches!(error, ReadlineError::Interrupted) {
             return LoopCondition::Exit(0);
@@ -202,6 +210,10 @@ impl Shell {
     }
 
     /// Evaluate the input line and return the loop condition.
+    #[expect(
+        clippy::print_stderr,
+        reason = "REPL writes user-facing execution errors to stderr"
+    )]
     async fn evaluate(
         &mut self,
         connection: &mut dyn Connection,
@@ -395,7 +407,8 @@ mod test {
             .expect_metadata()
             .with()
             .returning(|| Ok(Metadata::default()));
-        let _ = shell.editor("history.txt", &mut connection).await?;
+        let editor = shell.editor("history.txt", &mut connection).await?;
+        drop(editor);
         Ok(())
     }
 

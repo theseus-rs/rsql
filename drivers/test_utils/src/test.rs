@@ -6,11 +6,11 @@ pub fn dataset_url<S: AsRef<str>>(scheme: S, file_name: S) -> String {
     let scheme = scheme.as_ref();
     let file_name = file_name.as_ref();
     let crate_directory = env!("CARGO_MANIFEST_DIR");
-    let mut path = PathBuf::from(crate_directory);
-    path.push("..");
-    path.push("..");
-    path.push("datasets");
-    path.push(file_name);
+    let path = PathBuf::from(crate_directory)
+        .join("..")
+        .join("..")
+        .join("datasets")
+        .join(file_name);
 
     let dataset_path = path
         .to_string_lossy()

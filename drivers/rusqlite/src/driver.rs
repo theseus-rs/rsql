@@ -33,7 +33,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(url: &str) -> Result<Connection> {
+    pub(crate) fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let connection = if let Ok(file_name) = parsed_url.to_file() {
             rusqlite::Connection::open(file_name).map_err(|error| IoError(error.to_string()))?
@@ -41,7 +41,7 @@ impl Connection {
             rusqlite::Connection::open_in_memory().map_err(|error| IoError(error.to_string()))?
         };
 
-        Ok(Connection {
+        Ok(Self {
             url: url.to_string(),
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -54,54 +54,67 @@ impl rsql_driver::Connection for Connection {
         &self.url
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "prepared statement borrows the locked SQLite connection guard for the entire execute"
+    )]
     async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
         let values = rsql_driver::to_values(params);
         let rusqlite_params = to_rusqlite_params(&values);
-        let connection = match self.connection.lock() {
-            Ok(connection) => connection,
-            Err(error) => return Err(IoError(error.to_string())),
+        let rows = {
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|error| IoError(error.to_string()))?;
+            let mut statement = connection
+                .prepare(sql)
+                .map_err(|error| IoError(error.to_string()))?;
+            statement
+                .execute(rusqlite::params_from_iter(rusqlite_params.iter()))
+                .map_err(|error| IoError(error.to_string()))?
         };
-        let mut statement = connection
-            .prepare(sql)
-            .map_err(|error| IoError(error.to_string()))?;
-        let rows = statement
-            .execute(rusqlite::params_from_iter(rusqlite_params.iter()))
-            .map_err(|error| IoError(error.to_string()))?;
         Ok(rows as u64)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "prepared statement borrows the locked SQLite connection guard for the entire query"
+    )]
     async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
         let values = rsql_driver::to_values(params);
         let rusqlite_params = to_rusqlite_params(&values);
-        let connection = match self.connection.lock() {
-            Ok(connection) => connection,
-            Err(error) => return Err(IoError(error.to_string())),
-        };
+        let (columns, rows) = {
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|error| IoError(error.to_string()))?;
 
-        let mut statement = connection
-            .prepare(sql)
-            .map_err(|error| IoError(error.to_string()))?;
-        let columns: Vec<String> = statement
-            .columns()
-            .iter()
-            .map(|column| column.name().to_string())
-            .collect();
+            let mut statement = connection
+                .prepare(sql)
+                .map_err(|error| IoError(error.to_string()))?;
+            let columns: Vec<String> = statement
+                .columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect();
 
-        let mut query_rows = statement
-            .query(rusqlite::params_from_iter(rusqlite_params.iter()))
-            .map_err(|error| IoError(error.to_string()))?;
-        let mut rows = Vec::new();
-        while let Some(query_row) = query_rows
-            .next()
-            .map_err(|error| IoError(error.to_string()))?
-        {
-            let mut row = Vec::new();
-            for (index, _column_name) in columns.iter().enumerate() {
-                let value = crate::results::convert_to_value(query_row, index)?;
-                row.push(value);
+            let mut query_rows = statement
+                .query(rusqlite::params_from_iter(rusqlite_params.iter()))
+                .map_err(|error| IoError(error.to_string()))?;
+            let mut rows = Vec::new();
+            while let Some(query_row) = query_rows
+                .next()
+                .map_err(|error| IoError(error.to_string()))?
+            {
+                let mut row = Vec::new();
+                for (index, _column_name) in columns.iter().enumerate() {
+                    let value = crate::results::convert_to_value(query_row, index)?;
+                    row.push(value);
+                }
+                rows.push(row);
             }
-            rows.push(row);
-        }
+            (columns, rows)
+        };
 
         let query_result = crate::results::RusqliteQueryResult::new(columns, rows);
         Ok(Box::new(query_result))

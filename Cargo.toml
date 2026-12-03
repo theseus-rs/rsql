@@ -27,33 +27,33 @@ edition = "2024"
 keywords = ["database", "mysql", "postgresql", "sql", "sqlite"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/theseus-rs/rsql"
-rust-version = "1.97.1"
+rust-version = "1.100.1"
 version = "0.21.0"
 
 [workspace.dependencies]
 ansi_colours = "1.2.3"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arboard = "3.7.0"
-arrow-array = "60.1.0"
-arrow-flight = "60.1.0"
+arrow-array = "60.2.0"
+arrow-flight = "60.2.0"
 async-trait = "0.1.92"
 axoupdater = "0.10.3"
 aws-credential-types = { version = "1.3.1", features = ["hardcoded-credentials"] }
-aws-config = { version = "1.13.0", features = ["behavior-version-latest"] }
+aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
 # Required for cross builds: https://aws.github.io/aws-lc-rs/platform_support.html
 aws-lc-rs = { version = "1.19.0", features = ["bindgen"] }
-aws-sdk-dynamodb = { version = "1.137.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-s3 = { version = "1.157.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+aws-sdk-dynamodb = { version = "1.141.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 base64 = "0.23.1"
 bigdecimal = "0.4.11"
 # tokio-postgres supports bit-vec through 0.9.
 bit-vec = "0.9.1"
-brotli = "9.1.1"
+brotli = "9.1.3"
 bzip2 = "0.6.1"
-calamine = "0.38.0"
+calamine = "0.39.0"
 chrono = "0.4.45"
-clap = "4.6.7"
-clap-stdin = "0.8.1"
+clap = "4.6.10"
+clap-stdin = "1.0.0"
 clearscreen = "5.0.0"
 clickhouse = "0.15.3"
 colored = "3.1.1"
@@ -63,22 +63,22 @@ csv = "1.4.0"
 dark-light = "3.0.0"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
-duckdb = "1.20000.1"
+duckdb = "1.20001.0"
 expectrl = "0.9.0"
 file_type = "0.9.0"
-flate2 = "1.1.10"
-form_urlencoded = "1.2.2"
+flate2 = "1.1.11"
+form_urlencoded = "1.2.3"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 i18n_inflector = "0.4.1"
 icu = "2.4.0"
-jiff-icu = "0.2.3"
+jiff-icu = "0.2.4"
 indexmap = "2.14.2"
 indicatif = "0.18.6"
 indoc = "2.0.8"
-inquire = "0.9.4"
-jiff = "0.2.39"
-jwt-simple = { version = "0.15.0", default-features = false }
+inquire = "0.9.5"
+jiff = "0.2.46"
+jwt-simple = { version = "0.15.1", default-features = false }
 liblzma = "0.4.9"
 lz4 = "1.28.1"
 mockall = "0.15.0"
@@ -90,7 +90,7 @@ percent-encoding = "2.3.2"
 postgresql_embedded = { version = "0.22.0", default-features = false, features = ["theseus"] }
 quick-xml = "0.42.0"
 rcgen = "0.14.10"
-regex = "1.13.1"
+regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false }
 ristretto_vm = { version = "0.35.0", default-features = false }
 ristretto_resolver = { version = "0.35.0", default-features = false }
@@ -98,17 +98,17 @@ ristretto_resolver = { version = "0.35.0", default-features = false }
 rusqlite = "0.39.0"
 rust_decimal = "1.43.0"
 rust-i18n = "4.2.4"
-rustls = { version = "0.23.46", default-features = false }
+rustls = { version = "0.23.47", default-features = false }
 rustls-native-certs = "0.8.5"
 rustyline = "19.0.0"
 send_wrapper = "0.6.0"
 serde = "1.0.229"
 serde_json = "1.0.154"
 serde-saphyr = "2.0.0"
-scylla = { version = "1.9.0", default-features = false, features = ["bigdecimal-04", "chrono-04", "num-bigint-04", "rustls-023", "unstable-client-routes"] }
-sha2 = "0.11.1"
-sqlx = "0.9.0"
-sqlparser = "0.63.0"
+scylla = { version = "1.10.0", default-features = false, features = ["bigdecimal-04", "chrono-04", "num-bigint-04", "rustls-023", "unstable-client-routes"] }
+sha2 = "0.11.3"
+sqlx = "0.9.1"
+sqlparser = "0.64.0"
 static_vcruntime = "3.0.0"
 supports-color = "3.0.2"
 sys-locale = "0.3.2"
@@ -130,11 +130,11 @@ tracing-appender = "0.2.5"
 tracing-indicatif = "0.3.14"
 tracing-subscriber = "0.3.23"
 unicode-width = "0.2.3"
-url = "2.5.8"
-uuid = "1.29.0"
+url = "2.5.9"
+uuid = "1.29.3"
 winres = "0.1.12"
 wiremock = "0.6.5"
-zstd = "0.14.3"
+zstd = "0.14.5"
 
 [workspace.lints.rust]
 dead_code = "allow"
@@ -144,20 +144,70 @@ unused_qualifications = "deny"
 warnings = "deny"
 
 [workspace.lints.clippy]
+cargo = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
-allow_attributes = "deny"
-expect_used = "deny"
-fallible_impl_from = "deny"
-indexing_slicing = "deny"
-large_stack_arrays = "allow"
-mod_module_files = "deny"
-panic = "deny"
-panic_in_result_fn = "deny"
-todo = "deny"
-unreachable = "deny"
-unimplemented = "deny"
-unwrap_in_result = "deny"
-unwrap_used = "deny"
+perf = { level = "deny", priority = -1 }
+restriction = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+
+absolute_paths = "allow" # Qualified paths (e.g. `std::io::Result`, `serde_json::Value`) are often clearer and avoid name collisions
+alloc_instead_of_core = "allow" # This workspace targets `std`, not `no_std`/`alloc`
+arbitrary_source_item_ordering = "allow" # Grouping items logically (e.g. by column, SQL type, or trait responsibility) is clearer than alphabetical ordering
+arithmetic_side_effects = "allow" # Standard arithmetic operators are appropriate here; checked arithmetic everywhere harms readability
+as_conversions = "allow" # Pedantic cast lints (`cast_lossless`, `cast_possible_truncation`, etc.) already guard lossy `as` conversions
+assertions_on_result_states = "allow" # `assert!(result.is_ok())` and `assert!(result.is_err())` are clearer in tests and work without `Debug` on both variants
+blanket_clippy_restriction_lints = "allow" # Required so all clippy categories, including `restriction`, can be denied by default
+decimal_literal_representation = "allow" # Decimal literals in SQL tests, durations, and numeric constants are clearer than hexadecimal
+default_numeric_fallback = "allow" # Inferring default numeric literal types (e.g. `0`, `1.0`) is idiomatic Rust
+else_if_without_else = "allow" # Empty `else {}` branches after `else if` reduce readability without improving safety
+error_impl_error = "allow" # Naming crate error enums `Error` (e.g. `rsql_driver::Error`) is idiomatic Rust and part of the public API
+exhaustive_enums = "allow" # Public enums (e.g. `Value`, `StatementMetadata`) are intentionally exhaustive for callers to match on
+exhaustive_structs = "allow" # Public structs are intentionally constructible and inspectable without `#[non_exhaustive]`
+field_scoped_visibility_modifiers = "allow" # `pub(crate)` on struct fields is a clear way to expose internal state across modules within a crate
+float_arithmetic = "allow" # Floating-point arithmetic is expected for SQL float handling and CLI sleep durations
+future_not_send = "allow" # REPL shell, commands, and output writers hold non-`Send` `Write` and readline state across `.await` points
+implicit_return = "allow" # Idiomatic Rust uses implicit returns; conflicts with `clippy::needless_return`
+impl_trait_in_params = "allow" # `impl Trait` in parameter position is idiomatic and generated by the `rust-i18n` `i18n!` macro
+inline_trait_bounds = "allow" # Inline trait bounds (e.g. `<S: AsRef<str>>`) are concise and idiomatic for simple bounds
+integer_division = "allow" # Standard integer division is used for unit conversions and pagination calculations
+integer_division_remainder_used = "allow" # Remainder truncation in integer division (e.g. nanoseconds to milliseconds) is intentional
+large_stack_arrays = "allow" # Large stack arrays are acceptable in this project
+let_underscore_untyped = "allow" # Type annotations on `let _ = ...` bindings add noise; `let_underscore_must_use` remains denied
+min_ident_chars = "allow" # Short identifiers (e.g. `i`, `c`, `v`, `t!`) are idiomatic in loops, closures, and i18n macros
+missing_assert_message = "allow" # Requiring custom failure messages on every `assert!` in tests adds unnecessary boilerplate
+missing_docs_in_private_items = "allow" # Private items are internal implementation details and do not require rustdoc comments
+missing_inline_in_public_items = "allow" # Adding `#[inline]` to every public function is unnecessary; release builds use LTO
+missing_trait_methods = "allow" # Traits like `Connection` and `Driver` provide default methods so implementations need not repeat them
+module_name_repetitions = "allow" # Repeating module names in re-exported types (e.g. `driver::DriverManager`) is clearer at the crate root
+multiple_crate_versions = "allow" # Transitive dependencies pull in duplicate versions (allowed in `cargo-deny`), and this lint hangs on the workspace graph
+needless_raw_strings = "allow" # Raw strings (e.g. `indoc! { r"..." }`) are used consistently across multi-line SQL queries
+non_ascii_literal = "allow" # Non-ASCII literals are needed for Unicode table borders, box drawing, and i18n/Unicode tests
+option_if_let_else = "allow" # `if let ... else ...` is often more readable and borrow-checker friendly than `Option::map_or_else`
+pattern_type_mismatch = "allow" # Match ergonomics (binding by reference without explicit `&` in patterns) is standard idiomatic Rust
+pub_use = "allow" # Re-exporting items with `pub use` is the standard crate API organization pattern across this workspace
+pub_with_shorthand = "allow" # Shorthand `pub(crate)` is idiomatic Rust; conflicts with `clippy::pub_without_shorthand`
+question_mark_used = "allow" # The `?` operator is the standard idiomatic error-propagation mechanism in Rust
+redundant_pub_crate = "allow" # `pub(crate)` in private modules explicitly documents crate-internal visibility and avoids conflicts with `unreachable_pub`
+redundant_test_prefix = "allow" # Existing unit and integration tests across the workspace follow the `test_*` naming convention
+rest_pattern_accessible_field = "allow" # Ignoring unused fields with `..` when destructuring external AST and metadata structs is concise and intentional
+self_named_module_files = "allow" # This project uses `foo.rs` module files (`mod_module_files` remains denied); conflicts with `clippy::mod_module_files`
+semicolon_inside_block = "allow" # Trailing semicolons are placed outside blocks (`semicolon_outside_block` remains denied); conflicts with `clippy::semicolon_outside_block`
+shadow_reuse = "allow" # Shadowing a variable when transforming it (e.g. `let url = url.as_ref();`) is idiomatic Rust
+shadow_same = "allow" # Rebinding the same variable (e.g. mutability or type narrowing) is idiomatic Rust
+shadow_unrelated = "allow" # Reusing common local variable names in sequential scopes is idiomatic Rust
+single_call_fn = "allow" # Extracting single-use helper functions improves readability and keeps functions within `too_many_lines`
+single_char_lifetime_names = "allow" # Single-character lifetimes (e.g. `'a`) are idiomatic Rust and generated by `#[async_trait]`
+std_instead_of_alloc = "allow" # This workspace targets `std`, not `no_std`/`alloc`
+std_instead_of_core = "allow" # This workspace targets `std`, not `no_std`/`core`
+str_to_string = "allow" # `str::to_string` is specialized in `std` to match `to_owned` and is used consistently across the codebase
+tests_outside_test_module = "allow" # Integration test files in `tests/` define `#[test]` functions at top level outside `#[cfg(test)] mod`
+unseparated_literal_suffix = "allow" # Unseparated literal suffixes (e.g. `0u32`, `42i64`) are preferred; conflicts with `clippy::separated_literal_suffix`
+unused_trait_names = "allow" # Importing traits by name (rather than `as _`) is standard idiomatic Rust
+wildcard_enum_match_arm = "allow" # Wildcard arms `_ => ...` are necessary when matching external `#[non_exhaustive]` or large AST/value enums
 
 [profile.release]
 codegen-units = 1

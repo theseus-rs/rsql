@@ -2,45 +2,45 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Driver error
+    /// Driver error.
     #[error(transparent)]
     DriverError(#[from] rsql_driver::Error),
-    /// Executor error
+    /// Executor error.
     #[error(transparent)]
     ExecutorError(#[from] crate::executors::Error),
-    /// IO error
+    /// IO error.
     #[error(transparent)]
     IoError(anyhow::Error),
-    /// Unknown error
+    /// Unknown error.
     #[error(transparent)]
     UnknownError(anyhow::Error),
 }
 
-/// Converts a [`clap_stdin::StdinError`] into an [`IoError`](Error::IoError)
+/// Converts a [`clap_stdin::StdinError`] into an [`IoError`](Error::IoError).
 impl From<clap_stdin::StdinError> for Error {
     fn from(error: clap_stdin::StdinError) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
-/// Converts a [`indicatif::style::TemplateError`] into an [`IoError`](Error::IoError)
+/// Converts a [`indicatif::style::TemplateError`] into an [`IoError`](Error::IoError).
 impl From<indicatif::style::TemplateError> for Error {
     fn from(error: indicatif::style::TemplateError) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
-/// Converts a [`rustyline::error::ReadlineError`] into an [`IoError`](Error::IoError)
+/// Converts a [`rustyline::error::ReadlineError`] into an [`IoError`](Error::IoError).
 impl From<rustyline::error::ReadlineError> for Error {
     fn from(error: rustyline::error::ReadlineError) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
-/// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError).
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 

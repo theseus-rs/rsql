@@ -34,7 +34,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(url: &str) -> Result<Connection> {
+    pub(crate) fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let connection = if let Ok(file_name) = parsed_url.to_file() {
             duckdb::Connection::open(file_name).map_err(|error| IoError(error.to_string()))?
@@ -42,7 +42,7 @@ impl Connection {
             duckdb::Connection::open_in_memory().map_err(|error| IoError(error.to_string()))?
         };
 
-        Ok(Connection {
+        Ok(Self {
             url: url.to_string(),
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -58,46 +58,52 @@ impl rsql_driver::Connection for Connection {
     async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
         let values = rsql_driver::to_values(params);
         let duckdb_params = to_duckdb_params(&values);
-        let connection = match self.connection.lock() {
-            Ok(connection) => connection,
-            Err(error) => return Err(IoError(format!("Error: {error:?}"))),
-        };
-        let rows = connection
+        let rows = self
+            .connection
+            .lock()
+            .map_err(|error| IoError(format!("Error: {error:?}")))?
             .execute(sql, duckdb::params_from_iter(duckdb_params.iter()))
             .map_err(|error| IoError(error.to_string()))?;
         Ok(rows as u64)
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "prepared statement borrows the locked DuckDB connection guard for the entire query"
+    )]
     async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
         let values = rsql_driver::to_values(params);
         let duckdb_params = to_duckdb_params(&values);
-        let connection = match self.connection.lock() {
-            Ok(connection) => connection,
-            Err(error) => return Err(IoError(format!("Error: {error:?}"))),
-        };
+        let (columns, rows) = {
+            let connection = self
+                .connection
+                .lock()
+                .map_err(|error| IoError(format!("Error: {error:?}")))?;
 
-        let mut statement = connection
-            .prepare(sql)
-            .map_err(|error| IoError(error.to_string()))?;
-        let mut query_rows = statement
-            .query(duckdb::params_from_iter(duckdb_params.iter()))
-            .map_err(|error| IoError(error.to_string()))?;
-        let columns = query_rows
-            .as_ref()
-            .map(duckdb::Statement::column_names)
-            .ok_or_else(|| IoError("DuckDB query did not return row metadata".to_string()))?;
-        let mut rows = Vec::new();
-        while let Some(query_row) = query_rows
-            .next()
-            .map_err(|error| IoError(error.to_string()))?
-        {
-            let mut row = Vec::new();
-            for (index, column_name) in columns.iter().enumerate() {
-                let value = crate::results::convert_to_value(query_row, column_name, index)?;
-                row.push(value);
+            let mut statement = connection
+                .prepare(sql)
+                .map_err(|error| IoError(error.to_string()))?;
+            let mut query_rows = statement
+                .query(duckdb::params_from_iter(duckdb_params.iter()))
+                .map_err(|error| IoError(error.to_string()))?;
+            let columns = query_rows
+                .as_ref()
+                .map(duckdb::Statement::column_names)
+                .ok_or_else(|| IoError("DuckDB query did not return row metadata".to_string()))?;
+            let mut rows = Vec::new();
+            while let Some(query_row) = query_rows
+                .next()
+                .map_err(|error| IoError(error.to_string()))?
+            {
+                let mut row = Vec::new();
+                for (index, column_name) in columns.iter().enumerate() {
+                    let value = crate::results::convert_to_value(query_row, column_name, index)?;
+                    row.push(value);
+                }
+                rows.push(row);
             }
-            rows.push(row);
-        }
+            (columns, rows)
+        };
 
         let query_result = crate::results::DuckDbQueryResult::new(columns, rows);
         Ok(Box::new(query_result))
@@ -259,7 +265,7 @@ mod test {
             );
             assert_eq!(
                 row.get(1).cloned().expect("no value"),
-                Value::Bytes("foo".as_bytes().to_vec())
+                Value::Bytes(b"foo".to_vec())
             );
             assert_eq!(row.get(2).cloned(), Some(Value::Bool(true)));
             assert_eq!(row.get(3).cloned(), Some(Value::Bytes(vec![2, 234])));

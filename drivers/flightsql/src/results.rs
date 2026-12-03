@@ -15,7 +15,7 @@ use rsql_driver::{QueryResult, Result, Value};
 const EPOCH_DATE: Date = Date::constant(1970, 1, 1);
 const EPOCH_DATETIME: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
 
-/// Query result that converts Arrow batches to values on demand
+/// Query result that converts Arrow batches to values on demand.
 #[derive(Debug)]
 pub(crate) struct FlightSqlQueryResult {
     columns: Vec<String>,
@@ -27,7 +27,7 @@ pub(crate) struct FlightSqlQueryResult {
 }
 
 impl FlightSqlQueryResult {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         columns: Vec<String>,
         field_types: Vec<DataType>,
         batches: Vec<RecordBatch>,
@@ -72,8 +72,11 @@ impl QueryResult for FlightSqlQueryResult {
     }
 }
 
-/// Converts an Arrow array value at the specified row index to the appropriate rsql Value type
-#[expect(clippy::too_many_lines)]
+/// Converts an Arrow array value at the specified row index to the appropriate rsql Value type.
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every Arrow DataType variant to an rsql Value"
+)]
 fn convert_arrow_to_value(
     column: &ArrayRef,
     row_index: usize,
@@ -214,7 +217,7 @@ fn convert_arrow_to_value(
     Ok(value)
 }
 
-/// Helper function to downcast an Arrow array to a specific type
+/// Helper function to downcast an Arrow array to a specific type.
 fn downcast_array<'a, T>(
     column: &'a std::sync::Arc<dyn arrow_array::Array + 'static>,
 ) -> Result<&'a T>

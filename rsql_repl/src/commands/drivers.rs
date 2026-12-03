@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use rsql_driver::DriverManager;
 use rust_i18n::t;
 
-/// Command to display the available drivers
+/// Command to display the available drivers.
 #[derive(Debug, Default)]
 pub struct Command;
 
@@ -55,7 +55,10 @@ mod tests {
         assert_eq!(description, "Display available database drivers");
     }
 
-    #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies formatted output across all registered drivers"
+    )]
     #[tokio::test]
     async fn test_execute() -> anyhow::Result<()> {
         rsql_drivers::DriverManager::initialize()?;

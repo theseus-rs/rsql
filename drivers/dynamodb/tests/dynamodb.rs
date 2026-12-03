@@ -94,12 +94,7 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> Result<()>
     let schema = catalog
         .current_schema()
         .ok_or_else(|| IoError("No current schema".to_string()))?;
-    let tables = schema
-        .tables()
-        .iter()
-        .map(|table| table.name())
-        .collect::<Vec<_>>();
-    assert!(tables.contains(&"users"));
+    assert!(schema.tables().iter().any(|table| table.name() == "users"));
 
     let user_table = schema
         .get("users")

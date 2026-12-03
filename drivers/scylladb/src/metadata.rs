@@ -154,10 +154,10 @@ fn index_column(target: &str) -> String {
     let inner = ["keys", "values", "entries", "full"]
         .iter()
         .find_map(|prefix| {
-            target
+            let value = target
                 .strip_prefix(prefix)
-                .and_then(|value| value.strip_prefix('('))
-                .and_then(|value| value.strip_suffix(')'))
+                .and_then(|value| value.strip_prefix('('))?;
+            value.strip_suffix(')')
         })
         .unwrap_or(target)
         .trim();

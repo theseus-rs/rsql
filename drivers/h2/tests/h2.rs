@@ -17,16 +17,13 @@ async fn in_memory_database() -> Result<()> {
     );
     ensure!(
         connection
-            .execute(
-                "INSERT INTO person VALUES (?, ?)",
-                &[&1_i32, &"O'Reilly 🦀"]
-            )
+            .execute("INSERT INTO person VALUES (?, ?)", &[&1i32, &"O'Reilly 🦀"])
             .await?
             == 1,
         "inserting a person should affect one row"
     );
     let mut result = connection
-        .query("SELECT id, name FROM person WHERE id = ?", &[&1_i32])
+        .query("SELECT id, name FROM person WHERE id = ?", &[&1i32])
         .await?;
     ensure!(
         result.columns() == ["ID", "NAME"],
@@ -82,7 +79,7 @@ async fn persistent_database() -> Result<()> {
         .execute("CREATE TABLE persisted(id INTEGER)", &[])
         .await?;
     connection
-        .execute("INSERT INTO persisted VALUES (?)", &[&42_i32])
+        .execute("INSERT INTO persisted VALUES (?)", &[&42i32])
         .await?;
     connection.close().await?;
     let mut connection = rsql_driver_h2::Driver.connect(&url).await?;
@@ -112,11 +109,10 @@ async fn json_documents() -> Result<()> {
                 (
                     Value::String("nested".into()),
                     Value::Map(
-                        [(
+                        std::iter::once((
                             Value::String("values".into()),
                             Value::Array(vec![Value::Bool(true), Value::Null]),
-                        )]
-                        .into_iter()
+                        ))
                         .collect(),
                     ),
                 ),

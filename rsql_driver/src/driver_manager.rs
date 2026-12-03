@@ -13,54 +13,53 @@ type DriverMap = BTreeMap<&'static str, Arc<dyn Driver>>;
 static DRIVERS: LazyLock<Arc<RwLock<DriverMap>>> =
     LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
-/// Manages available drivers
+/// Manages available drivers.
 #[derive(Debug)]
-pub struct DriverManager {}
+pub struct DriverManager;
 
 impl DriverManager {
-    /// Add a new driver to the list of available drivers
+    /// Add a new driver to the list of available drivers.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
     pub fn add(driver: Arc<dyn Driver>) -> Result<()> {
         let identifier = driver.identifier();
-        let mut drivers = DRIVERS
+        let _ = DRIVERS
             .write()
-            .map_err(|error| IoError(error.to_string()))?;
-        let _ = drivers.insert(identifier, driver);
+            .map_err(|error| IoError(error.to_string()))?
+            .insert(identifier, driver);
         Ok(())
     }
 
-    /// Get a drivers by name
+    /// Get a drivers by name.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
     pub fn get<S: AsRef<str>>(identifier: S) -> Result<Option<Arc<dyn Driver>>> {
         let identifier = identifier.as_ref();
-        let drivers = DRIVERS.read().map_err(|error| IoError(error.to_string()))?;
-        let Some(driver) = drivers.get(identifier) else {
-            return Ok(None);
-        };
-        Ok(Some(driver.clone()))
+        let driver = DRIVERS
+            .read()
+            .map_err(|error| IoError(error.to_string()))?
+            .get(identifier)
+            .map(Arc::clone);
+        Ok(driver)
     }
 
-    /// Get a drivers by name
+    /// Get a drivers by name.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
     pub fn get_by_file_type(file_type: &FileType) -> Result<Option<Arc<dyn Driver>>> {
-        let drivers = DRIVERS.read().map_err(|error| IoError(error.to_string()))?;
-        let Some(driver) = drivers
-            .iter()
-            .find(|(_, driver)| driver.supports_file_type(file_type))
-            .map(|(_, driver)| driver.clone())
-        else {
-            return Ok(None);
-        };
-        Ok(Some(driver))
+        let driver = DRIVERS
+            .read()
+            .map_err(|error| IoError(error.to_string()))?
+            .values()
+            .find(|driver| driver.supports_file_type(file_type))
+            .map(Arc::clone);
+        Ok(driver)
     }
 
-    /// Get all drivers
+    /// Get all drivers.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired

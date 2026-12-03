@@ -4,8 +4,8 @@ use chrono::{DateTime, Duration, Utc};
 use inquire::Confirm;
 use inquire::ui::RenderConfig;
 use rsql_core::Configuration;
-use std::fs::{File, create_dir_all};
-use std::io::{Read, Write};
+use std::fs::{create_dir_all, read_to_string, write};
+use std::io::Write;
 
 const UPDATE_CHECK_FILE: &str = "last_update_check";
 
@@ -16,23 +16,21 @@ pub fn should_run_update_check(configuration: &Configuration) -> Result<bool> {
 
     let file_path = config_dir.join(UPDATE_CHECK_FILE);
 
-    if let Ok(mut file) = File::open(&file_path) {
-        let mut contents = String::new();
-        if file.read_to_string(&mut contents)? > 0 {
-            let last_check_time = DateTime::parse_from_rfc3339(contents.trim())?;
-            let now = Utc::now();
-            let last_check_time_utc = last_check_time.with_timezone(&Utc);
-            if (now - last_check_time_utc) < Duration::weeks(1) {
-                return Ok(false);
-            }
+    if let Ok(contents) = read_to_string(&file_path)
+        && !contents.is_empty()
+    {
+        let last_check_time = DateTime::parse_from_rfc3339(contents.trim())?;
+        let now = Utc::now();
+        let last_check_time_utc = last_check_time.with_timezone(&Utc);
+        if (now - last_check_time_utc) < Duration::weeks(1) {
+            return Ok(false);
         }
     }
 
     // Update the last check time
     create_dir_all(config_dir)?;
-    let mut file = File::create(&file_path)?;
     let now = Utc::now().to_rfc3339();
-    let _ = file.write_all(now.as_bytes());
+    write(&file_path, now.as_bytes())?;
 
     Ok(true)
 }
@@ -120,9 +118,8 @@ mod tests {
         let file_path = config_dir.join(UPDATE_CHECK_FILE);
 
         create_dir_all(&config_dir)?;
-        let mut file = File::create(file_path)?;
         let now = (Utc::now() - Duration::weeks(2)).to_rfc3339();
-        let _ = file.write_all(now.as_bytes());
+        write(&file_path, now.as_bytes())?;
 
         let configuration = Configuration {
             config_dir: Some(config_dir),
@@ -148,9 +145,8 @@ mod tests {
         let file_path = config_dir.join(UPDATE_CHECK_FILE);
 
         create_dir_all(&config_dir)?;
-        let mut file = File::create(file_path)?;
         let now = Utc::now().to_rfc3339();
-        let _ = file.write_all(now.as_bytes());
+        write(&file_path, now.as_bytes())?;
 
         let configuration = Configuration {
             config_dir: Some(config_dir),

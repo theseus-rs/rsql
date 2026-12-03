@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use rsql_drivers::{QueryResult, Value, ValueFormatter};
 use tabled::tables::ExtendedTable;
 
-/// A formatter for expanded tables
+/// A formatter for expanded tables.
 #[derive(Debug, Default)]
 pub(crate) struct Formatter;
 

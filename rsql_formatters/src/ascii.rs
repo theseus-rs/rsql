@@ -5,7 +5,7 @@ use crate::{Results, table};
 use async_trait::async_trait;
 use tabled::settings::{Style, Theme};
 
-/// A formatter for ASCII tables
+/// A formatter for ASCII tables.
 #[derive(Debug, Default)]
 pub struct Formatter;
 

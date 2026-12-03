@@ -4,10 +4,10 @@ use std::path::{MAIN_SEPARATOR_STR, PathBuf};
 use url::Url;
 
 pub trait UrlExtension {
-    /// Get a file path from the URL
+    /// Get a file path from the URL.
     ///
     /// # Errors
-    /// if the file does not exist
+    /// if the file does not exist.
     fn to_file(&self) -> Result<PathBuf>;
 }
 
@@ -17,7 +17,7 @@ impl UrlExtension for Url {
         let scheme = self.scheme();
         let start_index = scheme.len() + 3;
         let end_index = url.find('?').unwrap_or(url.len());
-        let path = &url[start_index..end_index];
+        let path = url.get(start_index..end_index).unwrap_or_default();
 
         #[cfg(target_os = "windows")]
         let path = if path.contains(':') {

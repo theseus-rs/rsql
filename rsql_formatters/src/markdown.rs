@@ -5,7 +5,7 @@ use crate::{Results, table};
 use async_trait::async_trait;
 use tabled::settings::{Style, Theme};
 
-/// A formatter for markdown tables
+/// A formatter for markdown tables.
 #[derive(Debug, Default)]
 pub(crate) struct Formatter;
 

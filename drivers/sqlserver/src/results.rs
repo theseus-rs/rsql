@@ -4,7 +4,7 @@ use rsql_driver::Error::UnsupportedColumnType;
 use rsql_driver::{QueryResult, Result, Value};
 use tiberius::{Column, Row};
 
-/// Query result that converts SQL Server rows to values on demand
+/// Query result that converts SQL Server rows to values on demand.
 pub(crate) struct SqlServerQueryResult {
     columns: Vec<String>,
     rows: Vec<Row>,
@@ -24,7 +24,7 @@ impl std::fmt::Debug for SqlServerQueryResult {
 }
 
 impl SqlServerQueryResult {
-    pub(crate) fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
         Self {
             columns,
             rows,
@@ -55,8 +55,18 @@ impl QueryResult for SqlServerQueryResult {
     }
 }
 
-#[expect(clippy::same_functions_in_if_condition)]
-#[expect(clippy::too_many_lines)]
+#[expect(
+    clippy::same_functions_in_if_condition,
+    reason = "tiberius resolves column extraction via inferred target type on try_get"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every SQL Server column type to an rsql Value"
+)]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "sequential type probes across all SQL Server column types"
+)]
 fn convert_to_value(row: &Row, column: &Column, index: usize) -> Result<Value> {
     let column_name = column.name();
 

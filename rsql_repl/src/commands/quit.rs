@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use rust_i18n::t;
 use tracing::info;
 
-/// Quit the application
+/// Quit the application.
 #[derive(Debug, Default)]
 pub struct Command;
 
