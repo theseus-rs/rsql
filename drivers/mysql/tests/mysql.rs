@@ -129,9 +129,9 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
             Value::String("a".to_string()),
             Value::String("foo".to_string()),
             Value::String("foo".to_string()),
-            Value::Bytes("foo".as_bytes().to_vec()),
-            Value::Bytes("foo".as_bytes().to_vec()),
-            Value::Bytes("foo".as_bytes().to_vec()),
+            Value::Bytes(b"foo".to_vec()),
+            Value::Bytes(b"foo".to_vec()),
+            Value::Bytes(b"foo".to_vec()),
             Value::I16(127),
             Value::I16(32_767),
             Value::I32(8_388_607),
@@ -174,6 +174,10 @@ async fn test_mysql_metadata() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "integration test asserts tables, columns, primary keys, indexes, and foreign keys"
+)]
 async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
         .execute(

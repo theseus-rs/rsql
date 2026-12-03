@@ -71,14 +71,14 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     let affected = connection
         .execute(
             "INSERT INTO users (tenant, id, name, active, tags) VALUES (?, ?, ?, ?, ?)",
-            &[&1_i32, &7_i32, &"Alice", &true, &tags],
+            &[&1i32, &7i32, &"Alice", &true, &tags],
         )
         .await?;
     assert_eq!(affected, 0);
     let mut result = connection
         .query(
             "SELECT name, active, tags FROM users WHERE tenant = ? AND id = ?",
-            &[&1_i32, &7_i32],
+            &[&1i32, &7i32],
         )
         .await?;
     assert_eq!(result.columns(), ["name", "active", "tags"]);

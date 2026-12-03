@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use crate::commands::{CommandOptions, ToggleShellCommand};
 
-/// Command to stop after an error occurs
+/// Command to stop after an error occurs.
 #[derive(Debug, Default)]
 pub struct Command;
 

@@ -3,7 +3,7 @@ use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
 use rust_i18n::t;
 
-/// Command to set the display locale
+/// Command to set the display locale.
 #[derive(Debug, Default)]
 pub struct Command;
 

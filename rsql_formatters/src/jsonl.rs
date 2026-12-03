@@ -5,7 +5,7 @@ use crate::json::format_json;
 use crate::writers::Output;
 use async_trait::async_trait;
 
-/// A formatter for JSONL
+/// A formatter for JSONL.
 #[derive(Debug, Default)]
 pub struct Formatter;
 

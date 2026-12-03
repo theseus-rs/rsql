@@ -120,48 +120,48 @@ pub enum Value {
     Time(Time),
     DateTime(DateTime),
     Uuid(Uuid),
-    Array(Vec<Value>),
-    Map(IndexMap<Value, Value>),
+    Array(Vec<Self>),
+    Map(IndexMap<Self, Self>),
 }
 
 impl Value {
     #[must_use]
     pub fn to_formatted_string(&self, formatter: &ValueFormatter) -> String {
         match self {
-            Value::Null => "null".to_string(),
-            Value::Bool(value) => value.to_string(),
-            Value::Bytes(bytes) => STANDARD.encode(bytes),
-            Value::I8(value) => formatter.format_integer(*value),
-            Value::I16(value) => formatter.format_integer(*value),
-            Value::I32(value) => formatter.format_integer(*value),
-            Value::I64(value) => formatter.format_integer(*value),
-            Value::I128(value) => formatter.format_integer(*value),
-            Value::U8(value) => formatter.format_integer(*value),
-            Value::U16(value) => formatter.format_integer(*value),
-            Value::U32(value) => formatter.format_integer(*value),
-            Value::U64(value) => formatter.format_integer(*value),
-            Value::U128(value) => formatter.format_integer(*value),
-            Value::F32(value) => value.to_string(),
-            Value::F64(value) => value.to_string(),
-            Value::String(value) => value.clone(),
-            Value::Decimal(value) => value.to_string(),
-            Value::Date(value) => {
+            Self::Null => "null".to_string(),
+            Self::Bool(value) => value.to_string(),
+            Self::Bytes(bytes) => STANDARD.encode(bytes),
+            Self::I8(value) => formatter.format_integer(*value),
+            Self::I16(value) => formatter.format_integer(*value),
+            Self::I32(value) => formatter.format_integer(*value),
+            Self::I64(value) => formatter.format_integer(*value),
+            Self::I128(value) => formatter.format_integer(*value),
+            Self::U8(value) => formatter.format_integer(*value),
+            Self::U16(value) => formatter.format_integer(*value),
+            Self::U32(value) => formatter.format_integer(*value),
+            Self::U64(value) => formatter.format_integer(*value),
+            Self::U128(value) => formatter.format_integer(*value),
+            Self::F32(value) => value.to_string(),
+            Self::F64(value) => value.to_string(),
+            Self::String(value) => value.clone(),
+            Self::Decimal(value) => value.to_string(),
+            Self::Date(value) => {
                 // TODO: add localized date formatting
                 // formatter.format_date(value)
                 value.to_string()
             }
-            Value::Time(value) => {
+            Self::Time(value) => {
                 // TODO: add localized time formatting
                 // formatter.format_time(value)
                 value.to_string()
             }
-            Value::DateTime(value) => {
+            Self::DateTime(value) => {
                 // TODO: add localized datetime formatting
                 // formatter.format_datetime(value)
                 value.to_string()
             }
-            Value::Uuid(value) => value.to_string(),
-            Value::Array(value) => {
+            Self::Uuid(value) => value.to_string(),
+            Self::Array(value) => {
                 let locale = formatter.locale_name();
                 let list_delimiter = t!("list_delimiter", locale = locale).to_string();
                 value
@@ -170,7 +170,7 @@ impl Value {
                     .collect::<Vec<String>>()
                     .join(list_delimiter.as_str())
             }
-            Value::Map(value) => {
+            Self::Map(value) => {
                 let locale = formatter.locale_name();
                 let key_value_delimiter = t!("key_value_delimiter", locale = locale).to_string();
                 let list_delimiter = t!("list_delimiter", locale = locale).to_string();
@@ -191,17 +191,20 @@ impl Value {
     }
 
     #[must_use]
-    pub fn is_null(&self) -> bool {
-        matches!(self, Value::Null)
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
     }
 
     #[must_use]
-    pub fn is_numeric(&self) -> bool {
-        #[expect(clippy::match_like_matches_macro)]
+    pub const fn is_numeric(&self) -> bool {
+        #[expect(
+            clippy::match_like_matches_macro,
+            reason = "grouped by signed, unsigned, and floating-point numeric types for readability"
+        )]
         match self {
-            Value::I8(_) | Value::I16(_) | Value::I32(_) | Value::I64(_) | Value::I128(_) => true,
-            Value::U8(_) | Value::U16(_) | Value::U32(_) | Value::U64(_) | Value::U128(_) => true,
-            Value::F32(_) | Value::F64(_) | Value::Decimal(_) => true,
+            Self::I8(_) | Self::I16(_) | Self::I32(_) | Self::I64(_) | Self::I128(_) => true,
+            Self::U8(_) | Self::U16(_) | Self::U32(_) | Self::U64(_) | Self::U128(_) => true,
+            Self::F32(_) | Self::F64(_) | Self::Decimal(_) => true,
             _ => false,
         }
     }
@@ -210,33 +213,33 @@ impl Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let string_value = match self {
-            Value::Null => "null".to_string(),
-            Value::Bool(value) => value.to_string(),
-            Value::Bytes(bytes) => STANDARD.encode(bytes),
-            Value::I8(value) => value.to_string(),
-            Value::I16(value) => value.to_string(),
-            Value::I32(value) => value.to_string(),
-            Value::I64(value) => value.to_string(),
-            Value::I128(value) => value.to_string(),
-            Value::U8(value) => value.to_string(),
-            Value::U16(value) => value.to_string(),
-            Value::U32(value) => value.to_string(),
-            Value::U64(value) => value.to_string(),
-            Value::U128(value) => value.to_string(),
-            Value::F32(value) => value.to_string(),
-            Value::F64(value) => value.to_string(),
-            Value::String(value) => value.clone(),
-            Value::Decimal(value) => value.to_string(),
-            Value::Date(value) => value.to_string(),
-            Value::Time(value) => value.to_string(),
-            Value::DateTime(value) => value.to_string(),
-            Value::Uuid(value) => value.to_string(),
-            Value::Array(value) => value
+            Self::Null => "null".to_string(),
+            Self::Bool(value) => value.to_string(),
+            Self::Bytes(bytes) => STANDARD.encode(bytes),
+            Self::I8(value) => value.to_string(),
+            Self::I16(value) => value.to_string(),
+            Self::I32(value) => value.to_string(),
+            Self::I64(value) => value.to_string(),
+            Self::I128(value) => value.to_string(),
+            Self::U8(value) => value.to_string(),
+            Self::U16(value) => value.to_string(),
+            Self::U32(value) => value.to_string(),
+            Self::U64(value) => value.to_string(),
+            Self::U128(value) => value.to_string(),
+            Self::F32(value) => value.to_string(),
+            Self::F64(value) => value.to_string(),
+            Self::String(value) => value.clone(),
+            Self::Decimal(value) => value.to_string(),
+            Self::Date(value) => value.to_string(),
+            Self::Time(value) => value.to_string(),
+            Self::DateTime(value) => value.to_string(),
+            Self::Uuid(value) => value.to_string(),
+            Self::Array(value) => value
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<String>>()
                 .join(", "),
-            Value::Map(value) => value
+            Self::Map(value) => value
                 .iter()
                 .map(|(key, value)| format!("{key}={value}"))
                 .collect::<Vec<String>>()
@@ -251,29 +254,29 @@ impl Eq for Value {}
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
-            Value::Null => 0.hash(state),
-            Value::Bool(value) => value.hash(state),
-            Value::Bytes(value) => value.hash(state),
-            Value::I8(value) => value.hash(state),
-            Value::I16(value) => value.hash(state),
-            Value::I32(value) => value.hash(state),
-            Value::I64(value) => value.hash(state),
-            Value::I128(value) => value.hash(state),
-            Value::U8(value) => value.hash(state),
-            Value::U16(value) => value.hash(state),
-            Value::U32(value) => value.hash(state),
-            Value::U64(value) => value.hash(state),
-            Value::U128(value) => value.hash(state),
-            Value::F32(value) => value.to_bits().hash(state),
-            Value::F64(value) => value.to_bits().hash(state),
-            Value::String(value) => value.hash(state),
-            Value::Decimal(value) => value.hash(state),
-            Value::Date(value) => value.hash(state),
-            Value::Time(value) => value.hash(state),
-            Value::DateTime(value) => value.hash(state),
-            Value::Uuid(value) => value.hash(state),
-            Value::Array(value) => value.hash(state),
-            Value::Map(value) => {
+            Self::Null => 0.hash(state),
+            Self::Bool(value) => value.hash(state),
+            Self::Bytes(value) => value.hash(state),
+            Self::I8(value) => value.hash(state),
+            Self::I16(value) => value.hash(state),
+            Self::I32(value) => value.hash(state),
+            Self::I64(value) => value.hash(state),
+            Self::I128(value) => value.hash(state),
+            Self::U8(value) => value.hash(state),
+            Self::U16(value) => value.hash(state),
+            Self::U32(value) => value.hash(state),
+            Self::U64(value) => value.hash(state),
+            Self::U128(value) => value.hash(state),
+            Self::F32(value) => value.to_bits().hash(state),
+            Self::F64(value) => value.to_bits().hash(state),
+            Self::String(value) => value.hash(state),
+            Self::Decimal(value) => value.hash(state),
+            Self::Date(value) => value.hash(state),
+            Self::Time(value) => value.hash(state),
+            Self::DateTime(value) => value.hash(state),
+            Self::Uuid(value) => value.hash(state),
+            Self::Array(value) => value.hash(state),
+            Self::Map(value) => {
                 for (key, value) in value {
                     key.hash(state);
                     value.hash(state);
@@ -286,29 +289,29 @@ impl Hash for Value {
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Value::Null, Value::Null) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Bytes(a), Value::Bytes(b)) => a == b,
-            (Value::I8(a), Value::I8(b)) => a == b,
-            (Value::I16(a), Value::I16(b)) => a == b,
-            (Value::I32(a), Value::I32(b)) => a == b,
-            (Value::I64(a), Value::I64(b)) => a == b,
-            (Value::I128(a), Value::I128(b)) => a == b,
-            (Value::U8(a), Value::U8(b)) => a == b,
-            (Value::U16(a), Value::U16(b)) => a == b,
-            (Value::U32(a), Value::U32(b)) => a == b,
-            (Value::U64(a), Value::U64(b)) => a == b,
-            (Value::U128(a), Value::U128(b)) => a == b,
-            (Value::F32(a), Value::F32(b)) => a == b,
-            (Value::F64(a), Value::F64(b)) => a == b,
-            (Value::String(a), Value::String(b)) => a == b,
-            (Value::Decimal(a), Value::Decimal(b)) => a == b,
-            (Value::Date(a), Value::Date(b)) => a == b,
-            (Value::Time(a), Value::Time(b)) => a == b,
-            (Value::DateTime(a), Value::DateTime(b)) => a == b,
-            (Value::Uuid(a), Value::Uuid(b)) => a == b,
-            (Value::Array(a), Value::Array(b)) => a == b,
-            (Value::Map(a), Value::Map(b)) => {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::I8(a), Self::I8(b)) => a == b,
+            (Self::I16(a), Self::I16(b)) => a == b,
+            (Self::I32(a), Self::I32(b)) => a == b,
+            (Self::I64(a), Self::I64(b)) => a == b,
+            (Self::I128(a), Self::I128(b)) => a == b,
+            (Self::U8(a), Self::U8(b)) => a == b,
+            (Self::U16(a), Self::U16(b)) => a == b,
+            (Self::U32(a), Self::U32(b)) => a == b,
+            (Self::U64(a), Self::U64(b)) => a == b,
+            (Self::U128(a), Self::U128(b)) => a == b,
+            (Self::F32(a), Self::F32(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => a == b,
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Decimal(a), Self::Decimal(b)) => a == b,
+            (Self::Date(a), Self::Date(b)) => a == b,
+            (Self::Time(a), Self::Time(b)) => a == b,
+            (Self::DateTime(a), Self::DateTime(b)) => a == b,
+            (Self::Uuid(a), Self::Uuid(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a == b,
+            (Self::Map(a), Self::Map(b)) => {
                 if a.len() != b.len() {
                     return false;
                 }
@@ -330,175 +333,175 @@ impl Serialize for Value {
     where
         S: Serializer,
     {
-        match *self {
-            Value::Null => serializer.serialize_none(),
-            Value::Bool(value) => serializer.serialize_bool(value),
-            Value::Bytes(ref value) => serializer.serialize_bytes(value),
-            Value::I8(value) => serializer.serialize_i8(value),
-            Value::I16(value) => serializer.serialize_i16(value),
-            Value::I32(value) => serializer.serialize_i32(value),
-            Value::I64(value) => serializer.serialize_i64(value),
-            Value::I128(value) => serializer.serialize_str(&value.to_string()),
-            Value::U8(value) => serializer.serialize_u8(value),
-            Value::U16(value) => serializer.serialize_u16(value),
-            Value::U32(value) => serializer.serialize_u32(value),
-            Value::U64(value) => serializer.serialize_u64(value),
-            Value::U128(value) => serializer.serialize_str(&value.to_string()),
-            Value::F32(value) => serializer.serialize_f32(value),
-            Value::F64(value) => serializer.serialize_f64(value),
-            Value::String(ref value) => serializer.serialize_str(value),
-            Value::Decimal(ref value) => serializer.serialize_str(&value.to_string()),
-            Value::Date(value) => serializer.serialize_str(&value.to_string()),
-            Value::Time(value) => serializer.serialize_str(&value.to_string()),
-            Value::DateTime(value) => serializer.serialize_str(&value.to_string()),
-            Value::Uuid(value) => serializer.serialize_str(&value.to_string()),
-            Value::Array(ref value) => value.serialize(serializer),
-            Value::Map(ref value) => value.serialize(serializer),
+        match self {
+            Self::Null => serializer.serialize_none(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Bytes(value) => serializer.serialize_bytes(value),
+            Self::I8(value) => serializer.serialize_i8(*value),
+            Self::I16(value) => serializer.serialize_i16(*value),
+            Self::I32(value) => serializer.serialize_i32(*value),
+            Self::I64(value) => serializer.serialize_i64(*value),
+            Self::I128(value) => serializer.serialize_str(&value.to_string()),
+            Self::U8(value) => serializer.serialize_u8(*value),
+            Self::U16(value) => serializer.serialize_u16(*value),
+            Self::U32(value) => serializer.serialize_u32(*value),
+            Self::U64(value) => serializer.serialize_u64(*value),
+            Self::U128(value) => serializer.serialize_str(&value.to_string()),
+            Self::F32(value) => serializer.serialize_f32(*value),
+            Self::F64(value) => serializer.serialize_f64(*value),
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Decimal(value) => serializer.serialize_str(&value.to_string()),
+            Self::Date(value) => serializer.serialize_str(&value.to_string()),
+            Self::Time(value) => serializer.serialize_str(&value.to_string()),
+            Self::DateTime(value) => serializer.serialize_str(&value.to_string()),
+            Self::Uuid(value) => serializer.serialize_str(&value.to_string()),
+            Self::Array(value) => value.serialize(serializer),
+            Self::Map(value) => value.serialize(serializer),
         }
     }
 }
 
-impl From<Option<Value>> for Value {
-    fn from(value: Option<Value>) -> Self {
-        value.unwrap_or(Value::Null)
+impl From<Option<Self>> for Value {
+    fn from(value: Option<Self>) -> Self {
+        value.unwrap_or(Self::Null)
     }
 }
 
 impl From<bool> for Value {
     fn from(value: bool) -> Self {
-        Value::Bool(value)
+        Self::Bool(value)
     }
 }
 
 impl From<Vec<u8>> for Value {
     fn from(value: Vec<u8>) -> Self {
-        Value::Bytes(value)
+        Self::Bytes(value)
     }
 }
 
 impl From<i8> for Value {
     fn from(value: i8) -> Self {
-        Value::I8(value)
+        Self::I8(value)
     }
 }
 
 impl From<u8> for Value {
     fn from(value: u8) -> Self {
-        Value::U8(value)
+        Self::U8(value)
     }
 }
 
 impl From<i16> for Value {
     fn from(value: i16) -> Self {
-        Value::I16(value)
+        Self::I16(value)
     }
 }
 
 impl From<u16> for Value {
     fn from(value: u16) -> Self {
-        Value::U16(value)
+        Self::U16(value)
     }
 }
 
 impl From<i32> for Value {
     fn from(value: i32) -> Self {
-        Value::I32(value)
+        Self::I32(value)
     }
 }
 
 impl From<u32> for Value {
     fn from(value: u32) -> Self {
-        Value::U32(value)
+        Self::U32(value)
     }
 }
 
 impl From<i64> for Value {
     fn from(value: i64) -> Self {
-        Value::I64(value)
+        Self::I64(value)
     }
 }
 
 impl From<u64> for Value {
     fn from(value: u64) -> Self {
-        Value::U64(value)
+        Self::U64(value)
     }
 }
 
 impl From<isize> for Value {
     fn from(value: isize) -> Self {
-        Value::I64(value as i64)
+        Self::I64(value as i64)
     }
 }
 
 impl From<usize> for Value {
     fn from(value: usize) -> Self {
-        Value::U64(value as u64)
+        Self::U64(value as u64)
     }
 }
 
 impl From<i128> for Value {
     fn from(value: i128) -> Self {
-        Value::I128(value)
+        Self::I128(value)
     }
 }
 
 impl From<u128> for Value {
     fn from(value: u128) -> Self {
-        Value::U128(value)
+        Self::U128(value)
     }
 }
 
 impl From<f32> for Value {
     fn from(value: f32) -> Self {
-        Value::F32(value)
+        Self::F32(value)
     }
 }
 
 impl From<f64> for Value {
     fn from(value: f64) -> Self {
-        Value::F64(value)
+        Self::F64(value)
     }
 }
 
 impl From<&str> for Value {
     fn from(value: &str) -> Self {
-        Value::String(value.to_string())
+        Self::String(value.to_string())
     }
 }
 
 impl From<String> for Value {
     fn from(value: String) -> Self {
-        Value::String(value)
+        Self::String(value)
     }
 }
 
 impl From<Decimal> for Value {
     fn from(value: Decimal) -> Self {
-        Value::Decimal(value)
+        Self::Decimal(value)
     }
 }
 
 impl From<Date> for Value {
     fn from(value: Date) -> Self {
-        Value::Date(value)
+        Self::Date(value)
     }
 }
 
 impl From<Time> for Value {
     fn from(value: Time) -> Self {
-        Value::Time(value)
+        Self::Time(value)
     }
 }
 
 impl From<DateTime> for Value {
     fn from(value: DateTime) -> Self {
-        Value::DateTime(value)
+        Self::DateTime(value)
     }
 }
 
 impl From<Uuid> for Value {
     fn from(value: Uuid) -> Self {
-        Value::Uuid(value)
+        Self::Uuid(value)
     }
 }
 
@@ -506,44 +509,44 @@ impl From<Uuid> for Value {
 impl From<serde_json::Value> for Value {
     fn from(value: serde_json::Value) -> Self {
         match value {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(value) => Value::Bool(value),
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(value) => Self::Bool(value),
             serde_json::Value::Number(value) => {
                 if let Some(value) = value.as_u64() {
-                    Value::U64(value)
+                    Self::U64(value)
                 } else if let Some(value) = value.as_i64() {
-                    Value::I64(value)
+                    Self::I64(value)
                 } else if let Some(value) = value.as_f64() {
-                    Value::F64(value)
+                    Self::F64(value)
                 } else {
-                    Value::Null
+                    Self::Null
                 }
             }
-            serde_json::Value::String(value) => Value::String(value),
+            serde_json::Value::String(value) => Self::String(value),
             serde_json::Value::Array(value) => {
-                let value = value.into_iter().map(Value::from).collect::<Vec<Value>>();
-                Value::Array(value)
+                let value = value.into_iter().map(Self::from).collect::<Vec<Self>>();
+                Self::Array(value)
             }
             serde_json::Value::Object(value) => {
                 let value = value
                     .into_iter()
-                    .map(|(key, value)| (Value::String(key), Value::from(value)))
-                    .collect::<IndexMap<Value, Value>>();
-                Value::Map(value)
+                    .map(|(key, value)| (Self::String(key), Self::from(value)))
+                    .collect::<IndexMap<Self, Self>>();
+                Self::Map(value)
             }
         }
     }
 }
 
-impl From<Vec<Value>> for Value {
-    fn from(value: Vec<Value>) -> Self {
-        Value::Array(value)
+impl From<Vec<Self>> for Value {
+    fn from(value: Vec<Self>) -> Self {
+        Self::Array(value)
     }
 }
 
-impl From<IndexMap<Value, Value>> for Value {
-    fn from(value: IndexMap<Value, Value>) -> Self {
-        Value::Map(value)
+impl From<IndexMap<Self, Self>> for Value {
+    fn from(value: IndexMap<Self, Self>) -> Self {
+        Self::Map(value)
     }
 }
 
@@ -917,7 +920,7 @@ mod tests {
             Value::Array(array.clone()).to_string(),
             "null, true, 1, 2, 3, 12345, 128, 5, 6, 7, 8, 128, 9.1, 10.42, foo, 2000-12-31, 12:13:14.000000015, 2000-12-31T12:13:14.000000015, acf5b3e3-4099-4f34-81c7-5803cbc87a2d"
         );
-        assert_eq!(json!(Value::Array(array.clone())), json!(array.clone()));
+        assert_eq!(json!(Value::Array(array.clone())), json!(array));
         Ok(())
     }
 
@@ -1124,7 +1127,7 @@ mod tests {
     #[test]
     fn test_from_vec_value() {
         let array = vec![Value::Bool(true), Value::I8(42)];
-        assert_eq!(Value::from(array.clone()), Value::Array(array.clone()));
+        assert_eq!(Value::from(array.clone()), Value::Array(array));
     }
 
     #[test]

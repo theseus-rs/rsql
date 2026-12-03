@@ -12,7 +12,7 @@ use std::io::Write;
 /// If the timing option is enabled, the elapsed time will be displayed.
 /// The number of rows will be formatted based on the locale.
 ///
-/// Example: "N,NNN,NNN rows (M.MMMs)"
+/// Example: "N,NNN,NNN rows (M.MMMs)".
 pub async fn write_footer(
     options: &FormatterOptions,
     results: &Results,
@@ -82,9 +82,7 @@ mod tests {
     use std::time::Duration;
 
     fn query_result(rows: u8) -> Results {
-        let rows: Vec<Vec<Value>> = (0..rows)
-            .map(|_| vec![Value::Null, Value::I64(12345)])
-            .collect();
+        let rows = vec![vec![Value::Null, Value::I64(12345)]; usize::from(rows)];
         let query_result =
             MemoryQueryResult::new(vec!["id".to_string(), "value".to_string()], rows);
         Query(Box::new(query_result))

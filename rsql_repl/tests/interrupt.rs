@@ -54,6 +54,10 @@ fn run_repl_child_in_vi_mode() -> anyhow::Result<()> {
     run_repl_child(EditMode::Vi)
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "child process prints exit code for parent test assertion"
+)]
 fn run_repl_child(edit_mode: EditMode) -> anyhow::Result<()> {
     let configuration = Configuration {
         color: false,

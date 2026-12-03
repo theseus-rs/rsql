@@ -41,7 +41,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) async fn new(url: &str, password: Option<String>) -> Result<Connection> {
+    pub(crate) async fn new(url: &str, password: Option<String>) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let mut params: HashMap<String, String> = parsed_url
             .query_pairs()
@@ -142,7 +142,7 @@ impl Connection {
         let client = Client::connect(config, tcp.compat_write())
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let connection = Connection {
+        let connection = Self {
             url: url.to_string(),
             client,
         };

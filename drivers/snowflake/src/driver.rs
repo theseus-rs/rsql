@@ -55,12 +55,12 @@ pub struct SnowflakeConnection {
 }
 
 impl SnowflakeConnection {
-    /// Establish a new connection to Snowflake
+    /// Establish a new connection to Snowflake.
     ///
     /// # Errors
     /// Errors if the URL is malformed, the account, user, private key, or public key are missing,
-    /// or if the private key or public key files are missing or malformed
-    pub(crate) fn new(url: &str, password: Option<String>) -> Result<SnowflakeConnection> {
+    /// or if the private key or public key files are missing or malformed.
+    pub(crate) fn new(url: &str, password: Option<String>) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let query_params: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
         let base_url = parsed_url
@@ -99,12 +99,24 @@ impl SnowflakeConnection {
                 .map_err(|error| IoError(error.to_string()))?
                 .clone();
 
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "SnowflakeError maps key loading failures to unit variants"
+            )]
             let private_key = std::fs::read_to_string(private_key_file)
                 .map_err(|_| SnowflakeError::MissingPrivateKey)
                 .map_err(|error| IoError(error.to_string()))?;
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "SnowflakeError maps key loading failures to unit variants"
+            )]
             let public_key = std::fs::read_to_string(public_key_file)
                 .map_err(|_| SnowflakeError::MissingPublicKey)
                 .map_err(|error| IoError(error.to_string()))?;
+            #[expect(
+                clippy::map_err_ignore,
+                reason = "SnowflakeError maps key parsing failures to unit variants"
+            )]
             let key_pair = RS256KeyPair::from_pem(&private_key)
                 .map_err(|_| SnowflakeError::MissingPrivateKey)
                 .map_err(|error| IoError(error.to_string()))?;
@@ -127,10 +139,10 @@ impl SnowflakeConnection {
         }
     }
 
-    /// Create a new client
+    /// Create a new client.
     ///
     /// # Errors
-    /// Errors if there is an issue building the underlying client
+    /// Errors if there is an issue building the underlying client.
     fn new_client(auth_token: &str, token_type: &str) -> Result<reqwest::Client> {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_owned(), format!("Bearer {auth_token}"));
@@ -139,16 +151,24 @@ impl SnowflakeConnection {
             "X-Snowflake-Authorization-Token-Type".to_owned(),
             token_type.to_owned(),
         );
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "SnowflakeError maps header conversion failures to a unit variant"
+        )]
         let header_map: HeaderMap = (&headers)
             .try_into()
             .map_err(|_| SnowflakeError::MalformedHeaders)
             .map_err(|error| IoError(error.to_string()))?;
 
-        let version: &str = env!("CARGO_PKG_VERSION");
+        let version = env!("CARGO_PKG_VERSION");
         let os = std::env::consts::OS;
         let arch = std::env::consts::ARCH;
         let user_agent = format!("rsql/{version} ({os}; {arch})");
 
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "SnowflakeError maps HTTP client build failures to a unit variant"
+        )]
         reqwest::ClientBuilder::new()
             .user_agent(user_agent)
             .default_headers(header_map)
@@ -157,18 +177,18 @@ impl SnowflakeConnection {
             .map_err(|error| IoError(error.to_string()))
     }
 
-    /// Create a new client using an OAuth token
+    /// Create a new client using an OAuth token.
     ///
     /// # Errors
-    /// Errors if there is an issue building client headers
+    /// Errors if there is an issue building client headers.
     fn new_client_oauth(oauth_token: &str) -> Result<reqwest::Client> {
         Self::new_client(oauth_token, "OAUTH")
     }
 
-    /// Create a new client using a keypair
+    /// Create a new client using a keypair.
     ///
     /// # Errors
-    /// Errors if there is an issue signing the JWT
+    /// Errors if there is an issue signing the JWT.
     fn new_client_keypair(
         issuer: &str,
         subject: &str,
@@ -178,6 +198,10 @@ impl SnowflakeConnection {
             .with_issuer(issuer)
             .with_subject(subject);
 
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "SnowflakeError maps JWT signing failures to a unit variant"
+        )]
         let token = key_pair
             .sign(claims)
             .map_err(|_| SnowflakeError::JwtSignature)
@@ -186,12 +210,12 @@ impl SnowflakeConnection {
         Self::new_client(&token, "KEYPAIR_JWT")
     }
 
-    /// Request a subsequent data partition for a given statement handle
+    /// Request a subsequent data partition for a given statement handle.
     ///
     /// # Errors
-    /// Errors if the request to Snowflake fails
+    /// Errors if the request to Snowflake fails.
     async fn request_handle_partition(
-        &mut self,
+        &self,
         handle: &str,
         partition: usize,
     ) -> Result<reqwest::Response> {
@@ -206,10 +230,10 @@ impl SnowflakeConnection {
             .map_err(|error| IoError(error.to_string()))
     }
 
-    /// If this connection is configured to use a key pair, check if the JWT has expired and refresh it if necessary
+    /// If this connection is configured to use a key pair, check if the JWT has expired and refresh it if necessary.
     ///
     /// # Errors
-    /// Errors if creating a new client with the key pair fails
+    /// Errors if creating a new client with the key pair fails.
     fn check_jwt_refresh(&mut self) -> Result<()> {
         if let (Some(jwt_expires_at), Some(issuer), Some(subject), Some(key_pair)) = (
             &self.jwt_expires_at,
@@ -228,7 +252,7 @@ impl SnowflakeConnection {
     /// Execute a SQL query against the Snowflake API.
     ///
     /// # Errors
-    /// Errors if the request fails to receive a response
+    /// Errors if the request fails to receive a response.
     async fn request_with_bindings(
         &mut self,
         sql: &str,
@@ -261,7 +285,7 @@ impl SnowflakeConnection {
             .map_err(|error| IoError(error.to_string()))
     }
 
-    /// Extract raw JSON row data from snowflake response
+    /// Extract raw JSON row data from snowflake response.
     fn extract_data_rows(result_data: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let data = result_data
             .get("data")
@@ -280,14 +304,22 @@ impl SnowflakeConnection {
 }
 
 /// Generate a fingerprint for a public key
-/// Doing this manually since `jwt_simple` uses url-safe base64 when standard is required
+/// Doing this manually since `jwt_simple` uses url-safe base64 when standard is required.
 ///
 /// # Errors
-/// Errors if the public key is malformed
+/// Errors if the public key is malformed.
 fn public_key_fingerprint(public_key: &str) -> Result<String> {
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "SnowflakeError maps public key parsing failures to a unit variant"
+    )]
     let public_key = RS256PublicKey::from_pem(public_key)
         .map_err(|_| SnowflakeError::MalformedPublicKey)
         .map_err(|error| IoError(error.to_string()))?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "SnowflakeError maps public key encoding failures to a unit variant"
+    )]
     let pub_key_der = public_key
         .to_der()
         .map_err(|_| SnowflakeError::MalformedPublicKey)
@@ -298,10 +330,10 @@ fn public_key_fingerprint(public_key: &str) -> Result<String> {
 }
 
 /// Get issuer and subject for a public key
-/// Snowflake requires the issuer and subject to be constructed with the account, user, and fingerprint
+/// Snowflake requires the issuer and subject to be constructed with the account, user, and fingerprint.
 ///
 /// # Errors
-/// Errors if the public key is malformed
+/// Errors if the public key is malformed.
 fn get_issuer_and_subject(public_key: &str, account: &str, user: &str) -> Result<(String, String)> {
     let fingerprint = public_key_fingerprint(public_key)?;
     let issuer = format!("{account}.{user}.SHA256:{fingerprint}");
@@ -398,7 +430,7 @@ impl rsql_driver::Connection for SnowflakeConnection {
 
         let column_names: Vec<_> = column_definitions
             .iter()
-            .map(|value| value.name.clone())
+            .map(|value| value.name().to_string())
             .collect();
 
         let mut data_rows = Self::extract_data_rows(&response_json)?;
@@ -487,7 +519,10 @@ mod test {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "mock Snowflake API response JSON fixture"
+    )]
     fn initial_response_json() -> serde_json::Value {
         json!({
             "resultSetMetaData": {
@@ -659,7 +694,7 @@ mod test {
         assert_eq!(database_url, connection.url().as_str());
         connection.set_base_url(&mock.uri());
 
-        let bytes = vec![0x00_u8, 0xab, 0xff];
+        let bytes = vec![0x00u8, 0xab, 0xff];
         let mut result = connection
             .query(
                 "SELECT Int, Float, Boolean, Time, Date, DateTimeNTZ, DateTimeTZ, FROM table LIMIT 2", &[&bytes]

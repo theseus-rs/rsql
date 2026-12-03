@@ -11,7 +11,10 @@ use tracing::debug;
 
 static CANDIDATES: LazyLock<Vec<Pair>> = LazyLock::new(init_candidates);
 
-#[expect(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "static catalog of SQL keyword completion candidates"
+)]
 fn init_candidates() -> Vec<Pair> {
     vec![
         Pair {
@@ -195,13 +198,13 @@ pub struct ReplCompleter {
 }
 
 impl ReplCompleter {
-    pub fn with_config(configuration: &Configuration, metadata: Metadata) -> Self {
+    pub const fn with_config(configuration: &Configuration, metadata: Metadata) -> Self {
         let mut completer = Self::new(metadata);
         completer.smart_completions = configuration.smart_completions;
         completer
     }
 
-    pub fn new(metadata: Metadata) -> Self {
+    pub const fn new(metadata: Metadata) -> Self {
         Self {
             metadata,
             smart_completions: true,
@@ -209,7 +212,7 @@ impl ReplCompleter {
     }
 
     /// identifies table names and aliases in `tokens`
-    /// returns vector of tuples with `Table` and optional alias String
+    /// returns vector of tuples with `Table` and optional alias String.
     fn tables_in_query(&self, tokens: &[TokenWithSpan]) -> Vec<(&Table, Option<String>)> {
         let tokens_no_location: Vec<_> = tokens
             .iter()
@@ -248,7 +251,7 @@ impl ReplCompleter {
 
         self.metadata
             .current_catalog_schema()
-            .map(|schema| {
+            .map_or_default(|schema| {
                 tokens_no_location
                     .iter()
                     .filter_map(|token| {
@@ -260,7 +263,6 @@ impl ReplCompleter {
                     })
                     .collect::<Vec<&Table>>()
             })
-            .unwrap_or_default()
             .into_iter()
             .map(|table| {
                 (
@@ -395,7 +397,7 @@ impl ReplCompleter {
             Suggestion::Table(starts_with) => self
                 .metadata
                 .current_catalog_schema()
-                .map(|schema| {
+                .map_or_default(|schema| {
                     schema
                         .tables()
                         .iter()
@@ -405,12 +407,11 @@ impl ReplCompleter {
                             replacement: table.name().to_string(),
                         })
                         .collect()
-                })
-                .unwrap_or_default(),
+                }),
             Suggestion::TableColumn(table_name) => tables
                 .iter()
                 .find(|(table, _)| table.name() == table_name)
-                .map(|(table, _)| {
+                .map_or_default(|(table, _)| {
                     let prefix = match &token_at_cursor.token {
                         Token::Period => String::new(),
                         token => token.to_string().trim().to_string(),
@@ -424,8 +425,7 @@ impl ReplCompleter {
                             replacement: column.name().to_string(),
                         })
                         .collect::<Vec<Pair>>()
-                })
-                .unwrap_or_default(),
+                }),
             Suggestion::TableInQuery(prefix) => tables
                 .iter()
                 .flat_map(|(table, alias)| {
@@ -441,20 +441,16 @@ impl ReplCompleter {
                     replacement: table_alias,
                 })
                 .collect(),
-            Suggestion::Schema => self
-                .metadata
-                .current_catalog()
-                .map(|catalog| {
-                    catalog
-                        .schemas()
-                        .iter()
-                        .map(|schema| Pair {
-                            display: format!("Schema: {}", schema.name()),
-                            replacement: schema.name().to_string(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            Suggestion::Schema => self.metadata.current_catalog().map_or_default(|catalog| {
+                catalog
+                    .schemas()
+                    .iter()
+                    .map(|schema| Pair {
+                        display: format!("Schema: {}", schema.name()),
+                        replacement: schema.name().to_string(),
+                    })
+                    .collect()
+            }),
         }
     }
 

@@ -106,11 +106,11 @@ impl Metadata {
         values
     }
 
-    /// Returns the current schema of the current catalog
+    /// Returns the current schema of the current catalog.
     #[must_use]
     pub fn current_catalog_schema(&self) -> Option<&Schema> {
-        self.current_catalog()
-            .and_then(|catalog| catalog.current_schema())
+        let catalog = self.current_catalog()?;
+        catalog.current_schema()
     }
 
     /// Infers primary keys for all schemas in all catalogs.
@@ -158,12 +158,12 @@ impl Catalog {
 
     /// Returns whether the catalog is the current catalog.
     #[must_use]
-    pub fn current(&self) -> bool {
+    pub const fn current(&self) -> bool {
         self.current
     }
 
     /// Sets the current catalog.
-    pub fn set_current(&mut self, current: bool) {
+    pub const fn set_current(&mut self, current: bool) {
         self.current = current;
     }
 
@@ -227,12 +227,12 @@ impl Schema {
 
     /// Returns whether the schema is the current schema.
     #[must_use]
-    pub fn current(&self) -> bool {
+    pub const fn current(&self) -> bool {
         self.current
     }
 
     /// Sets the current schema.
-    pub fn set_current(&mut self, current: bool) {
+    pub const fn set_current(&mut self, current: bool) {
         self.current = current;
     }
 
@@ -355,18 +355,16 @@ impl Schema {
 
                 for column in table.columns.values() {
                     let column_name = column.name();
-                    if !column_name.to_ascii_lowercase().ends_with("_id") {
+                    let col_name_lower = column_name.to_ascii_lowercase();
+                    let Some(prefix) = col_name_lower.strip_suffix("_id") else {
                         continue;
-                    }
+                    };
                     if existing_fk_columns
                         .iter()
                         .any(|c| c.eq_ignore_ascii_case(column_name))
                     {
                         continue;
                     }
-
-                    let col_name_lower = column_name.to_ascii_lowercase();
-                    let prefix = &col_name_lower[..col_name_lower.len() - 3];
                     let eligible_table = |candidate: &&Table| {
                         !candidate.name().eq_ignore_ascii_case(table_name)
                             && candidate.find_column_case_insensitive("id").is_some()
@@ -518,7 +516,7 @@ impl Table {
 
     /// Returns the primary key of the table.
     #[must_use]
-    pub fn primary_key(&self) -> Option<&PrimaryKey> {
+    pub const fn primary_key(&self) -> Option<&PrimaryKey> {
         self.primary_key.as_ref()
     }
 
@@ -629,12 +627,16 @@ impl Column {
 
     /// Returns whether the column is not null.
     #[must_use]
-    pub fn not_null(&self) -> bool {
+    pub const fn not_null(&self) -> bool {
         self.not_null
     }
 
     /// Returns the default value of the column.
     #[must_use]
+    #[expect(
+        clippy::same_name_method,
+        reason = "returns the SQL column default value, distinct from Default::default"
+    )]
     pub fn default(&self) -> Option<&str> {
         self.default.as_deref()
     }
@@ -677,7 +679,7 @@ impl Index {
 
     /// Returns whether the index is unique.
     #[must_use]
-    pub fn unique(&self) -> bool {
+    pub const fn unique(&self) -> bool {
         self.unique
     }
 }
@@ -714,7 +716,7 @@ impl PrimaryKey {
 
     /// Returns whether the primary key was inferred rather than declared.
     #[must_use]
-    pub fn inferred(&self) -> bool {
+    pub const fn inferred(&self) -> bool {
         self.inferred
     }
 }
@@ -773,7 +775,7 @@ impl ForeignKey {
 
     /// Returns whether the foreign key was inferred rather than declared.
     #[must_use]
-    pub fn inferred(&self) -> bool {
+    pub const fn inferred(&self) -> bool {
         self.inferred
     }
 }
@@ -807,11 +809,7 @@ impl From<Box<dyn Dialect>> for MetadataDialect {
         types
             .into_iter()
             .find_map(|(type_id, rsql_dialect)| {
-                if value.deref().type_id() == type_id {
-                    Some(rsql_dialect)
-                } else {
-                    None
-                }
+                (value.deref().type_id() == type_id).then_some(rsql_dialect)
             })
             .unwrap_or(Self::Generic)
     }
@@ -868,7 +866,7 @@ mod test {
         assert_eq!(catalog.schemas().len(), 0);
 
         let schema = Schema::new("schema", true);
-        catalog.add(schema.clone());
+        catalog.add(schema);
         assert_eq!(catalog.schemas().len(), 1);
         assert!(catalog.get("schema").is_some());
         assert!(catalog.get_mut("schema").is_some());
@@ -882,7 +880,7 @@ mod test {
         assert_eq!(db.views().len(), 0);
 
         let table = Table::new("users");
-        db.add(table.clone());
+        db.add(table);
         assert_eq!(db.tables().len(), 1);
         assert!(db.get("users").is_some());
         assert!(db.get_mut("users").is_some());

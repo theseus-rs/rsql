@@ -5,7 +5,7 @@ use rsql_driver::{QueryResult, Result, Value};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
-/// Query result that converts `ClickHouse` JSON rows to values on demand
+/// Query result that converts `ClickHouse` JSON rows to values on demand.
 #[derive(Debug)]
 pub(crate) struct ClickHouseQueryResult {
     columns: Vec<String>,
@@ -16,7 +16,7 @@ pub(crate) struct ClickHouseQueryResult {
 }
 
 impl ClickHouseQueryResult {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         columns: Vec<String>,
         column_types: Vec<(Option<String>, String)>,
         data_rows: Vec<JsonValue>,

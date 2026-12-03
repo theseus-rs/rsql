@@ -6,7 +6,7 @@ use rsql_formatters::writers::{FileWriter, StdoutWriter};
 use rust_i18n::t;
 use std::fs::File;
 
-/// Command to output results to a file or console
+/// Command to output results to a file or console.
 #[derive(Debug, Default)]
 pub struct Command;
 

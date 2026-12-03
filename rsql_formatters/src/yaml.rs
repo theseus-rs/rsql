@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use rsql_drivers::Value;
 
-/// A formatter for YAML
+/// A formatter for YAML.
 #[derive(Debug, Default)]
 pub struct Formatter;
 

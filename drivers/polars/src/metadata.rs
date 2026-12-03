@@ -4,7 +4,7 @@ use polars::prelude::SchemaExt;
 use rsql_driver::Error::IoError;
 use rsql_driver::{Catalog, Column, Metadata, Result, Schema, Table};
 
-pub(crate) async fn get_metadata(connection: &mut PolarsConnection) -> Result<Metadata> {
+pub(crate) async fn get_metadata(connection: &PolarsConnection) -> Result<Metadata> {
     let mut metadata = Metadata::default();
 
     retrieve_catalogs(connection, &mut metadata).await?;
@@ -12,10 +12,7 @@ pub(crate) async fn get_metadata(connection: &mut PolarsConnection) -> Result<Me
     Ok(metadata)
 }
 
-async fn retrieve_catalogs(
-    connection: &mut PolarsConnection,
-    metadata: &mut Metadata,
-) -> Result<()> {
+async fn retrieve_catalogs(connection: &PolarsConnection, metadata: &mut Metadata) -> Result<()> {
     let mut catalogs = vec![Catalog::new("default", true)];
     catalogs.sort_by_key(|catalog| catalog.name().to_ascii_lowercase());
 
@@ -27,7 +24,7 @@ async fn retrieve_catalogs(
     Ok(())
 }
 
-async fn retrieve_schemas(connection: &mut PolarsConnection, catalog: &mut Catalog) -> Result<()> {
+async fn retrieve_schemas(connection: &PolarsConnection, catalog: &mut Catalog) -> Result<()> {
     let mut schemas = vec![Schema::new("polars", true)];
 
     schemas.sort_by_key(|schema| schema.name().to_ascii_lowercase());
@@ -42,16 +39,27 @@ async fn retrieve_schemas(connection: &mut PolarsConnection, catalog: &mut Catal
     Ok(())
 }
 
-async fn retrieve_tables(connection: &mut PolarsConnection, schema: &mut Schema) -> Result<()> {
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "context lock is needed across all iterations of the table loop"
+)]
+async fn retrieve_tables(connection: &PolarsConnection, schema: &mut Schema) -> Result<()> {
     let context = connection.context();
-    let mut context = context.lock().await;
-    let table_names = context.get_tables();
+    let lazy_frames = {
+        let mut context = context.lock().await;
+        let table_names = context.get_tables();
+        let mut frames = Vec::with_capacity(table_names.len());
+        for table_name in table_names {
+            let safe_table_name = table_name.replace('"', "\"\"");
+            let lazy_frame = context
+                .execute(&format!("SELECT * FROM \"{safe_table_name}\" LIMIT 0"))
+                .map_err(|error| IoError(error.to_string()))?;
+            frames.push((table_name, lazy_frame));
+        }
+        frames
+    };
 
-    for table_name in table_names {
-        let safe_table_name = table_name.replace('"', "\"\"");
-        let lazy_frame = context
-            .execute(&format!("SELECT * FROM \"{safe_table_name}\" LIMIT 0"))
-            .map_err(|error| IoError(error.to_string()))?;
+    for (table_name, lazy_frame) in lazy_frames {
         let data_frame = lazy_frame
             .collect()
             .map_err(|error: polars::prelude::PolarsError| IoError(error.to_string()))?;

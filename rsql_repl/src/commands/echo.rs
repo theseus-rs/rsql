@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use rsql_core::EchoMode;
 use rust_i18n::t;
 
-/// Command to enable or disable echoing commands
+/// Command to enable or disable echoing commands.
 #[derive(Debug, Default)]
 pub struct Command;
 

@@ -10,43 +10,41 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Connection for drivers based on Polars `SQLContext`
+/// Connection for drivers based on Polars `SQLContext`.
 pub struct Connection {
     url: String,
     context: Arc<Mutex<SQLContext>>,
 }
 
 impl Connection {
-    /// Create a new `Connection`
+    /// Create a new `Connection`.
     ///
     /// # Errors
-    /// if the URL is invalid
+    /// if the URL is invalid.
     pub fn new(url: &str, context: SQLContext) -> impl Future<Output = Result<Self>> {
         std::future::ready(Ok(Self {
             url: url.to_string(),
             context: Arc::new(Mutex::new(context)),
         }))
     }
-}
 
-impl Connection {
-    /// Get the `SQLContext`
+    /// Get the `SQLContext`.
     pub(crate) fn context(&self) -> Arc<Mutex<SQLContext>> {
-        self.context.clone()
+        Arc::clone(&self.context)
     }
 }
 
-/// Get the table name from the file name
+/// Get the table name from the file name.
 ///
 /// # Errors
-/// if the file name is invalid
+/// if the file name is invalid.
 pub fn get_table_name<S: AsRef<str>>(file_name: S) -> Result<String> {
     let file_name = file_name.as_ref();
     let file_name = Path::new(file_name)
         .file_name()
-        .ok_or(InvalidUrl("Invalid file name".to_string()))?
+        .ok_or_else(|| InvalidUrl("Invalid file name".to_string()))?
         .to_str()
-        .ok_or(InvalidUrl("Invalid file name".to_string()))?;
+        .ok_or_else(|| InvalidUrl("Invalid file name".to_string()))?;
     let table_name = file_name.split('.').next().unwrap_or(file_name);
     Ok(table_name.to_string())
 }
@@ -59,8 +57,10 @@ impl rsql_driver::Connection for Connection {
 
     async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
         let sql = substitute_params(sql, params);
-        let mut context = self.context.lock().await;
-        let result = context
+        let result = self
+            .context
+            .lock()
+            .await
             .execute(&sql)
             .map_err(|error| IoError(error.to_string()))?;
         let data_frame = result
@@ -73,8 +73,10 @@ impl rsql_driver::Connection for Connection {
 
     async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
         let sql = substitute_params(sql, params);
-        let mut context = self.context.lock().await;
-        let result = context
+        let result = self
+            .context
+            .lock()
+            .await
             .execute(&sql)
             .map_err(|error| IoError(error.to_string()))?;
         let data_frame = result
@@ -103,7 +105,7 @@ fn substitute_params(sql: &str, params: &[&dyn ToSql]) -> String {
     let values = rsql_driver::to_values(params);
     let mut result = String::with_capacity(sql.len());
     let mut param_index = 0;
-    let mut chars = sql.chars().peekable();
+    let mut chars = sql.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '\'' => {
@@ -156,7 +158,10 @@ fn format_bytes(bytes: &[u8]) -> String {
     output
 }
 
-#[expect(clippy::missing_fields_in_debug)]
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "SQLContext does not implement Debug"
+)]
 impl Debug for Connection {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
@@ -263,7 +268,7 @@ mod test {
 
     #[test]
     fn test_substitute_params_bytes() {
-        let bytes = vec![0x00_u8, 0xab, 0xff];
+        let bytes = vec![0x00u8, 0xab, 0xff];
         let result = substitute_params("SELECT ?", &[&bytes]);
         assert_eq!(result, "SELECT X'00abff'");
     }

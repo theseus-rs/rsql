@@ -105,7 +105,10 @@ impl rsql_driver::Driver for Driver {
     }
 }
 
-#[expect(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "column % 26 is always in 0..26 and fits in u8"
+)]
 /// Generate column names the same as Spreadsheets, A-Z, AA-AZ, BA-BZ, etc.
 fn column_name(mut column: usize) -> String {
     let mut name = String::new();

@@ -11,7 +11,7 @@ use jiff::tz::Offset;
 use jiff::{Timestamp, ToSpan};
 use std::fmt::Debug;
 
-/// A single row of a query result
+/// A single row of a query result.
 pub type Row = Vec<Value>;
 
 /// Convert `?` placeholders to numbered `$1, $2, ...` placeholders.
@@ -31,7 +31,7 @@ pub fn convert_to_at_placeholders(sql: &str) -> String {
 fn convert_question_marks(sql: &str, prefix: &str) -> String {
     let mut result = String::with_capacity(sql.len());
     let mut param_index = 0u32;
-    let mut chars = sql.chars().peekable();
+    let mut chars = sql.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '\'' => {
@@ -70,7 +70,7 @@ pub trait QueryResult: Debug + Send + Sync {
     async fn next(&mut self) -> Option<&Row>;
 }
 
-/// Query result with a limit
+/// Query result with a limit.
 #[derive(Debug)]
 pub struct LimitQueryResult {
     inner: Box<dyn QueryResult>,
@@ -106,7 +106,7 @@ impl QueryResult for LimitQueryResult {
     }
 }
 
-/// In-memory query result
+/// In-memory query result.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryQueryResult {
     columns: Vec<String>,
@@ -116,7 +116,7 @@ pub struct MemoryQueryResult {
 
 impl MemoryQueryResult {
     #[must_use]
-    pub fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+    pub const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
         Self {
             columns,
             row_index: 0,
@@ -175,13 +175,14 @@ pub trait Connection: Debug + Send + Sync {
 
         if let Some(statement) = statements.first() {
             self.match_statement(statement)
+        } else if sql.len() > 6
+            && sql
+                .get(..6)
+                .is_some_and(|command| command.eq_ignore_ascii_case("select"))
+        {
+            StatementMetadata::Query
         } else {
-            let command = if sql.len() > 6 { &sql[..6] } else { "" };
-            if command.to_lowercase() == "select" {
-                StatementMetadata::Query
-            } else {
-                StatementMetadata::Unknown
-            }
+            StatementMetadata::Unknown
         }
     }
 
@@ -242,7 +243,7 @@ impl Connection for CachedMetadataConnection {
     }
 
     async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        if let StatementMetadata::DDL = self.parse_sql(sql) {
+        if matches!(self.parse_sql(sql), StatementMetadata::DDL) {
             self.metadata = None;
         }
 
@@ -381,7 +382,7 @@ pub struct MockMetadataExpectation<'a> {
 impl MockMetadataExpectation<'_> {
     /// Ignored; provided for API compatibility.
     #[must_use]
-    pub fn with(self) -> Self {
+    pub const fn with(self) -> Self {
         self
     }
 
@@ -437,7 +438,7 @@ impl MockConnection {
     }
 
     /// Set an expectation for [`Connection::execute`].
-    pub fn expect_execute(&mut self) -> MockExecuteExpectation<'_> {
+    pub const fn expect_execute(&mut self) -> MockExecuteExpectation<'_> {
         MockExecuteExpectation {
             mock: self,
             sql: None,
@@ -445,22 +446,22 @@ impl MockConnection {
     }
 
     /// Set an expectation for [`Connection::query`].
-    pub fn expect_query(&mut self) -> MockQueryExpectation<'_> {
+    pub const fn expect_query(&mut self) -> MockQueryExpectation<'_> {
         MockQueryExpectation { mock: self }
     }
 
     /// Set an expectation for [`Connection::close`].
-    pub fn expect_close(&mut self) -> MockCloseExpectation<'_> {
+    pub const fn expect_close(&mut self) -> MockCloseExpectation<'_> {
         MockCloseExpectation { mock: self }
     }
 
     /// Set an expectation for [`Connection::metadata`].
-    pub fn expect_metadata(&mut self) -> MockMetadataExpectation<'_> {
+    pub const fn expect_metadata(&mut self) -> MockMetadataExpectation<'_> {
         MockMetadataExpectation { mock: self }
     }
 
     /// Set an expectation for [`Connection::parse_sql`].
-    pub fn expect_parse_sql(&mut self) -> MockParseSqlExpectation<'_> {
+    pub const fn expect_parse_sql(&mut self) -> MockParseSqlExpectation<'_> {
         MockParseSqlExpectation { mock: self }
     }
 }
@@ -706,7 +707,7 @@ mod test {
             assert!(matches!(result, StatementMetadata::Unknown));
         }
 
-        let invalid_queries = vec!["SELECT", "INSERT IN table", "DROP"];
+        let invalid_queries = vec!["UPDATE", "INSERT IN table", "DROP"];
 
         for query in invalid_queries {
             let result = connection.parse_sql(query);

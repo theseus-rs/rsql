@@ -113,7 +113,7 @@ impl Driver {
 
         let header_map: HeaderMap = (&request_headers)
             .try_into()
-            .map_err(|_| ConversionError("MalformedHeaders".into()))?;
+            .map_err(|error| ConversionError(format!("MalformedHeaders: {error}")))?;
         #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
         install_rustls_ring_provider();
         let client = reqwest::ClientBuilder::new()
@@ -139,8 +139,7 @@ impl Driver {
         let content_type = response_headers
             .iter()
             .find(|(key, _value)| key.eq_ignore_ascii_case("content-type"))
-            .map(|(_key, value)| value.split(';').next().unwrap_or_default())
-            .unwrap_or_default();
+            .map_or_default(|(_key, value)| value.split(';').next().unwrap_or_default());
         create_dir_all(temp_dir)?;
         let file_path = temp_dir.join(file_name);
 

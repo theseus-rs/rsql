@@ -34,7 +34,7 @@ impl Connection {
         let scheme = parameters
             .get("scheme")
             .cloned()
-            .unwrap_or("https".to_string());
+            .unwrap_or_else(|| "https".to_string());
         let client_url = format!("{scheme}://{host}:{port}");
 
         let mut client = Client::default()
@@ -105,7 +105,7 @@ impl rsql_driver::Connection for Connection {
         let (columns, column_types): (Vec<String>, Vec<(Option<String>, String)>) = json_response
             .get("meta")
             .and_then(|value| value.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|item| {
                         let column_name = item.get("name")?.as_str()?.to_string();
@@ -117,8 +117,7 @@ impl rsql_driver::Connection for Connection {
                         ))
                     })
                     .unzip()
-            })
-            .unwrap_or_default();
+            });
 
         let data_rows: Vec<JsonValue> = json_response
             .get("data")

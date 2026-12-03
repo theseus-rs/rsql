@@ -7,7 +7,7 @@ use colored::Colorize;
 use rust_i18n::t;
 use unicode_width::UnicodeWidthStr;
 
-/// Show the help message
+/// Show the help message.
 #[derive(Debug, Default)]
 pub struct Command;
 

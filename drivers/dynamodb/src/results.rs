@@ -5,7 +5,7 @@ use rsql_driver::Error::{IoError, UnsupportedColumnType};
 use rsql_driver::{QueryResult, Result, Value};
 use std::collections::HashMap;
 
-/// Query result that converts `DynamoDB` items to values on demand
+/// Query result that converts `DynamoDB` items to values on demand.
 #[derive(Debug)]
 pub(crate) struct DynamoDbQueryResult {
     columns: Vec<String>,
@@ -15,7 +15,10 @@ pub(crate) struct DynamoDbQueryResult {
 }
 
 impl DynamoDbQueryResult {
-    pub(crate) fn new(columns: Vec<String>, items: Vec<HashMap<String, AttributeValue>>) -> Self {
+    pub(crate) const fn new(
+        columns: Vec<String>,
+        items: Vec<HashMap<String, AttributeValue>>,
+    ) -> Self {
         Self {
             columns,
             items,
@@ -73,6 +76,10 @@ fn convert_to_value(column_name: &str, attribute: &AttributeValue) -> Result<Val
         }
         AttributeValue::M(values) => {
             let mut items = IndexMap::new();
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "AWS SDK DynamoDB map attributes are returned as HashMap"
+            )]
             for (key, value) in values {
                 let key = Value::String(key.clone());
                 let value = convert_to_value(column_name, value)?;

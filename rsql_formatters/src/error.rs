@@ -2,16 +2,16 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Driver error
+    /// Driver error.
     #[error(transparent)]
     DriverError(#[from] rsql_drivers::Error),
-    /// IO error
+    /// IO error.
     #[error(transparent)]
     IoError(anyhow::Error),
-    /// Error when parsing an integer
+    /// Error when parsing an integer.
     #[error(transparent)]
     TryFromIntError(#[from] std::num::TryFromIntError),
-    /// Error an unknown format is specified
+    /// Error an unknown format is specified.
     #[error("unknown format [{format}]")]
     UnknownFormat { format: String },
 }
@@ -23,56 +23,56 @@ pub enum Error {
     feature = "psql",
     feature = "unicode"
 ))]
-/// Converts a [`csv::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`csv::Error`] into an [`IoError`](Error::IoError).
 impl From<csv::Error> for Error {
     fn from(error: csv::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
 #[cfg(any(feature = "html", feature = "xml"))]
-/// Converts a [`quick_xml::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`quick_xml::Error`] into an [`IoError`](Error::IoError).
 impl From<quick_xml::Error> for Error {
     fn from(error: quick_xml::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
 #[cfg(any(feature = "json", feature = "jsonl"))]
-/// Converts a [`serde_json::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`serde_json::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
 #[cfg(feature = "yaml")]
-/// Converts a [`serde_saphyr::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`serde_saphyr::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_saphyr::Error> for Error {
     fn from(error: serde_saphyr::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
 #[cfg(feature = "yaml")]
-/// Converts a [`serde_saphyr::ser::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`serde_saphyr::ser::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_saphyr::ser::Error> for Error {
     fn from(error: serde_saphyr::ser::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
-/// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError)
+/// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError).
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 
-/// Convert [`utf8 errors`](std::string::FromUtf8Error) to [`IoError`](Error::IoError)
+/// Convert [`utf8 errors`](std::string::FromUtf8Error) to [`IoError`](Error::IoError).
 impl From<std::string::FromUtf8Error> for Error {
     fn from(error: std::string::FromUtf8Error) -> Self {
-        Error::IoError(error.into())
+        Self::IoError(error.into())
     }
 }
 

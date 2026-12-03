@@ -12,20 +12,20 @@ pub struct FileWriter {
 
 impl FileWriter {
     #[must_use]
-    pub fn new(file: File) -> Self {
+    pub const fn new(file: File) -> Self {
         Self { file }
     }
 
     #[must_use]
-    pub fn file(&self) -> &File {
+    pub const fn file(&self) -> &File {
         &self.file
     }
 
-    /// Create a new `FileWriter` from a path
+    /// Create a new `FileWriter` from a path.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be created
+    /// Returns an error if the file cannot be created.
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
         Ok(Self {
             file: File::create(path)?,
@@ -35,7 +35,7 @@ impl FileWriter {
 
 impl Display for FileWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.file)
+        std::fmt::Debug::fmt(&self.file, f)
     }
 }
 

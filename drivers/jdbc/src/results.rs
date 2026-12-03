@@ -133,7 +133,8 @@ async fn read_value(
                     .as_byte_vec_ref()
                     .map_err(jdbc_error)?
                     .iter()
-                    .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
+                    .copied()
+                    .map(i8::cast_unsigned)
                     .collect(),
             )
         }

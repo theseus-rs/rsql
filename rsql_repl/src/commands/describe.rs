@@ -5,7 +5,7 @@ use rsql_drivers::{MemoryQueryResult, Table, Value, View};
 use rsql_formatters::Results;
 use rust_i18n::t;
 
-/// Describe the specified database object
+/// Describe the specified database object.
 #[derive(Debug, Default)]
 pub struct Command;
 

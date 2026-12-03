@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::Duration;
 
-/// Options for formatters
+/// Options for formatters.
 #[derive(Debug)]
-#[expect(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "formatter options mirror independent boolean display toggles"
+)]
 pub struct FormatterOptions {
     pub changes: bool,
     pub color: bool,
@@ -23,7 +26,7 @@ pub struct FormatterOptions {
 
 impl Default for FormatterOptions {
     fn default() -> Self {
-        FormatterOptions {
+        Self {
             changes: true,
             color: true,
             elapsed: Duration::default(),
@@ -37,7 +40,7 @@ impl Default for FormatterOptions {
     }
 }
 
-/// Results from a query or execute
+/// Results from a query or execute.
 #[derive(Debug)]
 pub enum Results {
     Query(Box<dyn QueryResult>),
@@ -46,13 +49,13 @@ pub enum Results {
 
 impl Results {
     #[must_use]
-    pub fn is_query(&self) -> bool {
-        matches!(self, Results::Query(_))
+    pub const fn is_query(&self) -> bool {
+        matches!(self, Self::Query(_))
     }
 
     #[must_use]
-    pub fn is_execute(&self) -> bool {
-        matches!(self, Results::Execute(_))
+    pub const fn is_execute(&self) -> bool {
+        matches!(self, Self::Execute(_))
     }
 }
 
@@ -67,17 +70,17 @@ pub trait Formatter: Debug + Send + Sync {
     ) -> Result<()>;
 }
 
-/// Manages available formatters
+/// Manages available formatters.
 #[derive(Debug)]
 pub struct FormatterManager {
     formats: BTreeMap<&'static str, Box<dyn Formatter>>,
 }
 
 impl FormatterManager {
-    /// Create a new instance of the `FormatterManager` with the specified formatters
+    /// Create a new instance of the `FormatterManager` with the specified formatters.
     #[must_use]
     pub fn new<const N: usize>(formatters: [Box<dyn Formatter>; N]) -> Self {
-        FormatterManager {
+        Self {
             formats: formatters
                 .into_iter()
                 .map(|formatter| (formatter.identifier(), formatter))
@@ -85,22 +88,22 @@ impl FormatterManager {
         }
     }
 
-    /// Get a formatters by name
+    /// Get a formatters by name.
     #[must_use]
     pub fn get(&self, identifier: &str) -> Option<&dyn Formatter> {
         self.formats.get(identifier).map(AsRef::as_ref)
     }
 
-    /// Get an iterator over the available formatters
+    /// Get an iterator over the available formatters.
     pub fn iter(&self) -> impl Iterator<Item = &dyn Formatter> {
         self.formats.values().map(AsRef::as_ref)
     }
 }
 
-/// Default implementation for the `FormatterManager`
+/// Default implementation for the `FormatterManager`.
 impl Default for FormatterManager {
     fn default() -> Self {
-        FormatterManager::new([
+        Self::new([
             #[cfg(feature = "ascii")]
             Box::new(crate::ascii::Formatter),
             #[cfg(feature = "csv")]

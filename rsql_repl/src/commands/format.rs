@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use rsql_formatters::Formatter;
 use rust_i18n::t;
 
-/// Command to set the results format
+/// Command to set the results format.
 #[derive(Debug, Default)]
 pub struct Command;
 

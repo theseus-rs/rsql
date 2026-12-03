@@ -5,7 +5,7 @@ use rust_i18n::t;
 use std::thread::sleep;
 use std::time::Duration;
 
-/// Command to sleep for a given number of seconds
+/// Command to sleep for a given number of seconds.
 #[derive(Debug, Default)]
 pub struct Command;
 
@@ -23,8 +23,14 @@ impl ShellCommand for Command {
         t!("sleep_description", locale = locale).to_string()
     }
 
-    #[expect(clippy::cast_possible_truncation)]
-    #[expect(clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "sleep durations in milliseconds fit within u64"
+    )]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "negative durations clamp to zero milliseconds"
+    )]
     async fn execute<'a>(&self, options: CommandOptions<'a>) -> Result<LoopCondition> {
         let locale = options.configuration.locale.as_str();
 
@@ -34,7 +40,7 @@ impl ShellCommand for Command {
                     Ok(millis) => (millis * 1000.0) as u64,
                     Err(error) => {
                         return Err(InvalidOption {
-                            command_name: self.name(locale).clone(),
+                            command_name: self.name(locale),
                             option: format!("{error:?}"),
                         });
                     }

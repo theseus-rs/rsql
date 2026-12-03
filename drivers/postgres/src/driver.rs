@@ -49,7 +49,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) async fn new(url: &str, password: Option<String>) -> Result<Connection> {
+    pub(crate) async fn new(url: &str, password: Option<String>) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let query_parameters: HashMap<String, String> =
             parsed_url.query_pairs().into_owned().collect();
@@ -81,7 +81,7 @@ impl Connection {
                     .setup()
                     .await
                     .map_err(|error| IoError(error.to_string()))?;
-            }
+            };
             let version = postgresql.settings().version.clone();
             debug!("Starting embedded PostgreSQL {version} server");
             postgresql
@@ -106,10 +106,10 @@ impl Connection {
             .map_err(|error| IoError(error.to_string()))?;
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                eprintln!("connection error: {e}");
+                tracing::error!("connection error: {e}");
             }
         });
-        let connection = Connection {
+        let connection = Self {
             url: url.to_string(),
             postgresql,
             client,

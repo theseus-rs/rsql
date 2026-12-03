@@ -17,7 +17,7 @@ const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
 /// Driver for AWS `DynamoDB` databases using the `aws-sdk-dynamodb` crate.
 ///
 /// For a list of supported environment variables, see:
-/// <https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html#EVarSettings>
+/// <https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html#EVarSettings>.
 #[derive(Debug)]
 pub struct Driver;
 
@@ -97,7 +97,7 @@ impl Driver {
             let scheme = parameters
                 .get("scheme")
                 .cloned()
-                .unwrap_or("https".to_string());
+                .unwrap_or_else(|| "https".to_string());
             let endpoint_url = format!("{scheme}://{host}:{port}");
             Some(endpoint_url)
         } else {
@@ -113,8 +113,8 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(url: &str, client: Client) -> Connection {
-        Connection {
+    pub(crate) fn new(url: &str, client: Client) -> Self {
+        Self {
             url: url.to_string(),
             client,
         }
@@ -151,7 +151,7 @@ impl rsql_driver::Connection for Connection {
             let items_len = u64::try_from(items.len())?;
             rows = rows
                 .checked_add(items_len)
-                .ok_or(IoError("Integer overflow".to_string()))?;
+                .ok_or_else(|| IoError("Integer overflow".to_string()))?;
             if let Some(token) = result.next_token() {
                 next_token = Some(token.to_string());
             } else {
@@ -185,6 +185,10 @@ impl rsql_driver::Connection for Connection {
 
             for item in result.items() {
                 if columns.is_empty() {
+                    #[expect(
+                        clippy::iter_over_hash_type,
+                        reason = "AWS SDK DynamoDB items are returned as HashMap"
+                    )]
                     for column_name in item.keys() {
                         columns.push(column_name.clone());
                     }

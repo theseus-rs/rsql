@@ -50,7 +50,7 @@ impl Connection {
     ///
     /// # Errors
     /// if the connection to the database fails.
-    pub async fn new(url: &str) -> Result<Connection> {
+    pub async fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
         let parameters: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
         let scheme = match parameters.get("scheme") {
@@ -70,10 +70,7 @@ impl Connection {
         let service_client = FlightServiceClient::new(channel);
         let mut client = FlightSqlServiceClient::new_from_inner(service_client);
         let username = parsed_url.username();
-        let password = parsed_url
-            .password()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let password = parsed_url.password().map_or_default(ToString::to_string);
 
         if !username.is_empty() {
             let _ = client
@@ -82,15 +79,15 @@ impl Connection {
                 .map_err(|error| IoError(error.to_string()))?;
         }
 
-        let connection = Connection {
+        let connection = Self {
             url: url.to_string(),
             client,
         };
         Ok(connection)
     }
 
-    /// Returns the connection client
-    pub(crate) fn client_mut(&mut self) -> &mut FlightSqlServiceClient<Channel> {
+    /// Returns the connection client.
+    pub(crate) const fn client_mut(&mut self) -> &mut FlightSqlServiceClient<Channel> {
         &mut self.client
     }
 }
@@ -166,7 +163,7 @@ fn values_to_record_batch(values: &[Value]) -> Result<RecordBatch> {
     RecordBatch::try_from_iter(columns).map_err(|error| IoError(error.to_string()))
 }
 
-/// Converts a `FlightInfo` object to a `QueryResult` by fetching the data
+/// Converts a `FlightInfo` object to a `QueryResult` by fetching the data.
 pub(crate) async fn convert_flight_info_to_query_result(
     client: &mut FlightSqlServiceClient<Channel>,
     flight_info: &FlightInfo,

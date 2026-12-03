@@ -177,9 +177,8 @@ impl rsql_driver::Connection for Connection {
 }
 
 impl std::fmt::Debug for Connection {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Connection")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
             .field("url", &self.url)
             .field("session", &"<ScyllaDB session>")
             .finish()

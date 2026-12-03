@@ -261,7 +261,7 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
         if let Some(index) = table.get_index_mut(&index_name) {
             index.add_column(column_name);
         } else {
-            let index = Index::new(index_name, vec![column_name.clone()], unique);
+            let index = Index::new(index_name, vec![column_name], unique);
             table.add_index(index);
         }
     }

@@ -40,7 +40,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) async fn new(url: &str) -> Result<Connection> {
+    pub(crate) async fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
         let database_url = if let Ok(file_name) = parsed_url.to_file() {
             let file_name = file_name.to_string_lossy();
@@ -60,7 +60,7 @@ impl Connection {
         let pool = SqlitePool::connect_with(options)
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let connection = Connection {
+        let connection = Self {
             url: url.to_string(),
             pool,
         };
@@ -99,15 +99,12 @@ impl rsql_driver::Connection for Connection {
             .fetch_all(&self.pool)
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let columns: Vec<String> = query_rows
-            .first()
-            .map(|row| {
-                row.columns()
-                    .iter()
-                    .map(|column| column.name().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let columns: Vec<String> = query_rows.first().map_or_default(|row| {
+            row.columns()
+                .iter()
+                .map(|column| column.name().to_string())
+                .collect()
+        });
 
         let query_result = SqliteQueryResult::new(columns, query_rows);
         Ok(Box::new(query_result))

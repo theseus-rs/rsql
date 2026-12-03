@@ -42,8 +42,7 @@ fn string(record: &Record, name: &str) -> String {
     record
         .get(name)
         .filter(|value| !value.is_null())
-        .map(ToString::to_string)
-        .unwrap_or_default()
+        .map_or_default(ToString::to_string)
 }
 
 fn optional(record: &Record, name: &str) -> Option<String> {

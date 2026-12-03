@@ -3,7 +3,7 @@ use rsql_driver::Error::IoError;
 use rsql_driver::{QueryResult, Result, Row, Value};
 use rusqlite::types::ValueRef;
 
-/// Query result for the rusqlite driver
+/// Query result for the rusqlite driver.
 #[derive(Debug)]
 pub(crate) struct RusqliteQueryResult {
     columns: Vec<String>,
@@ -12,7 +12,7 @@ pub(crate) struct RusqliteQueryResult {
 }
 
 impl RusqliteQueryResult {
-    pub(crate) fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+    pub(crate) const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
         Self {
             columns,
             rows,
@@ -37,7 +37,7 @@ impl QueryResult for RusqliteQueryResult {
     }
 }
 
-/// Convert a rusqlite row value at the given column index to an rsql Value
+/// Convert a rusqlite row value at the given column index to an rsql Value.
 pub(crate) fn convert_to_value(row: &rusqlite::Row, column_index: usize) -> Result<Value> {
     let value = match row
         .get_ref(column_index)

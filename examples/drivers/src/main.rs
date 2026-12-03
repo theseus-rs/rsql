@@ -1,3 +1,8 @@
+#![expect(
+    clippy::print_stdout,
+    reason = "example binary prints query results to stdout"
+)]
+
 use rsql_drivers::{DriverManager, Result};
 
 /// Example of using the `DriverManager` to connect to a database.

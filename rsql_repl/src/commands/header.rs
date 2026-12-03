@@ -1,7 +1,7 @@
 use crate::commands::{CommandOptions, ToggleShellCommand};
 use async_trait::async_trait;
 
-/// Command to enable or disable result header
+/// Command to enable or disable result header.
 #[derive(Debug, Default)]
 pub struct Command;
 

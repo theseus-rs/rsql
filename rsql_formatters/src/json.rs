@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use rsql_drivers::Value;
 use serde_json::{json, to_string_pretty};
 
-/// A formatter for JSON
+/// A formatter for JSON.
 #[derive(Debug, Default)]
 pub struct Formatter;
 

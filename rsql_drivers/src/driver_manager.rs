@@ -4,12 +4,12 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use tracing::instrument;
 
-/// Manages available drivers
+/// Manages available drivers.
 #[derive(Debug)]
-pub struct DriverManager {}
+pub struct DriverManager;
 
 impl DriverManager {
-    /// Add a new driver to the list of available drivers
+    /// Add a new driver to the list of available drivers.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -17,7 +17,7 @@ impl DriverManager {
         rsql_driver::DriverManager::add(driver)
     }
 
-    /// Get a drivers by name
+    /// Get a drivers by name.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -25,7 +25,7 @@ impl DriverManager {
         rsql_driver::DriverManager::get(identifier)
     }
 
-    /// Get a drivers by name
+    /// Get a drivers by name.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -33,7 +33,7 @@ impl DriverManager {
         rsql_driver::DriverManager::get_by_file_type(file_type)
     }
 
-    /// Get all drivers
+    /// Get all drivers.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -50,10 +50,18 @@ impl DriverManager {
         rsql_driver::DriverManager::connect(url).await
     }
 
-    /// Initialize known drivers based on enabled features
+    /// Initialize known drivers based on enabled features.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
+    #[expect(
+        clippy::allow_attributes,
+        reason = "missing_const_for_fn only triggers when no driver features are enabled"
+    )]
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "only const when no driver features are enabled"
+    )]
     pub fn initialize() -> Result<()> {
         #[cfg(feature = "driver-arrow")]
         Self::add(Arc::new(rsql_driver_arrow::Driver))?;

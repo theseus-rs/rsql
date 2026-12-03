@@ -57,12 +57,12 @@ impl rsql_driver::Driver for Driver {
         };
         let skip_rows = query_parameters
             .get("skip_rows")
-            .unwrap_or(&"0".to_string())
+            .map_or("0", String::as_str)
             .parse::<usize>()
             .map_err(|error| ConversionError(error.to_string()))?;
         let skip_rows_after_header = query_parameters
             .get("skip_rows_after_header")
-            .unwrap_or(&"0".to_string())
+            .map_or("0", String::as_str)
             .parse::<usize>()
             .map_err(|error| ConversionError(error.to_string()))?;
         let truncate_ragged_lines = query_parameters

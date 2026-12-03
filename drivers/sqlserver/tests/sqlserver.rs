@@ -188,6 +188,10 @@ async fn test_sqlserver_metadata() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "integration test asserts tables, columns, primary keys, indexes, and foreign keys"
+)]
 async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
         .execute(

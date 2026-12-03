@@ -9,8 +9,7 @@ use aws_sdk_s3::Client;
 use rsql_driver::Error::IoError;
 use rsql_driver::{Driver, DriverManager, Result, Value};
 use std::env;
-use std::fs::File;
-use std::io::Read;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use testcontainers_modules::minio::MinIO;
@@ -114,9 +113,7 @@ async fn upload_test_file(container: &ContainerAsync<MinIO>) -> Result<String> {
         .join("..")
         .join("datasets")
         .join(file_name);
-    let mut file = File::open(file_path)?;
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer)?;
+    let buffer = fs::read(file_path)?;
 
     client
         .put_object()

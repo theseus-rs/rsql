@@ -4,7 +4,7 @@ use rsql_drivers::{MemoryQueryResult, Value};
 use rsql_formatters::Results;
 use rust_i18n::t;
 
-/// List the catalogs in the database
+/// List the catalogs in the database.
 #[derive(Debug, Default)]
 pub struct Command;
 
