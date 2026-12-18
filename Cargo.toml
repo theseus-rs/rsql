@@ -79,7 +79,7 @@ indoc = "2.0.8"
 inquire = "0.9.5"
 jiff = "0.2.46"
 jwt-simple = { version = "0.15.1", default-features = false }
-liblzma = "0.4.9"
+liblzma = { version = "0.4.9", features = ["static"] }
 lz4 = "1.28.1"
 mockall = "0.15.0"
 orc-rust = { version = "0.9.0", default-features = false }
