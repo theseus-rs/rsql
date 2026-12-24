@@ -290,26 +290,25 @@ fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
         .map_err(|error| IoError(error.to_string()))
 }
 
+#[cfg(any(
+    feature = "tls-native-tls",
+    feature = "tls-rustls-aws-lc-rs",
+    not(feature = "tls-rustls-ring")
+))]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    #[cfg(any(feature = "tls-native-tls", feature = "tls-rustls-aws-lc-rs"))]
-    {
-        rustls::crypto::aws_lc_rs::default_provider()
-    }
-    #[cfg(all(
-        not(any(feature = "tls-native-tls", feature = "tls-rustls-aws-lc-rs")),
-        feature = "tls-rustls-ring"
-    ))]
-    {
-        rustls::crypto::ring::default_provider()
-    }
-    #[cfg(not(any(
-        feature = "tls-native-tls",
-        feature = "tls-rustls-aws-lc-rs",
-        feature = "tls-rustls-ring"
-    )))]
-    {
-        rustls::crypto::aws_lc_rs::default_provider()
-    }
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+#[cfg(all(
+    not(any(feature = "tls-native-tls", feature = "tls-rustls-aws-lc-rs")),
+    feature = "tls-rustls-ring"
+))]
+#[expect(
+    deprecated,
+    reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 pub(crate) fn classify_cql(sql: &str) -> StatementMetadata {

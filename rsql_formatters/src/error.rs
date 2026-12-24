@@ -103,10 +103,7 @@ mod tests {
     fn test_quick_xml_error() {
         let error = IllFormed(UnmatchedEndTag("test".to_string()));
         let io_error = Error::from(error);
-        assert_eq!(
-            io_error.to_string(),
-            "ill-formed document: close tag `</test>` does not match any open tag"
-        );
+        assert_eq!(io_error.to_string(), "ill-formed XML");
     }
 
     #[cfg(any(feature = "json", feature = "jsonl"))]
