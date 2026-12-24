@@ -49,6 +49,8 @@ mod table;
 mod tsv;
 #[cfg(feature = "unicode")]
 mod unicode;
+/// Output writers for directing formatted results to stdout, stderr, files, memory, or the
+/// clipboard.
 pub mod writers;
 #[cfg(feature = "xml")]
 mod xml;
@@ -61,5 +63,12 @@ pub use formatter::{Formatter, FormatterManager, FormatterOptions, Results};
 pub use highlighter::Highlighter;
 
 use rust_i18n::i18n;
+use std::borrow::Cow;
 
 i18n!("locales", fallback = "en");
+
+/// Returns the list of available locale codes.
+#[must_use]
+pub fn available_locales() -> Vec<Cow<'static, str>> {
+    available_locales!()
+}

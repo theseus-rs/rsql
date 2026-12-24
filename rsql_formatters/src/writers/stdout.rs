@@ -2,6 +2,7 @@ use crate::writers::writer::Writer;
 use std::fmt::Display;
 use std::io::{Result, Write, stdout};
 
+/// A [`Writer`] that writes output to standard output (`stdout`).
 #[derive(Debug, Default)]
 pub struct StdoutWriter;
 

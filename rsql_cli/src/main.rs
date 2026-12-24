@@ -39,6 +39,7 @@ enum Color {
 }
 
 #[derive(Debug, Default, Parser)]
+#[command(about = "A command-line SQL interface for databases, files, and cloud data sources.")]
 #[expect(
     clippy::struct_field_names,
     reason = "matches clap CLI argument naming"

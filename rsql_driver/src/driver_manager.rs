@@ -31,7 +31,7 @@ impl DriverManager {
         Ok(())
     }
 
-    /// Get a drivers by name.
+    /// Get a driver by name.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -45,7 +45,7 @@ impl DriverManager {
         Ok(driver)
     }
 
-    /// Get a drivers by name.
+    /// Get a driver by file type.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -68,10 +68,13 @@ impl DriverManager {
         Ok(drivers.values().cloned().collect())
     }
 
-    /// Connect to a database
+    /// Connect to a data source using the specified URL.
     ///
     /// # Errors
-    /// * If a lock for drivers cannot be acquired
+    /// * [`InvalidUrl`] if `url` cannot be parsed as a valid URL
+    /// * [`DriverNotFound`] if no driver is registered for the URL scheme
+    /// * [`IoError`] if a lock for drivers cannot be acquired
+    /// * Any error returned by the underlying driver when establishing the connection
     #[instrument(name = "connect", level = "info", skip(url))]
     pub async fn connect<S: AsRef<str>>(url: S) -> Result<Box<dyn Connection>> {
         let url = url.as_ref();

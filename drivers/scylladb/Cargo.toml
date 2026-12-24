@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql scylladb driver"
+categories = ["database"]
+description = "rsql ScyllaDB driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["cql", "database", "rsql", "scylladb", "sql"]
 license.workspace = true
 name = "rsql_driver_scylladb"
 repository.workspace = true

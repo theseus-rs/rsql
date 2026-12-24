@@ -22,13 +22,29 @@ use tracing_subscriber::util::SubscriberInitExt;
 pub(crate) static DEFAULT_CONFIG: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/rsql.toml"));
 
-/// A builder for creating a [Configuration] instance.
+/// A builder for creating a [`Configuration`] instance.
+///
+/// # Examples
+///
+/// ```
+/// use rsql_core::ConfigurationBuilder;
+///
+/// let configuration = ConfigurationBuilder::new("my_app", "1.0.0")
+///     .with_results_format("json")
+///     .with_results_limit(50)
+///     .build();
+///
+/// assert_eq!(configuration.program_name, "my_app");
+/// assert_eq!(configuration.results_format, "json");
+/// assert_eq!(configuration.results_limit, 50);
+/// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConfigurationBuilder {
     configuration: Configuration,
 }
 
 impl ConfigurationBuilder {
+    /// Creates a new [`ConfigurationBuilder`] with the given `program_name` and `version`.
     pub fn new<S: Into<String>>(program_name: S, version: S) -> Self {
         let mut configuration = Configuration::default();
         let program_name = program_name.into();
@@ -40,11 +56,11 @@ impl ConfigurationBuilder {
         Self { configuration }
     }
 
-    /// Initialize configuration from the configuration file.  The configuration file is located
+    /// Initialize configuration from the configuration file. The configuration file is located
     /// in the user's home directory in a hidden directory named after the program name
     /// (e.g. `.rsql`) or in the current working directory if the home directory is not
     /// available. The configuration file is named after the program name with a `.toml` extension
-    /// (e.g. `.rsql.toml`).
+    /// (e.g. `rsql.toml`).
     ///
     /// If the configuration file does not exist, it is created with the default configuration.
     #[must_use]
@@ -54,14 +70,11 @@ impl ConfigurationBuilder {
         self.with_config_dir(config_dir)
     }
 
-    /// Initialize configuration from the configuration file.  The configuration file is located
-    /// in the user's home directory in a hidden directory named after the program name
-    /// (e.g. `.rsql`) or in the current working directory if the home directory is not
-    /// available. The configuration file is named after the program name with a `.toml` extension
-    /// (e.g. `.rsql.toml`).
+    /// Initialize configuration from a configuration file in the provided `config_dir`.
+    /// The configuration file is named after the program name with a `.toml` extension
+    /// (e.g. `rsql.toml`).
     ///
     /// If the configuration file does not exist, it is created with the default configuration.
-    ///
     #[must_use]
     pub fn with_config_dir<P: Into<PathBuf>>(mut self, config_dir: P) -> Self {
         let config_dir = config_dir.into();
@@ -221,14 +234,15 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Enable or disable smart SQL completions.
     #[must_use]
     pub const fn with_smart_completions(mut self, smart_completions: bool) -> Self {
         self.configuration.smart_completions = smart_completions;
         self
     }
 
-    /// Build a [Configuration] instance.
-    ///
+    /// Build a [`Configuration`] instance and initialize the global `tracing` subscriber
+    /// (skipped during tests when `log_level` is [`LevelFilter::OFF`]).
     #[must_use]
     pub fn build(self) -> Configuration {
         if !cfg!(test) || self.configuration.log_level != LevelFilter::OFF {
@@ -288,8 +302,11 @@ fn create_subscriber(
 /// The echo mode for the application.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EchoMode {
+    /// Echo executed SQL statements and commands to output.
     On,
+    /// Echo executed SQL statements and commands prefixed with the shell prompt.
     Prompt,
+    /// Do not echo executed SQL statements or commands.
     Off,
 }
 
@@ -306,6 +323,7 @@ impl FromStr for EchoMode {
     }
 }
 
+/// The line-editing keymap mode for the interactive shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditMode {
     /// Emacs keymap.
@@ -321,30 +339,55 @@ pub enum EditMode {
     reason = "configuration mirrors independent boolean CLI and config file flags"
 )]
 pub struct Configuration {
+    /// The name of the application (used for config, log, and history file names).
     pub program_name: String,
+    /// The version string of the application.
     pub version: String,
+    /// The directory containing the application configuration file.
     pub config_dir: Option<PathBuf>,
+    /// Whether to exit immediately after an error occurs.
     pub bail_on_error: bool,
+    /// Whether ANSI color output is enabled.
     pub color: bool,
+    /// The prefix string that identifies REPL commands (e.g. `.`).
     pub command_identifier: String,
+    /// The echo mode for displaying executed input.
     pub echo: EchoMode,
+    /// The minimum tracing log level written to log files.
     pub log_level: LevelFilter,
+    /// The directory where rolling log files are written.
     pub log_dir: Option<PathBuf>,
+    /// The rolling rotation interval for log files.
     pub log_rotation: Rotation,
+    /// The locale code used for messages and value formatting (e.g. `"en"`).
     pub locale: String,
+    /// The line-editing keymap mode (`Emacs` or `Vi`).
     pub edit_mode: EditMode,
+    /// Whether persistent command history is enabled.
     pub history: bool,
+    /// The path to the persistent command history file.
     pub history_file: Option<PathBuf>,
+    /// The maximum number of entries retained in command history.
     pub history_limit: usize,
+    /// Whether duplicate consecutive history entries are ignored.
     pub history_ignore_dups: bool,
+    /// The syntax-highlighting color theme name.
     pub theme: String,
+    /// Whether to display the count of modified rows for DML statements.
     pub results_changes: bool,
+    /// Whether to display the result footer (row count and elapsed time).
     pub results_footer: bool,
+    /// The name of the active result formatter (e.g. `"psql"`, `"json"`).
     pub results_format: String,
+    /// Whether to display column headers in query results.
     pub results_header: bool,
+    /// The maximum number of rows returned per query (`0` for no limit).
     pub results_limit: usize,
+    /// Whether to display the row count in the result footer.
     pub results_rows: bool,
+    /// Whether to display the query execution duration in the result footer.
     pub results_timer: bool,
+    /// Whether context-aware SQL completions are enabled.
     pub smart_completions: bool,
 }
 
@@ -381,6 +424,7 @@ impl Default for Configuration {
 }
 
 impl Configuration {
+    /// Builds a [`FormatterOptions`] populated from the current configuration.
     #[must_use]
     pub fn get_formatter_options(&self) -> FormatterOptions {
         FormatterOptions {
@@ -530,11 +574,12 @@ fn get_locale(config: &Config) -> String {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|&s| !s.is_empty())
         .collect();
+    let locales = rsql_formatters::available_locales();
 
     for i in (0..parts.len()).rev() {
         if let Some(locale_parts) = parts.get(..=i) {
             let locale = locale_parts.join("-");
-            if available_locales!().iter().any(|l| l == &locale) {
+            if locales.iter().any(|l| l == &locale) {
                 return locale;
             }
         }
@@ -741,6 +786,30 @@ mod test {
         );
         assert!(config_dir.path().join("rsql-test.toml").exists());
         Ok(())
+    }
+
+    #[test]
+    fn test_get_locale_accepts_non_english_locales() {
+        let config_de = Config::builder()
+            .set_override("global.locale", "de")
+            .expect("valid config")
+            .build()
+            .expect("valid build");
+        assert_eq!(get_locale(&config_de), "de");
+
+        let config_fr = Config::builder()
+            .set_override("global.locale", "fr_FR")
+            .expect("valid config")
+            .build()
+            .expect("valid build");
+        assert_eq!(get_locale(&config_fr), "fr");
+
+        let config_invalid = Config::builder()
+            .set_override("global.locale", "xx-INVALID")
+            .expect("valid config")
+            .build()
+            .expect("valid build");
+        assert_eq!(get_locale(&config_invalid), "en");
     }
 
     #[test]

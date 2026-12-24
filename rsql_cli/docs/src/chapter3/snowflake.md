@@ -28,3 +28,8 @@ The password portion of the URL is an OAuth bearer token, not a Snowflake accoun
 token, both key files are required for key-pair authentication. The connection uses HTTPS. Select
 database, schema, warehouse, and role through SQL as supported by the service; these are not rsql
 URL options.
+
+Current driver limitations:
+- Schema metadata inspection (`.catalogs`, `.schemas`, `.tables`, `.describe`) currently returns
+  empty metadata.
+- SQL API requests are submitted with a fixed 10-second statement timeout (`timeout: 10`).

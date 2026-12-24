@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql tsv driver"
+categories = ["database", "encoding", "parser-implementations"]
+description = "rsql TSV driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "polars", "rsql", "sql", "tsv"]
 license.workspace = true
 name = "rsql_driver_tsv"
 repository.workspace = true

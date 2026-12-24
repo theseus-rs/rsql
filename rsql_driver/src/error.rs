@@ -1,5 +1,7 @@
+/// Result type alias using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
+/// Errors that can occur when using a database driver.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Data type conversion error.
@@ -23,12 +25,14 @@ pub enum Error {
     /// Error when a column type is not supported.
     #[error("column type [{column_type}] is not supported for column [{column_name}]")]
     UnsupportedColumnType {
+        /// The name of the column.
         column_name: String,
+        /// The unsupported data type of the column.
         column_type: String,
     },
 }
 
-/// Converts a [`jiff::Error`] into an [`ConversionError`](Error::ConversionError).
+/// Converts a [`jiff::Error`] into a [`ConversionError`](Error::ConversionError).
 impl From<jiff::Error> for Error {
     fn from(error: jiff::Error) -> Self {
         Self::ConversionError(error.to_string())
@@ -49,7 +53,7 @@ impl From<std::string::FromUtf8Error> for Error {
     }
 }
 
-/// Convert [`url::ParseError`] to [`IoError`](Error::IoError).
+/// Converts a [`url::ParseError`] into an [`InvalidUrl`](Error::InvalidUrl).
 impl From<url::ParseError> for Error {
     fn from(error: url::ParseError) -> Self {
         Self::InvalidUrl(error.to_string())

@@ -118,7 +118,7 @@ completions_command:
   zh: "补全"
   zu: "ukuqedwa"
 completions_description:
-  en: "Enable or disable smarter completions"
+  en: "Enable or disable smart completions"
   af: "Aktiveer of deaktiveer slimmer voltooiings"
   am: "ብልህ ማጠናቀቂያዎችን አንቃ ወይም አሰናክል"
   ar: "تمكين أو تعطيل عمليات الإكمال الأكثر ذكاءً"

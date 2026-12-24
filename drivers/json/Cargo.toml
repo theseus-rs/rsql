@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql json driver"
+categories = ["database", "encoding", "parser-implementations"]
+description = "rsql JSON driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "json", "polars", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_json"
 repository.workspace = true

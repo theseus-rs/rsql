@@ -3,17 +3,20 @@ use std::fmt::{Debug, Display};
 use std::io;
 use std::io::Write;
 
+/// A configurable output sink wrapping a boxed [`Writer`].
 #[derive(Debug)]
 pub struct Output {
     writer: Box<dyn Writer + Send + Sync>,
 }
 
 impl Output {
+    /// Creates a new [`Output`] backed by the given `writer`.
     #[must_use]
     pub fn new(writer: Box<dyn Writer + Send + Sync>) -> Self {
         Self { writer }
     }
 
+    /// Replaces the underlying [`Writer`].
     pub fn set(&mut self, writer: Box<dyn Writer + Send + Sync>) {
         self.writer = writer;
     }
@@ -54,6 +57,7 @@ impl Write for Output {
     }
 }
 
+/// A writable output destination that supports [`Debug`], [`Display`], and [`Write`].
 pub trait Writer: Debug + Display + Write {}
 
 #[cfg(test)]

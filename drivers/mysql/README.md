@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/crates/l/rsql_driver_mysql)](https://github.com/theseus-rs/rsql#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-`rsql_driver_mysql` connects rsql to MySQL using `SQLx`. It also provides the connection
+`rsql_driver_mysql` connects rsql to MySQL using SQLx. It also provides the connection
 implementation used by the MariaDB driver.
 
 ## Usage
@@ -26,6 +26,8 @@ The default TCP port is `3306`. Connection options include `ssl-mode`, `ssl-ca`,
 values.
 
 ## Features
+
+Default status follows this crate's `default` feature, including feature aliases.
 
 | Feature                | Description                                                         | Enabled by default |
 |------------------------|---------------------------------------------------------------------|--------------------|

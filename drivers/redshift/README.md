@@ -7,7 +7,7 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 `rsql_driver_redshift` connects rsql to Amazon Redshift through the PostgreSQL protocol. It uses
-[rsql_driver_postgresql](https://docs.rs/rsql_driver_postgresql) for connections and exposes the
+[`rsql_driver_postgresql`](https://docs.rs/rsql_driver_postgresql) for connections and exposes the
 Redshift SQL dialect.
 
 ## Usage
@@ -24,9 +24,11 @@ rsql --url 'redshift://user:password@cluster.example.com:5439/example?sslmode=ve
 
 Specify the Redshift service port explicitly; the underlying PostgreSQL connection defaults to
 `5432`. PostgreSQL connection options such as `sslmode`, `sslrootcert`, `sslcert`, and `sslkey` are
-passed through to `SQLx`.
+passed through to SQLx.
 
 ## Features
+
+Default status follows this crate's `default` feature, including feature aliases.
 
 | Feature                | Description                                                        | Enabled by default |
 |------------------------|--------------------------------------------------------------------|--------------------|

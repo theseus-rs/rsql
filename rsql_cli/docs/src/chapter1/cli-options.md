@@ -1,0 +1,125 @@
+# CLI Options & Environment Variables
+
+`rsql` can be configured through command-line flags, environment variables, `.env` files, and the
+[`rsql.toml`](../appendix/rsql-toml.md) configuration file.
+
+## Synopsis
+
+```shell
+rsql [OPTIONS] [-- <COMMANDS>...]
+```
+
+When neither `--file` nor `-- <COMMANDS>...` is provided, `rsql` starts an interactive REPL
+session.
+
+## Command-Line Options
+
+| Flag | Environment Variable | Default | Description |
+|------|----------------------|---------|-------------|
+| `-u`, `--url <URL>` | `DATABASE_URL` | `rusqlite://` | Connection URL for the target database, file, or remote resource. |
+| `-f`, `--file <FILE>` | — | *(none)* | Path to a script file of SQL statements and dot-commands, or `-` to read from standard input (`stdin`). |
+| `-- <COMMANDS>...` | — | *(none)* | Sequential list of SQL statements and/or dot-commands to execute non-interactively (one per argument). |
+| `--format <FORMAT>` | `RSQL_RESULTS_FORMAT` | `psql` | Output format (`ascii`, `csv`, `expanded`, `html`, `json`, `jsonl`, `markdown`, `plain`, `psql`, `sqlite`, `tsv`, `unicode`, `xml`, `yaml`). |
+| `--header <BOOL>` | `RSQL_RESULTS_HEADER` | `true` | Show (`true`) or hide (`false`) column headers in query results. |
+| `--footer <BOOL>` | `RSQL_RESULTS_FOOTER` | `true` | Show (`true`) or hide (`false`) the result summary footer (row count and elapsed time). |
+| `--timer <BOOL>` | `RSQL_RESULTS_TIMER` | `true` | Show (`true`) or hide (`false`) query execution time in the footer. |
+| `--rows <BOOL>` | `RSQL_RESULTS_ROWS` | `true` | Show (`true`) or hide (`false`) the number of rows returned by queries. |
+| `--changes <BOOL>` | `RSQL_RESULTS_CHANGES` | `true` | Show (`true`) or hide (`false`) the number of rows affected by statements (`INSERT`, `UPDATE`, `DELETE`). |
+| `--limit <USIZE>` | `RSQL_RESULTS_LIMIT` | `100` | Maximum number of rows to display per query (`0` means no limit). |
+| `--color <MODE>` | `COLOR` | `auto` | Color output mode: `auto`, `always`, or `never`. Overrides `global.color` in `rsql.toml`. |
+| `--disable-update-check` | `DISABLE_UPDATE_CHECK` | `false` | Disable the weekly interactive update check (`axoupdater`). |
+| `--version` | — | — | Print the full `rsql` version (including OS and CPU architecture) and exit with status `0`. |
+| `-h`, `--help` | — | — | Display CLI usage information and exit. |
+
+### Option Notes
+
+- **Boolean flags (`--header`, `--footer`, `--timer`, `--rows`, `--changes`):** Take an explicit
+  boolean value (`true` or `false`), for example `--footer false` or `--header=false`.
+- **`--color` precedence:** Because `--color` defaults to `auto`, it always overrides `global.color`
+  in `rsql.toml` when invoking the `rsql` CLI:
+  - `auto` (default): enables color when stdout supports color (e.g., an interactive terminal) and
+    disables it when redirected or piped.
+  - `always`: forces ANSI color output even when piped.
+  - `never`: disables ANSI color output completely.
+- **`--file` vs `-- <COMMANDS>...`:** If both `-f`/`--file` and trailing `-- <COMMANDS>...` are
+  supplied, `-f`/`--file` takes precedence and the trailing commands are ignored.
+- **Reading from stdin:** Pass `-f -` (or `--file -`) to read SQL and dot-commands from standard
+  input.
+
+## Examples
+
+Run a single query formatted as JSON without a footer so it can be piped to `jq`:
+
+```shell
+rsql -u "csv://people.csv" --format json --footer false -- "SELECT * FROM people;" | jq '.[0]'
+```
+
+Run a script file with no row limit and no ANSI color:
+
+```shell
+rsql -u "postgresql://user:pass@localhost/app" -f report.sql --limit 0 --color never
+```
+
+Pipe SQL into `rsql` via stdin:
+
+```shell
+echo "SELECT 1 AS a, 2 AS b;" | rsql --format csv --footer false -f -
+```
+
+## `.env` File Loading
+
+On startup, `rsql` automatically loads environment variables from a `.env` file (via `dotenvy`),
+searching the current working directory and walking up parent directories. Variables already set in
+your process environment take precedence over entries in `.env`.
+
+Example `.env`:
+
+```dotenv
+DATABASE_URL=postgresql://postgres:secret@localhost:5432/myapp
+COLOR=auto
+DISABLE_UPDATE_CHECK=true
+RSQL_RESULTS_FORMAT=unicode
+RSQL_RESULTS_LIMIT=250
+```
+
+## `RSQL_*` Configuration Environment Variables
+
+Any setting from [`rsql.toml`](../appendix/rsql-toml.md) can also be overridden with an environment
+variable prefixed with `RSQL_`, using `_` as the section separator.
+
+Common examples:
+
+| Environment Variable | Corresponding `rsql.toml` Key | Example Value |
+|----------------------|-------------------------------|---------------|
+| `RSQL_GLOBAL_LOCALE` | `[global] locale` | `de` |
+| `RSQL_GLOBAL_ECHO` | `[global] echo` | `true`, `prompt`, `false` |
+| `RSQL_LOG_LEVEL` | `[log] level` | `debug`, `info`, `off` |
+| `RSQL_LOG_ROTATION` | `[log] rotation` | `daily`, `hourly`, `never` |
+| `RSQL_SHELL_THEME` | `[shell] theme` | `Solarized (dark)` |
+| `RSQL_SHELL_HISTORY_ENABLED` | `[shell] history.enabled` | `false` |
+| `RSQL_SHELL_HISTORY_LIMIT` | `[shell] history.limit` | `5000` |
+| `RSQL_SHELL_SMART_COMPLETIONS` | `[shell] smart.completions` | `true` |
+| `RSQL_RESULTS_FORMAT` | `[results] format` | `markdown` |
+| `RSQL_RESULTS_HEADER` | `[results] header` | `true` |
+| `RSQL_RESULTS_FOOTER` | `[results] footer` | `false` |
+| `RSQL_RESULTS_ROWS` | `[results] rows` | `true` |
+| `RSQL_RESULTS_CHANGES` | `[results] changes` | `true` |
+| `RSQL_RESULTS_TIMER` | `[results] timer` | `false` |
+| `RSQL_RESULTS_LIMIT` | `[results] limit` | `0` |
+
+## Configuration Precedence
+
+Settings are resolved in the following order (later sources override earlier ones):
+
+1. Built-in default configuration
+2. `~/.rsql/rsql.toml` (or `%USERPROFILE%\.rsql\rsql.toml` on Windows)
+3. `RSQL_*` environment variables (from the environment or `.env`)
+4. CLI flags and dedicated environment variables (`DATABASE_URL`, `COLOR`, `DISABLE_UPDATE_CHECK`)
+5. Interactive dot-commands executed during the session (such as `.format`, `.limit`, `.color`,
+   `.footer`)
+
+## Related
+
+- [Configuration File (rsql.toml)](../appendix/rsql-toml.md)
+- [Output Formats & Themes](./formats-and-themes.md)
+- [Interactive REPL & Scripting](./repl-and-scripting.md)

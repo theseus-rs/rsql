@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql cratedb driver"
+categories = ["database"]
+description = "rsql CrateDB driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["cratedb", "database", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_cratedb"
 repository.workspace = true

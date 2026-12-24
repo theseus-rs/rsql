@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql snowflake driver"
+categories = ["database"]
+description = "rsql Snowflake driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "rsql", "snowflake", "sql"]
 license.workspace = true
 name = "rsql_driver_snowflake"
 repository.workspace = true

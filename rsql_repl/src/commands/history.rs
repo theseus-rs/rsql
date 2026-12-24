@@ -103,13 +103,13 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "on|off");
+        assert_eq!(args, "[on|off]");
     }
 
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Show the command history");
+        assert_eq!(description, "Show or toggle command history");
     }
 
     #[tokio::test]

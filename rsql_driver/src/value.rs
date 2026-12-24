@@ -97,34 +97,73 @@ impl ValueFormatter {
     }
 }
 
+/// A typed value stored in a query result cell or passed as a SQL parameter.
+///
+/// # Examples
+///
+/// ```
+/// use rsql_driver::{Value, ValueFormatter};
+///
+/// let value = Value::I64(1_000_000);
+/// assert!(value.is_numeric());
+/// assert!(!value.is_null());
+///
+/// let formatter = ValueFormatter::new("en")?;
+/// assert_eq!(value.to_formatted_string(&formatter), "1,000,000");
+/// # Ok::<(), rsql_driver::Error>(())
+/// ```
 #[derive(Clone, Debug)]
 pub enum Value {
+    /// SQL `NULL` value.
     Null,
+    /// Boolean value.
     Bool(bool),
+    /// Binary byte sequence.
     Bytes(Vec<u8>),
+    /// Signed 8-bit integer.
     I8(i8),
+    /// Signed 16-bit integer.
     I16(i16),
+    /// Signed 32-bit integer.
     I32(i32),
+    /// Signed 64-bit integer.
     I64(i64),
+    /// Signed 128-bit integer.
     I128(i128),
+    /// Unsigned 8-bit integer.
     U8(u8),
+    /// Unsigned 16-bit integer.
     U16(u16),
+    /// Unsigned 32-bit integer.
     U32(u32),
+    /// Unsigned 64-bit integer.
     U64(u64),
+    /// Unsigned 128-bit integer.
     U128(u128),
+    /// 32-bit floating-point number.
     F32(f32),
+    /// 64-bit floating-point number.
     F64(f64),
+    /// UTF-8 string value.
     String(String),
+    /// Fixed-point decimal number.
     Decimal(Decimal),
+    /// Calendar date without a time component.
     Date(Date),
+    /// Wall-clock time without a date component.
     Time(Time),
+    /// Civil date and time without a time zone.
     DateTime(DateTime),
+    /// Universally unique identifier (UUID).
     Uuid(Uuid),
+    /// Ordered list of values.
     Array(Vec<Self>),
+    /// Ordered map of key-value pairs.
     Map(IndexMap<Self, Self>),
 }
 
 impl Value {
+    /// Formats this value as a locale-aware string using the given [`ValueFormatter`].
     #[must_use]
     pub fn to_formatted_string(&self, formatter: &ValueFormatter) -> String {
         match self {
@@ -190,11 +229,13 @@ impl Value {
         }
     }
 
+    /// Returns `true` if this value is [`Value::Null`].
     #[must_use]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 
+    /// Returns `true` if this value is an integer, floating-point, or decimal number.
     #[must_use]
     pub const fn is_numeric(&self) -> bool {
         #[expect(

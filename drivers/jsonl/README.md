@@ -6,10 +6,27 @@
 [![License](https://img.shields.io/crates/l/rsql_driver_jsonl)](https://github.com/theseus-rs/rsql#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-`rsql_driver_jsonl` is a data driver for JSON Lines files.
+`rsql_driver_jsonl` is a data driver for JSON Lines (JSONL) files.
 
 ## Usage
 
-Driver url format: `jsonl://<file>`
+Driver URL format:
 
-The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql).
+```text
+jsonl://<file>[?<options>]
+```
+
+```shell
+rsql --url 'jsonl://users.jsonl' -- 'SELECT * FROM users;'
+```
+
+The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql). The file is
+registered as a SQL table named after the file name stem before the first `.` (for example,
+`users.jsonl` is registered as table `users`).
+
+### Driver Configuration
+
+| Parameter             | Description                                                                                                   | Default |
+|-----------------------|---------------------------------------------------------------------------------------------------------------|---------|
+| `infer_schema_length` | Number of rows to use when inferring the schema (`0` scans the entire file).                                  | `100`   |
+| `ignore_errors`       | Whether to ignore errors. If `true`, errors will be ignored. If `false`, errors will cause the query to fail. | `false` |

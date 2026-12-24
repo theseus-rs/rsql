@@ -1,21 +1,21 @@
-## primary
+# primary
 
 The `.primary` command displays primary key information for tables in your connected database. Primary keys
 identify unique rows in a table and are critical for data integrity.
 
-### Usage
+## Usage
 
 ```text
 .primary [table]
 ```
 
-### When to use
+## When to use
 
 - Use `.primary` to list all primary keys in the database.
 - Specify a table (e.g., `.primary users`) to see the primary key for that specific table.
 - Use to understand how tables are uniquely identified, which is essential for joins and data integrity.
 
-### Examples
+## Examples
 
 Display the primary keys for all tables:
 
@@ -29,7 +29,7 @@ Display the primary key for the `users` table:
 .primary users
 ```
 
-### Output
+## Output
 
 The output includes:
 
@@ -39,20 +39,20 @@ The output includes:
 - **Inferred** — whether the primary key was declared in the schema or inferred from naming conventions
   (e.g., a NOT NULL column named `id`)
 
-### Troubleshooting
+## Troubleshooting
 
 - If no primary keys are shown, ensure your database supports primary key metadata and you have the
   necessary permissions.
 - Some file-based or NoSQL data sources may not support primary keys natively; inferred keys may still
   be displayed.
 
-### Related
+## Related
 
 - [describe](../describe/index.md) for full table structure
 - [foreign](../foreign/index.md) for foreign keys
 - [indexes](../indexes/index.md) for index information
 
-### Demonstration
+## Demonstration
 
 <video width="640" height="480" controls>
   <source src="./demo.webm" type="video/webm">

@@ -34,6 +34,13 @@ delimiters in option values: `%20` for a space, `%2B` for a literal plus sign, a
 ampersand. Database-specific options such as `user`, `password`, and `sslmode` keep their original
 encoding.
 
+Validation rules:
+- `driver` and `driver_class` must be non-empty and may only be specified once (you cannot combine
+  both or repeat either).
+- `classpath` must be non-empty whenever specified.
+- Each `dependency` must be a valid non-empty Maven coordinate with valid group, artifact, and
+  version segments.
+
 ## Examples
 
 Resolve PostgreSQL JDBC and its runtime dependencies automatically:
@@ -67,7 +74,9 @@ checksum verification.
 
 The first connection needs network access for uncached artifacts and Ristretto's default Java
 runtime libraries. Offline use requires all needed Maven artifacts and runtime libraries to be
-cached locally. No external Java process is launched.
+cached locally. On WebAssembly (`wasm`) targets, Maven downloads (`dependency`) are unavailable and
+return an error; supply preloaded JARs with `classpath` instead. No external Java process is
+launched.
 
 ## Usage notes
 

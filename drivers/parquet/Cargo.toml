@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql parquet driver"
+categories = ["database", "encoding"]
+description = "rsql Parquet driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "parquet", "polars", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_parquet"
 repository.workspace = true

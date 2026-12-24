@@ -21,8 +21,9 @@ rsql --url 'parquet://people.parquet' -- 'SELECT * FROM people LIMIT 10;'
 ## Usage notes
 
 Use a relative path such as `parquet://people.parquet` or an absolute path such as
-`parquet:///data/people.parquet`. Percent-encode spaces and URL delimiters in filenames.
+`parquet:///data/people.parquet`. File paths after `parquet://` are passed literally to the
+filesystem (not percent-decoded).
 
 The file is loaded into an in-memory Polars SQL context. Its table name is the filename before the
-first dot: `people.csv` becomes `people`. Use `.tables` and `.describe people` to inspect the
+first dot: `people.parquet` becomes `people`. Use `.tables` and `.describe people` to inspect the
 imported data. Query results and session changes do not write back to the source file.

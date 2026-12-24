@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql lz4 driver"
+categories = ["compression", "database"]
+description = "rsql LZ4 driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["compression", "database", "lz4", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_lz4"
 repository.workspace = true

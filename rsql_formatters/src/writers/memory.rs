@@ -3,17 +3,32 @@ use std::fmt::Display;
 use std::io::{Result, Write};
 use std::string::FromUtf8Error;
 
+/// An in-memory [`Writer`] that stores written bytes in a [`Vec<u8>`].
+///
+/// # Examples
+///
+/// ```
+/// use rsql_formatters::writers::{MemoryWriter, Output};
+///
+/// let mut output = Output::new(Box::<MemoryWriter>::default());
+/// writeln!(output, "hello")?;
+///
+/// assert_eq!(output.to_string(), "hello\n");
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[derive(Debug, Default)]
 pub struct MemoryWriter {
     buffer: Vec<u8>,
 }
 
 impl MemoryWriter {
+    /// Creates a new [`MemoryWriter`] initialized with `buffer`.
     #[must_use]
     pub const fn new(buffer: Vec<u8>) -> Self {
         Self { buffer }
     }
 
+    /// Returns the buffered bytes as a slice.
     #[must_use]
     pub const fn as_slice(&self) -> &[u8] {
         self.buffer.as_slice()

@@ -1,27 +1,26 @@
-## locale
+# locale
 
-The `.locale` command sets or displays the current locale used by rsql for formatting numbers, dates, and messages. This
-is useful for international users or when you want to match output to a specific language or regional format.
+The `.locale` command sets or displays the active locale used by `rsql`. The locale controls integer
+digit grouping, array and map delimiters, dot-command names, and CLI UI strings (prompts, headers,
+and messages). Floating-point numbers, decimals, dates, and times are not currently localized.
 
-### Usage
+By default, `rsql` detects your system locale on startup and falls back to `en` (English) if the
+system locale cannot be determined or is unsupported.
+
+## Usage
 
 ```text
 .locale [locale]
 ```
 
-### When to use
+## When to use
 
-- Use `.locale` to check the current locale setting.
-- Set a specific locale (e.g., `.locale en-GB`) to change language and number formatting.
-- Useful for multi-language environments, demos, or when sharing results with users in different regions.
+- Use `.locale` with no arguments to check the active locale setting.
+- Set a specific locale (for example, `.locale de` or `.locale fr`) to switch CLI messages, command
+  names, and integer formatting to that language.
+- Useful for multi-language environments, demos, or sharing output with users in different regions.
 
-### Description
-
-The locale command sets the locale for the CLI. The locale is used to display numeric values in the specified locale.
-The default locale is determined by the system settings, or the `en` locale if the system settings can not be
-determined.
-
-### Examples
+## Examples
 
 Show the current locale setting:
 
@@ -29,10 +28,10 @@ Show the current locale setting:
 .locale
 ```
 
-Set the locale to British English:
+Set the locale to German:
 
 ```text
-.locale en-GB
+.locale de
 ```
 
 Set the locale to French:
@@ -41,13 +40,24 @@ Set the locale to French:
 .locale fr
 ```
 
-### Troubleshooting
+## Troubleshooting
 
-- If you see untranslated or garbled text, ensure your locale is supported (
-  see [Supported Locales](../../appendix/supported-locales.md)).
-- Some output (such as database errors) may not be localized if not supported by the driver.
+- If `.locale` rejects a locale code, check that it is one of the 114 supported codes listed in
+  [Supported Locales](../../appendix/supported-locales.md). Country-qualified codes such as `en-GB`
+  are not supported as command arguments.
+- Remember that switching locales also localizes dot-command names (for example, `.help` and
+  `.locale` itself change to their localized equivalents in the new language).
+- Database-engine errors and date, time, and floating-point values are not localized.
 
-### Related
+## Related
 
 - See the `locale` option in [rsql.toml configuration](../../appendix/rsql-toml.md).
-- For contributing translations, see [Supported Locales](../../appendix/supported-local
+- For the full list of supported codes and how to contribute translations, see
+  [Supported Locales](../../appendix/supported-locales.md#contributing-translations).
+
+## Demonstration
+
+<video width="640" height="480" controls>
+  <source src="./demo.webm" type="video/webm">
+  Your browser does not support the video tag.
+</video>

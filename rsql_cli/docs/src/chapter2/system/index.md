@@ -1,25 +1,26 @@
-## system
+# system
 
-The `.system` command executes an operating system command from within rsql. This is useful for running shell commands,
-inspecting the environment, or integrating with other tools without leaving the CLI.
+The `.system` command executes an operating system program directly from within `rsql` and writes
+its combined stdout and stderr to the current output destination.
 
-### Usage
+Because `.system` spawns the command directly (not through a system shell), shell features such as
+pipes (`|`), redirects (`>`), glob expansion (`*`), environment variable expansion, and shell
+builtins are not interpreted automatically—invoke a shell explicitly (such as `sh -c '...'` on
+Unix or `cmd /C ...` on Windows) when you need them.
+
+## Usage
 
 ```text
-.system command [args]
+.system <command> [args]
 ```
 
-### Description
+## When to use
 
-The system command executes the specified operating system command. The command and any optional arguments are passed
-to the operating system shell for execution. The output of the command is displayed to the defined output.
+- Use `.system` to run external tools (such as `ls`, `pwd`, `cat`, or custom scripts) without
+  leaving `rsql`.
+- Helpful for inspecting local files, checking directories, or mixing OS commands with SQL scripts.
 
-### When to use
-
-- Use `.system` to run shell commands (e.g., `ls`, `pwd`, `cat file.txt`) without leaving rsql.
-- Helpful for automation, scripting, or when you need to check files, directories, or system status during a session.
-
-### Examples
+## Examples
 
 Print the current working directory:
 
@@ -33,24 +34,35 @@ List the current directory:
 .system ls -l
 ```
 
-Run a script or external tool:
+Run a command that uses shell pipes, globs, or builtins by invoking `sh -c`:
+
+```text
+.system sh -c "ls -1 *.csv | head -n 5"
+```
+
+Run a local script with arguments:
 
 ```text
 .system ./myscript.sh arg1 arg2
 ```
 
-### Troubleshooting
+## Troubleshooting
 
-- If a command fails, check the syntax and ensure the command exists in your system's PATH.
-- Output is sent to the current output destination (see `.output`).
-- Some commands may behave differently depending on your OS (macOS, Linux, Windows).
+- **Shell syntax fails (pipes, redirects, `*`, `cd`, etc.):** `.system` does not wrap commands in a
+  shell. Pass the pipeline to `sh -c "..."` (Linux/macOS) or `cmd /C "..."` (Windows).
+- **Exit status behavior:** `.system` writes both stdout and stderr to the current output
+  destination and does **not** fail or trigger `.bail on` when the child process exits with a
+  non-zero status code; it only errors if the executable cannot be spawned (for example, missing
+  command name or executable not found in `PATH`).
+- **Output destination:** Command output follows `.output` and `.tee` redirection.
 
-### Related
+## Related
 
 - For output redirection, see [output](../output/index.md) and [tee](../tee/index.md).
-- For scripting, see [read](../read/index.md) and [sleep](../sleep/index.md).
+- For scripting, see [read](../read/index.md), [sleep](../sleep/index.md), and
+  [Interactive REPL & Scripting](../../chapter1/repl-and-scripting.md).
 
-### Demonstration
+## Demonstration
 
 <video width="640" height="480" controls>
   <source src="./demo.webm" type="video/webm">

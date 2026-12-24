@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql https driver"
+categories = ["database", "network-programming"]
+description = "rsql HTTPS driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "http", "https", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_https"
 repository.workspace = true

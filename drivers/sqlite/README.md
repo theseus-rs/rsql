@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/crates/l/rsql_driver_sqlite)](https://github.com/theseus-rs/rsql#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-`rsql_driver_sqlite` connects rsql to local SQLite databases using `SQLx`.
+`rsql_driver_sqlite` connects rsql to local SQLite databases using SQLx.
 
 ## Usage
 
@@ -22,11 +22,15 @@ Omit the filename to open a temporary in-memory database. A file path opens or c
 database; use three slashes for an absolute Unix path, such as `sqlite:///path/example.sqlite`.
 No separate database server is required. File and named database URLs support options including
 `mode`, `cache`, `immutable`, and `vfs`; a bare `sqlite://` uses the default in-memory database.
+Note that `auto_vacuum=NONE` and `create_if_missing=true` are always applied after parsing URL
+options.
 
 ## Features
 
-| Feature                | Description                                                                        | Enabled by default |
-|------------------------|------------------------------------------------------------------------------------|--------------------|
-| `tls-native-tls`       | Enable platform-native TLS in `SQLx`; SQLite connections remain local.             | Yes                |
-| `tls-rustls-aws-lc-rs` | Enable Rustls with the AWS-LC provider in `SQLx`; SQLite connections remain local. | No                 |
-| `tls-rustls-ring`      | Enable Rustls with the `ring` provider in `SQLx`; SQLite connections remain local. | No                 |
+Default status follows this crate's `default` feature, including feature aliases.
+
+| Feature                | Description                                                                      | Enabled by default |
+|------------------------|----------------------------------------------------------------------------------|--------------------|
+| `tls-native-tls`       | Enable platform-native TLS in SQLx; SQLite connections remain local.             | Yes                |
+| `tls-rustls-aws-lc-rs` | Enable Rustls with the AWS-LC provider in SQLx; SQLite connections remain local. | No                 |
+| `tls-rustls-ring`      | Enable Rustls with the `ring` provider in SQLx; SQLite connections remain local. | No                 |

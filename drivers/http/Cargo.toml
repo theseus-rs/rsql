@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql http driver"
+categories = ["database", "network-programming"]
+description = "rsql HTTP driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "http", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_http"
 repository.workspace = true

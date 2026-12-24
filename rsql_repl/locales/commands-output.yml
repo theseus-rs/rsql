@@ -348,7 +348,7 @@ output_file:
   zh: "文件"
   zu: "ifayela"
 output_argument:
-  en: "%{clipboard}|<%{file}>"
+  en: "[%{clipboard}|<%{file}>]"
   ar: "<%{file}>|%{clipboard}"
   he: "<%{file}>|%{clipboard}"
   yi: "<%{file}>|%{clipboard}"

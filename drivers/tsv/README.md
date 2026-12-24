@@ -6,24 +6,38 @@
 [![License](https://img.shields.io/crates/l/rsql_driver_tsv)](https://github.com/theseus-rs/rsql#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-`rsql_driver_tsv` is a data driver for Tab Separated Values (TSV) files.
+`rsql_driver_tsv` is a data driver for Tab-Separated Values (TSV) files.
 
 ## Usage
 
-Driver url format: `tsv://<file>[?has_header=<true|false>][&quote=<char>][&skip_rows=<n>]`
+Driver URL format:
 
-The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql).
+```text
+tsv://<file>[?<options>]
+```
+
+```shell
+rsql --url 'tsv://users.tsv?has_header=true' -- 'SELECT * FROM users;'
+```
+
+The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql) via
+[`rsql_driver_delimited`](https://docs.rs/rsql_driver_delimited) with the field separator fixed to
+`\t`. The file is registered as a SQL table named after the file name stem before the first `.`
+(for example, `users.tsv` is registered as table `users`).
+
+The `quote` and `eol` options each require a single ASCII character (percent-encode URL-reserved
+characters as needed). Setting `infer_schema_length=0` scans the entire file when inferring column
+types.
 
 ### Driver Configuration
 
 | Parameter                | Description                                                                                                   | Default |
 |--------------------------|---------------------------------------------------------------------------------------------------------------|---------|
 | `has_header`             | Whether the file has a header row.                                                                            | `true`  |
-| `separator`              | The character used to separate fields in the file.                                                            | `,`     |
-| `quote`                  | The character used to quote fields in the file.                                                               | `"`     |
-| `eol`                    | The character used to separate lines in the file.                                                             | `\n`    |
-| `skip_rows`              | The number of rows to skip before reading the data.                                                           | `0`     |
-| `skip_rows_after_header` | The number of rows to skip after the header.                                                                  | `0`     |
+| `quote`                  | Single ASCII character used to quote fields in the file. When omitted, quoting is disabled.                   | `None`  |
+| `eol`                    | Single ASCII character used to separate lines in the file.                                                    | `\n`    |
+| `skip_rows`              | Number of rows to skip before reading the data.                                                               | `0`     |
+| `skip_rows_after_header` | Number of rows to skip after the header.                                                                      | `0`     |
 | `truncate_ragged_lines`  | Whether to truncate lines that are longer than the schema.                                                    | `false` |
-| `infer_schema_length`    | The number of rows to use when inferring the schema.                                                          | `100`   |
+| `infer_schema_length`    | Number of rows to use when inferring the schema (`0` scans the entire file).                                  | `100`   |
 | `ignore_errors`          | Whether to ignore errors. If `true`, errors will be ignored. If `false`, errors will cause the query to fail. | `false` |

@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql zstd driver"
+categories = ["compression", "database"]
+description = "rsql Zstd driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["compression", "database", "rsql", "sql", "zstd"]
 license.workspace = true
 name = "rsql_driver_zstd"
 repository.workspace = true

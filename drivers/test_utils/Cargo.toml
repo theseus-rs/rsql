@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql test utilities"
+categories = ["development-tools::testing"]
+description = "rsql driver test utilities"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "rsql", "sql", "testing"]
 license.workspace = true
 name = "rsql_driver_test_utils"
 repository.workspace = true

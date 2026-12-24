@@ -5,6 +5,22 @@ use std::sync::Arc;
 use tracing::instrument;
 
 /// Manages available drivers.
+///
+/// # Examples
+///
+/// ```
+/// use rsql_drivers::{DriverManager, MockDriver};
+/// use std::sync::Arc;
+///
+/// DriverManager::initialize()?;
+///
+/// let mut driver = MockDriver::new();
+/// driver.expect_identifier().returning(|| "example");
+/// DriverManager::add(Arc::new(driver))?;
+///
+/// assert!(DriverManager::get("example")?.is_some());
+/// # Ok::<(), rsql_drivers::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct DriverManager;
 
@@ -17,7 +33,7 @@ impl DriverManager {
         rsql_driver::DriverManager::add(driver)
     }
 
-    /// Get a drivers by name.
+    /// Get a driver by name.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -25,7 +41,7 @@ impl DriverManager {
         rsql_driver::DriverManager::get(identifier)
     }
 
-    /// Get a drivers by name.
+    /// Get a driver by file type.
     ///
     /// # Errors
     /// * If a lock for drivers cannot be acquired
@@ -41,10 +57,13 @@ impl DriverManager {
         rsql_driver::DriverManager::drivers()
     }
 
-    /// Connect to a database
+    /// Connect to a data source using the specified URL.
     ///
     /// # Errors
-    /// * If a lock for drivers cannot be acquired
+    /// * [`crate::Error::InvalidUrl`] if `url` cannot be parsed as a valid URL
+    /// * [`crate::Error::DriverNotFound`] if no driver is registered for the URL scheme
+    /// * [`crate::Error::IoError`] if a lock for drivers cannot be acquired
+    /// * Any error returned by the underlying driver when establishing the connection
     #[instrument(name = "connect", level = "info", skip(url))]
     pub async fn connect<S: AsRef<str>>(url: S) -> Result<Box<dyn Connection>> {
         rsql_driver::DriverManager::connect(url).await

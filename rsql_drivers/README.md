@@ -6,7 +6,15 @@
 [![License](https://img.shields.io/crates/l/rsql_drivers)](https://github.com/theseus-rs/rsql#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-`rsql_drivers` is a collection of SQL based data drivers crate.
+`rsql_drivers` is a collection of SQL-based data drivers for databases, structured files,
+compression formats, and remote storage.
+
+## Example
+
+See the runnable workspace example in
+[`examples/drivers/src/main.rs`](https://github.com/theseus-rs/rsql/blob/main/examples/drivers/src/main.rs)
+for initializing `DriverManager`, connecting via URL, executing statements, and streaming query
+results.
 
 ## Features
 
@@ -23,57 +31,57 @@ Each guide documents the URL format, connection options, defaults, and examples.
 
 Default status follows this crate's `default` feature, including feature aliases.
 
-| Feature                | Description                                                                                | Enabled by default | In `all-wasm`            |
-|------------------------|--------------------------------------------------------------------------------------------|--------------------|--------------------------|
-| `all`                  | Enable every driver; select a TLS backend separately.                                      | No                 | N/A                      |
-| `all-wasm`             | Enable the driver subset for WebAssembly; see the WASM build limits below.                 | No                 | N/A                      |
-| `driver-arrow`         | Query [Arrow IPC][arrow] files.                                                            | No                 | Yes                      |
-| `driver-avro`          | Query [Avro][avro] files.                                                                  | No                 | Yes                      |
-| `driver-brotli`        | Read [Brotli][brotli] compressed data.                                                     | No                 | Yes                      |
-| `driver-bzip2`         | Read [Bzip2][bzip2] compressed data.                                                       | No                 | Yes                      |
-| `driver-clickhouse`    | Connect to [`ClickHouse`][clickhouse] through its HTTP interface.                          | No                 | No                       |
-| `driver-cockroachdb`   | Connect to [`CockroachDB`][cockroachdb] through the PostgreSQL protocol.                   | No                 | No                       |
-| `driver-cratedb`       | Connect to [`CrateDB`][cratedb] through the PostgreSQL protocol.                           | No                 | No                       |
-| `driver-csv`           | Query [CSV][csv] files.                                                                    | No                 | Yes                      |
-| `driver-delimited`     | Query [Delimited text][delimited] files with a configurable delimiter.                     | No                 | Yes                      |
-| `driver-duckdb`        | Query local or in-memory [`DuckDB`][duckdb] databases.                                     | No                 | No                       |
-| `driver-dynamodb`      | Query [DynamoDB][dynamodb] through `PartiQL`.                                              | No                 | No                       |
-| `driver-excel`         | Query [Excel][excel] workbooks.                                                            | No                 | Yes                      |
-| `driver-file`          | Select a driver automatically using [File detection][file].                                | No                 | Yes                      |
-| `driver-flightsql`     | Connect to [FlightSQL][flightsql] servers.                                                 | No                 | No                       |
-| `driver-fwf`           | Query [Fixed-width text][fwf] files.                                                       | No                 | Yes                      |
-| `driver-gzip`          | Read [Gzip][gzip] compressed data.                                                         | No                 | Yes                      |
-| `driver-h2`            | Connect to [H2][h2] through the embedded JDBC implementation.                              | No                 | Yes (builds; see limits) |
-| `driver-http`          | Download and query data over [HTTP][http].                                                 | No                 | No                       |
-| `driver-https`         | Download and query data over [HTTPS][https].                                               | No                 | No                       |
-| `driver-jdbc`          | Run [JDBC][jdbc] drivers inside the embedded JVM.                                          | No                 | Yes (builds; see limits) |
-| `driver-json`          | Query [JSON][json] files.                                                                  | No                 | Yes                      |
-| `driver-jsonl`         | Query [JSON Lines][jsonl] files.                                                           | No                 | Yes                      |
-| `driver-lz4`           | Read [LZ4][lz4] compressed data.                                                           | No                 | Yes                      |
-| `driver-mariadb`       | Connect to [MariaDB][mariadb] using `SQLx`.                                                | No                 | No                       |
-| `driver-mysql`         | Connect to [MySQL][mysql] using `SQLx`.                                                    | No                 | No                       |
-| `driver-ods`           | Query [`OpenDocument` Spreadsheet][ods] files.                                             | No                 | Yes                      |
-| `driver-orc`           | Query [ORC][orc] files.                                                                    | No                 | Yes                      |
-| `driver-parquet`       | Query [Parquet][parquet] files.                                                            | No                 | Yes                      |
-| `driver-postgres`      | Connect to [PostgreSQL][postgres] using `tokio-postgres`, including managed local servers. | No                 | No                       |
-| `driver-postgresql`    | Connect to [PostgreSQL][postgresql] using `SQLx`, including managed local servers.         | No                 | No                       |
-| `driver-redshift`      | Connect to [Amazon Redshift][redshift] through the PostgreSQL protocol.                    | No                 | No                       |
-| `driver-rusqlite`      | Query [SQLite][rusqlite] databases using `rusqlite`.                                       | No                 | No                       |
-| `driver-s3`            | Download and query data from [S3][s3].                                                     | No                 | No                       |
-| `driver-scylladb`      | Connect to [`ScyllaDB`][scylladb] using native CQL.                                        | No                 | No                       |
-| `driver-snowflake`     | Connect to [Snowflake][snowflake] through its SQL API.                                     | No                 | No                       |
-| `driver-sqlite`        | Query [SQLite][sqlite] databases using `SQLx`.                                             | No                 | No                       |
-| `driver-sqlserver`     | Connect to [SQL Server][sqlserver] using Tiberius.                                         | No                 | No                       |
-| `driver-tsv`           | Query [TSV][tsv] files.                                                                    | No                 | Yes                      |
-| `driver-xml`           | Query [XML][xml] files.                                                                    | No                 | Yes                      |
-| `driver-xz`            | Read [XZ][xz] compressed data.                                                             | No                 | Yes                      |
-| `driver-yaml`          | Query [YAML][yaml] files.                                                                  | No                 | Yes                      |
-| `driver-zstd`          | Read [Zstandard][zstd] compressed data.                                                    | No                 | Yes                      |
-| `tls-native-tls`       | Forward native TLS to enabled drivers.                                                     | No                 | N/A                      |
-| `tls-rustls`           | Alias for selecting Rustls with the `ring` provider.                                       | No                 | N/A                      |
-| `tls-rustls-aws-lc-rs` | Use Rustls with the AWS-LC provider in enabled drivers that expose this TLS feature.       | No                 | N/A                      |
-| `tls-rustls-ring`      | Use Rustls with the `ring` provider in enabled drivers that expose this TLS feature.       | No                 | N/A                      |
-| `tokio`                | Enable the optional Tokio dependency with filesystem support; registers no drivers.        | No                 | N/A                      |
+| Feature                | Description                                                                                                       | Enabled by default | In `all-wasm`            |
+|------------------------|-------------------------------------------------------------------------------------------------------------------|--------------------|--------------------------|
+| `all`                  | Enable every driver; select a TLS backend separately.                                                             | No                 | N/A                      |
+| `all-wasm`             | Enable the driver subset for WebAssembly; see the WASM build limits below.                                        | No                 | N/A                      |
+| `driver-arrow`         | Query [Arrow IPC][arrow] files.                                                                                   | No                 | Yes                      |
+| `driver-avro`          | Query [Avro][avro] files.                                                                                         | No                 | Yes                      |
+| `driver-brotli`        | Read [Brotli][brotli] compressed data.                                                                            | No                 | Yes                      |
+| `driver-bzip2`         | Read [Bzip2][bzip2] compressed data.                                                                              | No                 | Yes                      |
+| `driver-clickhouse`    | Connect to [ClickHouse][clickhouse] through its HTTP interface.                                                   | No                 | No                       |
+| `driver-cockroachdb`   | Connect to [CockroachDB][cockroachdb] through the PostgreSQL protocol.                                            | No                 | No                       |
+| `driver-cratedb`       | Connect to [CrateDB][cratedb] through the PostgreSQL protocol.                                                    | No                 | No                       |
+| `driver-csv`           | Query [CSV][csv] files.                                                                                           | No                 | Yes                      |
+| `driver-delimited`     | Query [Delimited text][delimited] files with a configurable delimiter.                                            | No                 | Yes                      |
+| `driver-duckdb`        | Query local or in-memory [DuckDB][duckdb] databases.                                                              | No                 | No                       |
+| `driver-dynamodb`      | Query [DynamoDB][dynamodb] through PartiQL.                                                                       | No                 | No                       |
+| `driver-excel`         | Query [Excel][excel] workbooks.                                                                                   | No                 | Yes                      |
+| `driver-file`          | Select a driver automatically using [File detection][file].                                                       | No                 | Yes                      |
+| `driver-flightsql`     | Connect to [FlightSQL][flightsql] servers.                                                                        | No                 | No                       |
+| `driver-fwf`           | Query [Fixed-width text][fwf] files.                                                                              | No                 | Yes                      |
+| `driver-gzip`          | Read [Gzip][gzip] compressed data.                                                                                | No                 | Yes                      |
+| `driver-h2`            | Connect to [H2][h2] through the embedded JDBC implementation.                                                     | No                 | Yes (builds; see limits) |
+| `driver-http`          | Download and query data over [HTTP][http] (pulls in `rsql_driver_https` default `tls-native-tls`).                | No                 | No                       |
+| `driver-https`         | Download and query data over [HTTPS][https].                                                                      | No                 | No                       |
+| `driver-jdbc`          | Run [JDBC][jdbc] drivers inside the embedded JVM.                                                                 | No                 | Yes (builds; see limits) |
+| `driver-json`          | Query [JSON][json] files.                                                                                         | No                 | Yes                      |
+| `driver-jsonl`         | Query [JSON Lines][jsonl] files.                                                                                  | No                 | Yes                      |
+| `driver-lz4`           | Read [LZ4][lz4] compressed data.                                                                                  | No                 | Yes                      |
+| `driver-mariadb`       | Connect to [MariaDB][mariadb] using SQLx.                                                                         | No                 | No                       |
+| `driver-mysql`         | Connect to [MySQL][mysql] using SQLx.                                                                             | No                 | No                       |
+| `driver-ods`           | Query [OpenDocument Spreadsheet][ods] files.                                                                      | No                 | Yes                      |
+| `driver-orc`           | Query [ORC][orc] files.                                                                                           | No                 | Yes                      |
+| `driver-parquet`       | Query [Parquet][parquet] files.                                                                                   | No                 | Yes                      |
+| `driver-postgres`      | Connect to [PostgreSQL][postgres] using `tokio-postgres`, including managed local servers.                        | No                 | No                       |
+| `driver-postgresql`    | Connect to [PostgreSQL][postgresql] using SQLx, including managed local servers.                                  | No                 | No                       |
+| `driver-redshift`      | Connect to [Amazon Redshift][redshift] through the PostgreSQL protocol.                                           | No                 | No                       |
+| `driver-rusqlite`      | Query [SQLite][rusqlite] databases using `rusqlite`.                                                              | No                 | No                       |
+| `driver-s3`            | Download and query data from [S3][s3].                                                                            | No                 | No                       |
+| `driver-scylladb`      | Connect to [ScyllaDB][scylladb] using native CQL.                                                                 | No                 | No                       |
+| `driver-snowflake`     | Connect to [Snowflake][snowflake] through its SQL API.                                                            | No                 | No                       |
+| `driver-sqlite`        | Query [SQLite][sqlite] databases using SQLx.                                                                      | No                 | No                       |
+| `driver-sqlserver`     | Connect to [SQL Server][sqlserver] using Tiberius.                                                                | No                 | No                       |
+| `driver-tsv`           | Query [TSV][tsv] files.                                                                                           | No                 | Yes                      |
+| `driver-xml`           | Query [XML][xml] files.                                                                                           | No                 | Yes                      |
+| `driver-xz`            | Read [XZ][xz] compressed data.                                                                                    | No                 | Yes                      |
+| `driver-yaml`          | Query [YAML][yaml] files.                                                                                         | No                 | Yes                      |
+| `driver-zstd`          | Read [Zstandard][zstd] compressed data.                                                                           | No                 | Yes                      |
+| `tls-native-tls`       | Forward native TLS to enabled drivers; ScyllaDB aliases this to `tls-rustls-aws-lc-rs`.                           | No                 | N/A                      |
+| `tls-rustls`           | Alias for selecting Rustls with the `ring` provider.                                                              | No                 | N/A                      |
+| `tls-rustls-aws-lc-rs` | Use Rustls with the AWS-LC provider in enabled drivers that expose this TLS feature.                              | No                 | N/A                      |
+| `tls-rustls-ring`      | Use Rustls with the `ring` provider in enabled drivers that expose this TLS feature.                              | No                 | N/A                      |
+| `tokio`                | Enable the optional Tokio dependency with filesystem support; registers no drivers.                               | No                 | N/A                      |
 
 [arrow]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/arrow.md
 [avro]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/avro.md
@@ -152,7 +160,7 @@ cargo build -p rsql_drivers --no-default-features \
 
 `tls-native-tls` and `tls-rustls-aws-lc-rs` are also supported. TLS features configure artifact
 downloads; database connection security follows the JDBC driver's own settings. The standalone
-driver crates default to `tls-rustls-ring`.
+driver crates default to `tls-native-tls`.
 
 For WASM, use `--no-default-features`, supply JARs using `classpath` in the connection URL, and
 make a preloaded Java runtime available to Ristretto through the host environment.

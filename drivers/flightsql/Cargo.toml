@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql flightsql driver"
+categories = ["database", "network-programming"]
+description = "rsql FlightSQL driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["arrow", "database", "flightsql", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_flightsql"
 repository.workspace = true

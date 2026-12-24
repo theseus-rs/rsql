@@ -1,5 +1,7 @@
+/// Result type alias using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
+/// Errors that can occur while formatting query or execution results.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Driver error.
@@ -11,9 +13,12 @@ pub enum Error {
     /// Error when parsing an integer.
     #[error(transparent)]
     TryFromIntError(#[from] std::num::TryFromIntError),
-    /// Error an unknown format is specified.
+    /// Error when an unknown format is specified.
     #[error("unknown format [{format}]")]
-    UnknownFormat { format: String },
+    UnknownFormat {
+        /// The unrecognized format name.
+        format: String,
+    },
 }
 
 #[cfg(any(

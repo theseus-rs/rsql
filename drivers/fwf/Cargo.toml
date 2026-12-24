@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql fixed width format driver"
+categories = ["database", "parser-implementations"]
+description = "rsql fixed-width format driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "fixed-width", "fwf", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_fwf"
 repository.workspace = true

@@ -102,15 +102,15 @@ impl ShellCommand for Command {
         };
 
         for column in columns_iter {
-            let nullable = if column.not_null() {
-                t!("no", locale = locale).to_string()
-            } else {
+            let not_null = if column.not_null() {
                 t!("yes", locale = locale).to_string()
+            } else {
+                t!("no", locale = locale).to_string()
             };
             let row = vec![
                 Value::String(column.name().to_string()),
                 Value::String(column.data_type().to_string()),
-                Value::String(nullable),
+                Value::String(not_null),
                 Value::String(column.default().unwrap_or("").to_string()),
             ];
             table_column_rows.push(row);
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "[table|view]");
+        assert_eq!(args, "<table|view>");
     }
 
     #[test]
@@ -351,8 +351,8 @@ mod tests {
         let expected = indoc! {r"
               Column |  Type   | Not null | Default 
              --------+---------+----------+---------
-              id     | INTEGER | No       |         
-              name   | TEXT    | Yes      |         
+              id     | INTEGER | Yes      |         
+              name   | TEXT    | No       |         
              
                   Index      | Columns | Unique
              ----------------+---------+--------
@@ -415,8 +415,8 @@ mod tests {
         let expected = indoc! {r"
               Column |  Type   | Not null | Default 
              --------+---------+----------+---------
-              id     | INTEGER | No       |         
-              name   | TEXT    | Yes      |         
+              id     | INTEGER | Yes      |         
+              name   | TEXT    | No       |         
         "};
         assert_eq!(contents, expected);
 

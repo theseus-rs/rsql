@@ -1,9 +1,10 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql core library for creating a command line SQL interfaces"
+categories = ["command-line-interface", "config", "database"]
+description = "Core configuration and logging library for rsql command-line SQL interfaces"
 edition.workspace = true
-keywords.workspace = true
+homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
+keywords = ["cli", "configuration", "database", "rsql", "sql"]
 license.workspace = true
 name = "rsql_core"
 repository.workspace = true
@@ -20,7 +21,6 @@ dark-light = { workspace = true }
 dirs = { workspace = true }
 indicatif = { workspace = true }
 rsql_formatters = { path = "../rsql_formatters", version = "0.21.0" }
-rust-i18n = { workspace = true }
 sys-locale = { workspace = true }
 termbg = { workspace = true }
 tracing = { workspace = true }

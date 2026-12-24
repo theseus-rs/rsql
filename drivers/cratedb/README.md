@@ -6,8 +6,8 @@
 [![License](https://img.shields.io/crates/l/rsql_driver_cratedb)](https://github.com/theseus-rs/rsql#license)
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
-`rsql_driver_cratedb` connects rsql to `CrateDB` through the PostgreSQL protocol. It uses
-[rsql_driver_postgresql](https://docs.rs/rsql_driver_postgresql), which is implemented with `SQLx`.
+`rsql_driver_cratedb` connects rsql to CrateDB through the PostgreSQL protocol. It uses
+[`rsql_driver_postgresql`](https://docs.rs/rsql_driver_postgresql), which is implemented with SQLx.
 
 ## Usage
 
@@ -22,8 +22,8 @@ rsql --url 'cratedb://user:password@localhost:5432/example' -- 'SELECT 1;'
 ```
 
 The underlying connection defaults to port `5432`. PostgreSQL connection options such as `sslmode`,
-`sslrootcert`, `sslcert`, and `sslkey` are passed through to `SQLx`. SQL features and metadata depend
-on the `CrateDB` server.
+`sslrootcert`, `sslcert`, and `sslkey` are passed through to SQLx. SQL features and metadata depend
+on the CrateDB server.
 
 ## Features
 

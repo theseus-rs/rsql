@@ -35,3 +35,8 @@ rsql --url 'sqlserver://localhost/example?IntegratedSecurity=true'
 Options are case-insensitive. The default host is `localhost` and the default port is `1433`. The
 server chooses the database if omitted. Boolean options accept `true`, `false`, `yes`, and `no`. Use
 `.schemas`, `.tables`, and `.describe` to inspect accessible objects.
+
+**macOS TLS limitation:** On macOS, the underlying `tiberius` driver is currently built without a
+TLS backend (`vendored-openssl` is enabled on Linux and Windows only), so encrypted SQL Server
+connections are unavailable on macOS. For local or trusted-network testing on macOS, pass
+`encrypt=DANGER_PLAINTEXT`.

@@ -7,20 +7,46 @@ use std::fmt::Debug;
 use std::time::Duration;
 
 /// Options for formatters.
+///
+/// # Examples
+///
+/// ```
+/// use rsql_formatters::FormatterOptions;
+///
+/// let options = FormatterOptions {
+///     color: false,
+///     header: true,
+///     footer: false,
+///     ..Default::default()
+/// };
+///
+/// assert!(!options.color);
+/// assert!(options.header);
+/// assert!(!options.footer);
+/// ```
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "formatter options mirror independent boolean display toggles"
 )]
 pub struct FormatterOptions {
+    /// Whether to display the number of modified rows for DML statements.
     pub changes: bool,
+    /// Whether ANSI color highlighting is enabled.
     pub color: bool,
+    /// The elapsed execution duration to display in the footer.
     pub elapsed: Duration,
+    /// Whether to display the result footer.
     pub footer: bool,
+    /// Whether to display column headers.
     pub header: bool,
+    /// The locale code used for formatting numbers, labels, and footers.
     pub locale: String,
+    /// Whether to display the number of returned rows in the footer.
     pub rows: bool,
+    /// The syntax-highlighting color theme name.
     pub theme: String,
+    /// Whether to display the elapsed execution time in the footer.
     pub timer: bool,
 }
 
@@ -43,25 +69,37 @@ impl Default for FormatterOptions {
 /// Results from a query or execute.
 #[derive(Debug)]
 pub enum Results {
+    /// Rows returned by a query statement.
     Query(Box<dyn QueryResult>),
+    /// Number of rows affected by a non-query statement.
     Execute(u64),
 }
 
 impl Results {
+    /// Returns `true` if this result is a [`Results::Query`] variant.
     #[must_use]
     pub const fn is_query(&self) -> bool {
         matches!(self, Self::Query(_))
     }
 
+    /// Returns `true` if this result is a [`Results::Execute`] variant.
     #[must_use]
     pub const fn is_execute(&self) -> bool {
         matches!(self, Self::Execute(_))
     }
 }
 
+/// Formats query and execution [`Results`] into a specific output representation.
 #[async_trait]
 pub trait Formatter: Debug + Send + Sync {
+    /// Returns the unique name used to select this formatter (e.g. `"psql"`, `"json"`).
     fn identifier(&self) -> &'static str;
+
+    /// Formats `results` according to `options` and writes the output to `output`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading results or writing formatted output fails.
     async fn format(
         &self,
         options: &FormatterOptions,
@@ -88,7 +126,7 @@ impl FormatterManager {
         }
     }
 
-    /// Get a formatters by name.
+    /// Get a formatter by name.
     #[must_use]
     pub fn get(&self, identifier: &str) -> Option<&dyn Formatter> {
         self.formats.get(identifier).map(AsRef::as_ref)

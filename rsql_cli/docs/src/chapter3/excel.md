@@ -33,6 +33,11 @@ underscores. Use `.tables` to find the names. Without a header row, columns are 
 so on.
 
 Use a relative path such as `excel://people.xlsx` or an absolute path such as
-`excel:///data/people.xlsx`. Percent-encode spaces and URL delimiters in filenames.
+`excel:///data/people.xlsx`. File paths after `excel://` are passed literally to the filesystem
+(not percent-decoded); percent-encode reserved characters in query option values instead.
+
+`file://` auto-detection recognizes `.xlsx` workbooks only
+(`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`). Legacy `.xls`, `.xlsm`, and
+`.xlsb` workbooks must be opened with an explicit `excel://` URL.
 
 Sheets are loaded into an in-memory Polars SQL context. Session changes do not update the workbook.

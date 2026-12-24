@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "clipboard|<file>");
+        assert_eq!(args, "[clipboard|<file>]");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use syntect::util::as_24_bit_terminal_escaped;
 
 const RESET: &str = "\x1b[0m";
 
+/// Syntax highlighter that emits ANSI escape sequences for terminal output.
 #[derive(Debug)]
 pub struct Highlighter {
     color: bool,
@@ -20,7 +21,6 @@ pub struct Highlighter {
 
 impl Highlighter {
     /// Create a new highlighter.
-    ///
     #[must_use]
     pub fn new(options: &FormatterOptions, syntax_name: &str) -> Self {
         let color = options.color;
@@ -50,7 +50,6 @@ impl Highlighter {
     /// # Errors
     ///
     /// Returns an error if the content cannot be highlighted.
-    ///
     pub fn highlight<'l>(&self, content: &'l str) -> Result<Cow<'l, str>> {
         if !self.color {
             return Ok(content.into());

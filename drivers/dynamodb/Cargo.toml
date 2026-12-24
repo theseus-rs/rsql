@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql dynamodb driver"
+categories = ["database"]
+description = "rsql DynamoDB driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["aws", "database", "dynamodb", "partiql", "rsql"]
 license.workspace = true
 name = "rsql_driver_dynamodb"
 repository.workspace = true

@@ -27,3 +27,7 @@ rsql --url 'clickhouse://user:password@db.example.com:8443/default?scheme=https'
 The driver defaults to host `localhost` and port `8123`, including when using HTTPS. Set the port
 appropriate for your service. The path selects the database. Successful non-query statements report
 `0` changes. Use `.tables` and `.describe` to inspect the database.
+
+**TLS limitation:** Although `scheme` defaults to `https`, TLS support is not compiled into the
+underlying `clickhouse` client dependency by default. Use `?scheme=http` to connect to plaintext
+ClickHouse endpoints.

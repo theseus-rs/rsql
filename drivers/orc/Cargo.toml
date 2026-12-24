@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql optimized row columnar driver"
+categories = ["database", "encoding"]
+description = "rsql ORC driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "orc", "polars", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_orc"
 repository.workspace = true

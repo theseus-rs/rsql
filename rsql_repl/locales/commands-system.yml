@@ -118,7 +118,7 @@ system_command:
   zh: "系统"
   zu: "isistimu"
 system_argument:
-  en: "command [args]"
+  en: "<command> [args]"
   af: "opdrag [args]"
   am: "ትእዛዝ [args]"
   ar: "الأمر [أرغس]"
@@ -233,7 +233,7 @@ system_argument:
   zh: "命令 [参数]"
   zu: "umyalelo [izingxoxo]"
 system_description:
-  en: "Run command in a system shell"
+  en: "Run an operating system command"
   af: "Voer opdrag in 'n stelsel dop uit"
   am: "በስርዓት ሼል ውስጥ ትእዛዝን ያሂዱ"
   ar: "تشغيل الأمر في غلاف النظام"

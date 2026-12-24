@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql avro driver"
+categories = ["database", "encoding"]
+description = "rsql Avro driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["avro", "database", "polars", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_avro"
 repository.workspace = true

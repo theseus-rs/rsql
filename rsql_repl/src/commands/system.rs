@@ -2,7 +2,7 @@ use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
 use rust_i18n::t;
 
-/// Run command in a system shell.
+/// Run an operating system command.
 #[derive(Debug, Default)]
 pub struct Command;
 
@@ -63,13 +63,13 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "command [args]");
+        assert_eq!(args, "<command> [args]");
     }
 
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Run command in a system shell");
+        assert_eq!(description, "Run an operating system command");
     }
 
     #[tokio::test]

@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql gzip driver"
+categories = ["compression", "database"]
+description = "rsql Gzip driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["compression", "database", "gzip", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_gzip"
 repository.workspace = true

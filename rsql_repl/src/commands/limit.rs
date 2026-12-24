@@ -67,7 +67,10 @@ mod tests {
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Set the maximum number of results to return");
+        assert_eq!(
+            description,
+            "Set the maximum number of rows to return (0 for no limit)"
+        );
     }
 
     #[tokio::test]

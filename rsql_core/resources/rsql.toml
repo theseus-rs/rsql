@@ -1,8 +1,7 @@
 [global]
 
-# The locale to use.  If not specified, an attempt will be made to detect
-# the system locale, but if that fails, the default "en" (US English)
-# locale will be used.
+# The locale to use. If not specified, an attempt will be made to detect
+# the system locale, falling back to "en" (English) if detection fails.
 #locale = "en"
 
 # Indicate if the program should exit after the first error occurs.
@@ -12,7 +11,8 @@
 #   false - continue processing after the first error
 bail_on_error = false
 
-# Indicate if color should be used in the output.
+# Indicate if color should be used in the output. When using the `rsql` CLI,
+# the `--color` option (default: `auto`) takes precedence over this setting.
 #
 # Possible values:
 #   true - use color in the output
@@ -30,7 +30,7 @@ command_identifier = "."
 #
 # Possible values:
 #   true - echo executed commands
-#   prompt - echo prompt and executed commands 
+#   "prompt" - echo prompt and executed commands (must be quoted in TOML)
 #   false - don't echo executed commands
 echo = false
 
@@ -39,11 +39,11 @@ echo = false
 # The log level to use.
 #
 # Possible values:
-#   "off"  - Designates that trace instrumentation should be completely
-#            disabled.
+#   "off"   - Designates that trace instrumentation should be completely
+#             disabled.
 #   "error" - Designates very serious errors.
-#   "warn" - Designates hazardous situations.
-#   "info" - Designates useful information.
+#   "warn"  - Designates hazardous situations.
+#   "info"  - Designates useful information.
 #   "debug" - Designates lower priority information.
 #   "trace" - Designates very low priority, often extremely verbose,
 #             information.
@@ -74,11 +74,12 @@ edit_mode = "emacs"
 #   false - don't save commands to the history file
 history.enabled = true
 
-# Indicate if duplicate commands should be saved to the history file.
+# Indicate if consecutive duplicate commands should be ignored when saving
+# to the history file.
 #
 # Possible values:
-#   true - save duplicate commands to the history file
-#   false - don't save duplicate commands to the history file
+#   true - ignore duplicate commands (do not save duplicates)
+#   false - save duplicate commands to the history file
 history.ignore_dups = true
 
 # The maximum number of history entries to keep.
@@ -100,11 +101,16 @@ theme.light = "Solarized (light)"
 theme.dark = "Solarized (dark)"
 
 # The theme to use. This value overrides the light and dark mode themes
-# when set.
+# when set. NOTE: In TOML, you must comment out `theme.light` and `theme.dark`
+# above before uncommenting `theme`, because a key cannot be both a table
+# and a string.
 #
 # Possible values:
+#   "base16-eighties.dark"
+#   "base16-mocha.dark"
 #   "base16-ocean.dark"
 #   "base16-ocean.light"
+#   "InspiredGitHub"
 #   "Solarized (dark)"
 #   "Solarized (light)"
 #theme = "Solarized (dark)"
@@ -130,13 +136,14 @@ footer = true
 # Possible values:
 #   "ascii" - ASCII characters to draw a table
 #   "csv" - Comma Separated Values (CSV)
+#   "expanded" - Expanded vertical record layout
 #   "html" - HyperText Markup Language (HTML)
 #   "json" - JavaScript Object Notation (JSON)
 #   "jsonl" - JSON Lines (JSONL)
 #   "markdown" - Markdown
 #   "plain" - Column based layout
 #   "psql" - PostgreSQL formatted table
-#   "sqlite" - SQLite formatted table
+#   "sqlite" - SQLite pipe-separated values
 #   "tsv" - Tab Separated Values (TSV)
 #   "unicode" - Unicode characters to draw a table
 #   "xml" - Extensible Markup Language (XML)

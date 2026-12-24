@@ -1,6 +1,13 @@
 [book]
 authors = ["brianheineman"]
+description = "User guide for the rsql command-line SQL interface"
 language = "en"
 multilingual = false
 src = "src"
 title = "rsql"
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/theseus-rs/rsql"
+edit-url-template = "https://github.com/theseus-rs/rsql/edit/main/rsql_cli/docs/{path}"

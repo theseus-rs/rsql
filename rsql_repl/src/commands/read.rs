@@ -75,13 +75,13 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "[file]");
+        assert_eq!(args, "<file>");
     }
 
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Read a SQL file and execute it");
+        assert_eq!(description, "Read and execute SQL and commands from a file");
     }
 
     #[tokio::test]

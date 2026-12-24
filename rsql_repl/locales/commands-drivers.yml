@@ -118,7 +118,7 @@ drivers_command:
   zh: "驱动程序"
   zu: "abashayeli"
 drivers_description:
-  en: "Display available database drivers"
+  en: "Display available data drivers"
   af: "Vertoon beskikbare databasisbestuurders"
   am: "የሚገኙ የውሂብ ጎታ ነጂዎችን ያሳዩ"
   ar: "عرض برامج تشغيل قاعدة البيانات المتاحة"

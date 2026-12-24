@@ -16,13 +16,32 @@ use rustyline::{ColorMode, CompletionType, Editor};
 use std::fmt::Debug;
 use tracing::error;
 
-/// A builder for creating a [Shell].
+/// A builder for creating a [`Shell`].
+///
+/// # Examples
+///
+/// ```
+/// use rsql_core::Configuration;
+/// use rsql_repl::shell::ShellBuilder;
+/// use rsql_repl::writers::Output;
+///
+/// let configuration = Configuration {
+///     color: false,
+///     ..Default::default()
+/// };
+/// let shell = ShellBuilder::default()
+///     .with_configuration(configuration)
+///     .with_output(Output::default())
+///     .build();
+///
+/// assert!(!shell.configuration.color);
+/// ```
 #[derive(Debug, Default)]
 pub struct ShellBuilder {
     shell: Shell,
 }
 
-/// A shell for interacting with a database.
+/// Builder methods for [`ShellBuilder`].
 impl ShellBuilder {
     /// Set the configuration for the shell.
     #[must_use]
@@ -62,9 +81,13 @@ impl ShellBuilder {
 /// A shell for interacting with a database.
 #[derive(Debug, Default)]
 pub struct Shell {
+    /// Application configuration used by the shell.
     pub configuration: Configuration,
+    /// Manager containing the active REPL commands.
     pub command_manager: CommandManager,
+    /// Manager containing the available result formatters.
     pub formatter_manager: FormatterManager,
+    /// Output sink where query results and command output are written.
     pub output: Output,
 }
 

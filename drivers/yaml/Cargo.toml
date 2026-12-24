@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql yaml driver"
+categories = ["database", "encoding", "parser-implementations"]
+description = "rsql YAML driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "polars", "rsql", "sql", "yaml"]
 license.workspace = true
 name = "rsql_driver_yaml"
 repository.workspace = true

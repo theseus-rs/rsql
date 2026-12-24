@@ -49,7 +49,7 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "on|off");
+        assert_eq!(args, "[on|off]");
     }
 
     #[test]

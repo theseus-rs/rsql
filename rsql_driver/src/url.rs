@@ -3,11 +3,13 @@ use crate::Result;
 use std::path::{MAIN_SEPARATOR_STR, PathBuf};
 use url::Url;
 
+/// Extension methods for [`Url`] to extract local file paths.
 pub trait UrlExtension {
     /// Get a file path from the URL.
     ///
     /// # Errors
-    /// if the file does not exist.
+    ///
+    /// Returns an error if no file path is provided in the URL.
     fn to_file(&self) -> Result<PathBuf>;
 }
 

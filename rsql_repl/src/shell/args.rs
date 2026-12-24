@@ -7,29 +7,30 @@ const DEFAULT_URL: &str = "rusqlite://";
 #[cfg(not(feature = "driver-rusqlite"))]
 const DEFAULT_URL: &str = "";
 
+/// Command-line arguments controlling the REPL shell and query execution.
 #[derive(Debug, Parser)]
 pub struct ShellArgs {
-    /// The output format.
+    /// The output format (e.g., psql, ascii, csv, json, markdown).
     #[arg(long)]
     pub format: Option<String>,
 
-    /// Display the header.
+    /// Display the column header (true|false).
     #[arg(long)]
     pub header: Option<bool>,
 
-    /// Display the footer.
+    /// Display the result footer (true|false).
     #[arg(long)]
     pub footer: Option<bool>,
 
-    /// Display the execution time.
+    /// Display the query execution time (true|false).
     #[arg(long)]
     pub timer: Option<bool>,
 
-    /// Display the rows.
+    /// Display the number of rows returned (true|false).
     #[arg(long)]
     pub rows: Option<bool>,
 
-    /// Display the changes.
+    /// Display the number of rows changed (true|false).
     #[arg(long)]
     pub changes: Option<bool>,
 
@@ -37,15 +38,15 @@ pub struct ShellArgs {
     #[arg(long)]
     pub limit: Option<usize>,
 
-    /// The url of the database.
+    /// The URL of the data source (database, file, or remote resource).
     #[arg(short, long, default_value = DEFAULT_URL, env = "DATABASE_URL")]
     pub url: String,
 
-    /// The input file to execute.
+    /// The input file to execute (use '-' for stdin).
     #[arg(short, long)]
     pub file: Option<FileOrStdin>,
 
-    /// Sequential list of commands to execute.
+    /// SQL queries or REPL commands to execute after '--'.
     #[arg(last = true)]
     pub commands: Vec<String>,
 }

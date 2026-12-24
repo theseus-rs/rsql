@@ -3,3 +3,27 @@ allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-print-in-tests = true
 allow-unwrap-in-tests = true
+doc-valid-idents = [
+    "..",
+    "ClickHouse",
+    "CockroachDB",
+    "CrateDB",
+    "DuckDB",
+    "DynamoDB",
+    "FlightSQL",
+    "HyperText",
+    "InspiredGitHub",
+    "MariaDB",
+    "MySQL",
+    "OAuth",
+    "OpenDocument",
+    "PartiQL",
+    "PostgreSQL",
+    "Redshift",
+    "Rusqlite",
+    "SQLite",
+    "SQLite3",
+    "SQLx",
+    "ScyllaDB",
+    "WebAssembly",
+]
