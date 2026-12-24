@@ -9,6 +9,10 @@ const JDBC_VERSION: &str = "42.7.13";
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn postgresql_jdbc() -> Result<()> {
+    #[expect(
+        deprecated,
+        reason = "postgresql_embedded dev-dependency uses tls-rustls-ring"
+    )]
     drop(rustls::crypto::ring::default_provider().install_default());
     let settings = Settings {
         version: "=18.6.1".parse()?,

@@ -39,7 +39,7 @@ pub(crate) async fn format_html(
     };
 
     let mut raw_output = Output::default();
-    let mut writer = Writer::new_with_indent(&mut raw_output, b' ', 2);
+    let mut writer = Writer::new_with_indent(&mut raw_output, ' ', 2);
 
     writer.write_event(Event::Start(BytesStart::new("table")))?;
     writer.write_event(Event::Start(BytesStart::new("thead")))?;

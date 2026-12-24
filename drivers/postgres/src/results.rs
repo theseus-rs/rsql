@@ -125,7 +125,7 @@ pub(crate) fn convert_to_value(row: &Row, column: &Column, column_index: usize) 
                 Some(value) => {
                     let timestamp = jiff::Timestamp::try_from(value)
                         .map_err(|error| IoError(error.to_string()))?;
-                    let date_time = timestamp.to_zoned(TimeZone::UTC).datetime();
+                    let date_time = timestamp.to_zoned_datetime(TimeZone::UTC).datetime();
                     Value::DateTime(date_time)
                 }
                 None => Value::Null,
