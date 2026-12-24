@@ -13,6 +13,10 @@ use tracing::debug;
 use url::Url;
 
 #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+#[expect(
+    deprecated,
+    reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+)]
 fn install_rustls_ring_provider() {
     let _install_result = rustls::crypto::ring::default_provider().install_default();
 }

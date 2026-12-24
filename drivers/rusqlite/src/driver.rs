@@ -94,7 +94,6 @@ impl rsql_driver::Connection for Connection {
                 .map_err(|error| IoError(error.to_string()))?;
             let columns: Vec<String> = statement
                 .columns()
-                .iter()
                 .map(|column| column.name().to_string())
                 .collect();
 
