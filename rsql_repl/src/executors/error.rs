@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 /// Result type alias for executor operations using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
@@ -7,6 +9,12 @@ pub enum Error {
     /// Command error.
     #[error(transparent)]
     CommandError(#[from] crate::commands::Error),
+    /// Dot-commands are disabled in SQL-only mode.
+    #[error("Command '{command}' is disabled in SQL-only mode")]
+    CommandDisabled {
+        /// The rejected command text.
+        command: String,
+    },
     /// Driver error.
     #[error(transparent)]
     DriverError(#[from] rsql_driver::Error),
@@ -22,6 +30,15 @@ pub enum Error {
     /// IO error.
     #[error(transparent)]
     IoError(anyhow::Error),
+    /// A SQL statement exceeded the configured timeout.
+    #[error("Query timed out after {timeout:?}")]
+    QueryTimeout {
+        /// The timeout duration that was exceeded.
+        timeout: Duration,
+    },
+    /// A SQL statement is not permitted in read-only mode.
+    #[error("Statement is not permitted in read-only mode")]
+    ReadOnlyViolation,
 }
 
 /// Converts a [`indicatif::style::TemplateError`] into an [`IoError`](Error::IoError).

@@ -30,13 +30,16 @@ pub async fn write_footer(
     let locale = &options.locale;
     let value_formatter = ValueFormatter::new(locale)?;
     let rows = value_formatter.format_integer(rows_affected);
-    let rows_label = if !display_rows {
+    let mut rows_label = if !display_rows {
         String::new()
     } else if rows_affected == 1 {
         t!("row", locale = locale, rows = rows).to_string()
     } else {
         t!("rows", locale = locale, rows = rows).to_string()
     };
+    if display_rows && results.is_truncated() {
+        rows_label.push_str(" (truncated)");
+    }
     let elapsed_display = if options.timer {
         let elapsed = SignedDuration::new(
             i64::try_from(options.elapsed.as_secs())?,
@@ -78,7 +81,7 @@ pub async fn write_footer(
 mod tests {
     use super::*;
     use crate::writers::Output;
-    use rsql_drivers::{MemoryQueryResult, Value};
+    use rsql_drivers::{LimitQueryResult, MemoryQueryResult, QueryResult, Value};
     use std::time::Duration;
 
     fn query_result(rows: u8) -> Results {
@@ -179,6 +182,25 @@ mod tests {
         let output = test_write_footer(&mut options, &query_result(1), 1).await?;
         assert!(output.contains("1 row"));
         assert!(!output.contains("(9ns)"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_footer_truncated() -> anyhow::Result<()> {
+        let mut options = FormatterOptions {
+            color: false,
+            timer: false,
+            ..Default::default()
+        };
+        let inner = MemoryQueryResult::new(
+            vec!["id".to_string()],
+            vec![vec![Value::I64(1)], vec![Value::I64(2)]],
+        );
+        let mut limited = LimitQueryResult::new(Box::new(inner), 1);
+        while limited.next().await.is_some() {}
+        let results = Query(Box::new(limited));
+        let output = test_write_footer(&mut options, &results, 1).await?;
+        assert!(output.contains("1 row (truncated)"));
         Ok(())
     }
 }

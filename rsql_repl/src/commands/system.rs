@@ -1,3 +1,4 @@
+use crate::commands::Error::CommandDisabled;
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
 use rust_i18n::t;
@@ -21,6 +22,12 @@ impl ShellCommand for Command {
     }
 
     async fn execute<'a>(&self, options: CommandOptions<'a>) -> Result<LoopCondition> {
+        if options.configuration.sql_only || options.configuration.agent_mode {
+            return Err(CommandDisabled {
+                command_name: self.name(options.configuration.locale.as_str()),
+            });
+        }
+
         let default = String::new();
         let command_name = options.input.get(1).unwrap_or(&default);
         let mut command = tokio::process::Command::new(command_name);
@@ -127,5 +134,42 @@ mod tests {
         let command_output = output.to_string();
         assert_eq!(command_output, "foo\n");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_disabled_in_agent_and_sql_only_modes() {
+        let mut agent_config = Configuration {
+            agent_mode: true,
+            ..Default::default()
+        };
+        let result = Command
+            .execute(CommandOptions {
+                configuration: &mut agent_config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut MockConnection::new(),
+                history: &DefaultHistory::new(),
+                input: vec![".system".to_string(), "echo".to_string(), "hi".to_string()],
+                output: &mut Output::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(CommandDisabled { .. })));
+
+        let mut sql_only_config = Configuration {
+            sql_only: true,
+            ..Default::default()
+        };
+        let result = Command
+            .execute(CommandOptions {
+                configuration: &mut sql_only_config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut MockConnection::new(),
+                history: &DefaultHistory::new(),
+                input: vec![".system".to_string(), "echo".to_string(), "hi".to_string()],
+                output: &mut Output::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(CommandDisabled { .. })));
     }
 }

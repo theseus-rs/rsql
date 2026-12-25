@@ -19,13 +19,18 @@ session.
 | `-u`, `--url <URL>` | `DATABASE_URL` | `rusqlite://` | Connection URL for the target database, file, or remote resource. |
 | `-f`, `--file <FILE>` | — | *(none)* | Path to a script file of SQL statements and dot-commands, or `-` to read from standard input (`stdin`). |
 | `-- <COMMANDS>...` | — | *(none)* | Sequential list of SQL statements and/or dot-commands to execute non-interactively (one per argument). |
-| `--format <FORMAT>` | `RSQL_RESULTS_FORMAT` | `psql` | Output format (`ascii`, `csv`, `expanded`, `html`, `json`, `jsonl`, `markdown`, `plain`, `psql`, `sqlite`, `tsv`, `unicode`, `xml`, `yaml`). |
+| `--format <FORMAT>` | `RSQL_RESULTS_FORMAT` | `psql` | Output format (`ascii`, `columnar`, `csv`, `expanded`, `html`, `json`, `jsonl`, `markdown`, `plain`, `psql`, `sqlite`, `tsv`, `unicode`, `xml`, `yaml`). |
 | `--header <BOOL>` | `RSQL_RESULTS_HEADER` | `true` | Show (`true`) or hide (`false`) column headers in query results. |
 | `--footer <BOOL>` | `RSQL_RESULTS_FOOTER` | `true` | Show (`true`) or hide (`false`) the result summary footer (row count and elapsed time). |
 | `--timer <BOOL>` | `RSQL_RESULTS_TIMER` | `true` | Show (`true`) or hide (`false`) query execution time in the footer. |
 | `--rows <BOOL>` | `RSQL_RESULTS_ROWS` | `true` | Show (`true`) or hide (`false`) the number of rows returned by queries. |
 | `--changes <BOOL>` | `RSQL_RESULTS_CHANGES` | `true` | Show (`true`) or hide (`false`) the number of rows affected by statements (`INSERT`, `UPDATE`, `DELETE`). |
 | `--limit <USIZE>` | `RSQL_RESULTS_LIMIT` | `100` | Maximum number of rows to display per query (`0` means no limit). |
+| `--max-cell-bytes <USIZE>` | `RSQL_RESULTS_MAX_CELL_BYTES` | `0` (`4096` in agent mode) | Maximum byte length for individual cell values before truncation (`0` disables truncation). |
+| `--bail [BOOL]` | `RSQL_GLOBAL_BAIL_ON_ERROR` | `false` (`true` when non-interactive or in agent mode) | Exit immediately with a non-zero exit code on the first error. |
+| `--read-only [BOOL]` | `RSQL_GLOBAL_READ_ONLY` | `false` | Restrict execution to read-only SQL statements (blocks DML, DDL, write CTEs, locking queries, `COPY`, `ATTACH`, and multi-statement writes). |
+| `--sql-only [BOOL]` | `RSQL_GLOBAL_SQL_ONLY` | `false` | Disable REPL dot-commands (including `.system`, `.output`, `.tee`, and `.read`) so only SQL statements can run. |
+| `--timeout <DURATION>` | `RSQL_GLOBAL_TIMEOUT` | *(none)* | Per-statement execution timeout (e.g., `30s`, `500ms`, `2m`, or `0` to disable). |
 | `--agent <MODE>` | `RSQL_AGENT` | `auto` | Override AI coding agent detection: `auto`, `yes`, or `no`. |
 | `--color <MODE>` | `COLOR` | `auto` | Color output mode: `auto`, `always`, or `never`. Overrides `global.color` in `rsql.toml`. |
 | `--disable-update-check` | `DISABLE_UPDATE_CHECK` | `false` | Disable the weekly interactive update check (`axoupdater`). |
@@ -43,8 +48,11 @@ session.
   `OPENCODE=1`, `OPENCODE_CLIENT`, `REPL_ID`, `COPILOT_CLI`, `COPILOT_AGENT_SESSION_ID`) and the
   `/opt/.devin` marker path. When an agent is detected (or `--agent yes` is passed), `rsql`
   defaults output formatting to `json` (unless `--format` is explicitly set or `--version`/`--help`
-  is requested), disables ANSI color under `--color auto`, and suppresses the interactive welcome
-  banner and update check. Pass `--agent no` to disable agent mode.
+  is requested), disables ANSI color under `--color auto`, disables plain-text footers under
+  `--footer`, enables `--bail`, disables `.system`, sets a `4096`-byte default cell truncation cap
+  (unless `--max-cell-bytes` is explicitly set), emits structured JSON errors to `stderr`, and
+  suppresses the interactive welcome banner and update check. Pass `--agent no` to disable agent
+  mode.
 - **`--color` precedence:** Because `--color` defaults to `auto`, it always overrides `global.color`
   in `rsql.toml` when invoking the `rsql` CLI:
   - `auto` (default): enables color when stdout supports color (e.g., an interactive terminal) and

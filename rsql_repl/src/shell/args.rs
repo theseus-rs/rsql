@@ -38,6 +38,41 @@ pub struct ShellArgs {
     #[arg(long)]
     pub limit: Option<usize>,
 
+    /// Maximum byte length for individual cell values (`0` means no truncation).
+    #[arg(long, env = "RSQL_RESULTS_MAX_CELL_BYTES")]
+    pub max_cell_bytes: Option<usize>,
+
+    /// Exit immediately with a non-zero status code when an error occurs.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        env = "RSQL_GLOBAL_BAIL_ON_ERROR"
+    )]
+    pub bail: Option<bool>,
+
+    /// Restrict SQL execution to read-only statements.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        env = "RSQL_GLOBAL_READ_ONLY"
+    )]
+    pub read_only: Option<bool>,
+
+    /// Disable REPL dot-commands so only SQL statements may be executed.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        env = "RSQL_GLOBAL_SQL_ONLY"
+    )]
+    pub sql_only: Option<bool>,
+
+    /// Per-statement execution timeout (e.g., `30s`, `500ms`, `2m`, or `0` to disable).
+    #[arg(long, env = "RSQL_GLOBAL_TIMEOUT")]
+    pub timeout: Option<String>,
+
     /// The URL of the data source (database, file, or remote resource).
     #[arg(short, long, default_value = DEFAULT_URL, env = "DATABASE_URL")]
     pub url: String,
@@ -61,6 +96,11 @@ impl Default for ShellArgs {
             rows: None,
             changes: None,
             limit: None,
+            max_cell_bytes: None,
+            bail: None,
+            read_only: None,
+            sql_only: None,
+            timeout: None,
             url: DEFAULT_URL.to_string(),
             file: None,
             commands: vec![],
@@ -82,6 +122,11 @@ mod test {
         assert_eq!(args.rows, None);
         assert_eq!(args.changes, None);
         assert_eq!(args.limit, None);
+        assert_eq!(args.max_cell_bytes, None);
+        assert_eq!(args.bail, None);
+        assert_eq!(args.read_only, None);
+        assert_eq!(args.sql_only, None);
+        assert_eq!(args.timeout, None);
         assert_eq!(args.url, DEFAULT_URL);
         assert!(args.file.is_none());
         let empty_commands: Vec<String> = Vec::new();

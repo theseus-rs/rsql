@@ -3,6 +3,7 @@ use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
+use crate::truncate::truncate_str;
 use crate::writers::Output;
 use async_trait::async_trait;
 use rsql_drivers::{QueryResult, Value, ValueFormatter};
@@ -65,9 +66,11 @@ async fn process_data(
         let mut row_data = Vec::new();
 
         for data in row {
-            let data = match data {
-                Value::Null => "NULL".to_string(),
-                _ => data.to_formatted_string(&value_formatter),
+            let data = if data.is_null() {
+                "NULL".to_string()
+            } else {
+                let formatted = data.to_formatted_string(&value_formatter);
+                truncate_str(&formatted, options.max_cell_bytes).into_owned()
             };
 
             row_data.push(data);

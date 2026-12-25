@@ -220,10 +220,38 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Set whether read-only SQL enforcement is enabled.
+    #[must_use]
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.configuration.read_only = read_only;
+        self
+    }
+
+    /// Set whether non-SQL dot-commands are disabled.
+    #[must_use]
+    pub const fn with_sql_only(mut self, sql_only: bool) -> Self {
+        self.configuration.sql_only = sql_only;
+        self
+    }
+
+    /// Set the maximum execution duration for each SQL statement (`None` or zero for no timeout).
+    #[must_use]
+    pub fn with_query_timeout(mut self, query_timeout: Option<Duration>) -> Self {
+        self.configuration.query_timeout = query_timeout.filter(|duration| !duration.is_zero());
+        self
+    }
+
     /// Set the limit for the number of results returned.
     #[must_use]
     pub const fn with_results_limit(mut self, results_limit: usize) -> Self {
         self.configuration.results_limit = results_limit;
+        self
+    }
+
+    /// Set the maximum byte length for individual result cells (`0` for no limit).
+    #[must_use]
+    pub const fn with_results_max_cell_bytes(mut self, results_max_cell_bytes: usize) -> Self {
+        self.configuration.results_max_cell_bytes = results_max_cell_bytes;
         self
     }
 
@@ -356,6 +384,12 @@ pub struct Configuration {
     pub agent_mode: bool,
     /// Whether to exit immediately after an error occurs.
     pub bail_on_error: bool,
+    /// Whether only read-only SQL statements are permitted.
+    pub read_only: bool,
+    /// Whether REPL dot-commands are disabled so only SQL statements may run.
+    pub sql_only: bool,
+    /// Optional per-statement execution timeout.
+    pub query_timeout: Option<Duration>,
     /// Whether ANSI color output is enabled.
     pub color: bool,
     /// The prefix string that identifies REPL commands (e.g. `.`).
@@ -392,6 +426,8 @@ pub struct Configuration {
     pub results_header: bool,
     /// The maximum number of rows returned per query (`0` for no limit).
     pub results_limit: usize,
+    /// The maximum byte length for individual cell values (`0` for no limit).
+    pub results_max_cell_bytes: usize,
     /// Whether to display the row count in the result footer.
     pub results_rows: bool,
     /// Whether to display the query execution duration in the result footer.
@@ -408,6 +444,9 @@ impl Default for Configuration {
             config_dir: None,
             agent_mode: false,
             bail_on_error: false,
+            read_only: false,
+            sql_only: false,
+            query_timeout: None,
             color: true,
             command_identifier: ".".to_string(),
             echo: EchoMode::Off,
@@ -426,6 +465,7 @@ impl Default for Configuration {
             results_format: "psql".to_string(),
             results_header: true,
             results_limit: 100,
+            results_max_cell_bytes: 0,
             results_rows: true,
             results_timer: true,
             smart_completions: true,
@@ -444,6 +484,7 @@ impl Configuration {
             footer: self.results_footer,
             header: self.results_header,
             locale: self.locale.clone(),
+            max_cell_bytes: self.results_max_cell_bytes,
             rows: self.results_rows,
             theme: self.theme.clone(),
             timer: self.results_timer,
@@ -501,6 +542,19 @@ impl ConfigFile {
 
         if let Ok(bail_on_error) = config.get::<bool>("global.bail_on_error") {
             configuration.bail_on_error = bail_on_error;
+        }
+        if let Ok(read_only) = config.get::<bool>("global.read_only") {
+            configuration.read_only = read_only;
+        }
+        if let Ok(sql_only) = config.get::<bool>("global.sql_only") {
+            configuration.sql_only = sql_only;
+        }
+        if let Ok(timeout) = config.get::<String>("global.timeout") {
+            let trimmed = timeout.trim();
+            if !trimmed.is_empty() {
+                let duration = parse_duration(trimmed)?;
+                configuration.query_timeout = (!duration.is_zero()).then_some(duration);
+            }
         }
         if let Ok(color) = config.get::<bool>("global.color") {
             configuration.color = color;
@@ -566,6 +620,9 @@ impl ConfigFile {
         if let Ok(results_limit) = config.get::<usize>("results.limit") {
             configuration.results_limit = results_limit;
         }
+        if let Ok(results_max_cell_bytes) = config.get::<usize>("results.max_cell_bytes") {
+            configuration.results_max_cell_bytes = results_max_cell_bytes;
+        }
         if let Ok(results_rows) = config.get::<bool>("results.rows") {
             configuration.results_rows = results_rows;
         }
@@ -617,6 +674,59 @@ fn theme(config: &Config) -> Result<String> {
     };
 
     Ok(config.get(config_key)?)
+}
+
+/// Parses a human-friendly duration string into a [`Duration`].
+///
+/// Supported suffixes: `ms` (milliseconds), `s` (seconds), `m` (minutes), `h` (hours).
+/// Plain integers without a suffix are interpreted as seconds. `"0"` and `"0s"` return
+/// [`Duration::ZERO`].
+///
+/// # Errors
+///
+/// Returns an error if the input is empty or not a valid non-negative duration.
+pub fn parse_duration(input: &str) -> Result<Duration> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("Duration cannot be empty");
+    }
+
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        let value: u64 = ms
+            .trim()
+            .parse()
+            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        return Ok(Duration::from_millis(value));
+    }
+
+    if let Some(secs) = trimmed.strip_suffix('s') {
+        let value: u64 = secs
+            .trim()
+            .parse()
+            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        return Ok(Duration::from_secs(value));
+    }
+
+    if let Some(mins) = trimmed.strip_suffix('m') {
+        let value: u64 = mins
+            .trim()
+            .parse()
+            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        return Ok(Duration::from_secs(value.saturating_mul(60)));
+    }
+
+    if let Some(hours) = trimmed.strip_suffix('h') {
+        let value: u64 = hours
+            .trim()
+            .parse()
+            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        return Ok(Duration::from_secs(value.saturating_mul(3600)));
+    }
+
+    let secs: u64 = trimmed
+        .parse()
+        .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+    Ok(Duration::from_secs(secs))
 }
 
 #[cfg(test)]
@@ -840,5 +950,38 @@ mod test {
             Some(file.path().to_path_buf())
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_duration() {
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("30").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("15s").unwrap(), Duration::from_secs(15));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("-5s").is_err());
+    }
+
+    #[test]
+    fn test_guardrail_configuration_builder() {
+        let config = ConfigurationBuilder::new("rsql", "1.0.0")
+            .with_read_only(true)
+            .with_sql_only(true)
+            .with_query_timeout(Some(Duration::from_secs(10)))
+            .with_results_max_cell_bytes(512)
+            .build();
+        assert!(config.read_only);
+        assert!(config.sql_only);
+        assert_eq!(config.query_timeout, Some(Duration::from_secs(10)));
+        assert_eq!(config.results_max_cell_bytes, 512);
+        assert_eq!(config.get_formatter_options().max_cell_bytes, 512);
+
+        let zero_timeout = ConfigurationBuilder::new("rsql", "1.0.0")
+            .with_query_timeout(Some(Duration::ZERO))
+            .build();
+        assert_eq!(zero_timeout.query_timeout, None);
     }
 }

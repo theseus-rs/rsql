@@ -1,7 +1,7 @@
 use crate::commands::{CommandManager, LoopCondition};
-use crate::executors::Result;
 use crate::executors::command::CommandExecutor;
 use crate::executors::sql::SqlExecutor;
+use crate::executors::{Error, Result};
 use regex::Regex;
 use rsql_core::{Configuration, EchoMode};
 use rsql_drivers::Connection;
@@ -102,6 +102,11 @@ impl<'a> Executor<'a> {
 
         let command_identifier = &self.configuration.command_identifier;
         let loop_condition = if input.starts_with(command_identifier) {
+            if self.configuration.sql_only {
+                return Err(Error::CommandDisabled {
+                    command: input.to_string(),
+                });
+            }
             let mut executor = CommandExecutor::new(
                 self.configuration,
                 self.command_manager,
@@ -448,5 +453,30 @@ mod tests {
     #[tokio::test]
     async fn test_execute_sql_echo_off() -> anyhow::Result<()> {
         test_execute_command_sql(EchoMode::Off).await
+    }
+
+    #[tokio::test]
+    async fn test_sql_only_rejects_dot_commands() {
+        let mut configuration = Configuration {
+            sql_only: true,
+            ..Default::default()
+        };
+        let command_manager = CommandManager::default();
+        let formatter_manager = FormatterManager::default();
+        let history = DefaultHistory::new();
+        let mut connection = MockConnection::new();
+        let mut output = Output::default();
+
+        let mut executor = Executor::new(
+            &mut configuration,
+            &command_manager,
+            &formatter_manager,
+            &history,
+            &mut connection,
+            &mut output,
+        );
+
+        let result = executor.execute(".system echo hi").await;
+        assert!(matches!(result, Err(Error::CommandDisabled { .. })));
     }
 }

@@ -6,6 +6,12 @@ pub type Result<T = LoopCondition, E = Error> = core::result::Result<T, E>;
 /// Errors that can occur while executing a REPL command.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Error when a command is disabled in the current execution mode.
+    #[error("Command '{command_name}' is disabled in this mode")]
+    CommandDisabled {
+        /// The name of the disabled command.
+        command_name: String,
+    },
     /// Driver error.
     #[error(transparent)]
     DriverError(#[from] rsql_driver::Error),

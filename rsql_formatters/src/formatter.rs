@@ -42,6 +42,8 @@ pub struct FormatterOptions {
     pub header: bool,
     /// The locale code used for formatting numbers, labels, and footers.
     pub locale: String,
+    /// Maximum byte length for individual cell values (`0` means no truncation).
+    pub max_cell_bytes: usize,
     /// Whether to display the number of returned rows in the footer.
     pub rows: bool,
     /// The syntax-highlighting color theme name.
@@ -59,6 +61,7 @@ impl Default for FormatterOptions {
             footer: true,
             header: true,
             locale: "en".to_string(),
+            max_cell_bytes: 0,
             rows: true,
             theme: "Solarized (dark)".to_string(),
             timer: true,
@@ -86,6 +89,15 @@ impl Results {
     #[must_use]
     pub const fn is_execute(&self) -> bool {
         matches!(self, Self::Execute(_))
+    }
+
+    /// Returns `true` if this result was truncated by a row limit.
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        match self {
+            Self::Query(query_result) => query_result.truncated(),
+            Self::Execute(_) => false,
+        }
     }
 }
 
@@ -144,6 +156,8 @@ impl Default for FormatterManager {
         Self::new([
             #[cfg(feature = "ascii")]
             Box::new(crate::ascii::Formatter),
+            #[cfg(feature = "columnar")]
+            Box::new(crate::columnar::Formatter),
             #[cfg(feature = "csv")]
             Box::new(crate::csv::Formatter),
             #[cfg(feature = "expanded")]
@@ -213,6 +227,8 @@ mod tests {
         let formatter_count = 0;
 
         #[cfg(feature = "ascii")]
+        let formatter_count = formatter_count + 1;
+        #[cfg(feature = "columnar")]
         let formatter_count = formatter_count + 1;
         #[cfg(feature = "csv")]
         let formatter_count = formatter_count + 1;

@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::{Metadata, ToSql, Value};
 use async_trait::async_trait;
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Query, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::{Dialect, GenericDialect};
 use sqlparser::parser::Parser;
 
@@ -71,6 +71,11 @@ pub trait QueryResult: Debug + Send + Sync {
 
     /// Returns the next row in the query result, or `None` if there are no more rows.
     async fn next(&mut self) -> Option<&Row>;
+
+    /// Returns `true` if additional rows existed beyond the configured row limit.
+    fn truncated(&self) -> bool {
+        false
+    }
 }
 
 /// Query result with a limit.
@@ -79,6 +84,8 @@ pub struct LimitQueryResult {
     inner: Box<dyn QueryResult>,
     row_index: usize,
     limit: usize,
+    checked_truncation: bool,
+    truncated: bool,
 }
 
 impl LimitQueryResult {
@@ -89,6 +96,8 @@ impl LimitQueryResult {
             inner,
             row_index: 0,
             limit,
+            checked_truncation: false,
+            truncated: false,
         }
     }
 }
@@ -101,12 +110,24 @@ impl QueryResult for LimitQueryResult {
 
     async fn next(&mut self) -> Option<&Row> {
         if self.row_index >= self.limit {
+            if !self.checked_truncation {
+                self.checked_truncation = true;
+                if self.inner.next().await.is_some() {
+                    self.truncated = true;
+                }
+            }
             return None;
         }
 
         let value = self.inner.next().await;
-        self.row_index += 1;
+        if value.is_some() {
+            self.row_index += 1;
+        }
         value
+    }
+
+    fn truncated(&self) -> bool {
+        self.truncated || self.inner.truncated()
     }
 }
 
@@ -143,6 +164,125 @@ impl QueryResult for MemoryQueryResult {
         let row = &self.rows[self.row_index];
         self.row_index += 1;
         Some(row)
+    }
+}
+
+/// Returns `true` if `sql` parses cleanly under `dialect` and every statement is read-only.
+///
+/// Rejects DML, DDL, data-modifying CTEs, `SELECT ... INTO`, locking clauses, `COPY`, `ATTACH`,
+/// `PRAGMA` assignments, multi-statement writes, and unparseable SQL.
+#[must_use]
+pub fn is_read_only_sql(dialect: &dyn Dialect, sql: &str) -> bool {
+    let Ok(statements) = Parser::parse_sql(dialect, sql) else {
+        return false;
+    };
+    if statements.is_empty() {
+        return false;
+    }
+    statements.iter().all(is_read_only_statement)
+}
+
+fn is_read_only_statement(statement: &Statement) -> bool {
+    match statement {
+        Statement::Query(query) => is_read_only_query(query),
+        Statement::Explain { statement, .. } => is_read_only_statement(statement),
+        Statement::ExplainTable { .. }
+        | Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowSchemas { .. }
+        | Statement::ShowViews { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowCollation { .. } => true,
+        Statement::Pragma {
+            name,
+            value,
+            is_eq: false,
+        } => {
+            if value.is_none() {
+                return true;
+            }
+            let pragma_name = name
+                .0
+                .last()
+                .map_or_else(String::new, ToString::to_string)
+                .to_ascii_lowercase();
+            matches!(
+                pragma_name.as_str(),
+                "table_info"
+                    | "table_xinfo"
+                    | "table_list"
+                    | "index_list"
+                    | "index_info"
+                    | "index_xinfo"
+                    | "foreign_key_list"
+                    | "database_list"
+                    | "collation_list"
+                    | "function_list"
+                    | "module_list"
+                    | "pragma_list"
+                    | "compile_options"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_read_only_query(query: &Query) -> bool {
+    if !query.locks.is_empty() {
+        return false;
+    }
+    if let Some(with) = &query.with
+        && !with
+            .cte_tables
+            .iter()
+            .all(|cte| is_read_only_query(&cte.query))
+    {
+        return false;
+    }
+    is_read_only_set_expr(&query.body)
+}
+
+fn is_read_only_set_expr(expr: &SetExpr) -> bool {
+    match expr {
+        SetExpr::Select(select) => {
+            if select.into.is_some() {
+                return false;
+            }
+            select.from.iter().all(|table_with_joins| {
+                is_read_only_table_factor(&table_with_joins.relation)
+                    && table_with_joins
+                        .joins
+                        .iter()
+                        .all(|join| is_read_only_table_factor(&join.relation))
+            })
+        }
+        SetExpr::Query(query) => is_read_only_query(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            is_read_only_set_expr(left) && is_read_only_set_expr(right)
+        }
+        SetExpr::Values(_) | SetExpr::Table(_) => true,
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => false,
+    }
+}
+
+fn is_read_only_table_factor(factor: &TableFactor) -> bool {
+    match factor {
+        TableFactor::Derived { subquery, .. } => is_read_only_query(subquery),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            is_read_only_table_factor(&table_with_joins.relation)
+                && table_with_joins
+                    .joins
+                    .iter()
+                    .all(|join| is_read_only_table_factor(&join.relation))
+        }
+        _ => true,
     }
 }
 
@@ -245,6 +385,11 @@ pub trait Connection: Debug + Send + Sync {
     fn match_statement(&self, statement: &Statement) -> StatementMetadata {
         self.default_match_statement(statement)
     }
+
+    /// Returns `true` if every statement in `sql` is permitted in read-only mode.
+    fn is_read_only_sql(&self, sql: &str) -> bool {
+        is_read_only_sql(self.dialect().as_ref(), sql)
+    }
 }
 
 /// A [`Connection`] wrapper that caches [`Metadata`] with a one-minute TTL.
@@ -332,6 +477,10 @@ impl Connection for CachedMetadataConnection {
 
     fn match_statement(&self, statement: &Statement) -> StatementMetadata {
         self.connection.match_statement(statement)
+    }
+
+    fn is_read_only_sql(&self, sql: &str) -> bool {
+        self.connection.is_read_only_sql(sql)
     }
 }
 
@@ -865,5 +1014,87 @@ mod test {
 
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_limit_query_result_truncated_flag() {
+        let columns = vec!["id".to_string()];
+        let rows = vec![
+            vec![Value::I64(1)],
+            vec![Value::I64(2)],
+            vec![Value::I64(3)],
+        ];
+        let mut truncated_result =
+            LimitQueryResult::new(Box::new(MemoryQueryResult::new(columns.clone(), rows)), 2);
+        while truncated_result.next().await.is_some() {}
+        assert!(truncated_result.truncated());
+
+        let exact_rows = vec![vec![Value::I64(1)], vec![Value::I64(2)]];
+        let mut exact_result =
+            LimitQueryResult::new(Box::new(MemoryQueryResult::new(columns, exact_rows)), 2);
+        while exact_result.next().await.is_some() {}
+        assert!(!exact_result.truncated());
+    }
+
+    #[test]
+    fn test_is_read_only_sql() {
+        let pg_dialect = sqlparser::dialect::PostgreSqlDialect {};
+        let sqlite_dialect = sqlparser::dialect::SQLiteDialect {};
+
+        let allowed = [
+            "SELECT 1",
+            "SELECT * FROM users WHERE id = 1",
+            "WITH cte AS (SELECT id FROM users) SELECT * FROM cte",
+            "SELECT id FROM a UNION ALL SELECT id FROM b",
+            "EXPLAIN SELECT * FROM users",
+            "EXPLAIN ANALYZE SELECT * FROM users",
+            "SHOW TABLES",
+            "SELECT * FROM (SELECT 1 AS x) sub",
+        ];
+        for sql in allowed {
+            assert!(
+                is_read_only_sql(&pg_dialect, sql),
+                "expected read-only to allow: {sql}"
+            );
+        }
+
+        assert!(is_read_only_sql(
+            &sqlite_dialect,
+            "PRAGMA table_info('users')"
+        ));
+        assert!(is_read_only_sql(&sqlite_dialect, "PRAGMA journal_mode"));
+        assert!(!is_read_only_sql(
+            &sqlite_dialect,
+            "PRAGMA journal_mode = 'WAL'"
+        ));
+        assert!(!is_read_only_sql(
+            &sqlite_dialect,
+            "PRAGMA journal_mode('WAL')"
+        ));
+
+        let blocked = [
+            "",
+            "   ",
+            "INSERT INTO users (id) VALUES (1)",
+            "UPDATE users SET name = 'x'",
+            "DELETE FROM users",
+            "CREATE TABLE t (id INT)",
+            "DROP TABLE users",
+            "ALTER TABLE users ADD COLUMN age INT",
+            "TRUNCATE TABLE users",
+            "SELECT 1; DROP TABLE users",
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            "SELECT * INTO backup_users FROM users",
+            "SELECT * FROM users FOR UPDATE",
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "COPY users TO STDOUT",
+            "NOT VALID SQL ???",
+        ];
+        for sql in blocked {
+            assert!(
+                !is_read_only_sql(&pg_dialect, sql),
+                "expected read-only to block: {sql}"
+            );
+        }
     }
 }
