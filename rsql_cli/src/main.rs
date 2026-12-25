@@ -17,7 +17,10 @@ use crate::update::check_for_newer_version;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use colored::Colorize;
-use rsql_core::{Configuration, ConfigurationBuilder};
+use rsql_core::{
+    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, detect_agent,
+    resolve_agent_mode, resolve_agent_output_format,
+};
 use rsql_repl::commands::{ShellCommand, help, quit};
 use rsql_repl::shell::{ShellArgs, ShellBuilder};
 use rsql_repl::writers::{Output, StdoutWriter};
@@ -28,6 +31,25 @@ use supports_color::Stream;
 use tracing::{info, warn};
 
 i18n!("locales", fallback = "en");
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+enum AgentFlag {
+    #[default]
+    Auto,
+    Yes,
+    No,
+}
+
+impl From<AgentFlag> for AgentMode {
+    fn from(value: AgentFlag) -> Self {
+        match value {
+            AgentFlag::Auto => Self::Auto,
+            AgentFlag::Yes => Self::Yes,
+            AgentFlag::No => Self::No,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -49,6 +71,10 @@ pub(crate) struct Args {
     #[clap(flatten)]
     shell_args: ShellArgs,
 
+    /// Override AI coding agent auto-detection (`auto`, `yes`, or `no`).
+    #[arg(long, env = "RSQL_AGENT", default_value_t, value_enum)]
+    agent: AgentFlag,
+
     /// Enable or disable color output.
     #[arg(long, env = "COLOR", default_value_t, value_enum)]
     color: Color,
@@ -69,13 +95,36 @@ async fn main() -> Result<()> {
 
     let program_name = "rsql";
     let version = env!("CARGO_PKG_VERSION");
-    let mut configuration_builder = ConfigurationBuilder::new(program_name, version)
-        .with_config()
-        .with_color(match args.color {
-            Color::Auto => supports_color::on(Stream::Stdout).is_some(),
-            Color::Always => true,
-            Color::Never => false,
-        });
+    let detected_agent = detect_agent();
+    let configuration_builder = ConfigurationBuilder::new(program_name, version).with_config();
+    let configuration = configure_from_args(
+        configuration_builder,
+        &args,
+        detected_agent.as_ref(),
+        supports_color::on(Stream::Stdout).is_some(),
+    );
+    let output = Output::new(Box::<StdoutWriter>::default());
+
+    let exit_code = execute(args, configuration, output).await?;
+    std::process::exit(exit_code);
+}
+
+fn configure_from_args(
+    mut configuration_builder: ConfigurationBuilder,
+    args: &Args,
+    detected_agent: Option<&DetectedAgent>,
+    stdout_supports_color: bool,
+) -> Configuration {
+    let agent_mode = resolve_agent_mode(args.agent.into(), detected_agent);
+    let color = match args.color {
+        Color::Auto => !agent_mode && stdout_supports_color,
+        Color::Always => true,
+        Color::Never => false,
+    };
+
+    configuration_builder = configuration_builder
+        .with_agent_mode(agent_mode)
+        .with_color(color);
 
     if let Some(format) = &args.shell_args.format {
         configuration_builder = configuration_builder.with_results_format(format);
@@ -99,11 +148,14 @@ async fn main() -> Result<()> {
         configuration_builder = configuration_builder.with_results_limit(*limit);
     }
 
-    let configuration = configuration_builder.build();
-    let output = Output::new(Box::<StdoutWriter>::default());
-
-    let exit_code = execute(args, configuration, output).await?;
-    std::process::exit(exit_code);
+    let mut configuration = configuration_builder.build();
+    configuration.results_format = resolve_agent_output_format(
+        args.shell_args.format.as_deref(),
+        agent_mode,
+        args.version,
+        &configuration.results_format,
+    );
+    configuration
 }
 
 pub(crate) async fn execute(
@@ -119,7 +171,10 @@ pub(crate) async fn execute(
         writeln!(output, "{version}")?;
         0
     } else {
-        if args.shell_args.commands.is_empty() && args.shell_args.file.is_none() {
+        if !configuration.agent_mode
+            && args.shell_args.commands.is_empty()
+            && args.shell_args.file.is_none()
+        {
             welcome_message(&args, &configuration, &mut io::stderr()).await?;
         }
 
@@ -215,6 +270,7 @@ mod tests {
         };
         let args = Args {
             shell_args,
+            agent: AgentFlag::No,
             color: Color::Never,
             disable_update_check: false,
             version: false,
@@ -224,6 +280,101 @@ mod tests {
         assert_eq!(42, execute(args, configuration, output).await?);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_configure_from_args_agent_auto_detected() {
+        let args = Args::default();
+        let detected = DetectedAgent::new("claude");
+        let builder = ConfigurationBuilder::new("rsql", "0.0.0");
+        let config = configure_from_args(builder, &args, Some(&detected), true);
+
+        assert!(config.agent_mode);
+        assert_eq!(config.results_format, "json");
+        assert!(!config.color);
+    }
+
+    #[test]
+    fn test_configure_from_args_agent_auto_not_detected() {
+        let args = Args::default();
+        let builder = ConfigurationBuilder::new("rsql", "0.0.0");
+        let config = configure_from_args(builder, &args, None, true);
+
+        assert!(!config.agent_mode);
+        assert_eq!(config.results_format, "psql");
+        assert!(config.color);
+    }
+
+    #[test]
+    fn test_configure_from_args_agent_yes_and_no_overrides() {
+        let yes_args = Args {
+            agent: AgentFlag::Yes,
+            ..Default::default()
+        };
+        let config = configure_from_args(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &yes_args,
+            None,
+            true,
+        );
+        assert!(config.agent_mode);
+        assert_eq!(config.results_format, "json");
+        assert!(!config.color);
+
+        let detected = DetectedAgent::new("codex");
+        let no_args = Args {
+            agent: AgentFlag::No,
+            ..Default::default()
+        };
+        let config = configure_from_args(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &no_args,
+            Some(&detected),
+            true,
+        );
+        assert!(!config.agent_mode);
+        assert_eq!(config.results_format, "psql");
+        assert!(config.color);
+    }
+
+    #[test]
+    fn test_configure_from_args_explicit_format_and_color_override_agent() {
+        let detected = DetectedAgent::new("cursor");
+        let args = Args {
+            shell_args: ShellArgs {
+                format: Some("csv".to_string()),
+                ..Default::default()
+            },
+            agent: AgentFlag::Auto,
+            color: Color::Always,
+            ..Default::default()
+        };
+        let config = configure_from_args(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &args,
+            Some(&detected),
+            false,
+        );
+        assert!(config.agent_mode);
+        assert_eq!(config.results_format, "csv");
+        assert!(config.color);
+    }
+
+    #[test]
+    fn test_configure_from_args_version_keeps_non_json_default() {
+        let detected = DetectedAgent::new("gemini");
+        let args = Args {
+            version: true,
+            ..Default::default()
+        };
+        let config = configure_from_args(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &args,
+            Some(&detected),
+            true,
+        );
+        assert!(config.agent_mode);
+        assert_eq!(config.results_format, "psql");
     }
 
     #[tokio::test]
