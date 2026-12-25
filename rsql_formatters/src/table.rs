@@ -3,6 +3,7 @@ use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
+use crate::truncate::truncate_str;
 use crate::writers::Output;
 use rsql_drivers::{QueryResult, Value, ValueFormatter};
 use tabled::builder::Builder;
@@ -77,7 +78,8 @@ async fn process_data(
                     let cell = Cell::new(usize::try_from(row)?, column);
                     cells.push(cell);
                 }
-                data.to_formatted_string(&value_formatter)
+                let formatted = data.to_formatted_string(&value_formatter);
+                truncate_str(&formatted, options.max_cell_bytes).into_owned()
             };
 
             row_data.push(data);

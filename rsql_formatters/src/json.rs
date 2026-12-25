@@ -2,12 +2,14 @@ use crate::Results::{Execute, Query};
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
+use crate::truncate::truncate_value;
 use crate::writers::Output;
 use crate::{Highlighter, Results};
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use rsql_drivers::Value;
 use serde_json::{json, to_string_pretty};
+use std::io::Write;
 
 /// A formatter for JSON.
 #[derive(Debug, Default)]
@@ -35,12 +37,20 @@ pub(crate) async fn format_json(
     results: &mut Results,
     output: &mut Output,
 ) -> Result<()> {
+    let highlighter = Highlighter::new(options, "json");
     let query_result = match results {
         Query(query_result) => query_result,
-        Execute(_) => return write_footer(options, results, 0, output).await,
+        Execute(rows_affected) => {
+            if options.footer {
+                return write_footer(options, results, 0, output).await;
+            }
+            let payload = json!({ "rows_affected": rows_affected }).to_string();
+            writeln!(output, "{}", highlighter.highlight(payload.as_str())?)?;
+            output.flush()?;
+            return Ok(());
+        }
     };
 
-    let highlighter = Highlighter::new(options, "json");
     let mut json_rows: Vec<IndexMap<&String, Value>> = Vec::new();
     let columns = query_result.columns().to_vec();
     let mut rows: u64 = 0;
@@ -52,12 +62,7 @@ pub(crate) async fn format_json(
         }
 
         for (column, data) in columns.iter().zip(row) {
-            if let Value::Bytes(_bytes) = data {
-                let value = Value::String(data.to_string());
-                json_row.insert(column, value);
-            } else {
-                json_row.insert(column, data.clone());
-            }
+            json_row.insert(column, truncate_value(data, options.max_cell_bytes));
         }
         if jsonl {
             let json = json!(json_row).to_string();
@@ -148,6 +153,47 @@ mod test {
           3 rows (9ns)
         "#};
         assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_format_execute_without_footer() -> anyhow::Result<()> {
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let output = &mut Output::default();
+
+        let formatter = Formatter;
+        formatter.format(&options, &mut Execute(5), output).await?;
+
+        let parsed: serde_json::Value = serde_json::from_str(&output.to_string())?;
+        assert_eq!(parsed, json!({"rows_affected": 5}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_format_query_max_cell_bytes() -> anyhow::Result<()> {
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            max_cell_bytes: 5,
+            ..Default::default()
+        };
+        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+            vec!["text".to_string()],
+            vec![vec![Value::String("hello world".to_string())]],
+        )));
+        let output = &mut Output::default();
+
+        let formatter = Formatter;
+        formatter
+            .format(&options, &mut query_result, output)
+            .await?;
+
+        let parsed: serde_json::Value = serde_json::from_str(&output.to_string())?;
+        assert_eq!(parsed, json!([{"text": "hello... [truncated 6 bytes]"}]));
         Ok(())
     }
 }

@@ -3,9 +3,9 @@ use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
+use crate::truncate::truncate_str;
 use crate::writers::Output;
 use csv::QuoteStyle;
-use rsql_drivers::Value;
 
 pub async fn format(
     options: &FormatterOptions,
@@ -41,9 +41,13 @@ async fn format_delimited(
             let mut csv_row: Vec<Vec<u8>> = Vec::new();
 
             for data in row {
-                let bytes = match data {
-                    Value::Null => Vec::new(),
-                    _ => Vec::from(data.to_string().as_bytes()),
+                let bytes = if data.is_null() {
+                    Vec::new()
+                } else {
+                    let rendered = data.to_string();
+                    truncate_str(&rendered, options.max_cell_bytes)
+                        .into_owned()
+                        .into_bytes()
                 };
                 csv_row.push(bytes);
             }

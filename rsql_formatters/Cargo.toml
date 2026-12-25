@@ -45,6 +45,7 @@ tokio = { workspace = true, features = ["full"] }
 [features]
 all = [
     "ascii",
+    "columnar",
     "csv",
     "expanded",
     "html",
@@ -61,6 +62,7 @@ all = [
 ]
 default = []
 ascii = ["dep:tabled"]
+columnar = ["dep:serde_json"]
 csv = ["dep:csv"]
 expanded = ["dep:tabled"]
 html = ["dep:quick-xml"]

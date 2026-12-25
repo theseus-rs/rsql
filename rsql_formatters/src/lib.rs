@@ -12,6 +12,8 @@ extern crate rust_i18n;
 
 #[cfg(feature = "ascii")]
 mod ascii;
+#[cfg(feature = "columnar")]
+mod columnar;
 #[cfg(feature = "csv")]
 mod csv;
 #[cfg(any(feature = "csv", feature = "sqlite", feature = "tsv"))]
@@ -45,6 +47,7 @@ mod sqlite;
     feature = "unicode"
 ))]
 mod table;
+mod truncate;
 #[cfg(feature = "tsv")]
 mod tsv;
 #[cfg(feature = "unicode")]

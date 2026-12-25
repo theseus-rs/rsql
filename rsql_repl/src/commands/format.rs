@@ -116,6 +116,8 @@ mod tests {
         let formats: Vec<&str> = vec![
             #[cfg(feature = "format-ascii")]
             "ascii",
+            #[cfg(feature = "format-columnar")]
+            "columnar",
             #[cfg(feature = "format-csv")]
             "csv",
             #[cfg(feature = "format-expanded")]

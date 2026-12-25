@@ -2,6 +2,7 @@ use crate::Results::{Execute, Query};
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
+use crate::truncate::truncate_str;
 use crate::writers::Output;
 use crate::{Highlighter, Results};
 use async_trait::async_trait;
@@ -62,9 +63,10 @@ pub(crate) async fn format_html(
             if data.is_null() {
                 writer.write_event(Event::Empty(BytesStart::new("td")))?;
             } else {
-                let string_value = data.to_string();
+                let rendered = data.to_string();
+                let string_value = truncate_str(&rendered, options.max_cell_bytes);
                 writer.write_event(Event::Start(BytesStart::new("td")))?;
-                writer.write_event(Event::Text(BytesText::new(string_value.as_str())))?;
+                writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;
                 writer.write_event(Event::End(BytesEnd::new("td")))?;
             }
         }

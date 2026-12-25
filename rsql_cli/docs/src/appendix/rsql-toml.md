@@ -36,6 +36,9 @@ For per-invocation overrides, `rsql` also automatically loads `.env` files (`dot
 |-------------|---------------------|------------------------------------------|-------------------------------|
 | `[global]`  | locale              | *(system locale, fallback `"en"`)*       | Any supported locale (see [Supported Locales](./supported-locales.md)). Auto-detects the system locale when unset. |
 | `[global]`  | bail_on_error       | `false`                                  | `true`, `false` |
+| `[global]`  | read_only           | `false`                                  | `true`, `false` (restricts execution to read-only SQL statements) |
+| `[global]`  | sql_only            | `false`                                  | `true`, `false` (disables REPL dot-commands) |
+| `[global]`  | timeout             | *(unset)*                                | Per-statement timeout duration (e.g., `"30s"`, `"500ms"`, `"2m"`) |
 | `[global]`  | color               | `true`                                   | `true`, `false`. Note: the CLI `--color` option defaults to `auto` and overrides this setting when running `rsql`. |
 | `[global]`  | command_identifier  | `"."`                                    | Any string (e.g., `"."`, `"\\"`, `":"`, `"/"`, `"!!"`) |
 | `[global]`  | echo                | `false`                                  | `true`, `false`, `"prompt"` |
@@ -51,9 +54,10 @@ For per-invocation overrides, `rsql` also automatically loads `.env` files (`dot
 | `[shell]`   | theme               | *(unset)*                                | Fixed theme override; comment out `theme.light` and `theme.dark` when setting this (see [Themes](#themes)) |
 | `[results]` | changes             | `true`                                   | `true`, `false` |
 | `[results]` | footer              | `true`                                   | `true`, `false` |
-| `[results]` | format              | `"psql"`                                 | `"ascii"`, `"csv"`, `"expanded"`, `"html"`, `"json"`, `"jsonl"`, `"markdown"`, `"plain"`, `"psql"`, `"sqlite"`, `"tsv"`, `"unicode"`, `"xml"`, `"yaml"` |
+| `[results]` | format              | `"psql"`                                 | `"ascii"`, `"columnar"`, `"csv"`, `"expanded"`, `"html"`, `"json"`, `"jsonl"`, `"markdown"`, `"plain"`, `"psql"`, `"sqlite"`, `"tsv"`, `"unicode"`, `"xml"`, `"yaml"` |
 | `[results]` | header              | `true`                                   | `true`, `false` |
 | `[results]` | limit               | `100`                                    | `0` (no limit), or any positive integer |
+| `[results]` | max_cell_bytes      | `0`                                      | `0` (no limit), or maximum byte length per cell before truncation |
 | `[results]` | rows                | `true`                                   | `true`, `false` |
 | `[results]` | timer               | `true`                                   | `true`, `false` |
 

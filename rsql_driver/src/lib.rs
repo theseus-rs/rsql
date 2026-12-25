@@ -22,7 +22,7 @@ mod value;
 pub use connection::{
     CachedMetadataConnection, Connection, LimitQueryResult, MemoryQueryResult, MockConnection,
     QueryResult, Row, StatementMetadata, convert_to_at_placeholders,
-    convert_to_numbered_placeholders,
+    convert_to_numbered_placeholders, is_read_only_sql,
 };
 pub use driver::{Driver, MockDriver};
 pub use driver_manager::DriverManager;

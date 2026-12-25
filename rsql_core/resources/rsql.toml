@@ -11,6 +11,24 @@
 #   false - continue processing after the first error
 bail_on_error = false
 
+# Restrict execution to read-only SQL statements.
+#
+# Possible values:
+#   true  - allow only read-only SQL statements
+#   false - allow all SQL statements
+read_only = false
+
+# Disable REPL dot-commands so only SQL statements can be executed.
+#
+# Possible values:
+#   true  - disable dot-commands
+#   false - allow dot-commands
+sql_only = false
+
+# Optional per-statement execution timeout (e.g., "30s", "500ms", "2m").
+# 0 or unset disables the timeout.
+#timeout = "30s"
+
 # Indicate if color should be used in the output. When using the `rsql` CLI,
 # the `--color` option (default: `auto`) takes precedence over this setting.
 #
@@ -135,6 +153,7 @@ footer = true
 #
 # Possible values:
 #   "ascii" - ASCII characters to draw a table
+#   "columnar" - Compact columnar JSON with row count and truncation metadata
 #   "csv" - Comma Separated Values (CSV)
 #   "expanded" - Expanded vertical record layout
 #   "html" - HyperText Markup Language (HTML)
@@ -159,6 +178,9 @@ header = true
 
 # The maximum number of rows to display. 0 means no limit.
 limit = 100
+
+# The maximum byte length for individual cell values. 0 means no limit.
+max_cell_bytes = 0
 
 # Indicate if rows returned should be displayed.
 #

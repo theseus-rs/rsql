@@ -4,6 +4,7 @@ use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
 use crate::highlighter::Highlighter;
+use crate::truncate::truncate_value;
 use crate::writers::Output;
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -47,12 +48,7 @@ pub(crate) async fn format_yaml(
         let mut yaml_row: IndexMap<&String, Value> = IndexMap::new();
 
         for (column, data) in columns.iter().zip(row) {
-            if let Value::Bytes(_bytes) = data {
-                let value = Value::String(data.to_string());
-                yaml_row.insert(column, value);
-            } else {
-                yaml_row.insert(column, data.clone());
-            }
+            yaml_row.insert(column, truncate_value(data, options.max_cell_bytes));
         }
 
         yaml_rows.push(yaml_row);

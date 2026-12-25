@@ -111,12 +111,13 @@ impl Shell {
         };
 
         let exit_code = if let Some(input) = input {
-            match &self
+            match self
                 .evaluate(connection, &DefaultHistory::new(), input.clone())
-                .await?
+                .await
             {
-                LoopCondition::Continue => 0,
-                LoopCondition::Exit(exit_code) => *exit_code,
+                Ok(LoopCondition::Continue) => 0,
+                Ok(LoopCondition::Exit(exit_code)) => exit_code,
+                Err(_) => 1,
             }
         } else {
             self.repl(connection).await?
@@ -262,21 +263,31 @@ impl Shell {
         match result {
             Ok(loop_condition) => Ok(loop_condition),
             Err(error) => {
-                let locale = self.configuration.locale.as_str();
-                let mut error_string = t!("error", locale = locale).to_string();
-                let error_message = format!("{error:?}");
-                if self.configuration.color {
-                    error_string = error_string.red().to_string();
+                if self.configuration.agent_mode {
+                    let message = error.to_string();
+                    let escaped = message
+                        .replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r");
+                    eprintln!("{{\"error\":\"{escaped}\"}}");
+                } else {
+                    let locale = self.configuration.locale.as_str();
+                    let mut error_string = t!("error", locale = locale).to_string();
+                    let error_message = format!("{error:?}");
+                    if self.configuration.color {
+                        error_string = error_string.red().to_string();
+                    }
+                    eprintln!(
+                        "{}",
+                        t!(
+                            "error_format",
+                            locale = locale,
+                            error = error_string.red(),
+                            message = error_message,
+                        )
+                    );
                 }
-                eprintln!(
-                    "{}",
-                    t!(
-                        "error_format",
-                        locale = locale,
-                        error = error_string.red(),
-                        message = error_message,
-                    )
-                );
 
                 if self.configuration.bail_on_error {
                     Err(error.into())

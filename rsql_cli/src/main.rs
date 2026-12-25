@@ -18,7 +18,7 @@ use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use colored::Colorize;
 use rsql_core::{
-    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, detect_agent,
+    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, detect_agent, parse_duration,
     resolve_agent_mode, resolve_agent_output_format,
 };
 use rsql_repl::commands::{ShellCommand, help, quit};
@@ -88,6 +88,8 @@ pub(crate) struct Args {
     version: bool,
 }
 
+const DEFAULT_AGENT_MAX_CELL_BYTES: usize = 4096;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     drop(dotenvy::dotenv());
@@ -102,7 +104,7 @@ async fn main() -> Result<()> {
         &args,
         detected_agent.as_ref(),
         supports_color::on(Stream::Stdout).is_some(),
-    );
+    )?;
     let output = Output::new(Box::<StdoutWriter>::default());
 
     let exit_code = execute(args, configuration, output).await?;
@@ -114,8 +116,9 @@ fn configure_from_args(
     args: &Args,
     detected_agent: Option<&DetectedAgent>,
     stdout_supports_color: bool,
-) -> Configuration {
+) -> Result<Configuration> {
     let agent_mode = resolve_agent_mode(args.agent.into(), detected_agent);
+    let is_non_interactive = !args.shell_args.commands.is_empty() || args.shell_args.file.is_some();
     let color = match args.color {
         Color::Auto => !agent_mode && stdout_supports_color,
         Color::Always => true,
@@ -147,6 +150,22 @@ fn configure_from_args(
     if let Some(limit) = &args.shell_args.limit {
         configuration_builder = configuration_builder.with_results_limit(*limit);
     }
+    if let Some(max_cell_bytes) = &args.shell_args.max_cell_bytes {
+        configuration_builder = configuration_builder.with_results_max_cell_bytes(*max_cell_bytes);
+    }
+    if let Some(bail) = &args.shell_args.bail {
+        configuration_builder = configuration_builder.with_bail_on_error(*bail);
+    }
+    if let Some(read_only) = &args.shell_args.read_only {
+        configuration_builder = configuration_builder.with_read_only(*read_only);
+    }
+    if let Some(sql_only) = &args.shell_args.sql_only {
+        configuration_builder = configuration_builder.with_sql_only(*sql_only);
+    }
+    if let Some(timeout) = &args.shell_args.timeout {
+        let duration = parse_duration(timeout)?;
+        configuration_builder = configuration_builder.with_query_timeout(Some(duration));
+    }
 
     let mut configuration = configuration_builder.build();
     configuration.results_format = resolve_agent_output_format(
@@ -155,7 +174,19 @@ fn configure_from_args(
         args.version,
         &configuration.results_format,
     );
-    configuration
+    if args.shell_args.bail.is_none() && (agent_mode || is_non_interactive) {
+        configuration.bail_on_error = true;
+    }
+    if args.shell_args.footer.is_none() && agent_mode {
+        configuration.results_footer = false;
+    }
+    if args.shell_args.max_cell_bytes.is_none()
+        && agent_mode
+        && configuration.results_max_cell_bytes == 0
+    {
+        configuration.results_max_cell_bytes = DEFAULT_AGENT_MAX_CELL_BYTES;
+    }
+    Ok(configuration)
 }
 
 pub(crate) async fn execute(
@@ -283,30 +314,38 @@ mod tests {
     }
 
     #[test]
-    fn test_configure_from_args_agent_auto_detected() {
+    fn test_configure_from_args_agent_auto_detected() -> Result<()> {
         let args = Args::default();
         let detected = DetectedAgent::new("claude");
         let builder = ConfigurationBuilder::new("rsql", "0.0.0");
-        let config = configure_from_args(builder, &args, Some(&detected), true);
+        let config = configure_from_args(builder, &args, Some(&detected), true)?;
 
         assert!(config.agent_mode);
         assert_eq!(config.results_format, "json");
         assert!(!config.color);
+        assert!(!config.results_footer);
+        assert!(config.bail_on_error);
+        assert_eq!(config.results_max_cell_bytes, DEFAULT_AGENT_MAX_CELL_BYTES);
+        Ok(())
     }
 
     #[test]
-    fn test_configure_from_args_agent_auto_not_detected() {
+    fn test_configure_from_args_agent_auto_not_detected() -> Result<()> {
         let args = Args::default();
         let builder = ConfigurationBuilder::new("rsql", "0.0.0");
-        let config = configure_from_args(builder, &args, None, true);
+        let config = configure_from_args(builder, &args, None, true)?;
 
         assert!(!config.agent_mode);
         assert_eq!(config.results_format, "psql");
         assert!(config.color);
+        assert!(config.results_footer);
+        assert!(!config.bail_on_error);
+        assert_eq!(config.results_max_cell_bytes, 0);
+        Ok(())
     }
 
     #[test]
-    fn test_configure_from_args_agent_yes_and_no_overrides() {
+    fn test_configure_from_args_agent_yes_and_no_overrides() -> Result<()> {
         let yes_args = Args {
             agent: AgentFlag::Yes,
             ..Default::default()
@@ -316,10 +355,12 @@ mod tests {
             &yes_args,
             None,
             true,
-        );
+        )?;
         assert!(config.agent_mode);
         assert_eq!(config.results_format, "json");
         assert!(!config.color);
+        assert!(!config.results_footer);
+        assert!(config.bail_on_error);
 
         let detected = DetectedAgent::new("codex");
         let no_args = Args {
@@ -331,18 +372,23 @@ mod tests {
             &no_args,
             Some(&detected),
             true,
-        );
+        )?;
         assert!(!config.agent_mode);
         assert_eq!(config.results_format, "psql");
         assert!(config.color);
+        assert!(config.results_footer);
+        assert!(!config.bail_on_error);
+        Ok(())
     }
 
     #[test]
-    fn test_configure_from_args_explicit_format_and_color_override_agent() {
+    fn test_configure_from_args_explicit_format_and_color_override_agent() -> Result<()> {
         let detected = DetectedAgent::new("cursor");
         let args = Args {
             shell_args: ShellArgs {
                 format: Some("csv".to_string()),
+                footer: Some(true),
+                max_cell_bytes: Some(0),
                 ..Default::default()
             },
             agent: AgentFlag::Auto,
@@ -354,14 +400,17 @@ mod tests {
             &args,
             Some(&detected),
             false,
-        );
+        )?;
         assert!(config.agent_mode);
         assert_eq!(config.results_format, "csv");
         assert!(config.color);
+        assert!(config.results_footer);
+        assert_eq!(config.results_max_cell_bytes, 0);
+        Ok(())
     }
 
     #[test]
-    fn test_configure_from_args_version_keeps_non_json_default() {
+    fn test_configure_from_args_version_keeps_non_json_default() -> Result<()> {
         let detected = DetectedAgent::new("gemini");
         let args = Args {
             version: true,
@@ -372,9 +421,58 @@ mod tests {
             &args,
             Some(&detected),
             true,
-        );
+        )?;
         assert!(config.agent_mode);
         assert_eq!(config.results_format, "psql");
+        Ok(())
+    }
+
+    #[test]
+    fn test_configure_from_args_guardrails_and_non_interactive_bail() -> Result<()> {
+        let args = Args {
+            shell_args: ShellArgs {
+                read_only: Some(true),
+                sql_only: Some(true),
+                timeout: Some("15s".to_string()),
+                max_cell_bytes: Some(256),
+                commands: vec!["SELECT 1".to_string()],
+                ..Default::default()
+            },
+            agent: AgentFlag::No,
+            ..Default::default()
+        };
+        let config = configure_from_args(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &args,
+            None,
+            true,
+        )?;
+        assert!(config.read_only);
+        assert!(config.sql_only);
+        assert_eq!(
+            config.query_timeout,
+            Some(std::time::Duration::from_secs(15))
+        );
+        assert_eq!(config.results_max_cell_bytes, 256);
+        assert!(config.bail_on_error);
+
+        let no_bail_args = Args {
+            shell_args: ShellArgs {
+                bail: Some(false),
+                commands: vec!["SELECT 1".to_string()],
+                ..Default::default()
+            },
+            agent: AgentFlag::No,
+            ..Default::default()
+        };
+        let config = configure_from_args(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &no_bail_args,
+            None,
+            true,
+        )?;
+        assert!(!config.bail_on_error);
+        Ok(())
     }
 
     #[tokio::test]
