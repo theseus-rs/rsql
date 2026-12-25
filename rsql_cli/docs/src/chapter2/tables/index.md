@@ -1,20 +1,21 @@
-## tables
+# tables
 
-The `.tables` command lists all tables available in the current schema or data source. This is essential for data
-exploration, query building, and verifying your access to specific tables.
+The `.tables` command lists all tables available in the current schema of the connected data source.
+This is essential for data exploration, query building, and verifying your access to specific
+tables.
 
-### Usage
+## Usage
 
 ```text
 .tables
 ```
 
-### When to use
+## When to use
 
 - Use `.tables` to discover available tables before writing queries.
 - Helpful for exploring unfamiliar databases, verifying schema changes, or onboarding new users.
 
-### Examples
+## Examples
 
 List all tables in the current schema:
 
@@ -22,16 +23,19 @@ List all tables in the current schema:
 .tables
 ```
 
-### Troubleshooting
+## Troubleshooting
 
-- If no tables are listed, ensure you are connected to the correct schema and have the necessary permissions.
-- Some data sources may require you to set the schema context first.
+- If no tables are listed, ensure you are connected to the correct database/schema and have the
+  necessary permissions.
+- Some data sources require setting the active schema via SQL (such as `SET search_path` or `USE`)
+  or via connection URL parameters.
 
-### Related
+## Related
 
-- See also: [schemas](../schemas/index.md) for schema selection and [describe](../describe/index.md) for table details.
+- See [schemas](../schemas/index.md) to list schemas in the current catalog,
+  [views](../views/index.md) to list views, and [describe](../describe/index.md) for table details.
 
-### Demonstration
+## Demonstration
 
 <video width="640" height="480" controls>
   <source src="./demo.webm" type="video/webm">

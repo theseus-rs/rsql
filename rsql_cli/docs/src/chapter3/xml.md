@@ -27,8 +27,9 @@ rsql --url 'xml://people.xml?infer_schema_length=0'
 The driver converts XML elements and attributes into records before loading them.
 
 Use a relative path such as `xml://people.xml` or an absolute path such as `xml:///data/people.xml`.
-Percent-encode spaces and URL delimiters in filenames.
+File paths after `xml://` are passed literally to the filesystem (not percent-decoded);
+percent-encode reserved characters in query option values instead.
 
 The file is loaded into an in-memory Polars SQL context. Its table name is the filename before the
-first dot: `people.csv` becomes `people`. Use `.tables` and `.describe people` to inspect the
+first dot: `people.xml` becomes `people`. Use `.tables` and `.describe people` to inspect the
 imported data. Query results and session changes do not write back to the source file.

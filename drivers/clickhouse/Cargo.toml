@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql clickhouse driver"
+categories = ["database"]
+description = "rsql ClickHouse driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["clickhouse", "database", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_clickhouse"
 repository.workspace = true

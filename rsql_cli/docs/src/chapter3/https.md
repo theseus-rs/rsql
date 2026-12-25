@@ -26,8 +26,11 @@ rsql --url 'https://example.com/people.json?_headers=Accept%3Dapplication%2Fjson
 ## Usage notes
 
 The response content type and filename select the data driver, which must be enabled. The resource
-is downloaded into a temporary directory. Use `.tables` to inspect the imported tables and the
-request/response header tables.
+is downloaded into a temporary directory. In addition to the loaded data table(s), the driver
+creates two SQL tables—`request_headers` and `response_headers`—each with `header` and `value`
+columns so you can inspect HTTP metadata with SQL. When no `User-Agent` header is specified, `rsql`
+sends a default `User-Agent` of `rsql_driver_https/<version> (<os>; <arch>)`. Use `.tables` to
+inspect all available tables.
 
 Query options, including expanded `_headers` values, are also included in the outgoing request URL.
 Avoid placing secret header values in this URL. Format options are described on the corresponding

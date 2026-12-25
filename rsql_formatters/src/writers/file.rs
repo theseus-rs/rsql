@@ -5,17 +5,20 @@ use std::io::{Result, Write};
 use std::path::Path;
 use std::str::FromStr;
 
+/// A [`Writer`] that writes formatted output to a [`File`].
 #[derive(Debug)]
 pub struct FileWriter {
     file: File,
 }
 
 impl FileWriter {
+    /// Creates a new [`FileWriter`] wrapping an open [`File`].
     #[must_use]
     pub const fn new(file: File) -> Self {
         Self { file }
     }
 
+    /// Returns a reference to the underlying [`File`].
     #[must_use]
     pub const fn file(&self) -> &File {
         &self.file

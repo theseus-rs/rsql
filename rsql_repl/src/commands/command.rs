@@ -9,23 +9,29 @@ use rustyline::history::DefaultHistory;
 use std::fmt::Debug;
 
 /// Loop condition for commands.
-///
-/// `Continue`: Continue the loop
-/// `Exit`: Exit the loop with the specified exit code.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoopCondition {
+    /// Continue executing the REPL loop.
     Continue,
+    /// Exit the REPL loop with the specified exit code.
     Exit(i32),
 }
 
 /// Options for commands.
 pub struct CommandOptions<'a> {
+    /// Mutable application configuration.
     pub configuration: &'a mut Configuration,
+    /// Registry of available REPL commands.
     pub command_manager: &'a CommandManager,
+    /// Registry of available result formatters.
     pub formatter_manager: &'a FormatterManager,
+    /// Command history from the interactive editor.
     pub history: &'a DefaultHistory,
+    /// Active database connection.
     pub connection: &'a mut dyn Connection,
+    /// Tokenized command name and arguments.
     pub input: Vec<String>,
+    /// Output destination for command output.
     pub output: &'a mut Output,
 }
 
@@ -53,17 +59,27 @@ pub trait ShellCommand: Debug + Sync {
     }
     /// Get the description of the command
     fn description(&self, locale: &str) -> String;
-    /// Execute the command
+    /// Execute the command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if arguments are invalid or command execution fails.
     async fn execute<'a>(&self, options: CommandOptions<'a>) -> Result<LoopCondition>;
 }
 
+/// Convenience trait for commands that toggle a boolean configuration flag with `on`/`off`.
 #[async_trait]
 pub trait ToggleShellCommand: Debug + Sync {
+    /// Reads the current boolean value of the setting from `options`.
     fn get_value(&self, options: &CommandOptions<'_>) -> bool;
+    /// Updates the boolean value of the setting in `options`.
     fn set_value(&self, options: &mut CommandOptions<'_>, value: bool);
 
+    /// Returns the localization key for the command name.
     fn get_name(&self) -> &'static str;
+    /// Returns the localization key for the command description.
     fn get_description(&self) -> &'static str;
+    /// Returns the localization key for displaying the current setting state.
     fn get_setting_str(&self) -> &'static str;
 }
 

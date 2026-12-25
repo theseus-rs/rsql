@@ -21,4 +21,4 @@ rsql --url 'rusqlite://example.sqlite'
 Omit the filename to open a temporary in-memory database. A file path opens or creates a persistent
 database; use three slashes for an absolute Unix path, such as `rusqlite:///path/example.sqlite`.
 No separate database server is required. Configure the database through SQL pragmas; this driver
-does not expose the `SQLx` SQLite driver's URL query options.
+does not expose the SQLx SQLite driver's URL query options.

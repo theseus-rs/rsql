@@ -82,7 +82,10 @@ mod tests {
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Sleep for a specified number of seconds");
+        assert_eq!(
+            description,
+            "Sleep for a specified number of seconds (default: 1)"
+        );
     }
 
     #[tokio::test]

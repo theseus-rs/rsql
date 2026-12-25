@@ -23,13 +23,17 @@ rsql --url 'postgres://?embedded=true' -- 'SELECT 42;'
 ```
 
 The default port is `5432`. This implementation uses `NoTls`; use
-[rsql_driver_postgresql](https://docs.rs/rsql_driver_postgresql) for TLS connections.
+[`rsql_driver_postgresql`](https://docs.rs/rsql_driver_postgresql) for TLS connections.
 
 With `embedded=true`, the driver downloads and starts a managed PostgreSQL instance, creates the
-`embedded` database, and stops the server when the connection closes. Initial setup requires
-network access unless the PostgreSQL installation is already cached.
+`embedded` database, and stops the server when the connection closes. Embedded instances support
+`version` (defaulting to `=18.6.1`), `installation_dir`, and other options parsed by
+`postgresql_embedded::Settings::from_url`. Initial setup requires network access unless the
+PostgreSQL installation is already cached. Embedded PostgreSQL is not available on Windows ARM.
 
 ## Features
+
+Default status follows this crate's `default` feature, including feature aliases.
 
 | Feature                | Description                                                                                              | Enabled by default |
 |------------------------|----------------------------------------------------------------------------------------------------------|--------------------|

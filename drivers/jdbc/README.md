@@ -1,27 +1,39 @@
 # `rsql_driver_jdbc`
 
+[![Documentation](https://docs.rs/rsql_driver_jdbc/badge.svg)](https://docs.rs/rsql_driver_jdbc)
+[![Code Coverage](https://codecov.io/gh/theseus-rs/rsql/branch/main/graph/badge.svg)](https://codecov.io/gh/theseus-rs/rsql)
+[![Latest version](https://img.shields.io/crates/v/rsql_driver_jdbc.svg)](https://crates.io/crates/rsql_driver_jdbc)
+[![License](https://img.shields.io/crates/l/rsql_driver_jdbc)](https://github.com/theseus-rs/rsql#license)
+[![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
+
 `rsql_driver_jdbc` runs JDBC drivers inside [Ristretto](https://github.com/theseus-rs/ristretto).
 Ristretto runs the Java code in-process.
 
 ## Usage
 
+Driver URL format:
+
+```text
+jdbc:<subprotocol>:<database>[?<options>]
+```
+
 Resolve the JDBC driver and its runtime dependencies from Maven Central. For example, connect to an
 existing PostgreSQL database with an explicit driver class:
 
-```sh
+```shell
 rsql --url 'jdbc:postgresql://localhost/example?user=postgres&dependency=org.postgresql:postgresql:42.7.13&driver=org.postgresql.Driver' -- 'SELECT version();'
 ```
 
 The `driver` option names a class implementing `java.sql.Driver`. Omit it to use
 `java.sql.DriverManager` and JDBC service discovery:
 
-```sh
+```shell
 rsql --url 'jdbc:postgresql://localhost/example?user=postgres&dependency=org.postgresql:postgresql:42.7.13' -- 'SELECT 42;'
 ```
 
-Repeat `dependency` for additional Maven artifacts, or supply local JARs with `classpath`. The [H2
-driver](https://github.com/theseus-rs/rsql/blob/main/drivers/h2/README.md) supplies its pinned Maven dependency and driver class through this same
-JDBC implementation.
+Repeat `dependency` for additional Maven artifacts, or supply local JARs with `classpath`. The
+[H2 driver](https://github.com/theseus-rs/rsql/blob/main/drivers/h2/README.md) supplies its pinned
+Maven dependency and driver class through this same JDBC implementation.
 
 ## URL options
 
@@ -42,12 +54,15 @@ string.
 
 Repeated `classpath` parameters work across platforms and avoid differences in path separators:
 
-```sh
+```shell
 rsql --url 'jdbc:postgresql://localhost/example?user=postgres&classpath=/path/postgresql-42.7.13.jar&classpath=/path/dependency.jar&driver_class=org.postgresql.Driver'
 ```
 
 Ristretto downloads and caches its default Java runtime libraries. The first connection needs
 network access if those libraries are not already cached.
+
+On WebAssembly, Maven downloads (`dependency`) are unavailable; supply preloaded driver JARs with
+`classpath` instead.
 
 ## Maven cache
 
@@ -67,6 +82,8 @@ and timestamps retain their offsets as strings. Results are materialized in memo
 result sets are closed on success and error. Call `close()` when finished with a connection.
 
 ## Features
+
+Default status follows this crate's `default` feature, including feature aliases.
 
 | Feature                | Description                                                               | Enabled by default |
 |------------------------|---------------------------------------------------------------------------|--------------------|

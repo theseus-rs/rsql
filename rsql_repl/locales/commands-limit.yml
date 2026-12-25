@@ -233,7 +233,7 @@ limit_argument:
   zh: "[限制]"
   zu: "[umkhawulo]"
 limit_description:
-  en: "Set the maximum number of results to return"
+  en: "Set the maximum number of rows to return (0 for no limit)"
   af: "Stel die maksimum aantal resultate om terug te keer"
   am: "ለመመለስ ከፍተኛውን የውጤቶች ብዛት ያዘጋጁ"
   ar: "تعيين الحد الأقصى لعدد النتائج المراد إرجاعها"

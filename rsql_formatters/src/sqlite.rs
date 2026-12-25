@@ -6,7 +6,7 @@ use crate::writers::Output;
 use async_trait::async_trait;
 use csv::QuoteStyle;
 
-/// A formatter for sqlite tables.
+/// A formatter for SQLite pipe-separated values.
 #[derive(Debug, Default)]
 pub struct Formatter;
 

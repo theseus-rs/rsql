@@ -78,7 +78,7 @@ jobs:
         run: choco install nasm --yes --no-progress
 
       # GNU ld can exceed the AArch64 branch range when linking the all-features
-      # test binary. LLD inserts the necessary range-extension thunks.
+      # test and doctest binaries. LLD inserts the necessary range-extension thunks.
       - name: Install LLVM linker
         if: ${{ matrix.platform == 'linux-arm' }}
         run: |
@@ -118,6 +118,7 @@ jobs:
           RUST_LOG: "info"
           RUST_LOG_SPAN_EVENTS: full
           RUSTFLAGS: ${{ matrix.rustflags || '' }}
+          RUSTDOCFLAGS: ${{ matrix.rustflags || '' }}
         run: |
           cargo test --workspace --features all --jobs 2
 

@@ -11,6 +11,7 @@ use rustyline::history::DefaultHistory;
 use std::fmt;
 use std::fmt::Debug;
 
+/// Parses and executes sequences of SQL statements and REPL commands.
 pub struct Executor<'a> {
     configuration: &'a mut Configuration,
     command_manager: &'a CommandManager,

@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql excel driver"
+categories = ["database", "parser-implementations"]
+description = "rsql Excel driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "excel", "rsql", "spreadsheet", "xlsx"]
 license.workspace = true
 name = "rsql_driver_excel"
 repository.workspace = true

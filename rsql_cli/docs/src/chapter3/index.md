@@ -11,8 +11,9 @@ rsql --url 'csv://people.csv' -- 'SELECT * FROM people LIMIT 10;'
 
 Quote the URL in your shell, especially when it contains `?`, `&`, or semicolons. In the formats
 below, angle brackets mark values to replace and square brackets mark optional parts; do not include
-those brackets literally. Percent-encode reserved characters in credentials, filenames, and option
-values.
+those brackets literally. Percent-encode reserved characters in credentials and query option values.
+For local file drivers, the path after `<scheme>://` is passed literally to the filesystem and is
+not percent-decoded.
 
 File drivers accept relative and absolute paths. Most structured-file drivers load data into an
 in-memory SQL context; database drivers connect directly to a database. Transport and compression

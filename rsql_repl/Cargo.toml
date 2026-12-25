@@ -1,10 +1,11 @@
 [package]
 autobenches = false
 authors.workspace = true
-categories.workspace = true
-description = "rsql library for creating a REPL command line SQL interface"
+categories = ["command-line-interface", "database"]
+description = "Interactive REPL library for building command-line SQL interfaces"
 edition.workspace = true
-keywords.workspace = true
+homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
+keywords = ["cli", "database", "repl", "rsql", "sql"]
 license.workspace = true
 name = "rsql_repl"
 repository.workspace = true

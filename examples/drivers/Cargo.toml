@@ -1,8 +1,10 @@
 [package]
+description = "Example demonstrating rsql_drivers DriverManager usage"
 edition.workspace = true
+license.workspace = true
 name = "drivers"
 publish = false
-license.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 [lints]

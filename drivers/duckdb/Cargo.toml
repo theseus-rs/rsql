@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql duckdb driver"
+categories = ["database"]
+description = "rsql DuckDB driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "duckdb", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_duckdb"
 repository.workspace = true

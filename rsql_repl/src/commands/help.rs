@@ -137,8 +137,8 @@ mod tests {
     async fn test_execute_unicode_format_en() -> anyhow::Result<()> {
         let contents = test_execute(false, ".", "en", "help").await?;
         let expected = indoc! {r"
-            .footer on|off  Enable or disable result footer
-            .help           Show this help message
+            .footer [on|off]  Enable or disable result footer
+            .help             Show this help message
         "};
         assert_eq!(contents, expected);
         Ok(())
@@ -148,8 +148,8 @@ mod tests {
     async fn test_execute_unicode_format_de() -> anyhow::Result<()> {
         let contents = test_execute(false, ".", "de", "Hilfe").await?;
         let expected = indoc! {r"
-            .Fußzeile ein|aus  Ergebnisfußzeile aktivieren oder deaktivieren
-            .Hilfe             Diese Hilfe-Nachricht anzeigen
+            .Fußzeile [ein|aus]  Ergebnisfußzeile aktivieren oder deaktivieren
+            .Hilfe               Diese Hilfe-Nachricht anzeigen
         "};
         assert_eq!(contents, expected);
         Ok(())

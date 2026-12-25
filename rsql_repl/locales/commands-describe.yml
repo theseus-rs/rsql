@@ -118,7 +118,7 @@ describe_command:
   zh: "描述"
   zu: "chaza"
 describe_argument:
-  en: "[table|view]"
+  en: "<table|view>"
   af: "[tabel|besigtig]"
   am: "[ሰንጠረዥ|እይታ]"
   ar: "[جدول|عرض]"

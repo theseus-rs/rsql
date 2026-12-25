@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql postgresql driver"
+categories = ["database"]
+description = "rsql PostgreSQL driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "postgres", "postgresql", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_postgresql"
 repository.workspace = true

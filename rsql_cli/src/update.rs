@@ -9,6 +9,15 @@ use std::io::Write;
 
 const UPDATE_CHECK_FILE: &str = "last_update_check";
 
+/// Determines whether at least one week has elapsed since the last update check, recording the
+/// current timestamp in `last_update_check` when a check should run.
+///
+/// Returns `Ok(false)` if no configuration directory is configured or if a check ran less than one
+/// week ago.
+///
+/// # Errors
+///
+/// Returns an error if the timestamp file cannot be parsed or updated on disk.
 pub fn should_run_update_check(configuration: &Configuration) -> Result<bool> {
     let Some(config_dir) = &configuration.config_dir else {
         return Ok(false);
@@ -35,6 +44,12 @@ pub fn should_run_update_check(configuration: &Configuration) -> Result<bool> {
     Ok(true)
 }
 
+/// Checks whether a newer release of `rsql` is available and prompts the user to update.
+///
+/// # Errors
+///
+/// Returns an error if checking the update interval, querying [`AxoUpdater`], prompting the user,
+/// applying the update, or writing status output fails.
 pub async fn check_for_newer_version(
     configuration: &Configuration,
     output: &mut dyn Write,

@@ -63,10 +63,13 @@ fn convert_question_marks(sql: &str, prefix: &str) -> String {
     result
 }
 
-/// Results from a query
+/// Results from a query.
 #[async_trait]
 pub trait QueryResult: Debug + Send + Sync {
+    /// Returns the column names of the query result.
     fn columns(&self) -> &[String];
+
+    /// Returns the next row in the query result, or `None` if there are no more rows.
     async fn next(&mut self) -> Option<&Row>;
 }
 
@@ -79,6 +82,7 @@ pub struct LimitQueryResult {
 }
 
 impl LimitQueryResult {
+    /// Creates a new [`LimitQueryResult`] wrapping `inner` and returning at most `limit` rows.
     #[must_use]
     pub fn new(inner: Box<dyn QueryResult>, limit: usize) -> Self {
         Self {
@@ -115,6 +119,7 @@ pub struct MemoryQueryResult {
 }
 
 impl MemoryQueryResult {
+    /// Creates a new [`MemoryQueryResult`] with the given column names and rows.
     #[must_use]
     pub const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
         Self {
@@ -141,35 +146,65 @@ impl QueryResult for MemoryQueryResult {
     }
 }
 
+/// Classification of a parsed SQL statement.
 #[derive(Debug, Clone)]
 pub enum StatementMetadata {
+    /// Data Definition Language statement (e.g. `CREATE`, `ALTER`, `DROP`).
     DDL,
+    /// Data Manipulation Language statement (e.g. `INSERT`, `UPDATE`, `DELETE`).
     DML,
+    /// Query statement that returns rows (e.g. `SELECT`).
     Query,
+    /// Any other or unrecognized statement.
     Unknown,
 }
 
-/// Connection to a database
+/// Connection to a data source.
 #[async_trait]
 pub trait Connection: Debug + Send + Sync {
+    /// Returns the connection URL.
     fn url(&self) -> &String;
+
+    /// Executes a SQL statement with the given parameters and returns the number of affected rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the statement fails to execute.
     async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64>;
+
+    /// Executes a SQL query with the given parameters and returns a [`QueryResult`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails to execute.
     async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>>;
 
+    /// Closes the connection and releases any associated resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if closing the connection fails.
     async fn close(&mut self) -> Result<()> {
         Ok(())
     }
 
+    /// Retrieves schema and table [`Metadata`] for the connected data source.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata retrieval fails.
     async fn metadata(&mut self) -> Result<Metadata> {
         let dialect = self.dialect();
         let metadata = Metadata::with_dialect(dialect);
         Ok(metadata)
     }
 
+    /// Returns the SQL [`Dialect`] used by this connection.
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(GenericDialect)
     }
 
+    /// Parses a SQL string and classifies it as [`StatementMetadata`].
     fn parse_sql(&self, sql: &str) -> StatementMetadata {
         let statements = Parser::parse_sql(self.dialect().as_ref(), sql).unwrap_or_default();
 
@@ -186,6 +221,7 @@ pub trait Connection: Debug + Send + Sync {
         }
     }
 
+    /// Classifies a parsed SQL [`Statement`] using the default mapping.
     fn default_match_statement(&self, statement: &Statement) -> StatementMetadata {
         match statement {
             Statement::CreateSchema { .. }
@@ -205,11 +241,17 @@ pub trait Connection: Debug + Send + Sync {
         }
     }
 
+    /// Classifies a parsed SQL [`Statement`], allowing drivers to customize statement detection.
     fn match_statement(&self, statement: &Statement) -> StatementMetadata {
         self.default_match_statement(statement)
     }
 }
 
+/// A [`Connection`] wrapper that caches [`Metadata`] with a one-minute TTL.
+///
+/// Cached metadata is invalidated whenever a [`StatementMetadata::DDL`] statement is executed via
+/// [`Connection::execute`]. When metadata is fetched, primary keys and foreign keys are
+/// automatically inferred using the configured locale.
 #[derive(Debug)]
 pub struct CachedMetadataConnection {
     connection: Box<dyn Connection>,
@@ -219,6 +261,7 @@ pub struct CachedMetadataConnection {
 }
 
 impl CachedMetadataConnection {
+    /// Creates a new [`CachedMetadataConnection`] wrapping the given `connection`.
     #[must_use]
     pub fn new(connection: Box<dyn Connection>) -> Self {
         let now = Offset::UTC.to_datetime(Timestamp::now());
@@ -324,7 +367,7 @@ pub struct MockExecuteExpectation<'a> {
 }
 
 impl MockExecuteExpectation<'_> {
-    /// Restrict this expectation to calls matching the given SQL and empty params.
+    /// Restrict this expectation to calls matching the given SQL.
     #[must_use]
     pub fn with(mut self, sql: &str, _params: Vec<Value>) -> Self {
         self.sql = Some(sql.to_string());

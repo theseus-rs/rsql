@@ -16,6 +16,10 @@ pub trait Driver: Debug + Send + Sync {
     fn identifier(&self) -> &'static str;
 
     /// Connects to the data source using the specified URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the URL is invalid or the connection cannot be established.
     async fn connect(&self, url: &str) -> Result<Box<dyn Connection>>;
 
     /// Returns whether the driver supports the specified file type.

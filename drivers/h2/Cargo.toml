@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
+categories = ["database"]
 description = "rsql H2 driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "h2", "jdbc", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_h2"
 repository.workspace = true

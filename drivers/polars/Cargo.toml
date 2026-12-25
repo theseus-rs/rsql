@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql polars driver utilities"
+categories = ["database"]
+description = "rsql Polars driver utilities"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "dataframe", "polars", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_polars"
 repository.workspace = true

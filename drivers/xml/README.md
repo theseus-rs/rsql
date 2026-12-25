@@ -10,6 +10,28 @@
 
 ## Usage
 
-Driver url format: `xml://<file>`
+Driver URL format:
 
-The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql).
+```text
+xml://<file>[?<options>]
+```
+
+```shell
+rsql --url 'xml://users.xml' -- 'SELECT * FROM users;'
+```
+
+The driver converts XML documents to JSON and loads them using
+[Polars SQL](https://docs.pola.rs/user-guide/sql). The file is registered as a SQL table named
+after the file name stem before the first `.` (for example, `users.xml` is registered as table
+`users`).
+
+During XML-to-JSON conversion, XML attributes are stored with an `@` prefix (for example, `@attr`),
+text content in elements with attributes or mixed child elements is stored under `#text`, and
+repeated sibling elements are collected into arrays.
+
+### Driver Configuration
+
+| Parameter             | Description                                                                                                   | Default |
+|-----------------------|---------------------------------------------------------------------------------------------------------------|---------|
+| `infer_schema_length` | Number of rows to use when inferring the schema (`0` scans the entire file).                                  | `100`   |
+| `ignore_errors`       | Whether to ignore errors. If `true`, errors will be ignored. If `false`, errors will cause the query to fail. | `false` |

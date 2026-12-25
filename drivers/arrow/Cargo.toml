@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql arrow driver"
+categories = ["database", "encoding"]
+description = "rsql Arrow driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["arrow", "database", "polars", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_arrow"
 repository.workspace = true

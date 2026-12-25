@@ -348,12 +348,12 @@ tee_file:
   zh: "文件"
   zu: "ifayela"
 tee_argument:
-  en: "%{clipboard}|<%{file}>"
+  en: "[%{clipboard}|<%{file}>]"
   ar: "<%{file}>|%{clipboard}"
   he: "<%{file}>|%{clipboard}"
   yi: "<%{file}>|%{clipboard}"
 tee_description:
-  en: "Output contents to the system clipboard or a <file>, and the console"
+  en: "Output contents to the system clipboard or a file, and the console"
   af: "Afvoer inhoud na die stelselknippie of 'n <lêer>, en die konsole"
   am: "ይዘቶችን ወደ ስርዓት ቅንጥብ ሰሌዳ ወይም <ፋይል> እና ኮንሶል ያውጡ"
   ar: "إخراج المحتويات إلى الحافظة للنظام أو <ملف>، ووحدة التحكم"

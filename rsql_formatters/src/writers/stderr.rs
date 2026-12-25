@@ -2,6 +2,7 @@ use crate::writers::writer::Writer;
 use std::fmt::Display;
 use std::io::{Result, Write, stderr};
 
+/// A [`Writer`] that writes output to standard error (`stderr`).
 #[derive(Debug, Default)]
 pub struct StderrWriter;
 

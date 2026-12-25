@@ -5,7 +5,7 @@ The `sqlite` driver opens a local SQLite (SQLx) database or a temporary in-memor
 ## URL format
 
 ```text
-sqlite://[<file>]
+sqlite://[<file>][?<options>]
 ```
 
 ## Options
@@ -31,4 +31,8 @@ or opens a persistent database; use three slashes for an absolute Unix path. No 
 required. Use `.tables`, `.views`, and `.describe` to inspect objects.
 
 URL query options apply to file/named database URLs; a bare `sqlite://` opens the default in-memory
-database.
+database. By default, `rsql` configures `auto_vacuum=NONE` and `create_if_missing=true`.
+
+Unlike [SQLite (Rusqlite)](rusqlite.md), the `sqlite` driver uses SQLx, supports the SQLite URI
+options listed above, and is selected automatically by `file://` detection for SQLite database
+files.

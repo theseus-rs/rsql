@@ -47,13 +47,13 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "on|off");
+        assert_eq!(args, "[on|off]");
     }
 
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Enable or disable smarter completions");
+        assert_eq!(description, "Enable or disable smart completions");
     }
 
     async fn test_execute_no_args(completions: bool) -> anyhow::Result<()> {

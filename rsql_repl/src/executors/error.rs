@@ -1,5 +1,7 @@
+/// Result type alias for executor operations using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
+/// Errors that can occur while parsing or executing SQL statements and REPL commands.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Command error.
@@ -13,7 +15,10 @@ pub enum Error {
     FormatError(#[from] rsql_formatters::Error),
     /// Error when an invalid command is given.
     #[error("Invalid command {command_name}")]
-    InvalidCommand { command_name: String },
+    InvalidCommand {
+        /// The unrecognized command name.
+        command_name: String,
+    },
     /// IO error.
     #[error(transparent)]
     IoError(anyhow::Error),
@@ -40,6 +45,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// Converts a [`sqlparser::parser::ParserError`] into an [`IoError`](Error::IoError).
 impl From<sqlparser::parser::ParserError> for Error {
     fn from(error: sqlparser::parser::ParserError) -> Self {
         Self::IoError(error.into())

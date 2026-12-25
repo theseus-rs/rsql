@@ -1,7 +1,9 @@
 use crate::commands::LoopCondition;
 
+/// Result type alias for command execution using [`Error`].
 pub type Result<T = LoopCondition, E = Error> = core::result::Result<T, E>;
 
+/// Errors that can occur while executing a REPL command.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Driver error.
@@ -13,7 +15,9 @@ pub enum Error {
     /// Error when an invalid option is provided for a command.
     #[error("Invalid {command_name} option: {option}")]
     InvalidOption {
+        /// The name of the command that received the invalid option.
         command_name: String,
+        /// The unrecognized option value.
         option: String,
     },
     /// IO error.
@@ -22,7 +26,9 @@ pub enum Error {
     /// Error when a command is missing required arguments.
     #[error("{command_name} is missing a required argument: {arguments}")]
     MissingArguments {
+        /// The name of the command missing required arguments.
         command_name: String,
+        /// The expected argument syntax.
         arguments: String,
     },
 }

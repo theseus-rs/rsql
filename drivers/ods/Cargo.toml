@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql ods driver"
+categories = ["database", "parser-implementations"]
+description = "rsql ODS driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "ods", "rsql", "spreadsheet", "sql"]
 license.workspace = true
 name = "rsql_driver_ods"
 repository.workspace = true

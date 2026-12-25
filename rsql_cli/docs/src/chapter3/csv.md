@@ -29,10 +29,12 @@ rsql --url 'csv://people.csv?quote=%22' -- 'SELECT * FROM people LIMIT 10;'
 
 ## Usage notes
 
-The field separator is fixed to comma.
+The field separator is fixed to comma (`,`). Quoting is disabled by default (`quote` defaults to
+none); pass `quote=%22` to parse double-quoted fields.
 
 Use a relative path such as `csv://people.csv` or an absolute path such as `csv:///data/people.csv`.
-Percent-encode spaces and URL delimiters in filenames.
+File paths after `csv://` are passed literally to the filesystem (not percent-decoded);
+percent-encode reserved characters in query option values instead.
 
 The file is loaded into an in-memory Polars SQL context. Its table name is the filename before the
 first dot: `people.csv` becomes `people`. Use `.tables` and `.describe people` to inspect the

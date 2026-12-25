@@ -26,4 +26,6 @@ Omit the filename for an in-memory database, whose data lasts for the session. A
 or opens a persistent database; use three slashes for an absolute Unix path. No database server is
 required. Use `.tables`, `.views`, and `.describe` to inspect objects.
 
-Database changes are written to the selected file when using a persistent database.
+Database changes are written to the selected file when using a persistent database. File paths after
+`duckdb://` are passed literally to the filesystem (not percent-decoded), and `.duckdb` files are
+also recognized automatically by the [`file://`](file.md) driver.

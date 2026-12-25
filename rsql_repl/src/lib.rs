@@ -10,8 +10,11 @@
 #[macro_use]
 extern crate rust_i18n;
 
+/// Built-in REPL commands and command management.
 pub mod commands;
+/// SQL statement and REPL command executors.
 pub mod executors;
+/// Interactive REPL shell, arguments, completion, and syntax highlighting.
 pub mod shell;
 
 pub use rsql_formatters::writers;

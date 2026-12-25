@@ -13,7 +13,7 @@
 Install `rsql` from <https://theseus-rs.github.io/rsql/rsql_cli/>
 
 <video width="640" height="480" controls>
-  <source src="https://github.com/theseus-rs/rsql/blob/main/rsql_cli/resources/demo.webm" type="video/webm">
+  <source src="https://raw.githubusercontent.com/theseus-rs/rsql/main/rsql_cli/resources/demo.webm" type="video/webm">
   Your browser does not support the video tag.
 </video>
 
@@ -24,7 +24,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | Feature                | Description                                                                          | Enabled by default |
 |------------------------|--------------------------------------------------------------------------------------|--------------------|
 | `repl`                 | Empty feature; the interactive REPL is always included.                              | Yes                |
-| `tls-native-tls`       | Forward native TLS to enabled drivers                                                | Yes                |
+| `tls-native-tls`       | Forward native TLS to enabled drivers.                                               | Yes                |
 | `tls-rustls`           | Alias for selecting Rustls with the `ring` provider.                                 | No                 |
 | `tls-rustls-aws-lc-rs` | Use Rustls with the AWS-LC provider in enabled drivers that expose this TLS feature. | No                 |
 | `tls-rustls-ring`      | Use Rustls with the `ring` provider in enabled drivers that expose this TLS feature. | No                 |

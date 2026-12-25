@@ -12,11 +12,11 @@ scylladb://[<user>:<password>@]<host>[:<port>]/[<keyspace>][?<options>]
 
 | Option               | Behavior / default                                                       |
 |----------------------|--------------------------------------------------------------------------|
-| `node`               | Additional bootstrap node as `host:port`; may be repeated.               |
-| `datacenter`         | Prefer nodes in this datacenter.                                         |
-| `sslmode`            | `disable` (default) or `verify-full` for TLS with hostname verification. |
-| `ssl_ca`             | PEM CA file; defaults to the platform trust store.                       |
-| `ssl_cert / ssl_key` | PEM client certificate and key for mTLS; supply both together.           |
+| `node`               | Additional bootstrap node as `host[:port]` (defaults port to `9042` when omitted); may be repeated. |
+| `datacenter`         | Prefer nodes in this datacenter.                                                                    |
+| `sslmode`            | `disable` (default) or `verify-full` for TLS with hostname verification.                            |
+| `ssl_ca`             | PEM CA file; defaults to the platform trust store. Requires `sslmode=verify-full`.                  |
+| `ssl_cert / ssl_key` | PEM client certificate and key for mTLS; supply both together. Requires `sslmode=verify-full`.      |
 | `client_route`       | Scylla Cloud connection ID for a Private Client Route; may be repeated.  |
 
 ## Examples
@@ -29,11 +29,13 @@ rsql --url 'scylladb://user:password@cloud.example.com/my_keyspace?sslmode=verif
 
 ## Usage notes
 
-Port `9042`, plaintext transport, and no selected keyspace are the defaults. Credentials require
-both a username and password. URL-encode reserved characters in credentials and paths.
+Port `9042`, plaintext transport, and no selected keyspace are the defaults (additional `node`
+entries also default to port `9042` when no port is specified). Credentials require both a username
+and password. URL-encode reserved characters in credentials and paths.
 
-Private Client Routes currently cannot be combined with TLS options. All nodes must be reachable
-through the configured routes.
+TLS certificate options (`ssl_ca`, `ssl_cert`, and `ssl_key`) require `sslmode=verify-full`;
+supplying them with `sslmode=disable` (the default) is rejected. Private Client Routes currently
+cannot be combined with TLS options. All nodes must be reachable through the configured routes.
 
 Use CQL for queries. Bound parameters use `?`; successful non-query statements report `0` changes.
 Metadata exposes the cluster as a catalog, keyspaces as schemas, and tables, materialized views,

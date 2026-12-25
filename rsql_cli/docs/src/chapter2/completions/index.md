@@ -1,21 +1,26 @@
-## completions
+# completions
 
-The `.completions` command enables or disables smart command and SQL completions in rsql. Smart completions help you
-write commands and queries faster by suggesting keywords, table names, and more as you type. By default, completions are
-enabled.
+The `.completions` command enables or disables smart SQL completions in the interactive REPL. Smart
+completions inspect your connection metadata to suggest context-aware **SQL keywords, schemas,
+tables, table aliases, and columns** as you press `Tab`. Dot-commands are not tab-completed.
 
-### Usage
+By default, smart completions are enabled (`on`). Turning smart completions off (`.completions off`)
+falls back to static SQL keyword completion without querying schema metadata.
+
+## Usage
 
 ```text
-.completions <on|off>
+.completions [on|off]
 ```
 
-### When to use
+## When to use
 
-- Enable completions (`on`) for interactive sessions to boost productivity and reduce typos.
-- Disable completions (`off`) if you prefer manual entry or experience issues with suggestions.
+- Enable smart completions (`on`) for interactive sessions to autocomplete schemas, tables, aliases,
+  and column names while writing SQL.
+- Disable smart completions (`off`) to fall back to static SQL keyword completion—useful on very
+  large schemas or connections where metadata lookups are slow.
 
-### Examples
+## Examples
 
 Show the current completions setting:
 
@@ -23,29 +28,32 @@ Show the current completions setting:
 .completions
 ```
 
-Enable completions:
+Enable smart SQL completions:
 
 ```text
 .completions on
 ```
 
-Disable completions:
+Fall back to static SQL keyword completion:
 
 ```text
 .completions off
 ```
 
-### Troubleshooting
+## Troubleshooting
 
-- If completions are not working, ensure `.completions on` is set and your terminal supports interactive input.
-- Some drivers or remote sessions may limit available suggestions.
+- If schema/table/column completions do not appear, ensure `.completions on` is set and that the
+  connected driver exposes metadata (try `.tables` to verify).
+- Remember that tab completion applies to SQL queries, not dot-commands; dot-commands support unique
+  prefix matching instead (for example, `.desc` for `.describe`).
 
-### Related
+## Related
 
-- See the `smart.completions` option in [rsql.toml configuration](../../appendix/rsql-toml.md).
-- For command history, see [history](../history/index.md).
+- See `smart.completions` in [rsql.toml configuration](../../appendix/rsql-toml.md).
+- See [Interactive REPL & Scripting](../../chapter1/repl-and-scripting.md) and
+  [history](../history/index.md).
 
-### Demonstration
+## Demonstration
 
 <video width="640" height="480" controls>
   <source src="./demo.webm" type="video/webm">

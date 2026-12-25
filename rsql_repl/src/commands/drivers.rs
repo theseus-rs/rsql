@@ -52,7 +52,7 @@ mod tests {
     #[test]
     fn test_description() {
         let description = Command.description("en");
-        assert_eq!(description, "Display available database drivers");
+        assert_eq!(description, "Display available data drivers");
     }
 
     #[expect(

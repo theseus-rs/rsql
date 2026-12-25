@@ -64,8 +64,9 @@ impl rsql_driver::Driver for Driver {
 }
 
 impl Driver {
-    /// Extracts the credentials from the URL and returns them as a `Credentials` object.
-    /// If the URL does not contain credentials, it will look for S3 specific environment variables.
+    /// Extracts credentials from the URL and returns them as a `Credentials` object.
+    /// If the URL does not contain credentials, returns `None` so the AWS SDK falls back to its
+    /// standard environment and configuration providers.
     fn credentials(parsed_url: &Url, parameters: &HashMap<String, String>) -> Option<Credentials> {
         let username = parsed_url.username();
         if username.is_empty() {
@@ -82,8 +83,9 @@ impl Driver {
         ))
     }
 
-    /// Extracts the region from the URL, or the `S3_REGION` environment variable and returns it as
-    /// a `Region` object.
+    /// Extracts the region from the URL query parameters and returns it as a `Region` object.
+    /// If omitted, returns `None` so the AWS SDK falls back to its standard environment and
+    /// configuration providers.
     fn region(parameters: &HashMap<String, String>) -> Option<Region> {
         parameters
             .get("region")

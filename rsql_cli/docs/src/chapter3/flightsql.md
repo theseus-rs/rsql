@@ -26,3 +26,7 @@ rsql --url 'flightsql://user:password@flight.example.com:31337?scheme=https'
 A host is required; the default port is `31337`. Supplying a username triggers a FlightSQL
 authentication handshake. The server determines supported SQL, catalogs, schemas, and metadata. Use
 `.catalogs`, `.schemas`, and `.tables` to explore available data.
+
+**TLS limitation:** Although `scheme` defaults to `https`, TLS support is not compiled into the
+underlying `tonic` transport dependency by default. Use `?scheme=http` to connect to plaintext
+FlightSQL servers.

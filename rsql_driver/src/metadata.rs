@@ -45,6 +45,31 @@ use std::{any::Any, ops::Deref};
 /// └───────────┴───────────┴───────────┘
 /// ```
 ///
+/// # Examples
+///
+/// ```
+/// use rsql_driver::{Catalog, Column, Metadata, Schema, Table};
+///
+/// let mut table = Table::new("users");
+/// table.add_column(Column::new("id", "INTEGER", true, None));
+///
+/// let mut schema = Schema::new("public", true);
+/// schema.add(table);
+///
+/// let mut catalog = Catalog::new("app", true);
+/// catalog.add(schema);
+///
+/// let mut metadata = Metadata::new();
+/// metadata.add(catalog);
+///
+/// assert_eq!(
+///     metadata
+///         .current_catalog_schema()
+///         .and_then(|schema| schema.get("users"))
+///         .map(Table::name),
+///     Some("users"),
+/// );
+/// ```
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Metadata {
     dialect: MetadataDialect,
@@ -132,7 +157,7 @@ impl Metadata {
     }
 }
 
-/// Catalogs contains the schemas in a data source.
+/// Catalog contains the schemas in a data source.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
     name: String,
@@ -459,7 +484,7 @@ impl Table {
         self.columns.insert(column.name.clone(), column);
     }
 
-    /// Returns the column with the specified name.
+    /// Returns the columns in the table.
     #[must_use]
     pub fn columns(&self) -> Vec<&Column> {
         let values: Vec<&Column> = self.columns.values().collect();
@@ -490,7 +515,7 @@ impl Table {
         self.indexes.insert(index.name.clone(), index);
     }
 
-    /// Returns the indexes in the table.
+    /// Returns the index with the specified name.
     pub fn get_index<S: Into<String>>(&self, name: S) -> Option<&Index> {
         let name = name.into();
         self.indexes.get(&name)

@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql s3 driver"
+categories = ["database", "network-programming"]
+description = "rsql S3 driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["aws", "database", "rsql", "s3", "sql"]
 license.workspace = true
 name = "rsql_driver_s3"
 repository.workspace = true

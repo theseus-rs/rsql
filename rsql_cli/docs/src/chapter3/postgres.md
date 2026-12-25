@@ -41,5 +41,8 @@ The default PostgreSQL port is `5432`. Connection parameters are parsed by rust-
 
 With `embedded=true`, rsql downloads and starts a managed PostgreSQL instance and creates the
 `embedded` database. It stops the server when the connection closes. The first setup needs network
-access unless the PostgreSQL installation is already cached. For TLS connections, use [PostgreSQL
-(SQLx)](postgresql.md).
+access unless the PostgreSQL installation is already cached. Embedded PostgreSQL is not available on
+Windows ARM (`aarch64-pc-windows-msvc`).
+
+Choose `postgres` (`tokio-postgres`) for lightweight unencrypted connections, or [PostgreSQL
+(SQLx)](postgresql.md) when you need TLS (`sslmode`) or SQLx connection options.

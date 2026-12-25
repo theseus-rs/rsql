@@ -118,7 +118,7 @@ history_command:
   zh: "历史"
   zu: "umlando"
 history_description:
-  en: "Show the command history"
+  en: "Show or toggle command history"
   af: "Wys die opdraggeskiedenis"
   am: "የአስተዳደር ታሪክን አሳይ"
   ar: "إظهار سجل الأوامر"

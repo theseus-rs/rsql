@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "on|prompt|off");
+        assert_eq!(args, "[on|prompt|off]");
     }
 
     #[test]

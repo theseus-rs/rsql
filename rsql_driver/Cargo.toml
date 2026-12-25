@@ -1,9 +1,10 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql driver"
+categories = ["database"]
+description = "Core traits, types, and metadata structures for rsql database and data drivers"
 edition.workspace = true
-keywords.workspace = true
+homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
+keywords = ["database", "driver", "metadata", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver"
 repository.workspace = true
@@ -46,3 +47,6 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 [features]
 default = []
 json = ["dep:serde_json"]
+
+[package.metadata.docs.rs]
+all-features = true

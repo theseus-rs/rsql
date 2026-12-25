@@ -46,4 +46,9 @@ the underlying connection defaults to port `5432`. The example uses port `5432`.
 
 With `embedded=true`, rsql downloads and starts PostgreSQL, creates a database named `embedded`, and
 stops the server when the connection closes. Embedded options apply only in this mode. The initial
-setup needs network access unless the installation is already cached.
+setup needs network access unless the installation is already cached. Embedded PostgreSQL is not
+available on Windows ARM (`aarch64-pc-windows-msvc`).
+
+Choose `postgresql` (`SQLx`) when you need TLS (`sslmode`) or SQLx connection parameters, or
+[PostgreSQL (rust-postgres)](postgres.md) for the native `tokio-postgres` driver (unencrypted
+connections only).

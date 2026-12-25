@@ -21,8 +21,9 @@ rsql --url 'arrow://people.arrow' -- 'SELECT * FROM people LIMIT 10;'
 ## Usage notes
 
 Use a relative path such as `arrow://people.arrow` or an absolute path such as
-`arrow:///data/people.arrow`. Percent-encode spaces and URL delimiters in filenames.
+`arrow:///data/people.arrow`. File paths after `arrow://` are passed literally to the filesystem
+(not percent-decoded).
 
 The file is loaded into an in-memory Polars SQL context. Its table name is the filename before the
-first dot: `people.csv` becomes `people`. Use `.tables` and `.describe people` to inspect the
+first dot: `people.arrow` becomes `people`. Use `.tables` and `.describe people` to inspect the
 imported data. Query results and session changes do not write back to the source file.

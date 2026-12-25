@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
+categories = ["database"]
 description = "rsql file driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "file", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_file"
 repository.workspace = true

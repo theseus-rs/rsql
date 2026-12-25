@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql xml driver"
+categories = ["database", "encoding", "parser-implementations"]
+description = "rsql XML driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "polars", "rsql", "sql", "xml"]
 license.workspace = true
 name = "rsql_driver_xml"
 repository.workspace = true

@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql mariadb driver"
+categories = ["database"]
+description = "rsql MariaDB driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "mariadb", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_mariadb"
 repository.workspace = true

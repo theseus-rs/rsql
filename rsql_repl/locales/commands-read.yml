@@ -118,7 +118,7 @@ read_command:
   zh: "读取"
   zu: "funda"
 read_argument:
-  en: "[file]"
+  en: "<file>"
   af: "[lêer]"
   am: "[ፋይል]"
   ar: "[ملف]"
@@ -233,7 +233,7 @@ read_argument:
   zh: "[文件]"
   zu: "[ifayela]"
 read_description:
-  en: "Read a SQL file and execute it"
+  en: "Read and execute SQL and commands from a file"
   af: "Lees 'n SQL-lêer en voer dit uit"
   am: "የSQL ፋይልን ያንብቡ እና ያስፈጽሙት"
   ar: "قراءة ملف SQL وتنفيذه"

@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql jsonl driver"
+categories = ["database", "encoding", "parser-implementations"]
+description = "rsql JSONL driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "json", "jsonl", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_jsonl"
 repository.workspace = true

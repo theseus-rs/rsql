@@ -27,3 +27,8 @@ or opens a persistent database; use three slashes for an absolute Unix path. No 
 required. Use `.tables`, `.views`, and `.describe` to inspect objects.
 
 Database changes are written to the selected file when using a persistent database.
+
+`rusqlite://` (in-memory SQLite) is the default connection URL when invoking `rsql` without `--url`
+or `DATABASE_URL`. Choose `rusqlite` for direct `rusqlite` bindings, or [SQLite (SQLx)](sqlite.md)
+when you need SQLite URI query options (`mode`, `cache`, `immutable`, `vfs`) or `file://`
+auto-detection.

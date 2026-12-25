@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql rusqlite driver"
+categories = ["database"]
+description = "rsql Rusqlite driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "rsql", "rusqlite", "sql", "sqlite"]
 license.workspace = true
 name = "rsql_driver_rusqlite"
 repository.workspace = true

@@ -61,7 +61,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
         run: |
-          cargo clippy --all-targets --all-features --examples --tests
+          cargo clippy --workspace --all-targets --all-features --examples --tests
 
   deny:
     runs-on: ubuntu-latest

@@ -348,6 +348,6 @@ echo_prompt:
   zh: "提示"
   zu: "ukwazisa"
 on_off_argument:
-  en: "%{on}|%{off}"
+  en: "[%{on}|%{off}]"
 on_prompt_off_argument:
-  en: "%{on}|%{prompt}|%{off}"
+  en: "[%{on}|%{prompt}|%{off}]"

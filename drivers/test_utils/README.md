@@ -7,3 +7,8 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 `rsql_driver_test_utils` contains utilities for testing the rsql drivers.
+
+## Helpers
+
+- `dataset_url(scheme, file_name)`: Builds a `<scheme>://<path>` driver URL pointing to a fixture
+  file under the workspace `datasets/` directory, normalizing path separators across platforms.

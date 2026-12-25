@@ -27,6 +27,10 @@ Every line is treated as data. Fields are trimmed and imported as strings; cast 
 needed. Rows shorter than the configured widths fail to load. There are no `has_header` or
 `skip_rows` options.
 
+Use a relative path such as `fwf://people.fwf` or an absolute path such as
+`fwf:///data/people.fwf`. File paths after `fwf://` are passed literally to the filesystem (not
+percent-decoded); percent-encode reserved characters in query option values instead.
+
 The file is loaded into an in-memory Polars SQL context. Its table name is the filename before the
-first dot: `people.csv` becomes `people`. Use `.tables` and `.describe people` to inspect the
+first dot: `people.fwf` becomes `people`. Use `.tables` and `.describe people` to inspect the
 imported data. Query results and session changes do not write back to the source file.

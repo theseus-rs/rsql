@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn test_args() {
         let args = Command.args("en");
-        assert_eq!(args, "clipboard|<file>");
+        assert_eq!(args, "[clipboard|<file>]");
     }
 
     #[test]
@@ -85,7 +85,7 @@ mod tests {
         let description = Command.description("en");
         assert_eq!(
             description,
-            "Output contents to the system clipboard or a <file>, and the console"
+            "Output contents to the system clipboard or a file, and the console"
         );
     }
 

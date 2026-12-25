@@ -9089,7 +9089,6 @@ dependencies = [
  "getrandom 0.4.4",
  "indicatif",
  "rsql_formatters",
- "rust-i18n",
  "sys-locale",
  "tempfile",
  "termbg",

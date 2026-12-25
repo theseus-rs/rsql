@@ -5,12 +5,14 @@ use std::io;
 use std::io::{Result, Write};
 use std::string::FromUtf8Error;
 
+/// A [`Writer`] that buffers UTF-8 output and copies it to the system clipboard on flush.
 pub struct ClipboardWriter {
     clipboard: Option<Clipboard>,
     buffer: Vec<u8>,
 }
 
 impl ClipboardWriter {
+    /// Creates a new [`ClipboardWriter`] using the given `clipboard` handle and initial `buffer`.
     #[must_use]
     pub const fn new(clipboard: Clipboard, buffer: Vec<u8>) -> Self {
         Self {
@@ -19,6 +21,7 @@ impl ClipboardWriter {
         }
     }
 
+    /// Returns the buffered bytes as a slice.
     #[must_use]
     pub const fn as_slice(&self) -> &[u8] {
         self.buffer.as_slice()

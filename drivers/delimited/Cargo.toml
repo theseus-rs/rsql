@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql delimited driver"
+categories = ["database", "encoding", "parser-implementations"]
+description = "rsql delimited file driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["csv", "database", "delimited", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_delimited"
 repository.workspace = true

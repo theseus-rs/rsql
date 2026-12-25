@@ -33,6 +33,7 @@ underscores. Use `.tables` to find the names. Without a header row, columns are 
 so on.
 
 Use a relative path such as `ods://people.ods` or an absolute path such as `ods:///data/people.ods`.
-Percent-encode spaces and URL delimiters in filenames.
+File paths after `ods://` are passed literally to the filesystem (not percent-decoded);
+percent-encode reserved characters in query option values instead.
 
 Sheets are loaded into an in-memory Polars SQL context. Session changes do not update the workbook.

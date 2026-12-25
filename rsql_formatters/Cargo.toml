@@ -1,16 +1,15 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql formatters to output rsql results in various formats"
+categories = ["database", "text-processing"]
+description = "Output formatters for rendering rsql query results as tables, CSV, JSON, Markdown, XML, YAML, and more"
 edition.workspace = true
-keywords.workspace = true
+homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
+keywords = ["csv", "formatter", "json", "rsql", "table"]
 license.workspace = true
 name = "rsql_formatters"
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lints]
 workspace = true
@@ -75,3 +74,6 @@ tsv = ["dep:csv"]
 unicode = ["dep:tabled"]
 xml = ["dep:quick-xml"]
 yaml = ["dep:serde-saphyr"]
+
+[package.metadata.docs.rs]
+all-features = true

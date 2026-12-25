@@ -1,20 +1,21 @@
-## color
+# color
 
 The `.color` command controls whether rsql outputs color text in the terminal. Color output improves readability,
-especially for large result sets or when distinguishing between different types of output. By default, color is enabled.
+especially for large result sets or when distinguishing between different types of output. By default, color is enabled
+in interactive terminals.
 
-### Usage
+## Usage
 
 ```text
-.color <on|off>
+.color [on|off]
 ```
 
-### When to use
+## When to use
 
 - Enable color (`on`) for interactive use, demos, or when you want visually distinct output.
 - Disable color (`off`) for scripts, logs, or when redirecting output to files where ANSI codes are undesirable.
 
-### Examples
+## Examples
 
 Show the current color setting:
 
@@ -34,17 +35,18 @@ Disable color output:
 .color off
 ```
 
-### Troubleshooting
+## Troubleshooting
 
-- If you see strange characters in redirected output, try `.color off`.
+- If you see strange characters in redirected output, try `.color off` or pass `--color never`.
 - Some terminals may not support color; in that case, disabling color is recommended.
 
-### Related
+## Related
 
-- See the `color` option in [rsql.toml configuration](../../appendix/rsql-toml.md).
+- See the `color` option in [rsql.toml configuration](../../appendix/rsql-toml.md) and `--color` in
+  [CLI Options & Environment Variables](../../chapter1/cli-options.md).
 - For output customization, see [format](../format/index.md).
 
-### Demonstration
+## Demonstration
 
 <video width="640" height="480" controls>
   <source src="./demo.webm" type="video/webm">

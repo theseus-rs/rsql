@@ -1,5 +1,7 @@
+/// Result type alias for shell operations using [`Error`].
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
+/// Errors that can occur while running the interactive shell.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Driver error.

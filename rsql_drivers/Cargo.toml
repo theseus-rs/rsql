@@ -1,9 +1,10 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql drivers library"
+categories = ["database"]
+description = "Collection of SQL drivers for databases, structured files, compression, and remote data sources"
 edition.workspace = true
-keywords.workspace = true
+homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
+keywords = ["database", "drivers", "parquet", "rsql", "sql"]
 license.workspace = true
 name = "rsql_drivers"
 repository.workspace = true

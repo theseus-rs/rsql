@@ -1,9 +1,9 @@
 [package]
 authors.workspace = true
-categories.workspace = true
-description = "rsql mysql driver"
+categories = ["database"]
+description = "rsql MySQL driver"
 edition.workspace = true
-keywords.workspace = true
+keywords = ["database", "mysql", "rsql", "sql"]
 license.workspace = true
 name = "rsql_driver_mysql"
 repository.workspace = true

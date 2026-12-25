@@ -2,12 +2,14 @@ use crate::writers::writer::Writer;
 use std::fmt::{Debug, Display};
 use std::io::{Result, Write};
 
+/// A [`Writer`] that duplicates written output to multiple underlying writers.
 #[derive(Default)]
 pub struct FanoutWriter {
     writers: Vec<Box<dyn Writer + Send + Sync>>,
 }
 
 impl FanoutWriter {
+    /// Creates a new [`FanoutWriter`] that forwards writes to each writer in `writers`.
     #[must_use]
     pub fn new(writers: Vec<Box<dyn Writer + Send + Sync>>) -> Self {
         Self { writers }

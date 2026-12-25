@@ -10,6 +10,16 @@
 
 ## Usage
 
-Driver url format: `avro://<file>`
+Driver URL format:
 
-The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql).
+```text
+avro://<file>
+```
+
+```shell
+rsql --url 'avro://users.avro' -- 'SELECT * FROM users;'
+```
+
+The driver is implemented using [Polars SQL](https://docs.pola.rs/user-guide/sql). The file is
+registered as a SQL table named after the file name stem before the first `.` (for example,
+`users.avro` is registered as table `users`).

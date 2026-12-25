@@ -69,7 +69,7 @@
 
         <Package Id='*'
             Keywords='Installer'
-            Description='rsql is a CLI for CockroachDB, DuckDB, H2, JDBC, MariaDB, MySQL, PostgreSQL, Redshift, ScyllaDB, Snowflake, SQLite3 and SQL Server.'
+            Description='Command-line SQL interface for databases, files, and cloud data sources'
             Manufacturer='Brian Heineman'
             InstallerVersion='450'
             Languages='1033'

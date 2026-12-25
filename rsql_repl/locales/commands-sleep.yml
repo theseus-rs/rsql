@@ -233,7 +233,7 @@ sleep_argument:
   zh: "[秒]"
   zu: "[imizuzwana]"
 sleep_description:
-  en: "Sleep for a specified number of seconds"
+  en: "Sleep for a specified number of seconds (default: 1)"
   af: "Slaap vir 'n gespesifiseerde aantal sekondes"
   am: "ለተወሰነ ሰከንዶች ይተኛሉ"
   ar: "النوم لعدد محدد من الثواني"
