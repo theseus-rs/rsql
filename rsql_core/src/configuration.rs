@@ -5,7 +5,7 @@ use indicatif::ProgressStyle;
 use rsql_formatters::FormatterOptions;
 use std::env;
 use std::fs::{OpenOptions, create_dir_all};
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -290,11 +290,15 @@ impl ConfigurationBuilder {
 fn create_subscriber(
     configuration: &Configuration,
 ) -> impl tracing::Subscriber + Send + Sync + use<> {
-    let progress_style = ProgressStyle::with_template(
-        "{span_child_prefix}{spinner} {span_name} [{elapsed_precise}] [{wide_bar}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-    )
-    .unwrap_or_else(|_| ProgressStyle::default_bar())
-    .progress_chars("=> ");
+    let enable_progress =
+        io::stderr().is_terminal() && env::var_os("TERM").is_none_or(|term| term != "dumb");
+    create_subscriber_with_progress(configuration, enable_progress)
+}
+
+fn create_subscriber_with_progress(
+    configuration: &Configuration,
+    enable_progress: bool,
+) -> impl tracing::Subscriber + Send + Sync + use<> {
     let file_appender = if configuration.log_level == LevelFilter::OFF {
         None
     } else {
@@ -319,18 +323,26 @@ fn create_subscriber(
         .map(|appender| tracing_subscriber::fmt::layer().with_writer(appender))
         // Filter before formatting, including spans enabled only for progress bars.
         .with_filter(log_level);
-    let indicatif_layer = IndicatifLayer::new()
-        .with_progress_style(progress_style)
-        // Progress bars consume spans, not events. Enabling events here would activate
-        // expensive dependency diagnostics, including Ristretto's per-instruction tracing.
-        .with_filter(IndicatifFilter::new(true));
+    let indicatif_layer = enable_progress.then(|| {
+        let progress_style = ProgressStyle::with_template(
+            "{span_child_prefix}{spinner} {span_name} [{elapsed_precise}] [{wide_bar}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
+        )
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("=> ");
+        IndicatifLayer::new()
+            .with_progress_style(progress_style)
+            .with_max_progress_bars(7, None)
+            // Progress bars consume spans, not events. Enabling events here would activate
+            // expensive dependency diagnostics, including Ristretto's per-instruction tracing.
+            .with_filter(IndicatifFilter::new(true))
+    });
     tracing_subscriber::registry()
         .with(log_layer)
         .with(indicatif_layer)
         // Per-layer filters can still return a positive event_enabled! hint. Apply the
         // event level globally as well so disabled diagnostics do no preparatory work.
         .with(filter_fn(move |metadata| {
-            metadata.is_span() || log_level >= *metadata.level()
+            (enable_progress && metadata.is_span()) || log_level >= *metadata.level()
         }))
 }
 
@@ -743,17 +755,41 @@ mod test {
                 log_level: level,
                 ..Configuration::default()
             };
+            tracing::subscriber::with_default(
+                create_subscriber_with_progress(&configuration, true),
+                || {
+                    assert_eq!(
+                        tracing::event_enabled!(tracing::Level::INFO),
+                        level >= LevelFilter::INFO
+                    );
+                    assert_eq!(
+                        tracing::event_enabled!(tracing::Level::DEBUG),
+                        level >= LevelFilter::DEBUG
+                    );
+                    assert!(!tracing::event_enabled!(tracing::Level::TRACE));
+                    assert!(!tracing::info_span!("connect").is_disabled());
+                    // Opening more spans than max_progress_bars must not panic when stderr is not a TTY.
+                    let spans: Vec<_> = (0..16)
+                        .map(|index| tracing::info_span!("concurrent", index))
+                        .collect();
+                    for span in &spans {
+                        let _guard = span.enter();
+                    }
+                    drop(spans);
+                },
+            );
             tracing::subscriber::with_default(create_subscriber(&configuration), || {
                 assert_eq!(
                     tracing::event_enabled!(tracing::Level::INFO),
                     level >= LevelFilter::INFO
                 );
-                assert_eq!(
-                    tracing::event_enabled!(tracing::Level::DEBUG),
-                    level >= LevelFilter::DEBUG
-                );
-                assert!(!tracing::event_enabled!(tracing::Level::TRACE));
-                assert!(!tracing::info_span!("connect").is_disabled());
+                let spans: Vec<_> = (0..16)
+                    .map(|index| tracing::info_span!("non_tty", index))
+                    .collect();
+                for span in &spans {
+                    let _guard = span.enter();
+                }
+                drop(spans);
             });
         }
     }
@@ -767,10 +803,13 @@ mod test {
             log_level: LevelFilter::INFO,
             ..Configuration::default()
         };
-        tracing::subscriber::with_default(create_subscriber(&configuration), || {
-            assert!(!tracing::event_enabled!(tracing::Level::DEBUG));
-            assert!(!tracing::info_span!("connect").is_disabled());
-        });
+        tracing::subscriber::with_default(
+            create_subscriber_with_progress(&configuration, true),
+            || {
+                assert!(!tracing::event_enabled!(tracing::Level::DEBUG));
+                assert!(!tracing::info_span!("connect").is_disabled());
+            },
+        );
     }
 
     #[test]
