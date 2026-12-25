@@ -1,0 +1,644 @@
+use anyhow::{Context, Result, ensure};
+use rsql_driver::{Connection, Driver, StatementMetadata, Value};
+
+const SQLITE_JDBC_VERSION: &str = "3.55.0.0";
+
+fn sqlite_url(database: &str, include_driver: bool) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair(
+        "dependency",
+        &format!("org.xerial:sqlite-jdbc:{SQLITE_JDBC_VERSION}"),
+    );
+    if include_driver {
+        serializer.append_pair("driver", "org.sqlite.JDBC");
+    }
+    let parameters = serializer.finish();
+    format!("jdbc:sqlite:{database}?{parameters}")
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn sqlite_jdbc() -> Result<()> {
+    let url = sqlite_url(":memory:", true);
+    let driver = rsql_driver_jdbc::Driver;
+    ensure!(
+        driver.identifier() == "jdbc",
+        "unexpected driver identifier"
+    );
+    let mut connection = driver.connect(&url).await?;
+    ensure!(connection.url() == &url, "connection URL changed");
+    let outcome = async {
+        let version = scalar(connection.as_mut(), "SELECT sqlite_version()", None).await?;
+        ensure!(
+            matches!(&version, Value::String(text) if !text.is_empty()),
+            "expected non-empty SQLite version, got {version:?}"
+        );
+        query_and_execute(connection.as_mut())
+            .await
+            .context("query/execute")?;
+        scalar_types(connection.as_mut())
+            .await
+            .context("scalar results")?;
+        parameter_types(connection.as_mut())
+            .await
+            .context("parameters")?;
+        transactions(connection.as_mut())
+            .await
+            .context("transactions")?;
+        metadata(connection.as_mut()).await.context("metadata")?;
+        errors(connection.as_mut()).await.context("errors")?;
+        Result::<()>::Ok(())
+    }
+    .await;
+    connection.close().await?;
+    outcome?;
+    connection.close().await?;
+    ensure!(
+        connection.query("SELECT 1", &[]).await.is_err(),
+        "querying a closed connection should fail"
+    );
+    ensure!(
+        connection.execute("SELECT 1", &[]).await.is_err(),
+        "executing on a closed connection should fail"
+    );
+    ensure!(
+        connection.metadata().await.is_err(),
+        "metadata on a closed connection should fail"
+    );
+    ensure!(
+        driver
+            .connect(&url.replace("org.sqlite.JDBC", "missing.Driver"))
+            .await
+            .is_err(),
+        "connecting with a missing driver class should fail"
+    );
+    Ok(())
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn sqlite_jdbc_persistent_database() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("test.sqlite");
+    let explicit_url = sqlite_url(&database.to_string_lossy(), true);
+    let driver = rsql_driver_jdbc::Driver;
+    let mut connection = driver.connect(&explicit_url).await?;
+    connection
+        .execute(
+            "CREATE TABLE persisted (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)",
+            &[],
+        )
+        .await?;
+    let payload = vec![0u8, 127, 128, 255];
+    connection
+        .execute(
+            "INSERT INTO persisted VALUES (?, ?, ?)",
+            &[&42i32, &"O'Reilly 🦀", &payload],
+        )
+        .await?;
+    connection.close().await?;
+
+    // Reopen using DriverManager service discovery (without specifying driver=).
+    let discovered_url = sqlite_url(&database.to_string_lossy(), false);
+    let mut reopened = driver
+        .connect(&discovered_url)
+        .await
+        .context("DriverManager discovery")?;
+    let mut result = reopened
+        .query(
+            "SELECT id, name, payload FROM persisted WHERE id = ?",
+            &[&42i32],
+        )
+        .await?;
+    ensure!(
+        result.columns() == ["id", "name", "payload"],
+        "unexpected persisted columns"
+    );
+    ensure!(
+        result.next().await
+            == Some(&vec![
+                Value::I32(42),
+                Value::String("O'Reilly 🦀".into()),
+                Value::Bytes(payload),
+            ]),
+        "the row should persist after reconnecting"
+    );
+    ensure!(result.next().await.is_none(), "unexpected extra row");
+    reopened.close().await?;
+    Ok(())
+}
+
+async fn scalar(
+    connection: &mut dyn Connection,
+    sql: &str,
+    parameter: Option<&Value>,
+) -> Result<Value> {
+    let parameters: Vec<&dyn rsql_driver::ToSql> = parameter
+        .into_iter()
+        .map(|value| value as &dyn rsql_driver::ToSql)
+        .collect();
+    let mut result = connection
+        .query(sql, &parameters)
+        .await
+        .with_context(|| sql.to_string())?;
+    assert_eq!(result.columns().len(), 1, "{sql}");
+    let row = result.next().await.context("Missing row")?;
+    assert_eq!(row.len(), 1, "{sql}");
+    let value = row.first().context("Missing value")?.clone();
+    assert!(result.next().await.is_none(), "{sql}");
+    Ok(value)
+}
+
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "integration test verifies multiple SQL queries and value types sequentially"
+)]
+async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
+    assert!(matches!(
+        connection.parse_sql("CREATE TABLE sample(id INT)"),
+        StatementMetadata::DDL
+    ));
+    assert!(matches!(
+        connection.parse_sql("SELECT 1"),
+        StatementMetadata::Query
+    ));
+    assert!(matches!(
+        connection.parse_sql("INSERT INTO sample VALUES (1)"),
+        StatementMetadata::DML
+    ));
+    assert_eq!(
+        connection
+            .execute(
+                "CREATE TABLE sample(id INTEGER PRIMARY KEY, name TEXT)",
+                &[]
+            )
+            .await?,
+        0
+    );
+    assert_eq!(
+        connection
+            .execute(
+                "INSERT INTO sample VALUES (?, ?)",
+                &[&1i32, &"O'Reilly 🦀 ?"]
+            )
+            .await?,
+        1
+    );
+    assert_eq!(
+        connection
+            .execute("INSERT INTO sample VALUES (2, 'two'), (3, 'three')", &[])
+            .await?,
+        2
+    );
+    let mut rows = connection
+        .query(
+            "SELECT id AS \"Identifier\", name FROM sample ORDER BY id",
+            &[],
+        )
+        .await?;
+    assert_eq!(rows.columns(), ["Identifier", "name"]);
+    assert_eq!(
+        rows.next().await,
+        Some(&vec![Value::I32(1), Value::String("O'Reilly 🦀 ?".into())])
+    );
+    assert_eq!(
+        rows.next().await,
+        Some(&vec![Value::I32(2), Value::String("two".into())])
+    );
+    assert_eq!(
+        rows.next().await,
+        Some(&vec![Value::I32(3), Value::String("three".into())])
+    );
+    assert!(rows.next().await.is_none());
+    assert!(rows.next().await.is_none());
+    let mut empty = connection
+        .query("SELECT id, name FROM sample WHERE 1 = 0", &[])
+        .await?;
+    assert_eq!(empty.columns(), ["id", "name"]);
+    assert!(empty.next().await.is_none());
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE sample SET name = ? WHERE id = ?",
+                &[&"updated", &2i32]
+            )
+            .await?,
+        1
+    );
+    assert_eq!(
+        connection
+            .execute("DELETE FROM sample WHERE id > ?", &[&1i32])
+            .await?,
+        2
+    );
+    assert_eq!(
+        connection
+            .execute("DELETE FROM sample WHERE id = 999", &[])
+            .await?,
+        0
+    );
+    let mut returning = connection
+        .query("INSERT INTO sample VALUES (4, 'four') RETURNING id", &[])
+        .await?;
+    assert_eq!(returning.next().await, Some(&vec![Value::I32(4)]));
+    assert!(returning.next().await.is_none());
+    result_shapes(connection).await
+}
+
+async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
+    let mut duplicate_labels = connection
+        .query("SELECT 1 AS same, 2 AS same, NULL AS empty", &[])
+        .await?;
+    assert_eq!(duplicate_labels.columns(), ["same", "same", "empty"]);
+    assert_eq!(
+        duplicate_labels.next().await,
+        Some(&vec![Value::I32(1), Value::I32(2), Value::Null])
+    );
+    let mut mixed_nulls = connection
+        .query(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3) \
+             SELECT n, CASE WHEN n = 2 THEN NULL ELSE n END AS nullable FROM seq",
+            &[],
+        )
+        .await?;
+    for (n, value) in [(1, Value::I32(1)), (2, Value::Null), (3, Value::I32(3))] {
+        assert_eq!(mixed_nulls.next().await, Some(&vec![Value::I32(n), value]));
+    }
+    assert!(mixed_nulls.next().await.is_none());
+    Ok(())
+}
+
+async fn scalar_types(connection: &mut dyn Connection) -> Result<()> {
+    connection
+        .execute(
+            "CREATE TABLE types_table (
+                id INTEGER PRIMARY KEY,
+                tiny TINYINT,
+                small SMALLINT,
+                int_col INTEGER,
+                big BIGINT,
+                real_col REAL,
+                double_col DOUBLE,
+                char_col CHAR(5),
+                varchar_col VARCHAR(32),
+                text_col TEXT,
+                blob_col BLOB,
+                bool_col BOOLEAN
+            )",
+            &[],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO types_table VALUES \
+             (1, -128, -32768, -2147483648, -9223372036854775808, 1.25, -1.25, 'hello', 'héllo 🦀', '', X'00017F80FF', 1), \
+             (2, 127, 32767, 2147483647, 9223372036854775807, -0.5, 2.5, 'world', 'text', 'abc', X'', 0), \
+             (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            &[],
+        )
+        .await?;
+    let mut rows = connection
+        .query(
+            "SELECT tiny, small, int_col, big, real_col, double_col, char_col, varchar_col, text_col, blob_col, bool_col \
+             FROM types_table ORDER BY id",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        rows.next().await,
+        Some(&vec![
+            Value::I8(i8::MIN),
+            Value::I16(i16::MIN),
+            Value::I32(i32::MIN),
+            Value::I64(i64::MIN),
+            Value::F32(1.25),
+            Value::F64(-1.25),
+            Value::String("hello".into()),
+            Value::String("héllo 🦀".into()),
+            Value::String(String::new()),
+            Value::Bytes(vec![0, 1, 127, 128, 255]),
+            Value::Bool(true),
+        ])
+    );
+    assert_eq!(
+        rows.next().await,
+        Some(&vec![
+            Value::I8(i8::MAX),
+            Value::I16(i16::MAX),
+            Value::I32(i32::MAX),
+            Value::I64(i64::MAX),
+            Value::F32(-0.5),
+            Value::F64(2.5),
+            Value::String("world".into()),
+            Value::String("text".into()),
+            Value::String("abc".into()),
+            Value::Bytes(vec![]),
+            Value::Bool(false),
+        ])
+    );
+    assert_eq!(rows.next().await, Some(&vec![Value::Null; 11]));
+    assert!(rows.next().await.is_none());
+    Ok(())
+}
+
+async fn parameter_types(connection: &mut dyn Connection) -> Result<()> {
+    connection
+        .execute(
+            "CREATE TABLE param_table (
+                b BOOLEAN,
+                i8_col TINYINT,
+                i16_col SMALLINT,
+                i32_col INTEGER,
+                i64_col BIGINT,
+                i128_col TEXT,
+                u8_col SMALLINT,
+                u16_col INTEGER,
+                u32_col BIGINT,
+                u64_col TEXT,
+                u128_col TEXT,
+                f32_col REAL,
+                f64_col DOUBLE,
+                dec_col TEXT,
+                s_col TEXT,
+                blob_col BLOB,
+                null_col TEXT
+            )",
+            &[],
+        )
+        .await?;
+    let bytes = vec![0u8, 127, 128, 255];
+    let decimal: rust_decimal::Decimal = "123456.789012".parse()?;
+    connection
+        .execute(
+            "INSERT INTO param_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                &true,
+                &i8::MIN,
+                &i16::MIN,
+                &i32::MIN,
+                &i64::MIN,
+                &Value::I128(i128::MAX),
+                &u8::MAX,
+                &u16::MAX,
+                &u32::MAX,
+                &Value::U64(u64::MAX),
+                &Value::U128(u128::MAX),
+                &1.25f32,
+                &-1.25f64,
+                &Value::Decimal(decimal),
+                &"'); DROP TABLE sample; -- 🦀 ?",
+                &bytes,
+                &Value::Null,
+            ],
+        )
+        .await?;
+    let mut rows = connection.query("SELECT * FROM param_table", &[]).await?;
+    assert_eq!(
+        rows.next().await,
+        Some(&vec![
+            Value::Bool(true),
+            Value::I8(i8::MIN),
+            Value::I16(i16::MIN),
+            Value::I32(i32::MIN),
+            Value::I64(i64::MIN),
+            Value::String(i128::MAX.to_string()),
+            Value::I16(i16::from(u8::MAX)),
+            Value::I32(i32::from(u16::MAX)),
+            Value::I64(i64::from(u32::MAX)),
+            Value::String(u64::MAX.to_string()),
+            Value::String(u128::MAX.to_string()),
+            Value::F32(1.25),
+            Value::F64(-1.25),
+            Value::String("123456.789012".into()),
+            Value::String("'); DROP TABLE sample; -- 🦀 ?".into()),
+            Value::Bytes(bytes),
+            Value::Null,
+        ])
+    );
+    assert!(rows.next().await.is_none());
+
+    // Verify binding NULL as a query parameter.
+    assert_eq!(
+        scalar(connection, "SELECT ?", Some(&Value::Null)).await?,
+        Value::Null
+    );
+    Ok(())
+}
+
+async fn transactions(connection: &mut dyn Connection) -> Result<()> {
+    connection.execute("BEGIN", &[]).await?;
+    connection
+        .execute("INSERT INTO sample VALUES (10, 'rollback')", &[])
+        .await?;
+    connection.execute("ROLLBACK", &[]).await?;
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM sample WHERE id = 10",
+            None
+        )
+        .await?,
+        Value::I32(0)
+    );
+    connection.execute("BEGIN", &[]).await?;
+    connection
+        .execute("INSERT INTO sample VALUES (11, 'commit')", &[])
+        .await?;
+    connection.execute("SAVEPOINT point", &[]).await?;
+    connection
+        .execute("DELETE FROM sample WHERE id = 11", &[])
+        .await?;
+    connection
+        .execute("ROLLBACK TO SAVEPOINT point", &[])
+        .await?;
+    connection.execute("COMMIT", &[]).await?;
+    assert_eq!(
+        scalar(
+            connection,
+            "SELECT count(*) FROM sample WHERE id = 11",
+            None
+        )
+        .await?,
+        Value::I32(1)
+    );
+    Ok(())
+}
+
+async fn metadata(connection: &mut dyn Connection) -> Result<()> {
+    connection.execute("PRAGMA foreign_keys = ON", &[]).await?;
+    connection.execute("CREATE TABLE parent (b INTEGER NOT NULL, a INTEGER NOT NULL, label TEXT DEFAULT 'default', PRIMARY KEY (b, a))", &[]).await?;
+    connection.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, b INTEGER, a INTEGER, CONSTRAINT child_parent FOREIGN KEY (b, a) REFERENCES parent(b, a))", &[]).await?;
+    connection
+        .execute("CREATE UNIQUE INDEX parent_label ON parent(label)", &[])
+        .await?;
+    connection
+        .execute("CREATE INDEX parent_reverse ON parent(a, b)", &[])
+        .await?;
+    connection
+        .execute(
+            "CREATE VIEW parent_view AS SELECT b, a, label FROM parent",
+            &[],
+        )
+        .await?;
+    connection
+        .execute("CREATE TABLE pattern_1 (one INTEGER)", &[])
+        .await?;
+    connection
+        .execute("CREATE TABLE patternA1 (two INTEGER)", &[])
+        .await?;
+    let metadata = connection.metadata().await?;
+    let catalog = metadata.current_catalog().context("current catalog")?;
+    assert!(catalog.current());
+    let schema = catalog.current_schema().context("current schema")?;
+    assert!(schema.current());
+    ensure!(
+        schema.get("sqlite_schema").is_none(),
+        "system table sqlite_schema should not be exposed as a user table"
+    );
+    ensure!(
+        schema.get("sqlite_autoindex_parent_1").is_none(),
+        "autoindex should not be exposed as a user table"
+    );
+    parent_metadata(schema)?;
+    child_and_view_metadata(schema)?;
+    Ok(())
+}
+
+fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
+    let parent = schema.get("parent").context("parent table")?;
+    ensure!(
+        parent
+            .columns()
+            .iter()
+            .map(|column| column.name())
+            .collect::<Vec<_>>()
+            == ["b", "a", "label"],
+        "unexpected parent columns or column order"
+    );
+    let b = parent.get_column("b").context("b column")?;
+    ensure!(b.data_type() == "INTEGER", "b should have type INTEGER");
+    ensure!(b.not_null(), "b should be NOT NULL");
+    ensure!(b.default().is_none(), "b should have no default");
+    let label = parent.get_column("label").context("label column")?;
+    ensure!(label.data_type() == "TEXT", "label should have type TEXT");
+    ensure!(!label.not_null(), "label should be nullable");
+    ensure!(
+        label.default() == Some("'default'"),
+        "unexpected label default: {:?}",
+        label.default()
+    );
+    let primary = parent.primary_key().context("primary key")?;
+    ensure!(
+        !primary.inferred(),
+        "the primary key should not be inferred"
+    );
+    ensure!(
+        primary.columns() == ["b", "a"],
+        "unexpected primary key columns or column order"
+    );
+    let unique_index = parent.get_index("parent_label").context("unique index")?;
+    ensure!(
+        unique_index.columns() == ["label"],
+        "unexpected unique index columns"
+    );
+    ensure!(unique_index.unique(), "parent_label should be unique");
+    let composite_index = parent
+        .get_index("parent_reverse")
+        .context("composite index")?;
+    ensure!(
+        composite_index.columns() == ["a", "b"],
+        "unexpected composite index columns or column order"
+    );
+    ensure!(
+        !composite_index.unique(),
+        "parent_reverse should not be unique"
+    );
+    Ok(())
+}
+
+fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
+    let child = schema.get("child").context("child table")?;
+    let foreign = child
+        .foreign_keys()
+        .into_iter()
+        .find(|key| key.name() == "child_parent")
+        .context("foreign key")?;
+    ensure!(
+        foreign.columns() == ["b", "a"],
+        "unexpected foreign key columns or column order"
+    );
+    ensure!(
+        foreign.referenced_table() == "parent",
+        "the foreign key should reference parent"
+    );
+    ensure!(
+        foreign.referenced_columns() == ["b", "a"],
+        "unexpected referenced columns or column order"
+    );
+    ensure!(
+        !foreign.inferred(),
+        "the foreign key should not be inferred"
+    );
+    let view = schema.get_view("parent_view").context("view")?;
+    ensure!(view.name() == "parent_view", "unexpected view name");
+    ensure!(
+        view.columns()
+            .iter()
+            .map(|column| (
+                column.name(),
+                column.data_type(),
+                column.not_null(),
+                column.default()
+            ))
+            .collect::<Vec<_>>()
+            == [
+                ("b", "INTEGER", false, None),
+                ("a", "INTEGER", false, None),
+                ("label", "TEXT", false, None),
+            ],
+        "unexpected view column metadata"
+    );
+    ensure!(schema.get("parent_view").is_none(), "a view is not a table");
+    ensure!(schema.get_view("parent").is_none(), "a table is not a view");
+    let pattern = schema
+        .get("pattern_1")
+        .context("literal underscore table")?;
+    ensure!(
+        pattern.columns().len() == 1,
+        "pattern_1 should have one column"
+    );
+    ensure!(
+        pattern.primary_key().is_none(),
+        "pattern_1 should have no primary key"
+    );
+    ensure!(
+        pattern.indexes().is_empty(),
+        "pattern_1 should have no indexes"
+    );
+    ensure!(
+        pattern.foreign_keys().is_empty(),
+        "pattern_1 should have no foreign keys"
+    );
+    ensure!(
+        pattern.columns().first().context("pattern column")?.name() == "one",
+        "the underscore in pattern_1 should match literally"
+    );
+    Ok(())
+}
+
+async fn errors(connection: &mut dyn Connection) -> Result<()> {
+    assert!(
+        connection
+            .query("SELECT missing FROM sample", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute("INSERT INTO sample VALUES (1, 'duplicate')", &[])
+            .await
+            .is_err()
+    );
+    assert!(connection.query("INVALID SQL SYNTAX", &[]).await.is_err());
+    assert!(connection.query("SELECT 1", &[&1i32]).await.is_err());
+    assert_eq!(scalar(connection, "SELECT 42", None).await?, Value::I32(42));
+    Ok(())
+}

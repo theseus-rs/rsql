@@ -25,12 +25,7 @@ pub(crate) async fn bind_array(
     .await?
     .as_string()
     .map_err(jdbc_error)?;
-    // PostgreSQL reports _int4; other drivers report INTEGER ARRAY or INTEGER[].
-    let base = name
-        .strip_prefix('_')
-        .or_else(|| name.strip_suffix(" ARRAY"))
-        .or_else(|| name.strip_suffix("[]"))
-        .unwrap_or(&name);
+    let base = array_element_type(&name);
     let name = java_string(vm, base).await?;
     let objects = object_array(vm, values).await?;
     let array = invoke(
@@ -144,4 +139,101 @@ pub(crate) async fn boxed_value(vm: &VM, value: &Value) -> Result<JavaValue> {
     vm.object(class, descriptor, &[argument])
         .await
         .map_err(jdbc_error)
+}
+
+// PostgreSQL reports _int4; other drivers report INTEGER ARRAY or INTEGER[].
+fn array_element_type(name: &str) -> &str {
+    name.strip_prefix('_')
+        .or_else(|| name.strip_suffix(" ARRAY"))
+        .or_else(|| name.strip_suffix("[]"))
+        .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_vm::ConfigurationBuilder;
+
+    #[test]
+    fn array_element_type_strips_driver_conventions() {
+        assert_eq!(array_element_type("_int4"), "int4");
+        assert_eq!(array_element_type("INTEGER ARRAY"), "INTEGER");
+        assert_eq!(array_element_type("INTEGER[]"), "INTEGER");
+        assert_eq!(array_element_type("TEXT"), "TEXT");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn boxed_values_and_object_arrays() -> Result<()> {
+        let vm = VM::new(ConfigurationBuilder::new().build().map_err(jdbc_error)?)
+            .await
+            .map_err(jdbc_error)?;
+
+        let values = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::I8(-8),
+            Value::I16(-16),
+            Value::I32(-32),
+            Value::I64(-64),
+            Value::I128(128),
+            Value::U8(8),
+            Value::U16(16),
+            Value::U32(32),
+            Value::U64(64),
+            Value::U128(128),
+            Value::F32(1.5),
+            Value::F64(2.5),
+            Value::Bytes(vec![1, 2, 3]),
+            Value::String("hello".into()),
+            Value::Map(std::iter::once((Value::String("k".into()), Value::I32(1))).collect()),
+            Value::Uuid(
+                "123e4567-e89b-12d3-a456-426614174000"
+                    .parse()
+                    .expect("uuid"),
+            ),
+            Value::Date("2024-02-29".parse()?),
+            Value::Time("12:34:56".parse()?),
+            Value::DateTime("2024-02-29T12:34:56".parse()?),
+            Value::Decimal("12.34".parse().expect("decimal")),
+        ];
+        for value in &values {
+            let boxed = boxed_value(&vm, value).await?;
+            assert_eq!(boxed.is_null(), value.is_null());
+        }
+
+        let mixed = object_array(&vm, &[Value::I32(1), Value::String("two".into())]).await?;
+        assert_eq!(
+            mixed
+                .as_reference()
+                .map_err(jdbc_error)?
+                .class_name()
+                .map_err(jdbc_error)?,
+            "[Ljava/lang/Object;"
+        );
+
+        let bytes_array = boxed_value(
+            &vm,
+            &Value::Array(vec![Value::Bytes(vec![1, 2]), Value::Null]),
+        )
+        .await?;
+        assert_eq!(
+            bytes_array
+                .as_reference()
+                .map_err(jdbc_error)?
+                .class_name()
+                .map_err(jdbc_error)?,
+            "[[B"
+        );
+
+        let empty = object_array(&vm, &[]).await?;
+        assert_eq!(
+            empty
+                .as_reference()
+                .map_err(jdbc_error)?
+                .class_name()
+                .map_err(jdbc_error)?,
+            "[Ljava/lang/Object;"
+        );
+        Ok(())
+    }
 }

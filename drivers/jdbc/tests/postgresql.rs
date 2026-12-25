@@ -802,6 +802,10 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
         "unexpected view column metadata"
     );
     ensure!(schema.get("parent_view").is_none(), "a view is not a table");
+    ensure!(
+        schema.get("parent_label").is_none(),
+        "an index is not a table"
+    );
     ensure!(schema.get_view("parent").is_none(), "a table is not a view");
     let pattern = schema
         .get("pattern_1")

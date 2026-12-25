@@ -76,7 +76,8 @@ impl Connection {
                     .ok_or_else(|| jdbc_error("Classpath must be valid UTF-8"))
             })
             .collect::<Result<_>>()?;
-        let mut configuration = ConfigurationBuilder::new();
+        let mut configuration =
+            ConfigurationBuilder::new().add_runtime_argument("--enable-native-access=ALL-UNNAMED");
         if !paths.is_empty() {
             configuration = configuration.class_path(ClassPath::from(paths.as_slice()));
         }
@@ -232,16 +233,7 @@ impl rsql_driver::Connection for Connection {
     }
 
     fn match_statement(&self, statement: &Statement) -> StatementMetadata {
-        if self.is_h2
-            && matches!(
-                statement,
-                Statement::ShowTables { .. }
-                    | Statement::ShowSchemas { .. }
-                    | Statement::ShowColumns { .. }
-                    | Statement::ShowVariable { .. }
-                    | Statement::Call(_)
-            )
-        {
+        if self.is_h2 && is_h2_query_statement(statement) {
             StatementMetadata::Query
         } else {
             self.default_match_statement(statement)
@@ -359,4 +351,95 @@ fn local_future<F: Future>(future: F) -> send_wrapper::SendWrapper<F> {
 #[cfg(not(target_family = "wasm"))]
 const fn local_future<F: Future>(future: F) -> F {
     future
+}
+
+const fn is_h2_query_statement(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::ShowTables { .. }
+            | Statement::ShowSchemas { .. }
+            | Statement::ShowColumns { .. }
+            | Statement::ShowVariable { .. }
+            | Statement::Call(_)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser;
+
+    #[test]
+    fn h2_query_statement_classification() {
+        for (sql, expected) in [
+            ("SHOW TABLES", true),
+            ("SHOW SCHEMAS", true),
+            ("SHOW COLUMNS FROM person", true),
+            ("SHOW TIME ZONE", true),
+            ("CALL H2VERSION()", true),
+            ("SELECT 1", false),
+            ("INSERT INTO person VALUES (1)", false),
+        ] {
+            let statements = Parser::parse_sql(&GenericDialect {}, sql).expect("valid SQL");
+            assert_eq!(is_h2_query_statement(&statements[0]), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn vm_error_formats_non_throwable() {
+        let error = vm_error(ristretto_vm::Error::InternalError("boom".into()));
+        assert!(error.to_string().contains("JDBC:"));
+        assert!(error.to_string().contains("boom"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_non_utf8_classpath() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let options = Options {
+            url: "jdbc:test:db".into(),
+            driver: None,
+            classpath: vec![PathBuf::from(OsString::from_vec(vec![0xff]))],
+            dependencies: Vec::new(),
+        };
+        let error = Connection::new("jdbc:test:db", options)
+            .await
+            .expect_err("non-UTF-8 classpath should fail");
+        assert!(error.to_string().contains("UTF-8"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_classpath_and_invoke_errors() -> Result<()> {
+        let options = Options {
+            url: "jdbc:missing:db".into(),
+            driver: None,
+            classpath: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        assert!(Connection::new("jdbc:missing:db", options).await.is_err());
+
+        let vm = VM::new(ConfigurationBuilder::new().build().map_err(jdbc_error)?)
+            .await
+            .map_err(vm_error)?;
+        let object = vm
+            .object("java.lang.Object", "", &[] as &[JavaValue])
+            .await
+            .map_err(vm_error)?;
+
+        let invalid_sig = invoke(&vm, &object, "no_parens", &[])
+            .await
+            .expect_err("invalid signature should fail");
+        assert!(invalid_sig.to_string().contains("Invalid method signature"));
+
+        let missing_method = invoke(&vm, &object, "nonExistentMethod()V", &[])
+            .await
+            .expect_err("missing method should fail");
+        assert!(missing_method.to_string().contains("not found"));
+
+        Ok(())
+    }
 }

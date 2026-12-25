@@ -10,6 +10,25 @@ use std::collections::BTreeMap;
 
 type Record = BTreeMap<String, Value>;
 
+enum TableKind {
+    Table,
+    View,
+}
+
+fn table_kind(kind: &str) -> Option<TableKind> {
+    let kind = kind.to_ascii_uppercase();
+    if kind.contains("SYSTEM") || kind.contains("INDEX") || kind.contains("SEQUENCE") {
+        return None;
+    }
+    if kind.contains("VIEW") {
+        Some(TableKind::View)
+    } else if kind.contains("TABLE") || kind.contains("TEMPORARY") {
+        Some(TableKind::Table)
+    } else {
+        None
+    }
+}
+
 fn escape_pattern(name: &str, escape: &str) -> String {
     if escape.is_empty() {
         return name.to_owned();
@@ -36,6 +55,13 @@ async fn records(
         rows.push(columns.iter().cloned().zip(row.iter().cloned()).collect());
     }
     Ok(rows)
+}
+
+fn is_unique(row: &Record) -> bool {
+    matches!(
+        row.get("NON_UNIQUE"),
+        Some(Value::Bool(false) | Value::I8(0) | Value::I16(0) | Value::I32(0) | Value::I64(0))
+    )
 }
 
 fn string(record: &Record, name: &str) -> String {
@@ -133,8 +159,10 @@ async fn tables(
     let wildcard = java_string(vm, "%").await?;
     let tables = records(vm, jdbc, "getTables(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/ResultSet;", &[current_catalog.clone(), schema_pattern.clone(), wildcard, JavaValue::Object(None)]).await?;
     for record in tables {
+        let Some(kind) = table_kind(&string(&record, "TABLE_TYPE")) else {
+            continue;
+        };
         let name = string(&record, "TABLE_NAME");
-        let kind = string(&record, "TABLE_TYPE");
         let arguments = [
             current_catalog.clone(),
             current_schema.clone(),
@@ -159,19 +187,22 @@ async fn tables(
                 )
             })
             .collect();
-        if kind.contains("VIEW") {
-            let mut view = View::new(name);
-            for column in columns {
-                view.add_column(column);
+        match kind {
+            TableKind::View => {
+                let mut view = View::new(name);
+                for column in columns {
+                    view.add_column(column);
+                }
+                schema.add_view(view);
             }
-            schema.add_view(view);
-        } else {
-            let mut table = Table::new(name);
-            for column in columns {
-                table.add_column(column);
+            TableKind::Table => {
+                let mut table = Table::new(name);
+                for column in columns {
+                    table.add_column(column);
+                }
+                keys(vm, jdbc, &arguments, &mut table).await?;
+                schema.add(table);
             }
-            keys(vm, jdbc, &arguments, &mut table).await?;
-            schema.add(table);
         }
     }
     Ok(())
@@ -201,9 +232,7 @@ async fn keys(vm: &VM, jdbc: &JavaValue, arguments: &[JavaValue], table: &mut Ta
     }
     for (name, mut rows) in groups {
         rows.sort_by_key(|row| ordinal(row, "ORDINAL_POSITION"));
-        let unique = rows
-            .first()
-            .is_some_and(|row| matches!(row.get("NON_UNIQUE"), Some(Value::Bool(false))));
+        let unique = rows.first().is_some_and(is_unique);
         table.add_index(Index::new(
             name,
             rows.iter()
@@ -234,4 +263,87 @@ async fn keys(vm: &VM, jdbc: &JavaValue, arguments: &[JavaValue], table: &mut Ta
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_kind_classification() {
+        for kind in [
+            "TABLE",
+            "BASE TABLE",
+            "FOREIGN TABLE",
+            "PARTITIONED TABLE",
+            "VIRTUAL TABLE",
+            "TEMPORARY TABLE",
+            "GLOBAL TEMPORARY",
+            "LOCAL TEMPORARY",
+            "table",
+        ] {
+            assert!(matches!(table_kind(kind), Some(TableKind::Table)), "{kind}");
+        }
+        for kind in ["VIEW", "MATERIALIZED VIEW", "TEMPORARY VIEW", "view"] {
+            assert!(matches!(table_kind(kind), Some(TableKind::View)), "{kind}");
+        }
+        for kind in [
+            "SYSTEM TABLE",
+            "SYSTEM VIEW",
+            "SYSTEM INDEX",
+            "SYSTEM TOAST TABLE",
+            "INDEX",
+            "PARTITIONED INDEX",
+            "SEQUENCE",
+            "TEMPORARY SEQUENCE",
+            "TYPE",
+            "",
+        ] {
+            assert!(table_kind(kind).is_none(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn escape_pattern_handles_empty_and_special_characters() {
+        assert_eq!(escape_pattern("a_b%c", ""), "a_b%c");
+        assert_eq!(escape_pattern(r"a_b%c\d", r"\"), r"a\_b\%c\\d");
+    }
+
+    #[test]
+    fn is_unique_supports_booleans_and_integers() {
+        for value in [
+            Value::Bool(false),
+            Value::I8(0),
+            Value::I16(0),
+            Value::I32(0),
+            Value::I64(0),
+        ] {
+            let record = Record::from([("NON_UNIQUE".into(), value)]);
+            assert!(is_unique(&record));
+        }
+        for value in [Value::Bool(true), Value::I32(1), Value::Null] {
+            let record = Record::from([("NON_UNIQUE".into(), value)]);
+            assert!(!is_unique(&record));
+        }
+        assert!(!is_unique(&Record::new()));
+    }
+
+    #[test]
+    fn record_helpers() {
+        let record = Record::from([
+            ("str".into(), Value::String("abc".into())),
+            ("null".into(), Value::Null),
+            ("ord".into(), Value::I32(3)),
+            ("bad_ord".into(), Value::String("nan".into())),
+        ]);
+        assert_eq!(string(&record, "str"), "abc");
+        assert_eq!(string(&record, "null"), "");
+        assert_eq!(string(&record, "missing"), "");
+        assert_eq!(optional(&record, "str").as_deref(), Some("abc"));
+        assert_eq!(optional(&record, "null"), None);
+        assert_eq!(optional(&record, "missing"), None);
+        assert_eq!(ordinal(&record, "ord"), 3);
+        assert_eq!(ordinal(&record, "bad_ord"), 0);
+        assert_eq!(ordinal(&record, "missing"), 0);
+    }
 }
