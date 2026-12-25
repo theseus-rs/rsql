@@ -348,6 +348,7 @@ mod tests {
             ValueRef::Str("hello"),
             ValueRef::Bytes(&bytes),
             ValueRef::Decimal(rust_decimal::Decimal::new(123, 2)),
+            ValueRef::Date(jiff::civil::Date::constant(2024, 1, 2)),
             ValueRef::Array(ArrayRef::Owned(arr_items)),
         ];
         let attrs = to_dynamodb_params(&values);
@@ -365,7 +366,8 @@ mod tests {
             AttributeValue::B(aws_sdk_dynamodb::primitives::Blob::new(vec![0x01, 0x02]))
         );
         assert_eq!(attrs[16], AttributeValue::N("1.23".to_string()));
-        assert!(matches!(attrs[17], AttributeValue::S(_)));
+        assert_eq!(attrs[17], AttributeValue::S("2024-01-02".to_string()));
+        assert!(matches!(attrs[18], AttributeValue::S(_)));
     }
 
     #[tokio::test]

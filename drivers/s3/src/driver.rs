@@ -205,10 +205,19 @@ mod tests {
             Driver::region(&params).map(|r| r.as_ref().to_string()),
             Some("us-east-1".to_string())
         );
+        assert!(Driver::region(&HashMap::new()).is_none());
         assert_eq!(
             Driver::endpoint_url(&parsed, &params),
             Some("http://localhost:9000".to_string())
         );
+
+        let default_port_url = Url::parse("s3://ak:sk@my-bucket/file.csv")?;
+        assert_eq!(
+            Driver::endpoint_url(&default_port_url, &params),
+            Some("http://my-bucket:443".to_string())
+        );
+        let no_host = Url::parse("s3:///bucket/file.csv")?;
+        assert!(Driver::endpoint_url(&no_host, &params).is_none());
 
         let no_user = Url::parse("s3://bucket/key.csv")?;
         assert!(Driver::credentials(&no_user, &HashMap::new()).is_none());
@@ -220,6 +229,28 @@ mod tests {
         assert!(ft.media_types().contains(&"text/csv"));
         let fallback = Driver::file_type("text/plain", &csv_path)?;
         assert_ne!(fallback.extensions(), [] as [&str; 0]);
+        let fallback_octet = Driver::file_type("application/octet-stream", &csv_path)?;
+        assert_ne!(fallback_octet.extensions(), [] as [&str; 0]);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_retrieve_file_url_validation() {
+        let dir = TempDir::new().expect("temp dir");
+        assert!(
+            Driver::retrieve_file("s3://localhost:9000/onlybucket?scheme=http", dir.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            Driver::retrieve_file("s3:///no-host", dir.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            Driver::retrieve_file("s3:///bucket/key?scheme=http", dir.path())
+                .await
+                .is_err()
+        );
     }
 }

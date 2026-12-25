@@ -1416,4 +1416,68 @@ mod tests {
             ]))
         );
     }
+
+    #[cfg(feature = "format")]
+    #[test]
+    fn test_value_formatter_date_time() {
+        let date = civil::date(2024, 3, 15);
+        let time = civil::time(10, 20, 30, 0);
+        let datetime = DateTime::from_parts(date, time);
+        let fmt = ValueFormatter::new("en").unwrap();
+        assert_ne!(fmt.format_date(&date), "");
+        assert_ne!(fmt.format_time(&time), "");
+        assert_ne!(fmt.format_datetime(&datetime), "");
+    }
+
+    #[test]
+    fn test_value_formatter_date_time_and_value_hash() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let date = civil::date(2024, 3, 15);
+        let time = civil::time(10, 20, 30, 0);
+        let datetime = DateTime::from_parts(date, time);
+
+        let mut map1 = IndexMap::new();
+        map1.insert(Value::String("k".to_string()), Value::I32(1));
+        let mut map2 = IndexMap::new();
+        map2.insert(Value::String("k".to_string()), Value::I32(1));
+        map2.insert(Value::String("k2".to_string()), Value::I32(2));
+        assert_ne!(
+            Value::Map(Box::new(map1.clone())),
+            Value::Map(Box::new(map2))
+        );
+
+        let values = [
+            Value::Null,
+            Value::Bool(true),
+            Value::Bytes(vec![1, 2]),
+            Value::I8(1),
+            Value::I16(2),
+            Value::I32(3),
+            Value::I64(4),
+            Value::I128(5),
+            Value::U8(6),
+            Value::U16(7),
+            Value::U32(8),
+            Value::U64(9),
+            Value::U128(10),
+            Value::F32(1.5),
+            Value::F64(2.5),
+            Value::String("abc".to_string()),
+            Value::Decimal(Decimal::from_str("12.34").unwrap()),
+            Value::Date(date),
+            Value::Time(time),
+            Value::DateTime(datetime),
+            Value::Uuid(Uuid::nil()),
+            Value::Array(vec![Value::I32(1)]),
+            Value::Map(Box::new(map1)),
+        ];
+        for value in &values {
+            let mut hasher1 = DefaultHasher::new();
+            value.hash(&mut hasher1);
+            let mut hasher2 = DefaultHasher::new();
+            value.hash(&mut hasher2);
+            assert_eq!(hasher1.finish(), hasher2.finish());
+        }
+    }
 }

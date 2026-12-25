@@ -229,6 +229,26 @@ mod tests {
 
         let num = Value::I64(42);
         assert_eq!(truncate_value(&num, 2), Value::I64(42));
+
+        let arr = Value::Array(vec![Value::String("0123456789".to_string()), Value::I64(1)]);
+        assert_eq!(
+            truncate_value(&arr, 4),
+            Value::Array(vec![
+                Value::String("0123... [truncated 6 bytes]".to_string()),
+                Value::I64(1),
+            ])
+        );
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_truncate_value_map() {
+        let map = Value::from(serde_json::json!({"longkey": "longvalue"}));
+        let truncated_map = truncate_value(&map, 4);
+        let expected_map = Value::from(serde_json::json!({
+            "long... [truncated 3 bytes]": "long... [truncated 5 bytes]"
+        }));
+        assert_eq!(truncated_map, expected_map);
     }
 
     #[cfg(feature = "json")]

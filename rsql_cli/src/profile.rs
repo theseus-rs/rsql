@@ -572,4 +572,284 @@ mod tests {
         assert!(store.load_all()?.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn test_profile_cli_text_mode_and_errors() {
+        let dir = TempDir::new().unwrap();
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+        let text_cfg = Configuration {
+            agent_mode: false,
+            results_format: "psql".to_string(),
+            ..Default::default()
+        };
+
+        // Empty list in text mode
+        let mut out = Vec::new();
+        execute_profile_command(
+            ProfileArgs {
+                action: ProfileAction::List,
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("No profiles configured.")
+        );
+
+        // Show, Remove, and Add validation errors
+        assert!(
+            execute_profile_command(
+                ProfileArgs {
+                    action: ProfileAction::Show {
+                        name: "missing".to_string(),
+                    },
+                },
+                &text_cfg,
+                &store,
+                &keystore,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            execute_profile_command(
+                ProfileArgs {
+                    action: ProfileAction::Remove {
+                        name: "missing".to_string(),
+                    },
+                },
+                &text_cfg,
+                &store,
+                &keystore,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+
+        let mut bad_add = sample_add_args();
+        bad_add.timeout = Some("not-a-duration".to_string());
+        assert!(
+            execute_profile_command(
+                ProfileArgs {
+                    action: ProfileAction::Add(bad_add),
+                },
+                &text_cfg,
+                &store,
+                &keystore,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_profile_cli_text_mode_add_list_show_and_secrets() {
+        let dir = TempDir::new().unwrap();
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+        let text_cfg = Configuration {
+            agent_mode: false,
+            results_format: "psql".to_string(),
+            ..Default::default()
+        };
+
+        // Add in text mode with secret + plain profile without flags
+        let mut out = Vec::new();
+        execute_profile_command(
+            ProfileArgs {
+                action: ProfileAction::Add(sample_add_args()),
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+            &mut out,
+        )
+        .unwrap();
+        let add_txt = String::from_utf8(out).unwrap();
+        assert!(add_txt.contains("Saved profile 'analytics'"));
+        assert!(add_txt.contains("Secret stored in OS keystore."));
+
+        execute_profile_command(
+            ProfileArgs {
+                action: ProfileAction::Add(AddProfileArgs {
+                    name: "local".to_string(),
+                    url: "sqlite://".to_string(),
+                    description: None,
+                    format: None,
+                    header: None,
+                    footer: None,
+                    limit: None,
+                    max_cell_bytes: None,
+                    bail: None,
+                    read_only: None,
+                    sql_only: None,
+                    timeout: None,
+                    secret: None,
+                    secret_stdin: false,
+                }),
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        execute_profile_command(
+            ProfileArgs {
+                action: ProfileAction::List,
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+            &mut out,
+        )
+        .unwrap();
+        let list_txt = String::from_utf8(out).unwrap();
+        assert!(list_txt.contains("[read-only, sql-only, keystore-secret]"));
+        assert!(list_txt.contains("local: sqlite://"));
+
+        let json_cfg = Configuration {
+            agent_mode: true,
+            results_format: "json".to_string(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        execute_profile_command(
+            ProfileArgs {
+                action: ProfileAction::Show {
+                    name: "local".to_string(),
+                },
+            },
+            &json_cfg,
+            &store,
+            &keystore,
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\"local\""));
+    }
+
+    fn local_add_args() -> AddProfileArgs {
+        AddProfileArgs {
+            name: "local".to_string(),
+            url: "sqlite://".to_string(),
+            description: None,
+            format: None,
+            header: None,
+            footer: None,
+            limit: None,
+            max_cell_bytes: None,
+            bail: None,
+            read_only: None,
+            sql_only: None,
+            timeout: None,
+            secret: None,
+            secret_stdin: false,
+        }
+    }
+
+    fn run_profile_action(
+        action: ProfileAction,
+        cfg: &Configuration,
+        store: &ProfileStore,
+        keystore: &MemoryKeystore,
+    ) -> Result<String> {
+        let mut out = Vec::new();
+        execute_profile_command(ProfileArgs { action }, cfg, store, keystore, &mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    #[test]
+    fn test_profile_cli_text_mode_secret_lifecycle() {
+        let dir = TempDir::new().unwrap();
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+        let text_cfg = Configuration {
+            agent_mode: false,
+            results_format: "psql".to_string(),
+            ..Default::default()
+        };
+        let json_cfg = Configuration {
+            agent_mode: true,
+            results_format: "json".to_string(),
+            ..Default::default()
+        };
+
+        run_profile_action(
+            ProfileAction::Add(local_add_args()),
+            &text_cfg,
+            &store,
+            &keystore,
+        )
+        .unwrap();
+
+        let show_txt = run_profile_action(
+            ProfileAction::Show {
+                name: "local".to_string(),
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+        )
+        .unwrap();
+        assert!(show_txt.contains("OS keystore secret: none"));
+
+        // SetSecret in agent mode without secret fails
+        assert!(
+            run_profile_action(
+                ProfileAction::SetSecret {
+                    name: "local".to_string(),
+                    secret: None,
+                    secret_stdin: false,
+                },
+                &json_cfg,
+                &store,
+                &keystore,
+            )
+            .is_err()
+        );
+
+        let set_txt = run_profile_action(
+            ProfileAction::SetSecret {
+                name: "local".to_string(),
+                secret: Some("pw".to_string()),
+                secret_stdin: false,
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+        )
+        .unwrap();
+        assert!(set_txt.contains("Stored secret"));
+
+        let del_txt = run_profile_action(
+            ProfileAction::DeleteSecret {
+                name: "local".to_string(),
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+        )
+        .unwrap();
+        assert!(del_txt.contains("Deleted secret"));
+
+        let rm_txt = run_profile_action(
+            ProfileAction::Remove {
+                name: "local".to_string(),
+            },
+            &text_cfg,
+            &store,
+            &keystore,
+        )
+        .unwrap();
+        assert!(rm_txt.contains("Removed profile 'local'"));
+    }
 }

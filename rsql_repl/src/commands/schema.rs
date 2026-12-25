@@ -574,4 +574,88 @@ mod tests {
 
         assert!(Command.execute(options).await.is_err());
     }
+
+    #[tokio::test]
+    async fn test_schema_dialects_ddl_details_and_flags() {
+        assert_ne!(Command.args("en"), "");
+        assert_ne!(Command.description("en"), "");
+        assert_eq!(
+            DialectStyle::from_dialect(&MySqlDialect {}).quote_identifier("a`b"),
+            "`a``b`"
+        );
+        assert_eq!(
+            DialectStyle::from_dialect(&MsSqlDialect {}).quote_identifier("a]b"),
+            "[a]]b]"
+        );
+        assert!(DialectStyle::MsSql.uses_top_clause());
+        assert!(!DialectStyle::MySql.uses_top_clause());
+
+        let mut table = Table::new("items");
+        table.add_column(Column::new("id", "INT", true, Some("0")));
+        table.set_primary_key(PrimaryKey::new("pk", vec!["id"], true));
+        table.add_index(Index::new("idx_id", vec!["id"], false));
+        let mut view = View::new("items_v");
+        view.add_column(Column::new("id", "INT", false, None));
+        let ddl = render_ddl(&sqlparser::dialect::GenericDialect {}, &[&table], &[&view]);
+        assert!(ddl.contains("DEFAULT 0"));
+        assert!(ddl.contains("/* inferred */"));
+        assert!(ddl.contains("CREATE INDEX"));
+        assert!(ddl.contains("-- VIEW items_v (id INT)"));
+
+        let metadata = sample_metadata();
+        let mut connection = MockConnection::new();
+        connection
+            .expect_metadata()
+            .returning(move || Ok(metadata.clone()));
+
+        // --json with columnar format + view filter
+        let mut config = Configuration {
+            color: false,
+            results_format: "columnar".to_string(),
+            ..Default::default()
+        };
+        let mut out = Output::default();
+        Command
+            .execute(CommandOptions {
+                configuration: &mut config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut connection,
+                history: &DefaultHistory::new(),
+                input: vec![
+                    ".schema".to_string(),
+                    "--json".to_string(),
+                    "active_users".to_string(),
+                ],
+                output: &mut out,
+            })
+            .await
+            .unwrap();
+        assert!(out.to_string().contains("\"active_users\""));
+
+        // Unknown --flag and extra positional arg
+        for input in [
+            vec![".schema".to_string(), "--unknown".to_string()],
+            vec![
+                ".schema".to_string(),
+                "users".to_string(),
+                "extra".to_string(),
+            ],
+        ] {
+            assert!(
+                Command
+                    .execute(CommandOptions {
+                        configuration: &mut config,
+                        command_manager: &CommandManager::default(),
+                        formatter_manager: &FormatterManager::default(),
+                        connection: &mut connection,
+                        history: &DefaultHistory::new(),
+                        input,
+                        output: &mut Output::default(),
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }

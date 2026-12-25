@@ -502,4 +502,232 @@ mod tests {
         assert_eq!(parsed["columns"][0]["top_values"][0]["count"], 5);
         Ok(())
     }
+
+    fn sample_profile_metadata() -> Metadata {
+        let mut metadata = Metadata::default();
+        let mut catalog = Catalog::new("main", true);
+        let mut schema = Schema::new("public", true);
+        let mut table = Table::new("items");
+        table.add_column(Column::new("a", "TEXT", false, None));
+        table.add_column(Column::new("b", "BLOB", false, None));
+        schema.add(table);
+        let mut view = rsql_drivers::View::new("items_v");
+        view.add_column(Column::new("a", "TEXT", false, None));
+        schema.add_view(view);
+        catalog.add(schema);
+        metadata.add(catalog);
+        metadata
+    }
+
+    #[tokio::test]
+    async fn test_profile_validation_errors() {
+        assert_ne!(Command.args("en"), "");
+        let metadata = sample_profile_metadata();
+        let mut config = Configuration::default();
+
+        assert!(
+            Command
+                .execute(CommandOptions {
+                    configuration: &mut config,
+                    command_manager: &CommandManager::default(),
+                    formatter_manager: &FormatterManager::default(),
+                    connection: &mut MockConnection::new(),
+                    history: &DefaultHistory::new(),
+                    input: vec![
+                        ".profile".to_string(),
+                        "items".to_string(),
+                        "bad".to_string(),
+                    ],
+                    output: &mut Output::default(),
+                })
+                .await
+                .is_err()
+        );
+
+        let mut empty_conn = MockConnection::new();
+        empty_conn
+            .expect_metadata()
+            .returning(|| Ok(Metadata::default()));
+        assert!(
+            Command
+                .execute(CommandOptions {
+                    configuration: &mut config,
+                    command_manager: &CommandManager::default(),
+                    formatter_manager: &FormatterManager::default(),
+                    connection: &mut empty_conn,
+                    history: &DefaultHistory::new(),
+                    input: vec![".profile".to_string(), "items".to_string()],
+                    output: &mut Output::default(),
+                })
+                .await
+                .is_err()
+        );
+
+        let mut conn_unknown = MockConnection::new();
+        conn_unknown
+            .expect_metadata()
+            .returning(move || Ok(metadata.clone()));
+        assert!(
+            Command
+                .execute(CommandOptions {
+                    configuration: &mut config,
+                    command_manager: &CommandManager::default(),
+                    formatter_manager: &FormatterManager::default(),
+                    connection: &mut conn_unknown,
+                    history: &DefaultHistory::new(),
+                    input: vec![".profile".to_string(), "missing".to_string()],
+                    output: &mut Output::default(),
+                })
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_profile_table_format_columnar_view_and_fallbacks() {
+        let metadata = sample_profile_metadata();
+        let md_psql = metadata.clone();
+        let mut conn_psql = MockConnection::new();
+        conn_psql
+            .expect_metadata()
+            .returning(move || Ok(md_psql.clone()));
+        conn_psql.expect_query().returning(|sql, _| {
+            if sql == r#"SELECT COUNT(*) FROM "items""# {
+                Ok(Box::pin(MemoryQueryResult::new(
+                    vec!["cnt".to_string()],
+                    vec![vec![Value::I64(4)]],
+                )))
+            } else if sql.contains(r#"MIN("a")"#) {
+                Err(rsql_drivers::Error::IoError("no min".to_string()))
+            } else if sql == r#"SELECT COUNT("a"), COUNT(DISTINCT "a") FROM "items""# {
+                Ok(Box::pin(MemoryQueryResult::new(
+                    vec!["c".to_string(), "d".to_string()],
+                    vec![vec![Value::U64(4), Value::U64(1)]],
+                )))
+            } else if sql.contains(r#"GROUP BY "a""#) {
+                Ok(Box::pin(MemoryQueryResult::new(
+                    vec!["a".to_string(), "cnt".to_string()],
+                    vec![vec![Value::String("x".to_string()), Value::U64(4)]],
+                )))
+            } else if sql.contains(r#"COUNT("b")"#) && !sql.contains("DISTINCT") {
+                Ok(Box::pin(MemoryQueryResult::new(
+                    vec!["c".to_string()],
+                    vec![vec![Value::I32(2)]],
+                )))
+            } else {
+                Err(rsql_drivers::Error::IoError("unsupported".to_string()))
+            }
+        });
+
+        let mut psql_cfg = Configuration {
+            color: false,
+            results_format: "psql".to_string(),
+            query_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let mut out = Output::default();
+        Command
+            .execute(CommandOptions {
+                configuration: &mut psql_cfg,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut conn_psql,
+                history: &DefaultHistory::new(),
+                input: vec![".profile".to_string(), "items".to_string()],
+                output: &mut out,
+            })
+            .await
+            .unwrap();
+        assert!(out.to_string().contains("x (4)"));
+
+        let mut conn_view = MockConnection::new();
+        conn_view
+            .expect_metadata()
+            .returning(move || Ok(metadata.clone()));
+        conn_view.expect_query().returning(|_, _| {
+            Ok(Box::pin(MemoryQueryResult::new(
+                vec!["c".to_string()],
+                vec![vec![Value::I64(0)]],
+            )))
+        });
+        let mut col_cfg = Configuration {
+            color: false,
+            results_format: "columnar".to_string(),
+            ..Default::default()
+        };
+        let mut col_out = Output::default();
+        Command
+            .execute(CommandOptions {
+                configuration: &mut col_cfg,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut conn_view,
+                history: &DefaultHistory::new(),
+                input: vec![".profile".to_string(), "items_v".to_string()],
+                output: &mut col_out,
+            })
+            .await
+            .unwrap();
+        assert!(col_out.to_string().contains("\"row_count\":0"));
+    }
+
+    #[test]
+    fn test_value_to_u64_and_option_string() {
+        assert_eq!(value_to_u64(&Value::I8(1)), Some(1));
+        assert_eq!(value_to_u64(&Value::I16(2)), Some(2));
+        assert_eq!(value_to_u64(&Value::I32(3)), Some(3));
+        assert_eq!(value_to_u64(&Value::I64(4)), Some(4));
+        assert_eq!(value_to_u64(&Value::I128(5)), Some(5));
+        assert_eq!(value_to_u64(&Value::U8(6)), Some(6));
+        assert_eq!(value_to_u64(&Value::U16(7)), Some(7));
+        assert_eq!(value_to_u64(&Value::U32(8)), Some(8));
+        assert_eq!(value_to_u64(&Value::U64(9)), Some(9));
+        assert_eq!(value_to_u64(&Value::U128(10)), Some(10));
+        assert_eq!(value_to_u64(&Value::String(" 42 ".to_string())), Some(42));
+        assert_eq!(value_to_u64(&Value::Bool(true)), None);
+        assert_eq!(value_to_option_string(&Value::Null), None);
+        assert_eq!(
+            value_to_option_string(&Value::String("a".to_string())),
+            Some("a".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_profile_mssql_top_clause_and_description() {
+        assert_ne!(Command.description("en"), "");
+
+        let mut conn = MockConnection::new();
+        conn.expect_query().returning(|sql, _| {
+            if sql.contains("MIN([col])") {
+                Ok(Box::pin(MemoryQueryResult::new(
+                    vec![],
+                    vec![vec![
+                        Value::U64(2),
+                        Value::U64(1),
+                        Value::String("a".to_string()),
+                        Value::String("a".to_string()),
+                    ]],
+                )))
+            } else {
+                assert!(sql.contains("SELECT TOP 3"));
+                Ok(Box::pin(MemoryQueryResult::new(
+                    vec![],
+                    vec![vec![Value::String("a".to_string()), Value::U64(2)]],
+                )))
+            }
+        });
+        let col = profile_column(
+            &mut conn,
+            DialectStyle::MsSql,
+            "[t]",
+            "col",
+            "INT",
+            2,
+            3,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(col.top_values.len(), 1);
+    }
 }

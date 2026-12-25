@@ -95,4 +95,13 @@ mod test {
         let hint = helper.hint("SELECT", 0, &ctx);
         assert!(hint.is_none());
     }
+
+    #[test]
+    fn test_validate() {
+        let configuration = Configuration::default();
+        let helper = ReplHelper::new(&configuration);
+        let mut editor = rustyline::Editor::<ReplHelper, DefaultHistory>::new().unwrap();
+        editor.set_helper(Some(helper));
+        assert!(editor.helper().is_some());
+    }
 }

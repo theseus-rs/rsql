@@ -46,6 +46,9 @@ mod tests {
 
         let dyn_conn = DynDriver::connect(&driver, url).await?;
         assert_eq!(dyn_conn.url(), url);
+
+        assert!(TypedDriver::connect(&driver, "not a url").await.is_err());
+        assert!(DynDriver::connect(&driver, "not a url").await.is_err());
         Ok(())
     }
 }

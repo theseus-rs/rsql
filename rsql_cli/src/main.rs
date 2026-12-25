@@ -697,4 +697,103 @@ mod tests {
         assert!(command_output.contains(".quit"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_profile_and_shell_arg_overrides_and_welcome_no_color() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = rsql_core::MemoryKeystore::new();
+        store
+            .save(
+                "full",
+                Profile {
+                    url: "sqlite://".to_string(),
+                    format: Some("csv".to_string()),
+                    header: Some(false),
+                    footer: Some(false),
+                    limit: Some(123),
+                    max_cell_bytes: Some(512),
+                    bail_on_error: Some(true),
+                    read_only: Some(true),
+                    sql_only: Some(true),
+                    timeout: Some("10s".to_string()),
+                    ..Default::default()
+                },
+                None,
+                &keystore,
+            )
+            .unwrap();
+
+        let mut args = Args {
+            shell_args: ShellArgs {
+                profile: Some("full".to_string()),
+                header: Some(true),
+                timer: Some(false),
+                rows: Some(false),
+                changes: Some(false),
+                ..Default::default()
+            },
+            agent: AgentFlag::No,
+            color: Color::Never,
+            ..Default::default()
+        };
+        let cfg = configure_with_profile(
+            ConfigurationBuilder::new("rsql", "0.0.0").with_config_dir(dir.path()),
+            &mut args,
+            None,
+            true,
+            &keystore,
+        )
+        .unwrap();
+        assert_eq!(cfg.results_format, "csv");
+        assert!(cfg.results_header);
+        assert!(!cfg.results_footer);
+        assert!(!cfg.results_timer);
+        assert!(!cfg.results_rows);
+        assert!(!cfg.results_changes);
+        assert_eq!(cfg.results_limit, 123);
+        assert_eq!(cfg.results_max_cell_bytes, 512);
+        assert!(cfg.bail_on_error);
+        assert!(cfg.read_only);
+        assert!(cfg.sql_only);
+
+        // Missing profile returns error
+        let mut missing_args = Args {
+            shell_args: ShellArgs {
+                profile: Some("does_not_exist".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            configure_with_profile(
+                ConfigurationBuilder::new("rsql", "0.0.0").with_config_dir(dir.path()),
+                &mut missing_args,
+                None,
+                true,
+                &keystore,
+            )
+            .is_err()
+        );
+
+        // Welcome message with color=false and disable_update_check=true
+        let welcome_args = Args {
+            disable_update_check: true,
+            ..Default::default()
+        };
+        let welcome_cfg = Configuration {
+            program_name: "rsql".to_string(),
+            version: "0.0.0".to_string(),
+            locale: "en".to_string(),
+            color: false,
+            command_identifier: ".".to_string(),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        welcome_message(&welcome_args, &welcome_cfg, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(".help"));
+    }
 }

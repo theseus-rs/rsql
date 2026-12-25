@@ -984,4 +984,106 @@ mod test {
             .build();
         assert_eq!(zero_timeout.query_timeout, None);
     }
+
+    #[test]
+    fn test_load_configuration_all_options_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("custom.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+[global]
+bail_on_error = true
+read_only = true
+sql_only = true
+timeout = "12s"
+color = false
+command_identifier = "\\"
+echo = "prompt"
+locale = "en"
+
+[log]
+level = "info"
+rotation = "hourly"
+
+[shell]
+edit_mode = "vi"
+theme = "Solarized (dark)"
+
+[shell.history]
+enabled = false
+limit = 50
+ignore_dups = false
+
+[shell.smart]
+completions = false
+
+[results]
+changes = false
+footer = false
+format = "json"
+header = false
+limit = 25
+max_cell_bytes = 128
+rows = false
+timer = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = ConfigurationBuilder::new("custom", "1.0.0")
+            .with_config_dir(dir.path())
+            .build();
+        assert!(cfg.bail_on_error);
+        assert!(cfg.read_only);
+        assert!(cfg.sql_only);
+        assert_eq!(cfg.query_timeout, Some(Duration::from_secs(12)));
+        assert!(!cfg.color);
+        assert_eq!(cfg.command_identifier, "\\");
+        assert_eq!(cfg.echo, EchoMode::Prompt);
+        assert_eq!(cfg.log_level, LevelFilter::INFO);
+        assert_eq!(cfg.log_rotation, Rotation::HOURLY);
+        assert_eq!(cfg.edit_mode, EditMode::Vi);
+        assert_eq!(cfg.theme, "Solarized (dark)");
+        assert!(!cfg.history);
+        assert_eq!(cfg.history_limit, 50);
+        assert!(!cfg.history_ignore_dups);
+        assert!(!cfg.smart_completions);
+        assert!(!cfg.results_changes);
+        assert!(!cfg.results_footer);
+        assert_eq!(cfg.results_format, "json");
+        assert!(!cfg.results_header);
+        assert_eq!(cfg.results_limit, 25);
+        assert_eq!(cfg.results_max_cell_bytes, 128);
+        assert!(!cfg.results_rows);
+        assert!(!cfg.results_timer);
+    }
+
+    #[test]
+    fn test_load_configuration_rotations_edit_modes_and_durations() {
+        // Exercise minutely, never, invalid rotation, and invalid edit_mode
+        for (rotation, edit_mode, expect_err) in [
+            ("minutely", "emacs", false),
+            ("never", "emacs", false),
+            ("weekly", "emacs", true),
+            ("daily", "nano", true),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(
+                d.path().join("app.toml"),
+                format!(
+                    "[log]\nrotation = \"{rotation}\"\n[shell]\nedit_mode = \"{edit_mode}\"\ntheme = \"Solarized (dark)\"\n"
+                ),
+            )
+            .unwrap();
+            let cf = ConfigFile::new("app", d.path()).unwrap();
+            let mut c = Configuration::default();
+            assert_eq!(cf.load_configuration(&mut c).is_err(), expect_err);
+        }
+
+        // Parse duration error cases on suffixes
+        assert!(parse_duration("xms").is_err());
+        assert!(parse_duration("xm").is_err());
+        assert!(parse_duration("xh").is_err());
+    }
 }

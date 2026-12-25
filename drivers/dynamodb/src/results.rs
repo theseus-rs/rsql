@@ -326,6 +326,9 @@ mod tests {
             Value::Array(vec![Value::I128(10), Value::F64(2.5)])
         );
         assert!(convert_to_value("ns_bad", &AttributeValue::Ns(vec!["x".to_string()])).is_err());
+        assert!(
+            convert_to_value("ns_bad_float", &AttributeValue::Ns(vec!["x.y".to_string()])).is_err()
+        );
 
         let list = AttributeValue::L(vec![
             AttributeValue::S("a".to_string()),
