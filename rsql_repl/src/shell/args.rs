@@ -73,6 +73,10 @@ pub struct ShellArgs {
     #[arg(long, env = "RSQL_GLOBAL_TIMEOUT")]
     pub timeout: Option<String>,
 
+    /// Named connection profile from configuration (`profiles.toml` / `rsql.toml`).
+    #[arg(short = 'p', long, env = "RSQL_PROFILE")]
+    pub profile: Option<String>,
+
     /// The URL of the data source (database, file, or remote resource).
     #[arg(short, long, default_value = DEFAULT_URL, env = "DATABASE_URL")]
     pub url: String,
@@ -101,6 +105,7 @@ impl Default for ShellArgs {
             read_only: None,
             sql_only: None,
             timeout: None,
+            profile: None,
             url: DEFAULT_URL.to_string(),
             file: None,
             commands: vec![],
@@ -127,6 +132,7 @@ mod test {
         assert_eq!(args.read_only, None);
         assert_eq!(args.sql_only, None);
         assert_eq!(args.timeout, None);
+        assert_eq!(args.profile, None);
         assert_eq!(args.url, DEFAULT_URL);
         assert!(args.file.is_none());
         let empty_commands: Vec<String> = Vec::new();

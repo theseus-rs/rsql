@@ -14,7 +14,8 @@ determined):
 
 | File / Directory | Purpose |
 |------------------|---------|
-| `rsql.toml` | Persistent CLI configuration file. |
+| `rsql.toml` | Persistent CLI configuration file (may also define `[profiles.<name>]` sections). |
+| `profiles.toml` | CLI-managed named connection profiles created via `rsql profile` (secrets stored in OS keystore). |
 | `rsql.history` | Interactive REPL command history (when `shell.history.enabled = true`). |
 | `logs/` | Rolling diagnostic log files (filename prefix `rsql`, controlled by `[log]`). |
 | `last_update_check` | RFC 3339 timestamp of the last weekly interactive update check (`axoupdater`). |

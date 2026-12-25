@@ -40,6 +40,7 @@ rsql_core = { path = "../rsql_core", version = "0.21.0" }
 rsql_repl = { path = "../rsql_repl", version = "0.21.0", default-features = false, features = ["all"] }
 rust-i18n = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 supports-color = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 tracing = { workspace = true }

@@ -1,12 +1,28 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions intentionally panic when verification fails"
+    )
+)]
 
 /// Detection and resolution for AI coding agent execution environments.
 pub mod agent;
 /// Application configuration loading, builder, and runtime settings.
 pub mod configuration;
+/// Operating system keystore abstraction for storing connection profile secrets.
+pub mod keystore;
+/// Named connection profile storage, policy overrides, and URL secret resolution.
+pub mod profile;
 
 pub use agent::{
     AgentMode, DetectedAgent, detect_agent, detect_agent_with, resolve_agent_mode,
     resolve_agent_output_format,
 };
 pub use configuration::{Configuration, ConfigurationBuilder, EchoMode, EditMode, parse_duration};
+pub use keystore::{MemoryKeystore, OsKeystore, SecretStore};
+pub use profile::{
+    Profile, ProfileStore, SECRET_PLACEHOLDER, extract_url_secret, inject_url_secret, redact_url,
+    validate_profile_name,
+};

@@ -78,6 +78,7 @@ inquire = "0.9.5"
 jiff = "1.1.1"
 jiff-icu = "1.0.1"
 jwt-simple = { version = "0.15.6", default-features = false }
+keyring = "4.2.0"
 liblzma = { version = "0.4.9", features = ["static"] }
 lz4 = "1.28.1"
 mockall = "0.15.0"
@@ -123,6 +124,7 @@ tiberius = { version = "0.13.0", default-features = false }
 tokio = "1.55.0"
 tokio-postgres = "0.7.19"
 tokio-util = "0.7.20"
+toml = "1.2.3"
 # arrow-flight 60.2.0 pins tonic =0.14.9.
 tonic = "0.14.9"
 tracing = "0.1.45"
