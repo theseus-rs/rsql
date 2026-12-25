@@ -87,6 +87,13 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Set whether AI coding agent mode is active.
+    #[must_use]
+    pub const fn with_agent_mode(mut self, agent_mode: bool) -> Self {
+        self.configuration.agent_mode = agent_mode;
+        self
+    }
+
     /// Set the bail on error to use.
     #[must_use]
     pub const fn with_bail_on_error(mut self, bail_on_error: bool) -> Self {
@@ -246,7 +253,7 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn build(self) -> Configuration {
         if !cfg!(test) || self.configuration.log_level != LevelFilter::OFF {
-            create_subscriber(&self.configuration).init();
+            drop(create_subscriber(&self.configuration).try_init());
         }
         self.configuration
     }
@@ -345,6 +352,8 @@ pub struct Configuration {
     pub version: String,
     /// The directory containing the application configuration file.
     pub config_dir: Option<PathBuf>,
+    /// Whether AI coding agent mode is active.
+    pub agent_mode: bool,
     /// Whether to exit immediately after an error occurs.
     pub bail_on_error: bool,
     /// Whether ANSI color output is enabled.
@@ -397,6 +406,7 @@ impl Default for Configuration {
             program_name: String::new(),
             version: String::new(),
             config_dir: None,
+            agent_mode: false,
             bail_on_error: false,
             color: true,
             command_identifier: ".".to_string(),
@@ -681,6 +691,7 @@ mod test {
         let smart_completions = true;
 
         let configuration = ConfigurationBuilder::new(program_name, version)
+            .with_agent_mode(true)
             .with_bail_on_error(bail_on_error)
             .with_color(color)
             .with_command_identifier(command_identifier)
@@ -707,6 +718,7 @@ mod test {
 
         assert_eq!(configuration.program_name, program_name);
         assert_eq!(configuration.version, version);
+        assert!(configuration.agent_mode);
         assert_eq!(configuration.bail_on_error, bail_on_error);
         assert_eq!(configuration.color, color);
         assert_eq!(configuration.command_identifier, command_identifier);
@@ -745,6 +757,7 @@ mod test {
         assert_eq!(configuration.program_name, "");
         assert_eq!(configuration.version, "");
         assert_eq!(configuration.config_dir, None);
+        assert!(!configuration.agent_mode);
         assert!(!configuration.bail_on_error);
         assert!(configuration.color);
         assert_eq!(configuration.command_identifier, ".");

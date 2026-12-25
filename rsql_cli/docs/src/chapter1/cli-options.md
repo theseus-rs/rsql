@@ -26,6 +26,7 @@ session.
 | `--rows <BOOL>` | `RSQL_RESULTS_ROWS` | `true` | Show (`true`) or hide (`false`) the number of rows returned by queries. |
 | `--changes <BOOL>` | `RSQL_RESULTS_CHANGES` | `true` | Show (`true`) or hide (`false`) the number of rows affected by statements (`INSERT`, `UPDATE`, `DELETE`). |
 | `--limit <USIZE>` | `RSQL_RESULTS_LIMIT` | `100` | Maximum number of rows to display per query (`0` means no limit). |
+| `--agent <MODE>` | `RSQL_AGENT` | `auto` | Override AI coding agent detection: `auto`, `yes`, or `no`. |
 | `--color <MODE>` | `COLOR` | `auto` | Color output mode: `auto`, `always`, or `never`. Overrides `global.color` in `rsql.toml`. |
 | `--disable-update-check` | `DISABLE_UPDATE_CHECK` | `false` | Disable the weekly interactive update check (`axoupdater`). |
 | `--version` | — | — | Print the full `rsql` version (including OS and CPU architecture) and exit with status `0`. |
@@ -35,6 +36,15 @@ session.
 
 - **Boolean flags (`--header`, `--footer`, `--timer`, `--rows`, `--changes`):** Take an explicit
   boolean value (`true` or `false`), for example `--footer false` or `--header=false`.
+- **`--agent` auto-detection:** When `--agent` is set to `auto` (the default), `rsql` checks
+  standard AI coding agent environment variables (such as `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE`,
+  `CODEX_SANDBOX`, `CODEX_CI`, `CODEX_THREAD_ID`, `CURSOR_TRACE_ID`, `CURSOR_AGENT`,
+  `CURSOR_EXTENSION_HOST_ROLE=agent-exec`, `GEMINI_CLI`, `ANTIGRAVITY_AGENT`, `AUGMENT_AGENT`,
+  `OPENCODE=1`, `OPENCODE_CLIENT`, `REPL_ID`, `COPILOT_CLI`, `COPILOT_AGENT_SESSION_ID`) and the
+  `/opt/.devin` marker path. When an agent is detected (or `--agent yes` is passed), `rsql`
+  defaults output formatting to `json` (unless `--format` is explicitly set or `--version`/`--help`
+  is requested), disables ANSI color under `--color auto`, and suppresses the interactive welcome
+  banner and update check. Pass `--agent no` to disable agent mode.
 - **`--color` precedence:** Because `--color` defaults to `auto`, it always overrides `global.color`
   in `rsql.toml` when invoking the `rsql` CLI:
   - `auto` (default): enables color when stdout supports color (e.g., an interactive terminal) and
