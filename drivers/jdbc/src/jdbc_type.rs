@@ -97,3 +97,20 @@ impl TryFrom<i32> for JdbcType {
             .ok_or_else(|| Error::ConversionError(format!("Unknown JDBC type code: {code}")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_known_and_rejects_unknown_codes() -> Result<()> {
+        assert_eq!(JdbcType::try_from(-16)?, JdbcType::LongNVarchar);
+        assert_eq!(JdbcType::try_from(0)?, JdbcType::Null);
+        assert_eq!(JdbcType::try_from(4)?, JdbcType::Integer);
+        assert_eq!(JdbcType::try_from(2014)?, JdbcType::TimestampWithTimezone);
+
+        let error = JdbcType::try_from(9999).expect_err("unknown type code should fail");
+        assert!(error.to_string().contains("9999"));
+        Ok(())
+    }
+}

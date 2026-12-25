@@ -170,21 +170,13 @@ mod tests {
         let classpath = first?;
         assert_eq!(classpath, second?);
         assert_eq!(classpath.len(), 3);
-        let jar = std::fs::OpenOptions::new().read(true).write(true).open(
-            classpath
-                .first()
-                .ok_or_else(|| Error::IoError("Missing driver JAR".into()))?,
-        )?;
+        let jar = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&classpath[0])?;
         let modified = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
         jar.set_modified(modified)?;
-        assert_eq!(
-            std::fs::read(
-                classpath
-                    .first()
-                    .ok_or_else(|| Error::IoError("Missing driver JAR".into()))?
-            )?,
-            b"driver jar"
-        );
+        assert_eq!(std::fs::read(&classpath[0])?, b"driver jar");
         assert_eq!(
             resolve_classpath(
                 &resolver,
@@ -200,9 +192,7 @@ mod tests {
             .offline(true)
             .build()
             .map_err(resolver_error)?;
-        let missing = classpath
-            .last()
-            .ok_or_else(|| Error::IoError("Missing JAR".into()))?;
+        let missing = &classpath[2];
         let contents = std::fs::read(missing)?;
         std::fs::remove_file(missing)?;
         assert_eq!(
@@ -211,6 +201,72 @@ mod tests {
         );
         assert_eq!(std::fs::read(missing)?, contents);
         assert_eq!(std::fs::metadata(&classpath[0])?.modified()?, modified);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_dependencies_and_resolution_failure() -> Result<()> {
+        assert_eq!(driver_classpath(&[]).await?, Vec::<PathBuf>::new());
+
+        let server = MockServer::start().await;
+        Mock::given(path("/missing/driver/1.0/driver-1.0.pom"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let directory = tempfile::tempdir()?;
+        let repository = RemoteRepository::new("test", server.uri()).map_err(resolver_error)?;
+        let resolver = Resolver::builder()
+            .repositories(vec![repository])
+            .file_cache(FileCache::new(directory.path().join("repository")))
+            .build()
+            .map_err(resolver_error)?;
+        let destination = directory.path().join("artifacts");
+        assert_eq!(
+            resolve_classpath(&resolver, &destination, &[]).await?,
+            Vec::<PathBuf>::new()
+        );
+        let dependencies =
+            crate::Options::parse("jdbc:test:db?dependency=missing:driver:1.0")?.dependencies;
+        let error = resolve_classpath(&resolver, &destination, &dependencies)
+            .await
+            .expect_err("missing artifact should fail");
+        assert!(error.to_string().contains("JDBC Maven resolution:"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_artifact_validates_files_and_errors() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = tokio::fs::canonicalize(directory.path()).await?;
+
+        let missing = root.join("missing.jar");
+        assert!(!cached_artifact(&missing).await?);
+
+        let file = root.join("artifact.jar");
+        tokio::fs::write(&file, b"jar").await?;
+        assert!(cached_artifact(&file).await?);
+
+        let subdirectory = root.join("subdir");
+        tokio::fs::create_dir(&subdirectory).await?;
+        let error = cached_artifact(&subdirectory)
+            .await
+            .expect_err("directory should fail");
+        assert!(error.to_string().contains("Invalid JDBC cached artifact"));
+
+        let non_canonical = directory
+            .path()
+            .join("subdir")
+            .join("..")
+            .join("artifact.jar");
+        let error = cached_artifact(&non_canonical)
+            .await
+            .expect_err("non-canonical path should fail");
+        assert!(error.to_string().contains("Invalid JDBC cached artifact"));
+
+        // An embedded NUL byte triggers a non-NotFound I/O error across platforms.
+        let invalid_path = Path::new("invalid\0path");
+        assert!(cached_artifact(invalid_path).await.is_err());
+
         Ok(())
     }
 }

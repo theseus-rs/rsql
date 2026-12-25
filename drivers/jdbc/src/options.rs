@@ -1,5 +1,6 @@
 use ristretto_resolver::ArtifactCoordinate;
 use rsql_driver::{Error, Result};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use url::form_urlencoded;
 
@@ -18,6 +19,10 @@ impl Options {
     /// # Errors
     /// Returns an error for an invalid JDBC URL, Maven coordinate, or JVM option.
     pub fn parse(url: &str) -> Result<Self> {
+        Self::parse_with_classpath(url, std::env::var_os("CLASSPATH").as_deref())
+    }
+
+    fn parse_with_classpath(url: &str, default_classpath: Option<&OsStr>) -> Result<Self> {
         let (base, query) = url.split_once('?').unwrap_or((url, ""));
         let Some((protocol, _)) = base.strip_prefix("jdbc:").and_then(|s| s.split_once(':')) else {
             return Err(Error::InvalidUrl(
@@ -35,32 +40,31 @@ impl Options {
         };
         let mut database_parameters = Vec::new();
         for parameter in query.split('&').filter(|s| !s.is_empty()) {
-            let Some((key, value)) = form_urlencoded::parse(parameter.as_bytes()).next() else {
-                continue;
-            };
-            match key.as_ref() {
-                "driver" | "driver_class" => {
-                    if value.is_empty() || options.driver.is_some() {
-                        return Err(Error::InvalidUrl(
-                            "Specify one nonempty JDBC driver class".into(),
-                        ));
+            for (key, value) in form_urlencoded::parse(parameter.as_bytes()) {
+                match key.as_ref() {
+                    "driver" | "driver_class" => {
+                        if value.is_empty() || options.driver.is_some() {
+                            return Err(Error::InvalidUrl(
+                                "Specify one nonempty JDBC driver class".into(),
+                            ));
+                        }
+                        options.driver = Some(value.into_owned());
                     }
-                    options.driver = Some(value.into_owned());
-                }
-                "dependency" => {
-                    options.dependencies.push(value.parse().map_err(|error| {
-                        Error::InvalidUrl(format!("Invalid JDBC Maven dependency: {error}"))
-                    })?);
-                }
-                "classpath" => {
-                    if value.is_empty() {
-                        return Err(Error::InvalidUrl("JDBC classpath cannot be empty".into()));
+                    "dependency" => {
+                        options.dependencies.push(value.parse().map_err(|error| {
+                            Error::InvalidUrl(format!("Invalid JDBC Maven dependency: {error}"))
+                        })?);
                     }
-                    options
-                        .classpath
-                        .extend(std::env::split_paths(value.as_ref()));
+                    "classpath" => {
+                        if value.is_empty() {
+                            return Err(Error::InvalidUrl("JDBC classpath cannot be empty".into()));
+                        }
+                        options
+                            .classpath
+                            .extend(std::env::split_paths(value.as_ref()));
+                    }
+                    _ => database_parameters.push(parameter),
                 }
-                _ => database_parameters.push(parameter),
             }
         }
         if !database_parameters.is_empty() {
@@ -68,9 +72,9 @@ impl Options {
             options.url.push_str(&database_parameters.join("&"));
         }
         if options.classpath.is_empty()
-            && let Some(classpath) = std::env::var_os("CLASSPATH")
+            && let Some(classpath) = default_classpath
         {
-            options.classpath.extend(std::env::split_paths(&classpath));
+            options.classpath.extend(std::env::split_paths(classpath));
         }
         Ok(options)
     }
@@ -142,5 +146,22 @@ mod tests {
         ] {
             assert!(Options::parse(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn falls_back_to_default_classpath_when_unset_in_url() {
+        let joined = std::env::join_paths(["a.jar", "b.jar"]).expect("join paths");
+        let options = Options::parse_with_classpath("jdbc:sqlite::memory:", Some(&joined))
+            .expect("valid URL");
+        assert_eq!(
+            options.classpath,
+            [PathBuf::from("a.jar"), PathBuf::from("b.jar")]
+        );
+        let overridden = Options::parse_with_classpath(
+            "jdbc:sqlite::memory:?classpath=explicit.jar",
+            Some(&joined),
+        )
+        .expect("valid URL");
+        assert_eq!(overridden.classpath, [PathBuf::from("explicit.jar")]);
     }
 }

@@ -21,3 +21,16 @@ impl rsql_driver::Driver for Driver {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::Driver as _;
+
+    #[test]
+    fn identifier_and_file_type() {
+        let driver = Driver;
+        assert_eq!(driver.identifier(), "jdbc");
+        assert!(!driver.supports_file_type(FileType::from_bytes(b"SQLite format 3\0")));
+    }
+}
