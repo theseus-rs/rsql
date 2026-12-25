@@ -1,6 +1,5 @@
 use crate::SnowflakeError;
-use crate::results::{ColumnDefinition, SnowflakeQueryResult};
-use async_trait::async_trait;
+use crate::results::{ColumnDefinition, PartitionFetcher, SnowflakeQueryResult, take_data_rows};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use file_type::FileType;
 use jiff::civil::DateTime;
@@ -9,12 +8,16 @@ use jiff::{Timestamp, ToSpan};
 use jwt_simple::prelude::{Claims, Duration, RS256KeyPair, RS256PublicKey, RSAKeyPairLike};
 use reqwest::header::HeaderMap;
 use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{Metadata, QueryResult, Result, ToSql, Value};
+use rsql_driver::{
+    ColumnInfo, Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlparser::dialect::{Dialect, SnowflakeDialect};
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::future::{Future, ready};
+use std::sync::Arc;
 use url::Url;
 
 const DATE_FORMATS: (&str, &str) = ("YYYY-MM-DD", "%Y-%m-%d");
@@ -26,22 +29,29 @@ const DATETIME_TZ_FORMATS: (&str, &str) =
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = SnowflakeConnection;
+
     fn identifier(&self) -> &'static str {
         "snowflake"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
-        let password = parsed_url.password().map(ToString::to_string);
-        Ok(Box::new(SnowflakeConnection::new(url, password)?))
+    fn connect(&self, url: &str) -> impl Future<Output = Result<Self::Connection>> + Send {
+        let result = Url::parse(url)
+            .map_err(|error| InvalidUrl(error.to_string()))
+            .and_then(|parsed_url| {
+                let password = parsed_url.password().map(ToString::to_string);
+                SnowflakeConnection::new(url, password)
+            });
+        ready(result)
     }
 
     fn supports_file_type(&self, _file_type: &FileType) -> bool {
         false
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
 
 #[derive(Debug)]
 pub struct SnowflakeConnection {
@@ -210,40 +220,22 @@ impl SnowflakeConnection {
         Self::new_client(&token, "KEYPAIR_JWT")
     }
 
-    /// Request a subsequent data partition for a given statement handle.
-    ///
-    /// # Errors
-    /// Errors if the request to Snowflake fails.
-    async fn request_handle_partition(
-        &self,
-        handle: &str,
-        partition: usize,
-    ) -> Result<reqwest::Response> {
-        let url = format!("{}/{handle}", self.base_url);
-
-        self.client
-            .get(&url)
-            .query(&[("partition", partition.to_string())])
-            .send()
-            .await
-            .map_err(SnowflakeError::Request)
-            .map_err(|error| IoError(error.to_string()))
-    }
-
-    /// If this connection is configured to use a key pair, check if the JWT has expired and refresh it if necessary.
+    /// If this connection is configured to use a key pair, check if the JWT has expired and refresh
+    /// it if necessary, advancing `jwt_expires_at` by one hour.
     ///
     /// # Errors
     /// Errors if creating a new client with the key pair fails.
     fn check_jwt_refresh(&mut self) -> Result<()> {
         if let (Some(jwt_expires_at), Some(issuer), Some(subject), Some(key_pair)) = (
-            &self.jwt_expires_at,
+            self.jwt_expires_at,
             &self.issuer,
             &self.subject,
             &self.key_pair,
         ) {
             let now = Offset::UTC.to_datetime(Timestamp::now());
-            if *jwt_expires_at < now {
+            if jwt_expires_at < now {
                 self.client = Self::new_client_keypair(issuer, subject, key_pair)?;
+                self.jwt_expires_at = Some(now.checked_add(1.hour())?);
             }
         }
         Ok(())
@@ -256,7 +248,7 @@ impl SnowflakeConnection {
     async fn request_with_bindings(
         &mut self,
         sql: &str,
-        bindings: &serde_json::Value,
+        bindings: Option<serde_json::Value>,
     ) -> Result<reqwest::Response> {
         self.check_jwt_refresh()?;
         let mut body = json!({
@@ -271,10 +263,10 @@ impl SnowflakeConnection {
                 "TIMESTAMP_TZ_OUTPUT_FORMAT": DATETIME_TZ_FORMATS.0,
             }
         });
-        if !bindings.is_null() {
+        if let Some(bindings) = bindings {
             body.as_object_mut()
                 .ok_or_else(|| IoError("Snowflake request body is not a JSON object".to_string()))?
-                .insert("bindings".to_string(), bindings.clone());
+                .insert("bindings".to_string(), bindings);
         }
         self.client
             .post(&self.base_url)
@@ -283,18 +275,6 @@ impl SnowflakeConnection {
             .await
             .map_err(SnowflakeError::Request)
             .map_err(|error| IoError(error.to_string()))
-    }
-
-    /// Extract raw JSON row data from snowflake response.
-    fn extract_data_rows(result_data: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
-        let data = result_data
-            .get("data")
-            .and_then(serde_json::Value::as_array)
-            .ok_or(SnowflakeError::ResponseContent(
-                "Snowflake Response missing row data".into(),
-            ))
-            .map_err(|error| IoError(error.to_string()))?;
-        Ok(data.clone())
     }
 
     #[cfg(test)]
@@ -341,17 +321,24 @@ fn get_issuer_and_subject(public_key: &str, account: &str, user: &str) -> Result
     Ok((issuer, subject))
 }
 
-#[async_trait]
-impl rsql_driver::Connection for SnowflakeConnection {
-    fn url(&self) -> &String {
+impl TypedConnection for SnowflakeConnection {
+    type QueryResult<'c> = SnowflakeQueryResult;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values = rsql_driver::to_values(params);
-        let bindings = to_snowflake_bindings(&values);
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let bindings = to_snowflake_bindings(params);
         let response = self
-            .request_with_bindings(sql, &bindings)
+            .request_with_bindings(sql, bindings)
             .await?
             .error_for_status()
             .map_err(SnowflakeError::Response)
@@ -368,99 +355,101 @@ impl rsql_driver::Connection for SnowflakeConnection {
             .and_then(serde_json::Value::as_array)
             .and_then(|row| row.first())
             .and_then(serde_json::Value::as_str)
-            .ok_or(SnowflakeError::ResponseContent(
-                "Query executed: row count not found".into(),
-            ))
+            .ok_or_else(|| {
+                SnowflakeError::ResponseContent("Query executed: row count not found".into())
+            })
             .map_err(|error| IoError(error.to_string()))?
             .parse::<u64>()
-            .map_err(|e| {
+            .map_err(|error| {
                 SnowflakeError::ResponseContent(format!(
-                    "Query executed: row count not a number: {e}"
+                    "Query executed: row count not a number: {error}"
                 ))
             })
             .map_err(|error| IoError(error.to_string()))?;
         Ok(row_count)
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values = rsql_driver::to_values(params);
-        let bindings = to_snowflake_bindings(&values);
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let bindings = to_snowflake_bindings(params);
         let response = self
-            .request_with_bindings(sql, &bindings)
+            .request_with_bindings(sql, bindings)
             .await?
             .error_for_status()
             .map_err(SnowflakeError::Response)
             .map_err(|error| IoError(error.to_string()))?;
-        let response_json: serde_json::Value = response
+        let mut response_json: serde_json::Value = response
             .json()
             .await
-            .map_err(|e| SnowflakeError::ResponseContent(format!("Error parsing Response: {e}")))
+            .map_err(|error| {
+                SnowflakeError::ResponseContent(format!("Error parsing Response: {error}"))
+            })
             .map_err(|error| IoError(error.to_string()))?;
 
         let handle = response_json
             .get("statementHandle")
             .and_then(serde_json::Value::as_str)
-            .ok_or(SnowflakeError::ResponseContent(
-                "No handle in Response".into(),
-            ))
-            .map_err(|error| IoError(error.to_string()))?;
+            .ok_or_else(|| SnowflakeError::ResponseContent("No handle in Response".into()))
+            .map_err(|error| IoError(error.to_string()))?
+            .to_string();
         let result_set_metadata = response_json
             .get("resultSetMetaData")
-            .ok_or(SnowflakeError::ResponseContent(
-                "No result-set metadata in response".into(),
-            ))
+            .ok_or_else(|| {
+                SnowflakeError::ResponseContent("No result-set metadata in response".into())
+            })
             .map_err(|error| IoError(error.to_string()))?;
-        let partitions = result_set_metadata
+        let partition_count = result_set_metadata
             .get("partitionInfo")
             .and_then(serde_json::Value::as_array)
-            .ok_or(SnowflakeError::ResponseContent(
-                "No partition data in response".into(),
-            ))
-            .map_err(|error| IoError(error.to_string()))?;
+            .ok_or_else(|| SnowflakeError::ResponseContent("No partition data in response".into()))
+            .map_err(|error| IoError(error.to_string()))?
+            .len();
         let column_definitions: Vec<_> = result_set_metadata
             .get("rowType")
             .and_then(serde_json::Value::as_array)
-            .ok_or(SnowflakeError::ResponseContent(
-                "No ResultSet row type info in response".into(),
-            ))
+            .ok_or_else(|| {
+                SnowflakeError::ResponseContent("No ResultSet row type info in response".into())
+            })
             .map_err(|error| IoError(error.to_string()))?
             .iter()
             .map(ColumnDefinition::try_from_value)
             .collect::<Result<Vec<_>>>()?;
 
-        let column_names: Vec<_> = column_definitions
-            .iter()
-            .map(|value| value.name().to_string())
-            .collect();
+        let schema = ResultSchema::new(
+            column_definitions
+                .iter()
+                .map(|col| {
+                    ColumnInfo::with_type(col.name(), col.data_type(), col.native_type(), None)
+                })
+                .collect(),
+        );
 
-        let mut data_rows = Self::extract_data_rows(&response_json)?;
-        if partitions.len() > 1 {
-            for i in 1..partitions.len() {
-                let response = self
-                    .request_handle_partition(handle, i)
-                    .await?
-                    .error_for_status()
-                    .map_err(SnowflakeError::Response)
-                    .map_err(|error| IoError(error.to_string()))?;
-                let response_json: serde_json::Value = response
-                    .json()
-                    .await
-                    .map_err(|e| {
-                        SnowflakeError::ResponseContent(format!(
-                            "Error parsing partition response: {e}"
-                        ))
-                    })
-                    .map_err(|error| IoError(error.to_string()))?;
-                data_rows.extend(Self::extract_data_rows(&response_json)?);
-            }
-        }
+        let initial_rows = take_data_rows(&mut response_json)?;
+        let fetcher = (partition_count > 1).then(|| {
+            PartitionFetcher::new(
+                self.client.clone(),
+                self.base_url.clone(),
+                handle,
+                partition_count,
+            )
+        });
 
-        let query_result = SnowflakeQueryResult::new(column_names, column_definitions, data_rows);
-        Ok(Box::new(query_result))
+        Ok(SnowflakeQueryResult::new(
+            schema,
+            column_definitions,
+            initial_rows,
+            fetcher,
+        ))
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        Ok(Metadata::with_dialect(self.dialect()))
+    fn metadata(&mut self) -> impl Future<Output = Result<Arc<Metadata>>> + Send {
+        ready(Ok(Arc::new(Metadata::with_dialect(self.dialect()))))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
@@ -468,45 +457,45 @@ impl rsql_driver::Connection for SnowflakeConnection {
     }
 }
 
-fn to_snowflake_bindings(values: &[Value]) -> serde_json::Value {
+fn to_snowflake_bindings(values: &[ValueRef<'_>]) -> Option<serde_json::Value> {
     if values.is_empty() {
-        return serde_json::Value::Null;
+        return None;
     }
-    let mut bindings = serde_json::Map::new();
+    let mut bindings = serde_json::Map::with_capacity(values.len());
     for (i, value) in values.iter().enumerate() {
         let (sf_type, sf_value) = match value {
-            Value::Null => ("TEXT", serde_json::Value::Null),
-            Value::Bool(v) => ("BOOLEAN", json!(v.to_string())),
-            Value::I8(v) => ("FIXED", json!(v.to_string())),
-            Value::I16(v) => ("FIXED", json!(v.to_string())),
-            Value::I32(v) => ("FIXED", json!(v.to_string())),
-            Value::I64(v) => ("FIXED", json!(v.to_string())),
-            Value::I128(v) => ("FIXED", json!(v.to_string())),
-            Value::U8(v) => ("FIXED", json!(v.to_string())),
-            Value::U16(v) => ("FIXED", json!(v.to_string())),
-            Value::U32(v) => ("FIXED", json!(v.to_string())),
-            Value::U64(v) => ("FIXED", json!(v.to_string())),
-            Value::U128(v) => ("FIXED", json!(v.to_string())),
-            Value::F32(v) => ("REAL", json!(v.to_string())),
-            Value::F64(v) => ("REAL", json!(v.to_string())),
-            Value::String(v) => ("TEXT", json!(v)),
-            Value::Bytes(v) => {
+            ValueRef::Null => ("TEXT", serde_json::Value::Null),
+            ValueRef::Bool(v) => ("BOOLEAN", json!(v.to_string())),
+            ValueRef::I8(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::I16(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::I32(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::I64(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::I128(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::U8(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::U16(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::U32(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::U64(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::U128(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::F32(v) => ("REAL", json!(v.to_string())),
+            ValueRef::F64(v) => ("REAL", json!(v.to_string())),
+            ValueRef::Str(v) => ("TEXT", serde_json::Value::String((*v).to_string())),
+            ValueRef::Bytes(v) => {
                 let mut hex_str = String::with_capacity(v.len() * 2);
-                for byte in v {
+                for byte in *v {
                     write!(&mut hex_str, "{byte:02x}").unwrap_or_default();
                 }
-                ("BINARY", json!(hex_str))
+                ("BINARY", serde_json::Value::String(hex_str))
             }
-            Value::Decimal(v) => ("FIXED", json!(v.to_string())),
-            Value::Date(v) => ("DATE", json!(v.to_string())),
-            Value::Time(v) => ("TIME", json!(v.to_string())),
-            Value::DateTime(v) => ("TIMESTAMP_NTZ", json!(v.to_string())),
+            ValueRef::Decimal(v) => ("FIXED", json!(v.to_string())),
+            ValueRef::Date(v) => ("DATE", json!(v.to_string())),
+            ValueRef::Time(v) => ("TIME", json!(v.to_string())),
+            ValueRef::DateTime(v) => ("TIMESTAMP_NTZ", json!(v.to_string())),
             _ => ("TEXT", json!(value.to_string())),
         };
         let binding = json!({"type": sf_type, "value": sf_value});
         bindings.insert((i + 1).to_string(), binding);
     }
-    serde_json::Value::Object(bindings)
+    Some(serde_json::Value::Object(bindings))
 }
 
 #[cfg(test)]
@@ -514,7 +503,7 @@ mod test {
     use super::*;
     use jiff::civil;
     use jiff::civil::{Date, Time};
-    use rsql_driver::Connection;
+    use rsql_driver::{QueryResultExt, Row, TypedConnectionExt, Value};
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -685,13 +674,14 @@ mod test {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(partition_handle_response_json()),
             )
+            .expect(1)
             .mount(&mock)
             .await;
 
         let database_url = "snowflake://abc123.snowflakecomputing.com/?user=test".to_string();
         let mut connection =
             SnowflakeConnection::new(&database_url, Some("auth_token".to_string()))?;
-        assert_eq!(database_url, connection.url().as_str());
+        assert_eq!(database_url, connection.url());
         connection.set_base_url(&mock.uri());
 
         let bytes = vec![0x00u8, 0xab, 0xff];
@@ -700,8 +690,9 @@ mod test {
                 "SELECT Int, Float, Boolean, Time, Date, DateTimeNTZ, DateTimeTZ, FROM table LIMIT 2", &[&bytes]
             )
             .await?;
+        let row1 = result.next().await?.map(Row::to_owned_values).transpose()?;
         assert_eq!(
-            result.next().await.cloned(),
+            row1,
             Some(vec![
                 Value::I64(1),
                 Value::F64(2.1),
@@ -718,8 +709,9 @@ mod test {
                 )),
             ])
         );
+        let row2 = result.next().await?.map(Row::to_owned_values).transpose()?;
         assert_eq!(
-            result.next().await.cloned(),
+            row2,
             Some(vec![
                 Value::I64(2),
                 Value::F64(3.1),
@@ -736,7 +728,68 @@ mod test {
                 )),
             ])
         );
+        assert!(result.next().await?.is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lazy_partition_not_fetched_until_needed() -> Result<()> {
+        let mock = MockServer::start().await;
+        let handle = "01b69c52-0002-cff6-007b-7807000435b2";
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(initial_response_json()))
+            .mount(&mock)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v2/statements/{handle}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(partition_handle_response_json()),
+            )
+            .expect(0)
+            .mount(&mock)
+            .await;
+
+        let database_url = "snowflake://abc123.snowflakecomputing.com/?user=test";
+        let mut connection =
+            SnowflakeConnection::new(database_url, Some("auth_token".to_string()))?;
+        connection.set_base_url(&mock.uri());
+
+        let mut result = connection.query("SELECT * FROM table", &[]).await?;
+        let row1 = result.next().await?;
+        assert!(row1.is_some());
+        drop(result);
+        Ok(())
+    }
+
+    #[test]
+    fn test_jwt_refresh_updates_expiry() {
+        let keypair = RS256KeyPair::generate(2048).expect("generate keypair");
+        let public_cert = keypair.public_key().to_pem().expect("export public pem");
+        let (issuer, subject) =
+            get_issuer_and_subject(&public_cert, "abc123", "test").expect("issuer and subject");
+        let client = SnowflakeConnection::new_client_keypair(&issuer, &subject, &keypair)
+            .expect("keypair client");
+        let expired = Offset::UTC
+            .to_datetime(Timestamp::now())
+            .checked_sub(10.minutes())
+            .expect("expired timestamp");
+
+        let mut connection = SnowflakeConnection {
+            url: "snowflake://abc123.snowflakecomputing.com/?user=test".to_string(),
+            base_url: "https://abc123.snowflakecomputing.com/api/v2/statements".to_string(),
+            issuer: Some(issuer),
+            subject: Some(subject),
+            key_pair: Some(keypair),
+            jwt_expires_at: Some(expired),
+            client,
+        };
+
+        connection.check_jwt_refresh().expect("refresh jwt");
+        let refreshed = connection.jwt_expires_at.expect("updated expiry");
+        let now = Offset::UTC.to_datetime(Timestamp::now());
+        assert!(refreshed > now);
     }
 
     #[tokio::test]
@@ -1023,20 +1076,21 @@ mod test {
     #[test]
     fn test_to_snowflake_bindings_empty() {
         let result = to_snowflake_bindings(&[]);
-        assert!(result.is_null());
+        assert!(result.is_none());
     }
 
     #[test]
     fn test_to_snowflake_bindings_with_values() {
-        let values = vec![
-            Value::I32(42),
-            Value::String("hello".to_string()),
-            Value::Null,
-            Value::F64(1.5),
-            Value::Bool(true),
-            Value::Bytes(vec![0x00, 0xab, 0xff]),
+        let bytes = [0x00u8, 0xab, 0xff];
+        let values = [
+            ValueRef::I32(42),
+            ValueRef::Str("hello"),
+            ValueRef::Null,
+            ValueRef::F64(1.5),
+            ValueRef::Bool(true),
+            ValueRef::Bytes(&bytes),
         ];
-        let result = to_snowflake_bindings(&values);
+        let result = to_snowflake_bindings(&values).expect("bindings object");
         assert_eq!(result["1"]["type"], "FIXED");
         assert_eq!(result["1"]["value"], "42");
         assert_eq!(result["2"]["type"], "TEXT");
@@ -1049,5 +1103,276 @@ mod test {
         assert_eq!(result["5"]["value"], "true");
         assert_eq!(result["6"]["type"], "BINARY");
         assert_eq!(result["6"]["value"], "00abff");
+    }
+
+    #[test]
+    fn test_to_snowflake_bindings_all_remaining_variants() {
+        let arr_items = [Value::I32(1)].into();
+        let values = [
+            ValueRef::I8(-1),
+            ValueRef::I16(-2),
+            ValueRef::I64(-4),
+            ValueRef::I128(-5),
+            ValueRef::U8(1),
+            ValueRef::U16(2),
+            ValueRef::U32(3),
+            ValueRef::U64(4),
+            ValueRef::U128(5),
+            ValueRef::F32(1.25),
+            ValueRef::Decimal(rust_decimal::Decimal::new(123, 2)),
+            ValueRef::Date(Date::constant(2024, 5, 6)),
+            ValueRef::Time(Time::constant(12, 34, 56, 0)),
+            ValueRef::DateTime(DateTime::constant(2024, 5, 6, 12, 34, 56, 0)),
+            ValueRef::Array(rsql_driver::ArrayRef::Owned(arr_items)),
+        ];
+        let result = to_snowflake_bindings(&values).expect("bindings object");
+        assert_eq!(result["1"]["type"], "FIXED");
+        assert_eq!(result["2"]["type"], "FIXED");
+        assert_eq!(result["3"]["type"], "FIXED");
+        assert_eq!(result["4"]["type"], "FIXED");
+        assert_eq!(result["5"]["type"], "FIXED");
+        assert_eq!(result["6"]["type"], "FIXED");
+        assert_eq!(result["7"]["type"], "FIXED");
+        assert_eq!(result["8"]["type"], "FIXED");
+        assert_eq!(result["9"]["type"], "FIXED");
+        assert_eq!(result["10"]["type"], "REAL");
+        assert_eq!(result["11"]["type"], "FIXED");
+        assert_eq!(result["12"]["type"], "DATE");
+        assert_eq!(result["13"]["type"], "TIME");
+        assert_eq!(result["14"]["type"], "TIMESTAMP_NTZ");
+        assert_eq!(result["15"]["type"], "TEXT");
+    }
+
+    #[tokio::test]
+    async fn test_driver_trait_metadata_dialect_and_url_errors() -> Result<()> {
+        use rsql_driver::Driver as DynDriver;
+
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "snowflake");
+        assert_eq!(DynDriver::identifier(&driver), "snowflake");
+        assert!(format!("{driver:?}").contains("Driver"));
+
+        let file_type = FileType::from_bytes(b"plain");
+        assert!(!TypedDriver::supports_file_type(&driver, file_type));
+        assert!(!DynDriver::supports_file_type(&driver, file_type));
+
+        assert!(TypedDriver::connect(&driver, "://invalid").await.is_err());
+        assert!(SnowflakeConnection::new("snowflake:///no-host", Some("tok".to_string())).is_err());
+        assert!(
+            SnowflakeConnection::new("snowflake://acct.snowflakecomputing.com/", None).is_err()
+        );
+        assert!(
+            SnowflakeConnection::new(
+                "snowflake://acct.snowflakecomputing.com/?private_key_file=missing.pem",
+                None
+            )
+            .is_err()
+        );
+        // Malformed header (CR/LF in token)
+        assert!(
+            SnowflakeConnection::new(
+                "snowflake://acct.snowflakecomputing.com/",
+                Some("bad\r\ntoken".to_string())
+            )
+            .is_err()
+        );
+        // Malformed public key PEM
+        assert!(public_key_fingerprint("not-a-valid-pem").is_err());
+
+        let url = "snowflake://user:token@acct.snowflakecomputing.com/";
+        let mut conn = TypedDriver::connect(&driver, url).await?;
+        assert_eq!(conn.url(), url);
+        assert!(conn.dialect().is::<SnowflakeDialect>());
+        let metadata = conn.metadata().await?;
+        assert_eq!(metadata.catalogs().len(), 0);
+
+        let dyn_conn = DynDriver::connect(&driver, url).await?;
+        assert_eq!(dyn_conn.url(), url);
+        Ok(())
+    }
+
+    #[test]
+    fn test_keypair_connection_from_files_and_errors() -> Result<()> {
+        let keypair = RS256KeyPair::generate(2048).map_err(|error| IoError(error.to_string()))?;
+        let priv_pem = keypair
+            .to_pem()
+            .map_err(|error| IoError(error.to_string()))?;
+        let pub_pem = keypair
+            .public_key()
+            .to_pem()
+            .map_err(|error| IoError(error.to_string()))?;
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let priv_path = dir.join(format!("rsql_sf_priv_{pid}.pem"));
+        let pub_path = dir.join(format!("rsql_sf_pub_{pid}.pem"));
+        let bad_path = dir.join(format!("rsql_sf_bad_{pid}.pem"));
+        std::fs::write(&priv_path, &priv_pem)?;
+        std::fs::write(&pub_path, &pub_pem)?;
+        std::fs::write(&bad_path, "not-a-pem")?;
+
+        let make_url = |priv_p: &std::path::Path, pub_p: &std::path::Path| -> Result<String> {
+            let url = Url::parse_with_params(
+                "snowflake://testuser@acct.snowflakecomputing.com/",
+                [
+                    ("private_key_file", priv_p.to_string_lossy().as_ref()),
+                    ("public_key_file", pub_p.to_string_lossy().as_ref()),
+                ],
+            )?;
+            Ok(url.to_string())
+        };
+
+        // Valid keypair connection + non-expired check_jwt_refresh no-op
+        let ok_url = make_url(&priv_path, &pub_path)?;
+        let mut conn = SnowflakeConnection::new(&ok_url, None)?;
+        let initial_expiry = conn.jwt_expires_at;
+        conn.check_jwt_refresh()?;
+        assert_eq!(conn.jwt_expires_at, initial_expiry);
+
+        // Missing public key file on disk (private key exists)
+        let missing_pub = make_url(
+            &priv_path,
+            &dir.join(format!("rsql_sf_nonexistent_{pid}.pem")),
+        )?;
+        assert!(SnowflakeConnection::new(&missing_pub, None).is_err());
+
+        // Malformed private key PEM on disk
+        let bad_priv = make_url(&bad_path, &pub_path)?;
+        assert!(SnowflakeConnection::new(&bad_priv, None).is_err());
+
+        // Malformed public key PEM on disk
+        let bad_pub = make_url(&priv_path, &bad_path)?;
+        assert!(SnowflakeConnection::new(&bad_pub, None).is_err());
+
+        std::fs::remove_file(&priv_path)?;
+        std::fs::remove_file(&pub_path)?;
+        std::fs::remove_file(&bad_path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_and_query_error_paths_and_single_partition() -> Result<()> {
+        let mock = MockServer::start().await;
+        let database_url = "snowflake://abc123.snowflakecomputing.com/?user=test";
+        let mut connection =
+            SnowflakeConnection::new(database_url, Some("auth_token".to_string()))?;
+
+        // Network error (unreachable port)
+        connection.set_base_url("http://127.0.0.1:1");
+        assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
+
+        connection.set_base_url(&mock.uri());
+
+        // Execute: HTTP 500
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.execute("DELETE FROM t", &[&1i32]).await.is_err());
+
+        // Execute: non-JSON response
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
+
+        // Execute: missing row count
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
+
+        // Execute: non-numeric row count
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [["nan"]]})))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
+
+        // Query: HTTP 500
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+
+        // Query: invalid JSON
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+
+        // Query: missing statementHandle
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+
+        // Query: missing partitionInfo
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statementHandle": "h",
+                "resultSetMetaData": { "rowType": [] },
+                "data": []
+            })))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+
+        // Query: missing rowType
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statementHandle": "h",
+                "resultSetMetaData": { "partitionInfo": [{}] },
+                "data": []
+            })))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+
+        // Query: single partition (fetcher = None)
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statementHandle": "h",
+                "resultSetMetaData": {
+                    "partitionInfo": [{"rowCount": 1}],
+                    "rowType": [{"name": "txt", "type": "text", "scale": null}]
+                },
+                "data": [["only"]]
+            })))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        let mut res = connection.query("SELECT 'only'", &[]).await?;
+        let row = res
+            .next()
+            .await?
+            .ok_or_else(|| IoError("expected row".to_string()))?;
+        assert_eq!(row.get_ref(0)?, ValueRef::Str("only"));
+        assert!(res.next().await?.is_none());
+        Ok(())
     }
 }

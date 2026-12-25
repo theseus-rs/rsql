@@ -1,5 +1,12 @@
 use anyhow::{Context, Result, ensure};
-use rsql_driver::{Driver, StatementMetadata, Value};
+use rsql_driver::{ConnectionExt, Driver, QueryResult, QueryResultExt, StatementMetadata, Value};
+
+async fn next_values(result: &mut rsql_driver::BoxQueryResult<'_>) -> Result<Option<Vec<Value>>> {
+    match result.next().await? {
+        Some(row) => Ok(Some(row.to_owned_values()?)),
+        None => Ok(None),
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn in_memory_database() -> Result<()> {
@@ -26,19 +33,26 @@ async fn in_memory_database() -> Result<()> {
         .query("SELECT id, name FROM person WHERE id = ?", &[&1i32])
         .await?;
     ensure!(
-        result.columns() == ["ID", "NAME"],
+        result.schema().column_names().eq(["ID", "NAME"]),
         "unexpected person columns"
     );
     ensure!(
-        result.next().await == Some(&vec![Value::I32(1), Value::String("O'Reilly 🦀".into())]),
+        next_values(&mut result).await?
+            == Some(vec![Value::I32(1), Value::String("O'Reilly 🦀".into())]),
         "unexpected person row"
     );
-    ensure!(result.next().await.is_none(), "unexpected extra person row");
+    ensure!(
+        result.next().await?.is_none(),
+        "unexpected extra person row"
+    );
+    drop(result);
     let mut version = connection.query("SELECT H2VERSION()", &[]).await?;
     ensure!(
-        version.next().await == Some(&vec![Value::String(rsql_driver_h2::H2_VERSION.into())]),
+        next_values(&mut version).await?
+            == Some(vec![Value::String(rsql_driver_h2::H2_VERSION.into())]),
         "unexpected H2 version"
     );
+    drop(version);
     let metadata = connection.metadata().await?;
     let schema = metadata
         .current_catalog_schema()
@@ -85,9 +99,10 @@ async fn persistent_database() -> Result<()> {
     let mut connection = rsql_driver_h2::Driver.connect(&url).await?;
     let mut result = connection.query("SELECT id FROM persisted", &[]).await?;
     ensure!(
-        result.next().await == Some(&vec![Value::I32(42)]),
+        next_values(&mut result).await? == Some(vec![Value::I32(42)]),
         "the row should persist after reconnecting"
     );
+    drop(result);
     connection.close().await?;
     Ok(())
 }
@@ -99,8 +114,8 @@ async fn json_documents() -> Result<()> {
         .execute("CREATE TABLE documents (doc JSON)", &[])
         .await?;
     for document in [
-        Value::Map(std::iter::empty().collect()),
-        Value::Map(
+        Value::map(std::iter::empty().collect()),
+        Value::map(
             [
                 (
                     Value::String("name".into()),
@@ -108,7 +123,7 @@ async fn json_documents() -> Result<()> {
                 ),
                 (
                     Value::String("nested".into()),
-                    Value::Map(
+                    Value::map(
                         std::iter::once((
                             Value::String("values".into()),
                             Value::Array(vec![Value::Bool(true), Value::Null]),
@@ -128,9 +143,11 @@ async fn json_documents() -> Result<()> {
         let mut result = connection
             .query("SELECT doc, doc IS JSON OBJECT FROM documents", &[])
             .await?;
-        let row = result.next().await.context("missing JSON document")?;
+        let row = next_values(&mut result)
+            .await?
+            .context("missing JSON document")?;
         ensure!(
-            row == &vec![document, Value::Bool(true)],
+            row == vec![document, Value::Bool(true)],
             "unexpected JSON document: {row:?}"
         );
     }
@@ -152,18 +169,20 @@ async fn time_arrays() -> Result<()> {
         let mut result = connection
             .query("SELECT CAST(? AS TIME(9) ARRAY)", &[&values])
             .await?;
-        let row = result.next().await.context("missing time array")?;
-        ensure!(row == &vec![values], "unexpected time array: {row:?}");
+        let row = next_values(&mut result)
+            .await?
+            .context("missing time array")?;
+        ensure!(row == vec![values], "unexpected time array: {row:?}");
     }
     let values = Value::Array(vec![Value::Array(vec![time, Value::Null])]);
     let mut result = connection
         .query("SELECT CAST(? AS TIME(9) ARRAY ARRAY)", &[&values])
         .await?;
-    let row = result.next().await.context("missing nested time array")?;
-    ensure!(
-        row == &vec![values],
-        "unexpected nested time array: {row:?}"
-    );
+    let row = next_values(&mut result)
+        .await?
+        .context("missing nested time array")?;
+    ensure!(row == vec![values], "unexpected nested time array: {row:?}");
+    drop(result);
     connection.close().await?;
     Ok(())
 }
@@ -185,10 +204,12 @@ async fn show_and_call_queries() -> Result<()> {
             "not classified as a query: {sql}"
         );
         let mut result = connection.query(sql, &[]).await?;
-        let row = result.next().await.context("missing SHOW/CALL result")?;
+        let row = next_values(&mut result)
+            .await?
+            .context("missing SHOW/CALL result")?;
         if sql.contains("H2VERSION") {
             ensure!(
-                row == &vec![Value::String(rsql_driver_h2::H2_VERSION.into())],
+                row == vec![Value::String(rsql_driver_h2::H2_VERSION.into())],
                 "unexpected H2 version: {row:?}"
             );
         }

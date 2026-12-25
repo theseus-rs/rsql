@@ -13,7 +13,7 @@ use indoc::indoc;
 #[cfg(target_os = "linux")]
 use jiff::civil;
 #[cfg(target_os = "linux")]
-use rsql_driver::{Connection, Driver, Value};
+use rsql_driver::{Connection, ConnectionExt, Driver, QueryResultExt, Row, Value};
 #[cfg(target_os = "linux")]
 use std::str::FromStr;
 #[cfg(target_os = "linux")]
@@ -41,7 +41,7 @@ async fn test_sqlserver_driver() -> anyhow::Result<()> {
     let mut connection = rsql_driver_sqlserver::Driver
         .connect(database_url.as_str())
         .await?;
-    assert_eq!(database_url, connection.url().as_str());
+    assert_eq!(database_url, connection.url());
 
     test_connection_interface(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
@@ -63,12 +63,19 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
     assert_eq!(rows, 1);
 
     let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
-    assert_eq!(query_result.columns(), vec!["id", "name"]);
+    let columns: Vec<&str> = query_result.schema().column_names().collect();
+    assert_eq!(columns, vec!["id", "name"]);
+    let row = query_result
+        .next()
+        .await?
+        .map(Row::to_owned_values)
+        .transpose()?;
     assert_eq!(
-        query_result.next().await.cloned(),
+        row,
         Some(vec![Value::I32(1), Value::String("foo".to_string())])
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     let metadata = connection.metadata().await?;
     let catalog = metadata
@@ -77,7 +84,7 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
     let schema = catalog
         .current_schema()
         .ok_or_else(|| anyhow::anyhow!("schema"))?;
-    assert!(schema.tables().iter().any(|table| table.name() == "person"));
+    assert!(schema.tables().any(|table| table.name() == "person"));
 
     Ok(())
 }
@@ -135,8 +142,13 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
           FROM data_types
     "};
     let mut query_result = connection.query(sql, &[]).await?;
+    let row = query_result
+        .next()
+        .await?
+        .map(Row::to_owned_values)
+        .transpose()?;
     assert_eq!(
-        query_result.next().await.cloned(),
+        row,
         Some(vec![
             Value::String("a".to_string()),
             Value::String("a".to_string()),
@@ -159,7 +171,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
             Value::DateTime(civil::datetime(2022, 1, 1, 14, 30, 0, 0))
         ])
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
 
     Ok(())
 }
@@ -236,8 +248,7 @@ async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
 
     let contacts_indexes = contacts_table
         .indexes()
-        .iter()
-        .map(|index| index.name())
+        .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert!(
         contacts_indexes
@@ -267,8 +278,7 @@ async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
 
     let user_indexes = users_table
         .indexes()
-        .iter()
-        .map(|index| index.name())
+        .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert!(
         user_indexes

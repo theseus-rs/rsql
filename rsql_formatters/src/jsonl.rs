@@ -15,10 +15,10 @@ impl crate::Formatter for Formatter {
         "jsonl"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         format_json(options, true, results, output).await
@@ -43,7 +43,7 @@ mod test {
             elapsed: Duration::from_nanos(9),
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["id".to_string(), "data".to_string()],
             vec![
                 vec![Value::I64(1), Value::Bytes(b"bytes".to_vec())],

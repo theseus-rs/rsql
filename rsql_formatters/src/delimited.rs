@@ -6,52 +6,58 @@ use crate::formatter::FormatterOptions;
 use crate::truncate::truncate_str;
 use crate::writers::Output;
 use csv::QuoteStyle;
+use rsql_drivers::{QueryResultExt, ValueRef};
 
 pub async fn format(
     options: &FormatterOptions,
     delimiter: u8,
     quote_style: QuoteStyle,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
     let rows = format_delimited(options, delimiter, quote_style, results, output).await?;
-    write_footer(options, results, rows, output).await
+    write_footer(options, results, rows, output)
 }
 
 async fn format_delimited(
     options: &FormatterOptions,
     delimiter: u8,
     quote_style: QuoteStyle,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<u64> {
     let mut rows: u64 = 0;
 
     if let Query(query_result) = results {
+        let schema = std::sync::Arc::clone(query_result.schema());
+        let num_cols = schema.len();
         let mut writer = csv::WriterBuilder::new()
             .delimiter(delimiter)
             .quote_style(quote_style)
             .from_writer(output);
 
         if options.header {
-            writer.write_record(query_result.columns())?;
+            writer.write_record(schema.column_names())?;
         }
 
-        while let Some(row) = query_result.next().await {
-            let mut csv_row: Vec<Vec<u8>> = Vec::new();
-
-            for data in row {
-                let bytes = if data.is_null() {
-                    Vec::new()
-                } else {
-                    let rendered = data.to_string();
-                    truncate_str(&rendered, options.max_cell_bytes)
-                        .into_owned()
-                        .into_bytes()
-                };
-                csv_row.push(bytes);
+        let mut scratch = String::with_capacity(128);
+        while let Some(row) = query_result.next().await? {
+            for col in 0..num_cols {
+                match row.get_ref(col)? {
+                    ValueRef::Null => writer.write_field("")?,
+                    ValueRef::Str(text) => {
+                        let cell = truncate_str(text, options.max_cell_bytes);
+                        writer.write_field(cell.as_ref())?;
+                    }
+                    other => {
+                        scratch.clear();
+                        other.write_display(&mut scratch).unwrap_or_default();
+                        let cell = truncate_str(&scratch, options.max_cell_bytes);
+                        writer.write_field(cell.as_ref())?;
+                    }
+                }
             }
-            writer.write_record(csv_row)?;
+            writer.write_record(None::<&[u8]>)?;
             rows += 1;
         }
         writer.flush()?;
@@ -104,7 +110,7 @@ mod test {
             header: false,
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["id".to_string(), "data".to_string()],
             vec![vec![Value::I64(1), Value::String("foo".to_string())]],
         )));
@@ -135,7 +141,7 @@ mod test {
             elapsed: Duration::from_nanos(9),
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["id".to_string(), "data".to_string()],
             vec![
                 vec![Value::I64(1), Value::Bytes(b"bytes".to_vec())],

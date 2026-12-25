@@ -21,13 +21,7 @@ pub enum Error {
     },
 }
 
-#[cfg(any(
-    feature = "ascii",
-    feature = "markdown",
-    feature = "plain",
-    feature = "psql",
-    feature = "unicode"
-))]
+#[cfg(any(feature = "csv", feature = "sqlite", feature = "tsv"))]
 /// Converts a [`csv::Error`] into an [`IoError`](Error::IoError).
 impl From<csv::Error> for Error {
     fn from(error: csv::Error) -> Self {
@@ -43,7 +37,7 @@ impl From<quick_xml::Error> for Error {
     }
 }
 
-#[cfg(any(feature = "json", feature = "jsonl"))]
+#[cfg(any(feature = "columnar", feature = "json", feature = "jsonl"))]
 /// Converts a [`serde_json::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
@@ -88,13 +82,7 @@ mod tests {
     use quick_xml::errors::IllFormedError::UnmatchedEndTag;
     use test_log::test;
 
-    #[cfg(any(
-        feature = "ascii",
-        feature = "markdown",
-        feature = "plain",
-        feature = "psql",
-        feature = "unicode"
-    ))]
+    #[cfg(any(feature = "csv", feature = "sqlite", feature = "tsv"))]
     #[test]
     fn test_csv_error() {
         let std_io_error = std::io::Error::other("test");
@@ -111,7 +99,7 @@ mod tests {
         assert_eq!(io_error.to_string(), "ill-formed XML");
     }
 
-    #[cfg(any(feature = "json", feature = "jsonl"))]
+    #[cfg(any(feature = "columnar", feature = "json", feature = "jsonl"))]
     #[test]
     fn test_serde_json_error() {
         let serde_json_error = serde_json::from_str::<String>(">").unwrap_err();

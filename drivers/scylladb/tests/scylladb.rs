@@ -7,7 +7,7 @@
 )]
 
 #[cfg(target_os = "linux")]
-use rsql_driver::{DriverManager, Value};
+use rsql_driver::{ConnectionExt, DriverManager, QueryResultExt, Row, Value};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
@@ -17,6 +17,10 @@ use testcontainers::{ImageExt, core::IntoContainerPort, runners::AsyncRunner};
 const SCYLLADB_PORT: u16 = 9042;
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test exercises keyspace setup, round-trip query, and metadata inspection"
+)]
 // Scylla advertises its CQL address during topology discovery. Keep the advertised address
 // aligned with the host mapping so the driver does not switch to a container-only endpoint.
 #[tokio::test]
@@ -39,7 +43,7 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
 
     DriverManager::add(Arc::new(rsql_driver_scylladb::Driver))?;
     let mut connection = DriverManager::connect(&url).await?;
-    assert_eq!(connection.url(), &url);
+    assert_eq!(connection.url(), url);
 
     connection
         .execute(
@@ -81,15 +85,18 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
             &[&1i32, &7i32],
         )
         .await?;
-    assert_eq!(result.columns(), ["name", "active", "tags"]);
+    let columns: Vec<&str> = result.schema().column_names().collect();
+    assert_eq!(columns, ["name", "active", "tags"]);
+    let row = result.next().await?.map(Row::to_owned_values).transpose()?;
     assert_eq!(
-        result.next().await,
-        Some(&vec![
+        row,
+        Some(vec![
             Value::String("Alice".to_string()),
             Value::Bool(true),
             tags,
         ])
     );
+    drop(result);
 
     let metadata = connection.metadata().await?;
     let catalog = metadata
@@ -113,8 +120,7 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     );
     let indexes = users
         .indexes()
-        .iter()
-        .map(|index| index.name())
+        .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert!(indexes.contains(&"PRIMARY"));
     assert!(indexes.contains(&"users_name_idx"));

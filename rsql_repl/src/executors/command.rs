@@ -8,6 +8,12 @@ use rsql_formatters::writers::Output;
 use rustyline::history::DefaultHistory;
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::LazyLock;
+
+static SPLIT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "static regex pattern is valid")]
+    Regex::new(r#"'[^']*'|"[^"]*"|\S+"#).expect("valid split regex")
+});
 
 /// A command executor.
 pub(crate) struct CommandExecutor<'a> {
@@ -41,7 +47,7 @@ impl<'a> CommandExecutor<'a> {
 
     /// Execute the command and return the loop condition.
     pub(crate) async fn execute(&mut self, command: &str) -> Result<LoopCondition> {
-        let input = split_string(command)?;
+        let input = split_string(command);
         let command_identifier = &self.configuration.command_identifier;
         let command_name = input
             .first()
@@ -88,11 +94,10 @@ impl Debug for CommandExecutor<'_> {
     }
 }
 
-fn split_string(input: &str) -> Result<Vec<String>> {
-    let pattern = Regex::new(r#"'[^']*'|"[^"]*"|\S+"#)?;
+fn split_string(input: &str) -> Vec<String> {
     let mut result = Vec::new();
 
-    for cap in pattern.captures_iter(input) {
+    for cap in SPLIT_REGEX.captures_iter(input) {
         let Some(capture) = cap.get(0) else {
             continue;
         };
@@ -106,7 +111,7 @@ fn split_string(input: &str) -> Result<Vec<String>> {
         result.push(segment.replace("\\ ", " "));
     }
 
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -205,10 +210,7 @@ mod tests {
     }
 
     fn assert_split(input: &str, expected: &[&str]) {
-        assert_eq!(
-            split_string(input).expect("the static command regex is valid"),
-            expected
-        );
+        assert_eq!(split_string(input), expected);
     }
 
     #[test]

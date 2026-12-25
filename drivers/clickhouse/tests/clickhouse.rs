@@ -4,7 +4,7 @@
 )]
 
 use jiff::civil::{Date, DateTime};
-use rsql_driver::{Driver, Value};
+use rsql_driver::{ConnectionExt, Driver, QueryResultExt, Value};
 use std::time::Duration;
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
@@ -22,13 +22,13 @@ async fn test_clickhouse_driver() -> anyhow::Result<()> {
     let database_url = format!("clickhouse://localhost:{port}?scheme=http");
     let driver = rsql_driver_clickhouse::Driver;
     let mut connection = driver.connect(database_url.as_str()).await?;
-    assert_eq!(database_url, connection.url().as_str());
+    assert_eq!(database_url, connection.url());
 
     let mut query_result = connection.query("SELECT 1", &[]).await?;
-    let row = query_result.next().await.expect("no row");
-    let value = row.first().expect("no value");
+    let row = query_result.next().await?.expect("no row");
+    let value = row.get_ref(0)?.into_owned();
 
-    assert_eq!(*value, Value::U8(1));
+    assert_eq!(value, Value::U8(1));
 
     container.stop().await?;
     container.rm().await?;
@@ -115,9 +115,9 @@ async fn test_clickhouse_types() -> anyhow::Result<()> {
 
     for (query, expected) in test_cases {
         let mut query_result = connection.query(query, &[]).await?;
-        let row = query_result.next().await.expect("no row");
-        let value = row.first().expect("no value");
-        assert_eq!(*value, expected, "Failed for query: {query}");
+        let row = query_result.next().await?.expect("no row");
+        let value = row.get_ref(0)?.into_owned();
+        assert_eq!(value, expected, "Failed for query: {query}");
     }
 
     container.stop().await?;
@@ -142,7 +142,11 @@ async fn test_clickhouse_multiple_columns() -> anyhow::Result<()> {
     let mut query_result = connection
         .query("SELECT 42, 'hello', true, NULL, 1.23", &[])
         .await?;
-    let row = query_result.next().await.expect("no row");
+    let row = query_result
+        .next()
+        .await?
+        .expect("no row")
+        .to_owned_values()?;
 
     assert_eq!(row.len(), 5);
     assert_eq!(*row.first().expect("value"), Value::U8(42));
@@ -193,7 +197,11 @@ async fn test_clickhouse_dynamic_queries() -> anyhow::Result<()> {
         .query("SELECT * FROM test_table ORDER BY id", &[])
         .await?;
 
-    let row1 = query_result.next().await.expect("no row 1");
+    let row1 = query_result
+        .next()
+        .await?
+        .expect("no row 1")
+        .to_owned_values()?;
     assert_eq!(row1.len(), 3);
     assert_eq!(*row1.first().expect("value"), Value::U32(1));
     assert_eq!(
@@ -205,7 +213,11 @@ async fn test_clickhouse_dynamic_queries() -> anyhow::Result<()> {
         _ => panic!("Expected F64 value"),
     }
 
-    let row2 = query_result.next().await.expect("no row 2");
+    let row2 = query_result
+        .next()
+        .await?
+        .expect("no row 2")
+        .to_owned_values()?;
     assert_eq!(row2.len(), 3);
     assert_eq!(*row2.first().expect("value"), Value::U32(2));
     assert_eq!(
@@ -216,16 +228,22 @@ async fn test_clickhouse_dynamic_queries() -> anyhow::Result<()> {
         Value::F64(f) => assert!((f - 2.5).abs() < 0.0001),
         _ => panic!("Expected F64 value"),
     }
+    drop(query_result);
 
     let mut agg_result = connection
         .query("SELECT COUNT(*), SUM(value) FROM test_table", &[])
         .await?;
-    let agg_row = agg_result.next().await.expect("no aggregation row");
+    let agg_row = agg_result
+        .next()
+        .await?
+        .expect("no aggregation row")
+        .to_owned_values()?;
     assert_eq!(*agg_row.first().expect("value"), Value::U64(2));
     match agg_row.get(1).expect("value") {
         Value::F64(f) => assert!((f - 4.0).abs() < 0.0001),
         _ => panic!("Expected F64 value for sum"),
     }
+    drop(agg_result);
 
     connection.execute("DROP TABLE test_table", &[]).await?;
 
@@ -302,21 +320,19 @@ async fn test_clickhouse_metadata() -> anyhow::Result<()> {
         .await?;
 
     let metadata = connection.metadata().await?;
-    let catalogs = metadata.catalogs();
-    let test_db = catalogs
-        .iter()
+    let test_db = metadata
+        .catalogs()
         .find(|catalog| catalog.name() == "test_metadata")
         .expect("test_metadata database not found");
 
     assert_eq!(test_db.schemas().len(), 1);
-    let default_schema = &test_db.schemas()[0];
+    let default_schema = test_db.schemas().next().expect("default schema");
     assert_eq!(default_schema.name(), "default");
 
-    let tables = default_schema.tables();
-    assert!(tables.len() >= 3);
+    assert!(default_schema.tables().len() >= 3);
 
-    let users_table = tables
-        .iter()
+    let users_table = default_schema
+        .tables()
         .find(|t| t.name() == "users")
         .expect("users table not found");
 
@@ -334,10 +350,9 @@ async fn test_clickhouse_metadata() -> anyhow::Result<()> {
         ("tags", "Array(String)"),
     ];
 
-    let user_columns = users_table.columns();
     for (expected_name, expected_type) in expected_columns {
-        let column = user_columns
-            .iter()
+        let column = users_table
+            .columns()
             .find(|c| c.name() == expected_name)
             .unwrap_or_else(|| panic!("Column {expected_name} not found"));
 
@@ -349,10 +364,9 @@ async fn test_clickhouse_metadata() -> anyhow::Result<()> {
         );
     }
 
-    let user_indexes = users_table.indexes();
-    if !user_indexes.is_empty() {
-        let primary_index = user_indexes
-            .iter()
+    if users_table.indexes().len() > 0 {
+        let primary_index = users_table
+            .indexes()
             .find(|i| i.name() == "PRIMARY")
             .expect("PRIMARY index not found");
 
@@ -361,16 +375,18 @@ async fn test_clickhouse_metadata() -> anyhow::Result<()> {
         assert_eq!(primary_index.columns(), &["id"]);
     }
 
-    let orders_table = tables
-        .iter()
+    let orders_table = default_schema
+        .tables()
         .find(|t| t.name() == "orders")
         .expect("orders table not found");
 
     assert_eq!(orders_table.name(), "orders");
     assert_eq!(orders_table.columns().len(), 5);
 
-    let order_columns = orders_table.columns();
-    let order_column_names: Vec<&str> = order_columns.iter().map(|c| c.name()).collect();
+    let order_column_names: Vec<&str> = orders_table
+        .columns()
+        .map(rsql_driver::Column::name)
+        .collect();
 
     assert!(order_column_names.contains(&"order_id"));
     assert!(order_column_names.contains(&"user_id"));
@@ -378,17 +394,21 @@ async fn test_clickhouse_metadata() -> anyhow::Result<()> {
     assert!(order_column_names.contains(&"status"));
     assert!(order_column_names.contains(&"order_date"));
 
-    let user_orders_view = tables
-        .iter()
+    let user_orders_view = default_schema
+        .tables()
         .find(|t| t.name() == "user_orders")
         .expect("user_orders view not found");
 
     assert_eq!(user_orders_view.name(), "user_orders");
 
-    let system_db_exists = catalogs.iter().any(|catalog| catalog.name() == "system");
+    let system_db_exists = metadata
+        .catalogs()
+        .any(|catalog| catalog.name() == "system");
     assert!(system_db_exists, "system database should exist");
 
-    let default_db_exists = catalogs.iter().any(|catalog| catalog.name() == "default");
+    let default_db_exists = metadata
+        .catalogs()
+        .any(|catalog| catalog.name() == "default");
     assert!(default_db_exists, "default database should exist");
 
     let database_url = format!("clickhouse://localhost:{port}?scheme=http");

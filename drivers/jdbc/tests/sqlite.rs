@@ -1,7 +1,17 @@
 use anyhow::{Context, Result, ensure};
-use rsql_driver::{Connection, Driver, StatementMetadata, Value};
+use rsql_driver::{
+    BoxQueryResult, Connection, ConnectionExt, Driver, QueryResult, QueryResultExt,
+    StatementMetadata, Value,
+};
 
 const SQLITE_JDBC_VERSION: &str = "3.55.0.0";
+
+async fn next_values(result: &mut BoxQueryResult<'_>) -> Result<Option<Vec<Value>>> {
+    match result.next().await? {
+        Some(row) => Ok(Some(row.to_owned_values()?)),
+        None => Ok(None),
+    }
+}
 
 fn sqlite_url(database: &str, include_driver: bool) -> String {
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -25,7 +35,7 @@ async fn sqlite_jdbc() -> Result<()> {
         "unexpected driver identifier"
     );
     let mut connection = driver.connect(&url).await?;
-    ensure!(connection.url() == &url, "connection URL changed");
+    ensure!(connection.url() == url, "connection URL changed");
     let outcome = async {
         let version = scalar(connection.as_mut(), "SELECT sqlite_version()", None).await?;
         ensure!(
@@ -109,19 +119,20 @@ async fn sqlite_jdbc_persistent_database() -> Result<()> {
         )
         .await?;
     ensure!(
-        result.columns() == ["id", "name", "payload"],
+        result.schema().column_names().eq(["id", "name", "payload"]),
         "unexpected persisted columns"
     );
     ensure!(
-        result.next().await
-            == Some(&vec![
+        next_values(&mut result).await?
+            == Some(vec![
                 Value::I32(42),
                 Value::String("O'Reilly 🦀".into()),
                 Value::Bytes(payload),
             ]),
         "the row should persist after reconnecting"
     );
-    ensure!(result.next().await.is_none(), "unexpected extra row");
+    ensure!(result.next().await?.is_none(), "unexpected extra row");
+    drop(result);
     reopened.close().await?;
     Ok(())
 }
@@ -140,10 +151,10 @@ async fn scalar(
         .await
         .with_context(|| sql.to_string())?;
     assert_eq!(result.columns().len(), 1, "{sql}");
-    let row = result.next().await.context("Missing row")?;
+    let row = next_values(&mut result).await?.context("Missing row")?;
     assert_eq!(row.len(), 1, "{sql}");
-    let value = row.first().context("Missing value")?.clone();
-    assert!(result.next().await.is_none(), "{sql}");
+    let value = row.into_iter().next().context("Missing value")?;
+    assert!(result.next().await?.is_none(), "{sql}");
     Ok(value)
 }
 
@@ -194,26 +205,28 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
             &[],
         )
         .await?;
-    assert_eq!(rows.columns(), ["Identifier", "name"]);
+    assert!(rows.schema().column_names().eq(["Identifier", "name"]));
     assert_eq!(
-        rows.next().await,
-        Some(&vec![Value::I32(1), Value::String("O'Reilly 🦀 ?".into())])
+        next_values(&mut rows).await?,
+        Some(vec![Value::I32(1), Value::String("O'Reilly 🦀 ?".into())])
     );
     assert_eq!(
-        rows.next().await,
-        Some(&vec![Value::I32(2), Value::String("two".into())])
+        next_values(&mut rows).await?,
+        Some(vec![Value::I32(2), Value::String("two".into())])
     );
     assert_eq!(
-        rows.next().await,
-        Some(&vec![Value::I32(3), Value::String("three".into())])
+        next_values(&mut rows).await?,
+        Some(vec![Value::I32(3), Value::String("three".into())])
     );
-    assert!(rows.next().await.is_none());
-    assert!(rows.next().await.is_none());
+    assert!(rows.next().await?.is_none());
+    assert!(rows.next().await?.is_none());
+    drop(rows);
     let mut empty = connection
         .query("SELECT id, name FROM sample WHERE 1 = 0", &[])
         .await?;
-    assert_eq!(empty.columns(), ["id", "name"]);
-    assert!(empty.next().await.is_none());
+    assert!(empty.schema().column_names().eq(["id", "name"]));
+    assert!(empty.next().await?.is_none());
+    drop(empty);
     assert_eq!(
         connection
             .execute(
@@ -238,8 +251,12 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
     let mut returning = connection
         .query("INSERT INTO sample VALUES (4, 'four') RETURNING id", &[])
         .await?;
-    assert_eq!(returning.next().await, Some(&vec![Value::I32(4)]));
-    assert!(returning.next().await.is_none());
+    assert_eq!(
+        next_values(&mut returning).await?,
+        Some(vec![Value::I32(4)])
+    );
+    assert!(returning.next().await?.is_none());
+    drop(returning);
     result_shapes(connection).await
 }
 
@@ -247,11 +264,17 @@ async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
     let mut duplicate_labels = connection
         .query("SELECT 1 AS same, 2 AS same, NULL AS empty", &[])
         .await?;
-    assert_eq!(duplicate_labels.columns(), ["same", "same", "empty"]);
-    assert_eq!(
-        duplicate_labels.next().await,
-        Some(&vec![Value::I32(1), Value::I32(2), Value::Null])
+    assert!(
+        duplicate_labels
+            .schema()
+            .column_names()
+            .eq(["same", "same", "empty"])
     );
+    assert_eq!(
+        next_values(&mut duplicate_labels).await?,
+        Some(vec![Value::I32(1), Value::I32(2), Value::Null])
+    );
+    drop(duplicate_labels);
     let mut mixed_nulls = connection
         .query(
             "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3) \
@@ -260,9 +283,12 @@ async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
         )
         .await?;
     for (n, value) in [(1, Value::I32(1)), (2, Value::Null), (3, Value::I32(3))] {
-        assert_eq!(mixed_nulls.next().await, Some(&vec![Value::I32(n), value]));
+        assert_eq!(
+            next_values(&mut mixed_nulls).await?,
+            Some(vec![Value::I32(n), value])
+        );
     }
-    assert!(mixed_nulls.next().await.is_none());
+    assert!(mixed_nulls.next().await?.is_none());
     Ok(())
 }
 
@@ -303,8 +329,8 @@ async fn scalar_types(connection: &mut dyn Connection) -> Result<()> {
         )
         .await?;
     assert_eq!(
-        rows.next().await,
-        Some(&vec![
+        next_values(&mut rows).await?,
+        Some(vec![
             Value::I8(i8::MIN),
             Value::I16(i16::MIN),
             Value::I32(i32::MIN),
@@ -319,8 +345,8 @@ async fn scalar_types(connection: &mut dyn Connection) -> Result<()> {
         ])
     );
     assert_eq!(
-        rows.next().await,
-        Some(&vec![
+        next_values(&mut rows).await?,
+        Some(vec![
             Value::I8(i8::MAX),
             Value::I16(i16::MAX),
             Value::I32(i32::MAX),
@@ -334,8 +360,8 @@ async fn scalar_types(connection: &mut dyn Connection) -> Result<()> {
             Value::Bool(false),
         ])
     );
-    assert_eq!(rows.next().await, Some(&vec![Value::Null; 11]));
-    assert!(rows.next().await.is_none());
+    assert_eq!(next_values(&mut rows).await?, Some(vec![Value::Null; 11]));
+    assert!(rows.next().await?.is_none());
     Ok(())
 }
 
@@ -392,8 +418,8 @@ async fn parameter_types(connection: &mut dyn Connection) -> Result<()> {
         .await?;
     let mut rows = connection.query("SELECT * FROM param_table", &[]).await?;
     assert_eq!(
-        rows.next().await,
-        Some(&vec![
+        next_values(&mut rows).await?,
+        Some(vec![
             Value::Bool(true),
             Value::I8(i8::MIN),
             Value::I16(i16::MIN),
@@ -413,7 +439,8 @@ async fn parameter_types(connection: &mut dyn Connection) -> Result<()> {
             Value::Null,
         ])
     );
-    assert!(rows.next().await.is_none());
+    assert!(rows.next().await?.is_none());
+    drop(rows);
 
     // Verify binding NULL as a query parameter.
     assert_eq!(
@@ -507,8 +534,7 @@ fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     ensure!(
         parent
             .columns()
-            .iter()
-            .map(|column| column.name())
+            .map(rsql_driver::Column::name)
             .collect::<Vec<_>>()
             == ["b", "a", "label"],
         "unexpected parent columns or column order"
@@ -558,7 +584,6 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     let child = schema.get("child").context("child table")?;
     let foreign = child
         .foreign_keys()
-        .into_iter()
         .find(|key| key.name() == "child_parent")
         .context("foreign key")?;
     ensure!(
@@ -581,7 +606,6 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     ensure!(view.name() == "parent_view", "unexpected view name");
     ensure!(
         view.columns()
-            .iter()
             .map(|column| (
                 column.name(),
                 column.data_type(),
@@ -610,15 +634,15 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
         "pattern_1 should have no primary key"
     );
     ensure!(
-        pattern.indexes().is_empty(),
+        pattern.indexes().len() == 0,
         "pattern_1 should have no indexes"
     );
     ensure!(
-        pattern.foreign_keys().is_empty(),
+        pattern.foreign_keys().len() == 0,
         "pattern_1 should have no foreign keys"
     );
     ensure!(
-        pattern.columns().first().context("pattern column")?.name() == "one",
+        pattern.columns().next().context("pattern column")?.name() == "one",
         "the underscore in pattern_1 should match literally"
     );
     Ok(())

@@ -14,15 +14,15 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 # Match sqlx-postgres 0.9's bit-vec integration.
 bit-vec = "0.8.0"
 chrono = { workspace = true }
 file_type = { workspace = true }
+futures-util = { workspace = true }
 indoc = { workspace = true }
 jiff = { workspace = true }
 postgresql_embedded = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["json"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
 rust_decimal = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sqlparser = { workspace = true }

@@ -15,10 +15,10 @@ impl crate::Formatter for Formatter {
         "psql"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         let theme = Theme::from_style(Style::psql());
@@ -35,7 +35,7 @@ mod tests {
     use rsql_drivers::{MemoryQueryResult, Value};
     use std::time::Duration;
 
-    fn query_result() -> Results {
+    fn query_result() -> Results<'static> {
         let query_result = MemoryQueryResult::new(
             vec!["id".to_string(), "value".to_string()],
             vec![
@@ -44,7 +44,7 @@ mod tests {
             ],
         );
 
-        Results::Query(Box::new(query_result))
+        Results::Query(Box::pin(query_result))
     }
 
     #[tokio::test]

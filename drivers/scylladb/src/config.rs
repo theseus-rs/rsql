@@ -231,12 +231,36 @@ mod tests {
     fn rejects_invalid_options() {
         for url in [
             "scylladb://user@localhost",
+            "scylladb://:pass@localhost",
             "scylladb://localhost?ssl_cert=client.pem",
+            "scylladb://localhost?ssl_key=client.key",
             "scylladb://localhost?sslmode=verify-full&client_route=route-a",
+            "scylladb://localhost?sslmode=disable&ssl_ca=ca.pem",
+            "scylladb://localhost?sslmode=require",
             "scylladb://localhost?unknown=true",
             "scylladb://localhost/one/two",
+            "not a url",
+            "http://localhost",
+            "scylladb:///ks",
+            "scylladb://localhost?node=",
+            "scylladb://localhost?datacenter=dc1&datacenter=dc2",
+            "scylladb://localhost?sslmode=verify-full&ssl_ca=",
+            "scylladb://localhost?sslmode=verify-full&ssl_ca=a.pem&ssl_ca=b.pem",
+            "scylladb://localhost?client_route=",
+            "scylladb://%FF:pass@localhost",
         ] {
             assert!(Config::from_url(url).is_err(), "URL should fail: {url}");
         }
+    }
+
+    #[test]
+    fn parses_ip_hosts_and_ssl_disable() -> Result<()> {
+        let ipv4 = Config::from_url("scylladb://127.0.0.1:9142?sslmode=disable&node=[::1]:9042")?;
+        assert_eq!(ipv4.nodes, ["127.0.0.1:9142", "[::1]:9042"]);
+        assert_eq!(ipv4.ssl_mode, SslMode::Disable);
+
+        let ipv6 = Config::from_url("scylladb://[::1]")?;
+        assert_eq!(ipv6.nodes, ["[::1]:9042"]);
+        Ok(())
     }
 }

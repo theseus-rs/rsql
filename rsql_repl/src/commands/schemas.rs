@@ -29,24 +29,21 @@ impl ShellCommand for Command {
         let columns = vec![schema_label, current_label];
         let mut rows = Vec::new();
 
-        let schemas = if let Some(catalog) = metadata.current_catalog() {
-            catalog.schemas()
-        } else {
-            Vec::new()
-        };
-        for schema in schemas {
-            let name = Value::String(schema.name().to_string());
-            let current = if schema.current() {
-                Value::String(t!("yes", locale = locale).to_string())
-            } else {
-                Value::String(t!("no", locale = locale).to_string())
-            };
-            let row = vec![name, current];
-            rows.push(row);
+        if let Some(catalog) = metadata.current_catalog() {
+            for schema in catalog.schemas() {
+                let name = Value::String(schema.name().to_string());
+                let current = if schema.current() {
+                    Value::String(t!("yes", locale = locale).to_string())
+                } else {
+                    Value::String(t!("no", locale = locale).to_string())
+                };
+                let row = vec![name, current];
+                rows.push(row);
+            }
         }
 
         let query_result = MemoryQueryResult::new(columns, rows);
-        let mut results = Results::Query(Box::new(query_result));
+        let mut results = Results::Query(Box::pin(query_result));
         let formatter_options = &mut configuration.get_formatter_options();
         let result_format = &configuration.results_format;
         let formatter = options.formatter_manager.get(result_format).ok_or(

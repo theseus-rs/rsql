@@ -4,11 +4,12 @@ use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
 use crate::highlighter::Highlighter;
-use crate::truncate::truncate_value;
+use crate::truncate::TruncatedValueRef;
 use crate::writers::Output;
 use async_trait::async_trait;
-use indexmap::IndexMap;
-use rsql_drivers::Value;
+use rsql_drivers::{QueryResultExt, ResultSchema, Row};
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 /// A formatter for YAML.
 #[derive(Debug, Default)]
@@ -20,46 +21,71 @@ impl crate::Formatter for Formatter {
         "yaml"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         format_yaml(options, results, output).await
     }
 }
 
+struct StreamingYamlRow<'a> {
+    schema: &'a ResultSchema,
+    row: &'a dyn Row,
+    max_cell_bytes: usize,
+}
+
+impl Serialize for StreamingYamlRow<'_> {
+    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.schema.len()))?;
+        for (idx, col) in self.schema.columns().iter().enumerate() {
+            let val = self.row.get_ref(idx).map_err(serde::ser::Error::custom)?;
+            map.serialize_entry(
+                col.name(),
+                &TruncatedValueRef::new(val, self.max_cell_bytes),
+            )?;
+        }
+        map.end()
+    }
+}
+
 pub(crate) async fn format_yaml(
     options: &FormatterOptions,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
     let query_result = match results {
         Query(query_result) => query_result,
-        Execute(_) => return write_footer(options, results, 0, output).await,
+        Execute(_) => return write_footer(options, results, 0, output),
     };
 
-    let mut yaml_rows: Vec<IndexMap<&String, Value>> = Vec::new();
-    let columns = query_result.columns().to_vec();
+    let schema = std::sync::Arc::clone(query_result.schema());
+    let highlighter = Highlighter::new(options, "yaml");
+    let highlight = highlighter.is_active();
     let mut rows: u64 = 0;
 
-    while let Some(row) = query_result.next().await {
-        let mut yaml_row: IndexMap<&String, Value> = IndexMap::new();
-
-        for (column, data) in columns.iter().zip(row) {
-            yaml_row.insert(column, truncate_value(data, options.max_cell_bytes));
+    // Stream each row as a 1-element YAML sequence (`- key: val\n  ...`) so peak RAM stays O(1)!
+    while let Some(row) = query_result.next().await? {
+        let item = [StreamingYamlRow {
+            schema: &schema,
+            row,
+            max_cell_bytes: options.max_cell_bytes,
+        }];
+        let yaml = serde_saphyr::to_string(&item)?;
+        if highlight {
+            write!(output, "{}", highlighter.highlight(yaml.as_str())?)?;
+        } else {
+            write!(output, "{yaml}")?;
         }
-
-        yaml_rows.push(yaml_row);
         rows += 1;
     }
 
-    let yaml = serde_saphyr::to_string(&yaml_rows)?;
-    let highlighter = Highlighter::new(options, "yaml");
-    write!(output, "{}", highlighter.highlight(yaml.as_str())?)?;
-
-    write_footer(options, results, rows, output).await
+    write_footer(options, results, rows, output)
 }
 
 #[cfg(test)]
@@ -70,8 +96,7 @@ mod test {
     use crate::formatter::FormatterOptions;
     use crate::writers::Output;
     use indoc::indoc;
-    use rsql_drivers::MemoryQueryResult;
-    use rsql_drivers::Value;
+    use rsql_drivers::{MemoryQueryResult, Value};
     use std::time::Duration;
 
     #[tokio::test]
@@ -99,7 +124,7 @@ mod test {
             elapsed: Duration::from_nanos(9),
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["id".to_string(), "data".to_string()],
             vec![
                 vec![Value::I64(1), Value::Bytes(b"bytes".to_vec())],

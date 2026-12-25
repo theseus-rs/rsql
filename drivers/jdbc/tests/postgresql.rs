@@ -2,8 +2,18 @@
 
 use anyhow::{Context, Result, ensure};
 use postgresql_embedded::{PostgreSQL, Settings};
-use rsql_driver::{Connection, Driver, StatementMetadata, Value};
+use rsql_driver::{
+    BoxQueryResult, Connection, ConnectionExt, Driver, QueryResult, QueryResultExt,
+    StatementMetadata, Value,
+};
 use std::time::Duration;
+
+async fn next_values(result: &mut BoxQueryResult<'_>) -> Result<Option<Vec<Value>>> {
+    match result.next().await? {
+        Some(row) => Ok(Some(row.to_owned_values()?)),
+        None => Ok(None),
+    }
+}
 
 const JDBC_VERSION: &str = "42.7.13";
 
@@ -118,10 +128,10 @@ async fn scalar(
         .await
         .with_context(|| sql.to_string())?;
     assert_eq!(result.columns().len(), 1, "{sql}");
-    let row = result.next().await.context("Missing row")?;
+    let row = next_values(&mut result).await?.context("Missing row")?;
     assert_eq!(row.len(), 1, "{sql}");
-    let value = row.first().context("Missing value")?.clone();
-    assert!(result.next().await.is_none(), "{sql}");
+    let value = row.into_iter().next().context("Missing value")?;
+    assert!(result.next().await?.is_none(), "{sql}");
     Ok(value)
 }
 
@@ -172,26 +182,28 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
             &[],
         )
         .await?;
-    assert_eq!(rows.columns(), ["Identifier", "name"]);
+    assert!(rows.schema().column_names().eq(["Identifier", "name"]));
     assert_eq!(
-        rows.next().await,
-        Some(&vec![Value::I32(1), Value::String("O'Reilly 🦀 ?".into())])
+        next_values(&mut rows).await?,
+        Some(vec![Value::I32(1), Value::String("O'Reilly 🦀 ?".into())])
     );
     assert_eq!(
-        rows.next().await,
-        Some(&vec![Value::I32(2), Value::String("two".into())])
+        next_values(&mut rows).await?,
+        Some(vec![Value::I32(2), Value::String("two".into())])
     );
     assert_eq!(
-        rows.next().await,
-        Some(&vec![Value::I32(3), Value::String("three".into())])
+        next_values(&mut rows).await?,
+        Some(vec![Value::I32(3), Value::String("three".into())])
     );
-    assert!(rows.next().await.is_none());
-    assert!(rows.next().await.is_none());
+    assert!(rows.next().await?.is_none());
+    assert!(rows.next().await?.is_none());
+    drop(rows);
     let mut empty = connection
         .query("SELECT id, name FROM sample WHERE false", &[])
         .await?;
-    assert_eq!(empty.columns(), ["id", "name"]);
-    assert!(empty.next().await.is_none());
+    assert!(empty.schema().column_names().eq(["id", "name"]));
+    assert!(empty.next().await?.is_none());
+    drop(empty);
     assert_eq!(
         connection
             .execute(
@@ -216,8 +228,12 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
     let mut returning = connection
         .query("INSERT INTO sample VALUES (4, 'four') RETURNING id", &[])
         .await?;
-    assert_eq!(returning.next().await, Some(&vec![Value::I32(4)]));
-    assert!(returning.next().await.is_none());
+    assert_eq!(
+        next_values(&mut returning).await?,
+        Some(vec![Value::I32(4)])
+    );
+    assert!(returning.next().await?.is_none());
+    drop(returning);
     result_shapes(connection).await
 }
 
@@ -225,16 +241,25 @@ async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
     let mut duplicate_labels = connection
         .query("SELECT 1 AS same, 2 AS same, NULL AS empty", &[])
         .await?;
-    assert_eq!(duplicate_labels.columns(), ["same", "same", "empty"]);
-    assert_eq!(
-        duplicate_labels.next().await,
-        Some(&vec![Value::I32(1), Value::I32(2), Value::Null])
+    assert!(
+        duplicate_labels
+            .schema()
+            .column_names()
+            .eq(["same", "same", "empty"])
     );
+    assert_eq!(
+        next_values(&mut duplicate_labels).await?,
+        Some(vec![Value::I32(1), Value::I32(2), Value::Null])
+    );
+    drop(duplicate_labels);
     let mut mixed_nulls = connection.query("SELECT n, CASE WHEN n = 2 THEN NULL ELSE n END AS nullable FROM generate_series(1, 3) AS n", &[]).await?;
     for (n, value) in [(1, Value::I32(1)), (2, Value::Null), (3, Value::I32(3))] {
-        assert_eq!(mixed_nulls.next().await, Some(&vec![Value::I32(n), value]));
+        assert_eq!(
+            next_values(&mut mixed_nulls).await?,
+            Some(vec![Value::I32(n), value])
+        );
     }
-    assert!(mixed_nulls.next().await.is_none());
+    assert!(mixed_nulls.next().await?.is_none());
     Ok(())
 }
 
@@ -653,7 +678,6 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
     assert!(
         metadata
             .catalogs()
-            .iter()
             .any(|catalog| catalog.name() == "postgres" && !catalog.current())
     );
     let schema = catalog.current_schema().context("current schema")?;
@@ -662,7 +686,6 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
     assert!(
         catalog
             .schemas()
-            .iter()
             .any(|schema| schema.name() == "information_schema" && !schema.current())
     );
     parent_metadata(schema)?;
@@ -681,7 +704,7 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
     assert_eq!(schema.name(), "secondary");
     assert!(schema.get("other").is_some());
     assert!(schema.get("parent").is_none());
-    assert!(schema.views().is_empty());
+    assert_eq!(schema.views().len(), 0);
     connection.execute("SET search_path TO public", &[]).await?;
     Ok(())
 }
@@ -691,14 +714,13 @@ fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     ensure!(
         parent
             .columns()
-            .iter()
-            .map(|column| column.name())
+            .map(rsql_driver::Column::name)
             .collect::<Vec<_>>()
             == ["b", "a", "label"],
         "unexpected parent columns or column order"
     );
     ensure!(
-        parent.columns().first().context("column")?.not_null(),
+        parent.columns().next().context("column")?.not_null(),
         "the first parent column should be NOT NULL"
     );
     let b = parent.get_column("b").context("b column")?;
@@ -727,7 +749,6 @@ fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     ensure!(
         parent
             .indexes()
-            .iter()
             .any(|index| index.name() == "parent_label" && index.unique()),
         "missing unique parent_label index"
     );
@@ -754,7 +775,6 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     let child = schema.get("child").context("child table")?;
     let foreign = child
         .foreign_keys()
-        .into_iter()
         .find(|key| key.name() == "child_parent")
         .context("foreign key")?;
     ensure!(
@@ -786,7 +806,6 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
     ensure!(view.name() == "parent_view", "unexpected view name");
     ensure!(
         view.columns()
-            .iter()
             .map(|column| (
                 column.name(),
                 column.data_type(),
@@ -819,15 +838,15 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
         "pattern_1 should have no primary key"
     );
     ensure!(
-        pattern.indexes().is_empty(),
+        pattern.indexes().len() == 0,
         "pattern_1 should have no indexes"
     );
     ensure!(
-        pattern.foreign_keys().is_empty(),
+        pattern.foreign_keys().len() == 0,
         "pattern_1 should have no foreign keys"
     );
     ensure!(
-        pattern.columns().first().context("pattern column")?.name() == "one",
+        pattern.columns().next().context("pattern column")?.name() == "one",
         "the underscore in pattern_1 should match literally"
     );
     Ok(())

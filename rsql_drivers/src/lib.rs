@@ -11,7 +11,14 @@ mod driver_manager;
 
 pub use driver_manager::DriverManager;
 pub use rsql_driver::{
-    Catalog, Column, Connection, Driver, Error, ForeignKey, Index, LimitQueryResult,
-    MemoryQueryResult, Metadata, MockConnection, MockDriver, PrimaryKey, QueryResult, Result, Row,
-    Schema, StatementMetadata, Table, ToSql, Value, ValueFormatter, View, is_read_only_sql,
+    ArrayRef, BoolColumn, BoxFuture, BoxQueryResult, BytesColumn, CachedMetadataConnection,
+    Catalog, ChannelQueryResult, ChunkCursor, ChunkRowView, Column, ColumnBatch, ColumnBuffer,
+    ColumnChunk, ColumnData, ColumnInfo, Connection, ConnectionExt, DataType, Driver,
+    DynConnection, DynConnectionRef, DynDriver, DynPool, Error, ForeignKey, FromRow, FromValueRef,
+    Index, LimitQueryResult, MapRef, MemoryQueryResult, Metadata, MockConnection, MockDriver,
+    NullBuffer, OwnedRow, ParamRefs, Pool, PoolConfig, PoolStats, PooledConnection, PrimaryKey,
+    QueryResult, QueryResultExt, Result, ResultSchema, Row, RowExt, Schema, ScopedConnection,
+    SingleChunkQueryResult, SliceRow, SqlTransaction, Statement, StatementCache, StatementMetadata,
+    StrColumn, Table, ToSql, Transaction, TypedConnection, TypedConnectionExt, TypedDriver, Value,
+    ValueFormatter, ValueRef, View, collect_params, is_read_only_sql, write_base64,
 };

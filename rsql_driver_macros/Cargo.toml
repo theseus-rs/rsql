@@ -1,0 +1,23 @@
+[package]
+authors.workspace = true
+categories = ["database"]
+description = "Derive macros for rsql_driver (FromRow)"
+edition.workspace = true
+homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
+keywords = ["database", "driver", "macro", "rsql", "sql"]
+license.workspace = true
+name = "rsql_driver_macros"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }

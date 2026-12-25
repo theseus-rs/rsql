@@ -14,11 +14,11 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 file_type = { workspace = true }
 form_urlencoded = { workspace = true }
+futures-util = { workspace = true }
 indoc = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 sqlparser = { workspace = true }
 sqlx = { workspace = true, features = ["bit-vec", "chrono", "json", "macros", "runtime-tokio", "rust_decimal", "sqlite", "time", "uuid"] }
 url = { workspace = true }

@@ -1,183 +1,853 @@
-use async_trait::async_trait;
 use chrono::{Datelike, Timelike};
-use rsql_driver::Error::UnsupportedColumnType;
-use rsql_driver::{QueryResult, Result, Value};
-use tiberius::{Column, Row};
+use futures_util::Stream;
+use rsql_driver::Error::{Decode, IoError};
+use rsql_driver::{DataType, QueryResult, Result, ResultSchema, Row, ValueRef};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tiberius::{ColumnData, ColumnType, QueryItem, QueryStream, Row as TiberiusRow};
+use uuid::Uuid;
 
-/// Query result that converts SQL Server rows to values on demand.
-pub(crate) struct SqlServerQueryResult {
-    columns: Vec<String>,
-    rows: Vec<Row>,
-    row_index: usize,
-    row_buffer: rsql_driver::Row,
+/// Pre-resolved SQL Server column decoder resolved once from `tiberius::ColumnType`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SqlServerColKind {
+    Null,
+    Bool,
+    U8,
+    I16,
+    I32,
+    I64,
+    IntVar,
+    F32,
+    F64,
+    FloatVar,
+    Decimal,
+    Str,
+    Xml,
+    Bytes,
+    Uuid,
+    Date,
+    Time,
+    DateTime,
+    DateTimeOffset,
+    Dynamic,
 }
 
-impl std::fmt::Debug for SqlServerQueryResult {
+impl SqlServerColKind {
+    pub(crate) const fn from_column_type(column_type: ColumnType) -> Self {
+        match column_type {
+            ColumnType::Null => Self::Null,
+            ColumnType::Bit | ColumnType::Bitn => Self::Bool,
+            ColumnType::Int1 => Self::U8,
+            ColumnType::Int2 => Self::I16,
+            ColumnType::Int4 => Self::I32,
+            ColumnType::Int8 => Self::I64,
+            ColumnType::Intn => Self::IntVar,
+            ColumnType::Float4 => Self::F32,
+            ColumnType::Float8 => Self::F64,
+            ColumnType::Floatn | ColumnType::Money | ColumnType::Money4 => Self::FloatVar,
+            ColumnType::Decimaln | ColumnType::Numericn => Self::Decimal,
+            ColumnType::BigVarChar
+            | ColumnType::BigChar
+            | ColumnType::NVarchar
+            | ColumnType::NChar
+            | ColumnType::Text
+            | ColumnType::NText => Self::Str,
+            ColumnType::Xml => Self::Xml,
+            ColumnType::BigVarBin | ColumnType::BigBinary | ColumnType::Image | ColumnType::Udt => {
+                Self::Bytes
+            }
+            ColumnType::Guid => Self::Uuid,
+            ColumnType::Daten => Self::Date,
+            ColumnType::Timen => Self::Time,
+            ColumnType::Datetime
+            | ColumnType::Datetime4
+            | ColumnType::Datetimen
+            | ColumnType::Datetime2 => Self::DateTime,
+            ColumnType::DatetimeOffsetn => Self::DateTimeOffset,
+            ColumnType::SSVariant => Self::Dynamic,
+        }
+    }
+}
+
+pub(crate) const fn tiberius_to_data_type(column_type: ColumnType) -> DataType {
+    match column_type {
+        ColumnType::Null => DataType::Null,
+        ColumnType::Bit | ColumnType::Bitn => DataType::Bool,
+        ColumnType::Int1 => DataType::U8,
+        ColumnType::Int2 => DataType::I16,
+        ColumnType::Int4 => DataType::I32,
+        ColumnType::Int8 => DataType::I64,
+        ColumnType::Float4 => DataType::F32,
+        ColumnType::Float8 | ColumnType::Floatn | ColumnType::Money | ColumnType::Money4 => {
+            DataType::F64
+        }
+        ColumnType::Decimaln | ColumnType::Numericn => DataType::Decimal,
+        ColumnType::BigVarChar
+        | ColumnType::BigChar
+        | ColumnType::NVarchar
+        | ColumnType::NChar
+        | ColumnType::Text
+        | ColumnType::NText
+        | ColumnType::Xml => DataType::Str,
+        ColumnType::BigVarBin | ColumnType::BigBinary | ColumnType::Image | ColumnType::Udt => {
+            DataType::Bytes
+        }
+        ColumnType::Guid => DataType::Uuid,
+        ColumnType::Daten => DataType::Date,
+        ColumnType::Timen => DataType::Time,
+        ColumnType::Datetime
+        | ColumnType::Datetime4
+        | ColumnType::Datetimen
+        | ColumnType::Datetime2
+        | ColumnType::DatetimeOffsetn => DataType::DateTime,
+        ColumnType::Intn | ColumnType::SSVariant => DataType::Unknown,
+    }
+}
+
+/// Active SQL Server row supporting zero-copy ordinal `ValueRef<'_>` decoding.
+#[derive(Debug)]
+struct SqlServerRow {
+    schema: Arc<ResultSchema>,
+    col_kinds: Arc<[SqlServerColKind]>,
+    row: TiberiusRow,
+}
+
+impl SqlServerRow {
+    const fn new(
+        schema: Arc<ResultSchema>,
+        col_kinds: Arc<[SqlServerColKind]>,
+        row: TiberiusRow,
+    ) -> Self {
+        Self {
+            schema,
+            col_kinds,
+            row,
+        }
+    }
+}
+
+impl Row for SqlServerRow {
+    fn schema(&self) -> &ResultSchema {
+        &self.schema
+    }
+
+    fn len(&self) -> usize {
+        self.schema.len()
+    }
+
+    fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
+        let kind = *self
+            .col_kinds
+            .get(index)
+            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
+        decode_cell(&self.row, kind, index)
+    }
+}
+
+/// True streaming SQL Server query result polling `tiberius::QueryStream<'c>` row by row.
+pub struct SqlServerQueryResult<'c> {
+    schema: Arc<ResultSchema>,
+    col_kinds: Arc<[SqlServerColKind]>,
+    stream: QueryStream<'c>,
+    current: Option<SqlServerRow>,
+    done: bool,
+}
+
+impl std::fmt::Debug for SqlServerQueryResult<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlServerQueryResult")
-            .field("columns", &self.columns)
-            .field("row_index", &self.row_index)
-            .field("row_count", &self.rows.len())
-            .field("row_buffer", &self.row_buffer)
-            .finish()
+            .field("schema", &self.schema)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
     }
 }
 
-impl SqlServerQueryResult {
-    pub(crate) const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
+impl<'c> SqlServerQueryResult<'c> {
+    pub(crate) const fn new(
+        schema: Arc<ResultSchema>,
+        col_kinds: Arc<[SqlServerColKind]>,
+        stream: QueryStream<'c>,
+    ) -> Self {
         Self {
-            columns,
-            rows,
-            row_index: 0,
-            row_buffer: Vec::new(),
+            schema,
+            col_kinds,
+            stream,
+            current: None,
+            done: false,
         }
     }
 }
 
-#[async_trait]
-impl QueryResult for SqlServerQueryResult {
-    fn columns(&self) -> &[String] {
-        &self.columns
+impl QueryResult for SqlServerQueryResult<'_> {
+    fn schema(&self) -> &Arc<ResultSchema> {
+        &self.schema
     }
 
-    async fn next(&mut self) -> Option<&rsql_driver::Row> {
-        if self.row_index >= self.rows.len() {
-            return None;
+    fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(Ok(false));
         }
-        let row = &self.rows[self.row_index];
-        self.row_index += 1;
-        self.row_buffer.clear();
-        for (index, column) in row.columns().iter().enumerate() {
-            let value = convert_to_value(row, column, index).ok()?;
-            self.row_buffer.push(value);
+
+        loop {
+            match Pin::new(&mut this.stream).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Ok(false));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(IoError(error.to_string())));
+                }
+                Poll::Ready(Some(Ok(QueryItem::Metadata(_)))) => {}
+                Poll::Ready(Some(Ok(QueryItem::Row(row)))) => {
+                    if row.result_index() != 0 {
+                        continue;
+                    }
+                    this.current = Some(SqlServerRow::new(
+                        Arc::clone(&this.schema),
+                        Arc::clone(&this.col_kinds),
+                        row,
+                    ));
+                    return Poll::Ready(Ok(true));
+                }
+            }
         }
-        Some(&self.row_buffer)
+    }
+
+    fn current_row(&self) -> Option<&dyn Row> {
+        self.current.as_ref().map(|row| row as &dyn Row)
     }
 }
 
-#[expect(
-    clippy::same_functions_in_if_condition,
-    reason = "tiberius resolves column extraction via inferred target type on try_get"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "maps every SQL Server column type to an rsql Value"
-)]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "sequential type probes across all SQL Server column types"
-)]
-fn convert_to_value(row: &Row, column: &Column, index: usize) -> Result<Value> {
-    let column_name = column.name();
+fn decode_cell(row: &TiberiusRow, kind: SqlServerColKind, index: usize) -> Result<ValueRef<'_>> {
+    match kind {
+        SqlServerColKind::Null => Ok(ValueRef::Null),
+        SqlServerColKind::Bool => decode_typed::<bool>(row, index, ValueRef::Bool),
+        SqlServerColKind::U8 => decode_typed::<u8>(row, index, ValueRef::U8),
+        SqlServerColKind::I16 => decode_typed::<i16>(row, index, ValueRef::I16),
+        SqlServerColKind::I32 => decode_typed::<i32>(row, index, ValueRef::I32),
+        SqlServerColKind::I64 => decode_typed::<i64>(row, index, ValueRef::I64),
+        SqlServerColKind::F32 => decode_typed::<f32>(row, index, ValueRef::F32),
+        SqlServerColKind::F64 => decode_typed::<f64>(row, index, ValueRef::F64),
+        SqlServerColKind::Decimal => {
+            decode_typed::<rust_decimal::Decimal>(row, index, ValueRef::Decimal)
+        }
+        SqlServerColKind::Str => {
+            let value: Option<&str> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            Ok(value.map_or(ValueRef::Null, ValueRef::Str))
+        }
+        SqlServerColKind::Bytes => {
+            let value: Option<&[u8]> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            Ok(value.map_or(ValueRef::Null, ValueRef::Bytes))
+        }
+        SqlServerColKind::Uuid => {
+            let value: Option<Uuid> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            Ok(value.map_or(ValueRef::Null, ValueRef::Uuid))
+        }
+        SqlServerColKind::Date => {
+            let value: Option<chrono::NaiveDate> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), naive_date_to_value_ref)
+        }
+        SqlServerColKind::Time => {
+            let value: Option<chrono::NaiveTime> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), naive_time_to_value_ref)
+        }
+        SqlServerColKind::DateTime => {
+            let value: Option<chrono::NaiveDateTime> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), naive_datetime_to_value_ref)
+        }
+        SqlServerColKind::DateTimeOffset => {
+            let value: Option<chrono::DateTime<chrono::FixedOffset>> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), |dt| {
+                naive_datetime_to_value_ref(dt.naive_utc())
+            })
+        }
+        SqlServerColKind::Xml
+        | SqlServerColKind::IntVar
+        | SqlServerColKind::FloatVar
+        | SqlServerColKind::Dynamic => decode_column_data(row, index),
+    }
+}
 
-    if let Ok(value) = row.try_get(index) {
-        let value: Option<&str> = value;
-        match value {
-            Some(v) => Ok(Value::String(v.to_string())),
-            None => Ok(Value::Null),
+fn decode_typed<'a, T>(
+    row: &'a TiberiusRow,
+    index: usize,
+    wrap: fn(T) -> ValueRef<'a>,
+) -> Result<ValueRef<'a>>
+where
+    T: tiberius::FromSql<'a>,
+{
+    let value: Option<T> = row
+        .try_get(index)
+        .map_err(|error| Decode(error.to_string()))?;
+    Ok(value.map_or(ValueRef::Null, wrap))
+}
+
+fn decode_column_data(row: &TiberiusRow, index: usize) -> Result<ValueRef<'_>> {
+    let data = row
+        .get_column_data(index)
+        .map_err(|error| Decode(error.to_string()))?;
+    match data {
+        ColumnData::U8(v) => Ok(v.map_or(ValueRef::Null, ValueRef::U8)),
+        ColumnData::I16(v) => Ok(v.map_or(ValueRef::Null, ValueRef::I16)),
+        ColumnData::I32(v) => Ok(v.map_or(ValueRef::Null, ValueRef::I32)),
+        ColumnData::I64(v) => Ok(v.map_or(ValueRef::Null, ValueRef::I64)),
+        ColumnData::F32(v) => Ok(v.map_or(ValueRef::Null, ValueRef::F32)),
+        ColumnData::F64(v) => Ok(v.map_or(ValueRef::Null, ValueRef::F64)),
+        ColumnData::Bit(v) => Ok(v.map_or(ValueRef::Null, ValueRef::Bool)),
+        ColumnData::String(v) => Ok(v.as_deref().map_or(ValueRef::Null, ValueRef::Str)),
+        ColumnData::Binary(v) => Ok(v.as_deref().map_or(ValueRef::Null, ValueRef::Bytes)),
+        ColumnData::Guid(v) => Ok(v.map_or(ValueRef::Null, ValueRef::Uuid)),
+        ColumnData::Xml(v) => Ok(v
+            .as_deref()
+            .map_or(ValueRef::Null, |xml| ValueRef::Str(xml.as_ref()))),
+        ColumnData::Numeric(_) => {
+            decode_typed::<rust_decimal::Decimal>(row, index, ValueRef::Decimal)
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<&[u8]> = value;
-        match value {
-            Some(v) => Ok(Value::Bytes(v.to_vec())),
-            None => Ok(Value::Null),
+        ColumnData::Date(_) => {
+            let value: Option<chrono::NaiveDate> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), naive_date_to_value_ref)
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<u8> = value;
-        match value {
-            Some(v) => Ok(Value::U8(v)),
-            None => Ok(Value::Null),
+        ColumnData::Time(_) => {
+            let value: Option<chrono::NaiveTime> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), naive_time_to_value_ref)
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<i16> = value;
-        match value {
-            Some(v) => Ok(Value::I16(v)),
-            None => Ok(Value::Null),
+        ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
+            let value: Option<chrono::NaiveDateTime> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), naive_datetime_to_value_ref)
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<i32> = value;
-        match value {
-            Some(v) => Ok(Value::I32(v)),
-            None => Ok(Value::Null),
+        ColumnData::DateTimeOffset(_) => {
+            let value: Option<chrono::DateTime<chrono::FixedOffset>> = row
+                .try_get(index)
+                .map_err(|error| Decode(error.to_string()))?;
+            value.map_or(Ok(ValueRef::Null), |dt| {
+                naive_datetime_to_value_ref(dt.naive_utc())
+            })
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<i64> = value;
-        match value {
-            Some(v) => Ok(Value::I64(v)),
-            None => Ok(Value::Null),
+    }
+}
+
+fn naive_date_to_value_ref<'a>(value: chrono::NaiveDate) -> Result<ValueRef<'a>> {
+    let year = i16::try_from(value.year())?;
+    let month = i8::try_from(value.month())?;
+    let day = i8::try_from(value.day())?;
+    Ok(ValueRef::Date(jiff::civil::date(year, month, day)))
+}
+
+fn naive_time_to_value_ref<'a>(value: chrono::NaiveTime) -> Result<ValueRef<'a>> {
+    let hour = i8::try_from(value.hour())?;
+    let minute = i8::try_from(value.minute())?;
+    let second = i8::try_from(value.second())?;
+    let nanosecond = i32::try_from(value.nanosecond())?;
+    Ok(ValueRef::Time(jiff::civil::time(
+        hour, minute, second, nanosecond,
+    )))
+}
+
+fn naive_datetime_to_value_ref<'a>(value: chrono::NaiveDateTime) -> Result<ValueRef<'a>> {
+    let year = i16::try_from(value.year())?;
+    let month = i8::try_from(value.month())?;
+    let day = i8::try_from(value.day())?;
+    let hour = i8::try_from(value.hour())?;
+    let minute = i8::try_from(value.minute())?;
+    let second = i8::try_from(value.second())?;
+    let nanosecond = i32::try_from(value.nanosecond())?;
+    Ok(ValueRef::DateTime(jiff::civil::datetime(
+        year, month, day, hour, minute, second, nanosecond,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::RowExt;
+    use std::borrow::Cow;
+
+    #[test]
+    fn test_zero_copy_ordinal_decoding() -> Result<()> {
+        let uuid = Uuid::from_u128(0x67e5_501c_a4aa_4262_8fb4_62e2_5b24_7b4f);
+        let tiberius_row = TiberiusRow::builder()
+            .column("id", ColumnType::Int4, ColumnData::I32(Some(42)))
+            .column(
+                "name",
+                ColumnType::NVarchar,
+                ColumnData::String(Some(Cow::Borrowed("Alice"))),
+            )
+            .column(
+                "blob",
+                ColumnType::BigVarBin,
+                ColumnData::Binary(Some(Cow::Borrowed(&[1u8, 2, 3]))),
+            )
+            .column("flag", ColumnType::Bit, ColumnData::Bit(Some(true)))
+            .column("small", ColumnType::Intn, ColumnData::I16(Some(7)))
+            .column("money", ColumnType::Money, ColumnData::F64(Some(99.5)))
+            .column("uid", ColumnType::Guid, ColumnData::Guid(Some(uuid)))
+            .column("missing", ColumnType::Int8, ColumnData::I64(None))
+            .build();
+
+        let schema = ResultSchema::from_names([
+            "id", "name", "blob", "flag", "small", "money", "uid", "missing",
+        ]);
+        let col_kinds: Arc<[SqlServerColKind]> = Arc::from(
+            tiberius_row
+                .columns()
+                .iter()
+                .map(|c| SqlServerColKind::from_column_type(c.column_type()))
+                .collect::<Vec<_>>(),
+        );
+        let row = SqlServerRow::new(schema, col_kinds, tiberius_row);
+
+        assert_eq!(row.get::<i32>(0)?, 42);
+        assert_eq!(row.get::<&str>(1)?, "Alice");
+        assert_eq!(row.get::<&[u8]>(2)?, &[1u8, 2, 3]);
+        assert!(row.get::<bool>(3)?);
+        assert_eq!(row.get::<i16>(4)?, 7);
+        assert!((row.get::<f64>(5)? - 99.5).abs() < f64::EPSILON);
+        assert_eq!(row.get::<Uuid>(6)?, uuid);
+        assert_eq!(row.get::<Option<i64>>(7)?, None);
+        assert!(row.get_ref(99).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_type_classification_all_variants() {
+        let cases = [
+            (ColumnType::Null, SqlServerColKind::Null, DataType::Null),
+            (ColumnType::Bit, SqlServerColKind::Bool, DataType::Bool),
+            (ColumnType::Bitn, SqlServerColKind::Bool, DataType::Bool),
+            (ColumnType::Int1, SqlServerColKind::U8, DataType::U8),
+            (ColumnType::Int2, SqlServerColKind::I16, DataType::I16),
+            (ColumnType::Int4, SqlServerColKind::I32, DataType::I32),
+            (ColumnType::Int8, SqlServerColKind::I64, DataType::I64),
+            (
+                ColumnType::Intn,
+                SqlServerColKind::IntVar,
+                DataType::Unknown,
+            ),
+            (ColumnType::Float4, SqlServerColKind::F32, DataType::F32),
+            (ColumnType::Float8, SqlServerColKind::F64, DataType::F64),
+            (
+                ColumnType::Floatn,
+                SqlServerColKind::FloatVar,
+                DataType::F64,
+            ),
+            (ColumnType::Money, SqlServerColKind::FloatVar, DataType::F64),
+            (
+                ColumnType::Money4,
+                SqlServerColKind::FloatVar,
+                DataType::F64,
+            ),
+            (
+                ColumnType::Decimaln,
+                SqlServerColKind::Decimal,
+                DataType::Decimal,
+            ),
+            (
+                ColumnType::Numericn,
+                SqlServerColKind::Decimal,
+                DataType::Decimal,
+            ),
+            (ColumnType::BigVarChar, SqlServerColKind::Str, DataType::Str),
+            (ColumnType::BigChar, SqlServerColKind::Str, DataType::Str),
+            (ColumnType::NVarchar, SqlServerColKind::Str, DataType::Str),
+            (ColumnType::NChar, SqlServerColKind::Str, DataType::Str),
+            (ColumnType::Text, SqlServerColKind::Str, DataType::Str),
+            (ColumnType::NText, SqlServerColKind::Str, DataType::Str),
+            (ColumnType::Xml, SqlServerColKind::Xml, DataType::Str),
+            (
+                ColumnType::BigVarBin,
+                SqlServerColKind::Bytes,
+                DataType::Bytes,
+            ),
+            (
+                ColumnType::BigBinary,
+                SqlServerColKind::Bytes,
+                DataType::Bytes,
+            ),
+            (ColumnType::Image, SqlServerColKind::Bytes, DataType::Bytes),
+            (ColumnType::Udt, SqlServerColKind::Bytes, DataType::Bytes),
+            (ColumnType::Guid, SqlServerColKind::Uuid, DataType::Uuid),
+            (ColumnType::Daten, SqlServerColKind::Date, DataType::Date),
+            (ColumnType::Timen, SqlServerColKind::Time, DataType::Time),
+            (
+                ColumnType::Datetime,
+                SqlServerColKind::DateTime,
+                DataType::DateTime,
+            ),
+            (
+                ColumnType::Datetime4,
+                SqlServerColKind::DateTime,
+                DataType::DateTime,
+            ),
+            (
+                ColumnType::Datetimen,
+                SqlServerColKind::DateTime,
+                DataType::DateTime,
+            ),
+            (
+                ColumnType::Datetime2,
+                SqlServerColKind::DateTime,
+                DataType::DateTime,
+            ),
+            (
+                ColumnType::DatetimeOffsetn,
+                SqlServerColKind::DateTimeOffset,
+                DataType::DateTime,
+            ),
+            (
+                ColumnType::SSVariant,
+                SqlServerColKind::Dynamic,
+                DataType::Unknown,
+            ),
+        ];
+
+        for (col_type, expected_kind, expected_dt) in cases {
+            assert_eq!(SqlServerColKind::from_column_type(col_type), expected_kind);
+            assert_eq!(tiberius_to_data_type(col_type), expected_dt);
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<f32> = value;
-        match value {
-            Some(v) => Ok(Value::F32(v)),
-            None => Ok(Value::Null),
+    }
+
+    #[test]
+    fn test_decode_cell_all_typed_kinds_and_nulls() -> Result<()> {
+        let uuid = Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        let tds_date = tiberius::time::Date::new(738_885);
+        let tds_time = tiberius::time::Time::new(36_610_000, 3);
+        let tds_dt2 = tiberius::time::DateTime2::new(tds_date, tds_time);
+        let tds_offset = tiberius::time::DateTimeOffset::new(tds_dt2, 60);
+        let numeric = tiberius::numeric::Numeric::new_with_scale(12_345, 2);
+
+        let tiberius_row = TiberiusRow::builder()
+            .column("c_null", ColumnType::Null, ColumnData::I32(None))
+            .column("c_u8", ColumnType::Int1, ColumnData::U8(Some(9)))
+            .column("c_i16", ColumnType::Int2, ColumnData::I16(Some(-16)))
+            .column("c_i64", ColumnType::Int8, ColumnData::I64(Some(999)))
+            .column("c_f32", ColumnType::Float4, ColumnData::F32(Some(1.5)))
+            .column("c_f64", ColumnType::Float8, ColumnData::F64(Some(2.5)))
+            .column(
+                "c_dec",
+                ColumnType::Decimaln,
+                ColumnData::Numeric(Some(numeric)),
+            )
+            .column(
+                "c_date",
+                ColumnType::Daten,
+                ColumnData::Date(Some(tds_date)),
+            )
+            .column(
+                "c_time",
+                ColumnType::Timen,
+                ColumnData::Time(Some(tds_time)),
+            )
+            .column(
+                "c_dt2",
+                ColumnType::Datetime2,
+                ColumnData::DateTime2(Some(tds_dt2)),
+            )
+            .column(
+                "c_dto",
+                ColumnType::DatetimeOffsetn,
+                ColumnData::DateTimeOffset(Some(tds_offset)),
+            )
+            .column("c_date_null", ColumnType::Daten, ColumnData::Date(None))
+            .column("c_time_null", ColumnType::Timen, ColumnData::Time(None))
+            .column(
+                "c_dt_null",
+                ColumnType::Datetime2,
+                ColumnData::DateTime2(None),
+            )
+            .column(
+                "c_dto_null",
+                ColumnType::DatetimeOffsetn,
+                ColumnData::DateTimeOffset(None),
+            )
+            .column("c_str_null", ColumnType::NVarchar, ColumnData::String(None))
+            .column(
+                "c_bin_null",
+                ColumnType::BigVarBin,
+                ColumnData::Binary(None),
+            )
+            .column("c_uid_null", ColumnType::Guid, ColumnData::Guid(None))
+            .column("c_uid", ColumnType::Guid, ColumnData::Guid(Some(uuid)))
+            .build();
+
+        let col_names: Vec<&str> = tiberius_row
+            .columns()
+            .iter()
+            .map(tiberius::Column::name)
+            .collect();
+        let schema = ResultSchema::from_names(col_names);
+        let col_kinds: Arc<[SqlServerColKind]> = Arc::from(
+            tiberius_row
+                .columns()
+                .iter()
+                .map(|c| SqlServerColKind::from_column_type(c.column_type()))
+                .collect::<Vec<_>>(),
+        );
+        let row = SqlServerRow::new(schema, col_kinds, tiberius_row);
+
+        assert_eq!(row.schema().len(), 19);
+        assert_eq!(row.len(), 19);
+        assert_eq!(row.get_ref(0)?, ValueRef::Null);
+        assert_eq!(row.get_ref(1)?, ValueRef::U8(9));
+        assert_eq!(row.get_ref(2)?, ValueRef::I16(-16));
+        assert_eq!(row.get_ref(3)?, ValueRef::I64(999));
+        assert!(matches!(row.get_ref(4)?, ValueRef::F32(v) if (v - 1.5).abs() < f32::EPSILON));
+        assert!(matches!(row.get_ref(5)?, ValueRef::F64(v) if (v - 2.5).abs() < f64::EPSILON));
+        assert_eq!(
+            row.get_ref(6)?,
+            ValueRef::Decimal(rust_decimal::Decimal::new(12_345, 2))
+        );
+        assert!(matches!(row.get_ref(7)?, ValueRef::Date(_)));
+        assert!(matches!(row.get_ref(8)?, ValueRef::Time(_)));
+        assert!(matches!(row.get_ref(9)?, ValueRef::DateTime(_)));
+        assert!(matches!(row.get_ref(10)?, ValueRef::DateTime(_)));
+        for null_idx in 11..=17 {
+            assert_eq!(row.get_ref(null_idx)?, ValueRef::Null);
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<f64> = value;
-        match value {
-            Some(v) => Ok(Value::F64(v)),
-            None => Ok(Value::Null),
+        assert_eq!(row.get_ref(18)?, ValueRef::Uuid(uuid));
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_column_data_scalars_and_xml() -> Result<()> {
+        let uuid = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111);
+        let numeric = tiberius::numeric::Numeric::new_with_scale(500, 2);
+        let xml = tiberius::xml::XmlData::new("<root/>");
+
+        let tiberius_row = TiberiusRow::builder()
+            .column("d_u8", ColumnType::SSVariant, ColumnData::U8(Some(5)))
+            .column("d_i16", ColumnType::SSVariant, ColumnData::I16(Some(-6)))
+            .column("d_i32", ColumnType::SSVariant, ColumnData::I32(Some(7)))
+            .column("d_i64", ColumnType::SSVariant, ColumnData::I64(Some(8)))
+            .column("d_f32", ColumnType::SSVariant, ColumnData::F32(Some(1.25)))
+            .column("d_f64", ColumnType::SSVariant, ColumnData::F64(Some(2.25)))
+            .column("d_bit", ColumnType::SSVariant, ColumnData::Bit(Some(false)))
+            .column(
+                "d_str",
+                ColumnType::SSVariant,
+                ColumnData::String(Some(Cow::Borrowed("dyn"))),
+            )
+            .column(
+                "d_bin",
+                ColumnType::SSVariant,
+                ColumnData::Binary(Some(Cow::Borrowed(&[9u8, 8]))),
+            )
+            .column(
+                "d_guid",
+                ColumnType::SSVariant,
+                ColumnData::Guid(Some(uuid)),
+            )
+            .column(
+                "d_xml",
+                ColumnType::Xml,
+                ColumnData::Xml(Some(Cow::Owned(xml))),
+            )
+            .column("d_xml_null", ColumnType::Xml, ColumnData::Xml(None))
+            .column(
+                "d_num",
+                ColumnType::SSVariant,
+                ColumnData::Numeric(Some(numeric)),
+            )
+            .build();
+
+        assert_eq!(decode_column_data(&tiberius_row, 0)?, ValueRef::U8(5));
+        assert_eq!(decode_column_data(&tiberius_row, 1)?, ValueRef::I16(-6));
+        assert_eq!(decode_column_data(&tiberius_row, 2)?, ValueRef::I32(7));
+        assert_eq!(decode_column_data(&tiberius_row, 3)?, ValueRef::I64(8));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 4)?,
+            ValueRef::F32(v) if (v - 1.25).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 5)?,
+            ValueRef::F64(v) if (v - 2.25).abs() < f64::EPSILON
+        ));
+        assert_eq!(decode_column_data(&tiberius_row, 6)?, ValueRef::Bool(false));
+        assert_eq!(decode_column_data(&tiberius_row, 7)?, ValueRef::Str("dyn"));
+        assert_eq!(
+            decode_column_data(&tiberius_row, 8)?,
+            ValueRef::Bytes(&[9u8, 8])
+        );
+        assert_eq!(decode_column_data(&tiberius_row, 9)?, ValueRef::Uuid(uuid));
+        assert_eq!(
+            decode_column_data(&tiberius_row, 10)?,
+            ValueRef::Str("<root/>")
+        );
+        assert_eq!(decode_column_data(&tiberius_row, 11)?, ValueRef::Null);
+        assert_eq!(
+            decode_column_data(&tiberius_row, 12)?,
+            ValueRef::Decimal(rust_decimal::Decimal::new(500, 2))
+        );
+        assert!(decode_column_data(&tiberius_row, 99).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_column_data_temporals() -> Result<()> {
+        let tds_date = tiberius::time::Date::new(738_885);
+        let tds_time = tiberius::time::Time::new(36_610_000, 3);
+        let tds_dt = tiberius::time::DateTime::new(45_000, 300);
+        let tds_small_dt = tiberius::time::SmallDateTime::new(45_000, 60);
+        let tds_dt2 = tiberius::time::DateTime2::new(tds_date, tds_time);
+        let tds_offset = tiberius::time::DateTimeOffset::new(tds_dt2, -30);
+
+        let tiberius_row = TiberiusRow::builder()
+            .column(
+                "d_date",
+                ColumnType::SSVariant,
+                ColumnData::Date(Some(tds_date)),
+            )
+            .column(
+                "d_time",
+                ColumnType::SSVariant,
+                ColumnData::Time(Some(tds_time)),
+            )
+            .column(
+                "d_dt",
+                ColumnType::SSVariant,
+                ColumnData::DateTime(Some(tds_dt)),
+            )
+            .column(
+                "d_sdt",
+                ColumnType::SSVariant,
+                ColumnData::SmallDateTime(Some(tds_small_dt)),
+            )
+            .column(
+                "d_dt2",
+                ColumnType::SSVariant,
+                ColumnData::DateTime2(Some(tds_dt2)),
+            )
+            .column(
+                "d_dto",
+                ColumnType::SSVariant,
+                ColumnData::DateTimeOffset(Some(tds_offset)),
+            )
+            .column("d_date_null", ColumnType::SSVariant, ColumnData::Date(None))
+            .column("d_time_null", ColumnType::SSVariant, ColumnData::Time(None))
+            .column(
+                "d_dt_null",
+                ColumnType::SSVariant,
+                ColumnData::DateTime(None),
+            )
+            .column(
+                "d_dto_null",
+                ColumnType::SSVariant,
+                ColumnData::DateTimeOffset(None),
+            )
+            .build();
+
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 0)?,
+            ValueRef::Date(_)
+        ));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 1)?,
+            ValueRef::Time(_)
+        ));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 2)?,
+            ValueRef::DateTime(_)
+        ));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 3)?,
+            ValueRef::DateTime(_)
+        ));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 4)?,
+            ValueRef::DateTime(_)
+        ));
+        assert!(matches!(
+            decode_column_data(&tiberius_row, 5)?,
+            ValueRef::DateTime(_)
+        ));
+        for null_idx in 6..=9 {
+            assert_eq!(decode_column_data(&tiberius_row, null_idx)?, ValueRef::Null);
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<bool> = value;
-        match value {
-            Some(v) => Ok(Value::Bool(v)),
-            None => Ok(Value::Null),
+        Ok(())
+    }
+
+    #[test]
+    fn test_naive_temporal_helpers() -> Result<()> {
+        if let Some(d) = chrono::NaiveDate::from_ymd_opt(2025, 2, 10) {
+            assert_eq!(
+                naive_date_to_value_ref(d)?,
+                ValueRef::Date(jiff::civil::date(2025, 2, 10))
+            );
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<rust_decimal::Decimal> = value;
-        match value {
-            Some(v) => Ok(Value::Decimal(v)),
-            None => Ok(Value::Null),
+        if let Some(t) = chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500) {
+            assert_eq!(
+                naive_time_to_value_ref(t)?,
+                ValueRef::Time(jiff::civil::time(8, 15, 30, 500))
+            );
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<chrono::NaiveDate> = value;
-        match value {
-            Some(v) => {
-                let year = i16::try_from(v.year())?;
-                let month = i8::try_from(v.month())?;
-                let day = i8::try_from(v.day())?;
-                let date = jiff::civil::date(year, month, day);
-                Ok(Value::Date(date))
-            }
-            None => Ok(Value::Null),
+        if let (Some(d), Some(t)) = (
+            chrono::NaiveDate::from_ymd_opt(2025, 2, 10),
+            chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500),
+        ) {
+            assert_eq!(
+                naive_datetime_to_value_ref(chrono::NaiveDateTime::new(d, t))?,
+                ValueRef::DateTime(jiff::civil::datetime(2025, 2, 10, 8, 15, 30, 500))
+            );
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<chrono::NaiveTime> = value;
-        match value {
-            Some(v) => {
-                let hour = i8::try_from(v.hour())?;
-                let minute = i8::try_from(v.minute())?;
-                let second = i8::try_from(v.second())?;
-                let nanosecond = i32::try_from(v.nanosecond())?;
-                let time = jiff::civil::time(hour, minute, second, nanosecond);
-                Ok(Value::Time(time))
-            }
-            None => Ok(Value::Null),
+        if let Some(d) = chrono::NaiveDate::from_ymd_opt(40_000, 1, 1) {
+            assert!(naive_date_to_value_ref(d).is_err());
         }
-    } else if let Ok(value) = row.try_get(column_name) {
-        let value: Option<chrono::NaiveDateTime> = value;
-        match value {
-            Some(v) => {
-                let year = i16::try_from(v.year())?;
-                let month = i8::try_from(v.month())?;
-                let day = i8::try_from(v.day())?;
-                let hour = i8::try_from(v.hour())?;
-                let minute = i8::try_from(v.minute())?;
-                let second = i8::try_from(v.second())?;
-                let nanosecond = i32::try_from(v.nanosecond())?;
-                let date_time =
-                    jiff::civil::datetime(year, month, day, hour, minute, second, nanosecond);
-                Ok(Value::DateTime(date_time))
-            }
-            None => Ok(Value::Null),
-        }
-    } else {
-        let column_type = format!("{:?}", column.column_type());
-        let type_name = format!("{column_type:?}");
-        Err(UnsupportedColumnType {
-            column_name: column_name.to_string(),
-            column_type: type_name,
-        })
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_cell_type_mismatch_errors() {
+        let row = TiberiusRow::builder()
+            .column(
+                "bad_i32",
+                ColumnType::Int4,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column("bad_str", ColumnType::NVarchar, ColumnData::I32(Some(1)))
+            .column("bad_bin", ColumnType::BigVarBin, ColumnData::I32(Some(1)))
+            .column("bad_uid", ColumnType::Guid, ColumnData::I32(Some(1)))
+            .column("bad_date", ColumnType::Daten, ColumnData::I32(Some(1)))
+            .column("bad_time", ColumnType::Timen, ColumnData::I32(Some(1)))
+            .column("bad_dt", ColumnType::Datetime2, ColumnData::I32(Some(1)))
+            .column(
+                "bad_dto",
+                ColumnType::DatetimeOffsetn,
+                ColumnData::I32(Some(1)),
+            )
+            .build();
+
+        assert!(decode_cell(&row, SqlServerColKind::I32, 0).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::Str, 1).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::Bytes, 2).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::Uuid, 3).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::Date, 4).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::Time, 5).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::DateTime, 6).is_err());
+        assert!(decode_cell(&row, SqlServerColKind::DateTimeOffset, 7).is_err());
     }
 }

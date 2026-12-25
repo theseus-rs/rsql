@@ -7,7 +7,7 @@
 )]
 
 #[cfg(target_os = "linux")]
-use rsql_driver::{Driver, Value};
+use rsql_driver::{ConnectionExt, Driver, QueryResultExt, Value};
 #[cfg(target_os = "linux")]
 use testcontainers::runners::AsyncRunner;
 
@@ -23,13 +23,16 @@ async fn test_cratedb_driver() -> anyhow::Result<()> {
     let mut connection = rsql_driver_cratedb::Driver
         .connect(database_url.as_str())
         .await?;
-    assert_eq!(database_url, connection.url().as_str());
+    assert_eq!(database_url, connection.url());
 
     let mut query_result = connection.query("SELECT 'foo'::TEXT", &[]).await?;
-    let row = query_result.next().await.expect("no row");
-    let value = row.first().expect("no value");
+    let row = query_result
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no row"))?;
+    let value = row.get_ref(0)?.into_owned();
 
-    assert_eq!(*value, Value::String("foo".to_string()));
+    assert_eq!(value, Value::String("foo".to_string()));
 
     container.stop().await?;
     container.rm().await?;

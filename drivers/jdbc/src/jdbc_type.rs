@@ -49,52 +49,50 @@ impl TryFrom<i32> for JdbcType {
     type Error = Error;
 
     fn try_from(code: i32) -> Result<Self> {
-        // Keep wire codes centralized here; conversions use enum variants exclusively.
-        let types = [
-            Self::LongNVarchar,
-            Self::NChar,
-            Self::NVarchar,
-            Self::RowId,
-            Self::Bit,
-            Self::TinyInt,
-            Self::BigInt,
-            Self::LongVarBinary,
-            Self::VarBinary,
-            Self::Binary,
-            Self::LongVarchar,
-            Self::Null,
-            Self::Char,
-            Self::Numeric,
-            Self::Decimal,
-            Self::Integer,
-            Self::SmallInt,
-            Self::Float,
-            Self::Real,
-            Self::Double,
-            Self::Varchar,
-            Self::Boolean,
-            Self::DataLink,
-            Self::Date,
-            Self::Time,
-            Self::Timestamp,
-            Self::Other,
-            Self::JavaObject,
-            Self::Distinct,
-            Self::Struct,
-            Self::Array,
-            Self::Blob,
-            Self::Clob,
-            Self::Ref,
-            Self::SqlXml,
-            Self::NClob,
-            Self::RefCursor,
-            Self::TimeWithTimezone,
-            Self::TimestampWithTimezone,
-        ];
-        types
-            .into_iter()
-            .find(|jdbc_type| *jdbc_type as i32 == code)
-            .ok_or_else(|| Error::ConversionError(format!("Unknown JDBC type code: {code}")))
+        match code {
+            -16 => Ok(Self::LongNVarchar),
+            -15 => Ok(Self::NChar),
+            -9 => Ok(Self::NVarchar),
+            -8 => Ok(Self::RowId),
+            -7 => Ok(Self::Bit),
+            -6 => Ok(Self::TinyInt),
+            -5 => Ok(Self::BigInt),
+            -4 => Ok(Self::LongVarBinary),
+            -3 => Ok(Self::VarBinary),
+            -2 => Ok(Self::Binary),
+            -1 => Ok(Self::LongVarchar),
+            0 => Ok(Self::Null),
+            1 => Ok(Self::Char),
+            2 => Ok(Self::Numeric),
+            3 => Ok(Self::Decimal),
+            4 => Ok(Self::Integer),
+            5 => Ok(Self::SmallInt),
+            6 => Ok(Self::Float),
+            7 => Ok(Self::Real),
+            8 => Ok(Self::Double),
+            12 => Ok(Self::Varchar),
+            16 => Ok(Self::Boolean),
+            70 => Ok(Self::DataLink),
+            91 => Ok(Self::Date),
+            92 => Ok(Self::Time),
+            93 => Ok(Self::Timestamp),
+            1111 => Ok(Self::Other),
+            2000 => Ok(Self::JavaObject),
+            2001 => Ok(Self::Distinct),
+            2002 => Ok(Self::Struct),
+            2003 => Ok(Self::Array),
+            2004 => Ok(Self::Blob),
+            2005 => Ok(Self::Clob),
+            2006 => Ok(Self::Ref),
+            2009 => Ok(Self::SqlXml),
+            2011 => Ok(Self::NClob),
+            2012 => Ok(Self::RefCursor),
+            2013 => Ok(Self::TimeWithTimezone),
+            2014 => Ok(Self::TimestampWithTimezone),
+            _ => Err(Error::ConversionError(format!(
+                "Unknown JDBC type code: {code}"
+            ))),
+        }
     }
 }
 
@@ -104,10 +102,50 @@ mod tests {
 
     #[test]
     fn converts_known_and_rejects_unknown_codes() -> Result<()> {
-        assert_eq!(JdbcType::try_from(-16)?, JdbcType::LongNVarchar);
-        assert_eq!(JdbcType::try_from(0)?, JdbcType::Null);
-        assert_eq!(JdbcType::try_from(4)?, JdbcType::Integer);
-        assert_eq!(JdbcType::try_from(2014)?, JdbcType::TimestampWithTimezone);
+        let cases = [
+            (-16, JdbcType::LongNVarchar),
+            (-15, JdbcType::NChar),
+            (-9, JdbcType::NVarchar),
+            (-8, JdbcType::RowId),
+            (-7, JdbcType::Bit),
+            (-6, JdbcType::TinyInt),
+            (-5, JdbcType::BigInt),
+            (-4, JdbcType::LongVarBinary),
+            (-3, JdbcType::VarBinary),
+            (-2, JdbcType::Binary),
+            (-1, JdbcType::LongVarchar),
+            (0, JdbcType::Null),
+            (1, JdbcType::Char),
+            (2, JdbcType::Numeric),
+            (3, JdbcType::Decimal),
+            (4, JdbcType::Integer),
+            (5, JdbcType::SmallInt),
+            (6, JdbcType::Float),
+            (7, JdbcType::Real),
+            (8, JdbcType::Double),
+            (12, JdbcType::Varchar),
+            (16, JdbcType::Boolean),
+            (70, JdbcType::DataLink),
+            (91, JdbcType::Date),
+            (92, JdbcType::Time),
+            (93, JdbcType::Timestamp),
+            (1111, JdbcType::Other),
+            (2000, JdbcType::JavaObject),
+            (2001, JdbcType::Distinct),
+            (2002, JdbcType::Struct),
+            (2003, JdbcType::Array),
+            (2004, JdbcType::Blob),
+            (2005, JdbcType::Clob),
+            (2006, JdbcType::Ref),
+            (2009, JdbcType::SqlXml),
+            (2011, JdbcType::NClob),
+            (2012, JdbcType::RefCursor),
+            (2013, JdbcType::TimeWithTimezone),
+            (2014, JdbcType::TimestampWithTimezone),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(JdbcType::try_from(code)?, expected);
+        }
 
         let error = JdbcType::try_from(9999).expect_err("unknown type code should fail");
         assert!(error.to_string().contains("9999"));

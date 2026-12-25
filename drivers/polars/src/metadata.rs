@@ -1,81 +1,84 @@
 use crate::Connection as PolarsConnection;
 use polars::datatypes::{DataType, Field};
 use polars::prelude::SchemaExt;
+use polars_sql::SQLContext;
 use rsql_driver::Error::IoError;
 use rsql_driver::{Catalog, Column, Metadata, Result, Schema, Table};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
-pub(crate) async fn get_metadata(connection: &PolarsConnection) -> Result<Metadata> {
-    let mut metadata = Metadata::default();
-
-    retrieve_catalogs(connection, &mut metadata).await?;
-
-    Ok(metadata)
-}
-
-async fn retrieve_catalogs(connection: &PolarsConnection, metadata: &mut Metadata) -> Result<()> {
-    let mut catalogs = vec![Catalog::new("default", true)];
-    catalogs.sort_by_key(|catalog| catalog.name().to_ascii_lowercase());
-
-    for mut catalog in catalogs {
-        retrieve_schemas(connection, &mut catalog).await?;
-        metadata.add(catalog);
-    }
-
-    Ok(())
-}
-
-async fn retrieve_schemas(connection: &PolarsConnection, catalog: &mut Catalog) -> Result<()> {
-    let mut schemas = vec![Schema::new("polars", true)];
-
-    schemas.sort_by_key(|schema| schema.name().to_ascii_lowercase());
-
-    for mut schema in schemas {
-        if schema.current() {
-            retrieve_tables(connection, &mut schema).await?;
-        }
-        catalog.add(schema);
-    }
-
-    Ok(())
-}
-
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "context lock is needed across all iterations of the table loop"
-)]
-async fn retrieve_tables(connection: &PolarsConnection, schema: &mut Schema) -> Result<()> {
+pub(crate) async fn get_metadata(connection: &PolarsConnection) -> Result<Arc<Metadata>> {
     let context = connection.context();
-    let lazy_frames = {
-        let mut context = context.lock().await;
-        let table_names = context.get_tables();
-        let mut frames = Vec::with_capacity(table_names.len());
-        for table_name in table_names {
-            let safe_table_name = table_name.replace('"', "\"\"");
-            let lazy_frame = context
-                .execute(&format!("SELECT * FROM \"{safe_table_name}\" LIMIT 0"))
-                .map_err(|error| IoError(error.to_string()))?;
-            frames.push((table_name, lazy_frame));
-        }
-        frames
-    };
 
-    for (table_name, lazy_frame) in lazy_frames {
-        let data_frame = lazy_frame
-            .collect()
-            .map_err(|error: polars::prelude::PolarsError| IoError(error.to_string()))?;
-        let data_frame_schema = data_frame.schema();
+    #[cfg(not(target_family = "wasm"))]
+    let metadata = tokio::task::spawn_blocking(move || build_metadata_blocking(&context))
+        .await
+        .map_err(|error| IoError(error.to_string()))??;
+
+    #[cfg(target_family = "wasm")]
+    let metadata = build_metadata_async(&context).await?;
+
+    Ok(Arc::new(metadata))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn build_metadata_blocking(context: &Arc<Mutex<SQLContext>>) -> Result<Metadata> {
+    let lazy_frames = {
+        let mut guard = context.blocking_lock();
+        extract_table_frames(&mut guard)?
+    };
+    build_metadata_from_frames(lazy_frames)
+}
+
+#[cfg(target_family = "wasm")]
+async fn build_metadata_async(context: &Arc<Mutex<SQLContext>>) -> Result<Metadata> {
+    let lazy_frames = {
+        let mut guard = context.lock().await;
+        extract_table_frames(&mut guard)?
+    };
+    build_metadata_from_frames(lazy_frames)
+}
+
+fn extract_table_frames(
+    context: &mut SQLContext,
+) -> Result<Vec<(String, polars::prelude::LazyFrame)>> {
+    let table_names = context.get_tables();
+    let mut frames = Vec::with_capacity(table_names.len());
+    for table_name in table_names {
+        let safe_table_name = table_name.replace('"', "\"\"");
+        let lazy_frame = context
+            .execute(&format!("SELECT * FROM \"{safe_table_name}\""))
+            .map_err(|error| IoError(error.to_string()))?;
+        frames.push((table_name, lazy_frame));
+    }
+    Ok(frames)
+}
+
+fn build_metadata_from_frames(
+    lazy_frames: Vec<(String, polars::prelude::LazyFrame)>,
+) -> Result<Metadata> {
+    let mut schema = Schema::new("polars", true);
+    for (table_name, mut lazy_frame) in lazy_frames {
+        let data_frame_schema = lazy_frame
+            .collect_schema()
+            .map_err(|error| IoError(error.to_string()))?;
 
         let mut table = Table::new(&table_name);
         for field in data_frame_schema.iter_fields() {
-            add_table_column(&mut table, &String::new(), &field);
+            add_table_column(&mut table, "", &field);
         }
         schema.add(table);
     }
 
-    Ok(())
+    let mut catalog = Catalog::new("default", true);
+    catalog.add(schema);
+
+    let mut metadata = Metadata::default();
+    metadata.add(catalog);
+    Ok(metadata)
 }
 
-fn add_table_column(table: &mut Table, column_prefix: &String, field: &Field) {
+fn add_table_column(table: &mut Table, column_prefix: &str, field: &Field) {
     let column_name = if column_prefix.is_empty() {
         field.name().to_string()
     } else {
@@ -107,9 +110,9 @@ fn add_table_column(table: &mut Table, column_prefix: &String, field: &Field) {
 #[cfg(test)]
 mod test {
     use super::*;
-    use polars::prelude::*;
+    use polars::prelude::{DataFrame, IntoLazy, NamedFrom, Series};
     use polars_sql::SQLContext;
-    use rsql_driver::Connection;
+    use rsql_driver::TypedConnection;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_metadata() -> Result<()> {
@@ -145,9 +148,56 @@ mod test {
         assert!(!name_column.not_null());
         assert_eq!(name_column.default(), None);
 
-        assert!(users_table.indexes().is_empty());
+        assert_eq!(users_table.indexes().len(), 0);
 
         connection.close().await?;
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_metadata_nested_struct_and_list_struct() {
+        use polars::prelude::{IntoSeries, StructChunked};
+
+        let f1 = Series::new("city".into(), &["NYC"]);
+        let f2 = Series::new("zip".into(), &[10_001i32]);
+        let addr = StructChunked::from_series("address".into(), 1, [f1, f2].iter())
+            .expect("address struct")
+            .into_series();
+
+        let item_id = Series::new("sku".into(), &["A1", "B2"]);
+        let item_struct = StructChunked::from_series("".into(), 2, [item_id].iter())
+            .expect("item struct")
+            .into_series();
+        let items = Series::new("items".into(), &[item_struct]);
+        let tags = Series::new("tags".into(), &[Series::new("".into(), &[1i32, 2])]);
+
+        let data_frame = DataFrame::new_infer_height(vec![
+            polars::prelude::Column::from(addr),
+            polars::prelude::Column::from(items),
+            polars::prelude::Column::from(tags),
+        ])
+        .expect("orders df");
+        let context = SQLContext::new();
+        context.register("orders", data_frame.lazy());
+        let mut connection = PolarsConnection::new("polars://", context)
+            .await
+            .expect("connect");
+
+        let metadata = connection.metadata().await.expect("metadata");
+        let table = metadata
+            .current_catalog()
+            .expect("catalog")
+            .current_schema()
+            .expect("schema")
+            .get("orders")
+            .expect("orders");
+        assert!(table.get_column("address").is_some());
+        assert!(table.get_column("address.city").is_some());
+        assert!(table.get_column("address.zip").is_some());
+        assert!(table.get_column("items").is_some());
+        assert!(table.get_column("items[].sku").is_some());
+        assert!(table.get_column("tags").is_some());
+
+        connection.close().await.expect("close");
     }
 }

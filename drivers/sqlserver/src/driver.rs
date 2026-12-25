@@ -1,14 +1,15 @@
 use crate::metadata;
-use crate::results::SqlServerQueryResult;
-use async_trait::async_trait;
+use crate::results::{SqlServerColKind, SqlServerQueryResult, tiberius_to_data_type};
 use file_type::FileType;
-use futures_util::stream::TryStreamExt;
 use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{Metadata, QueryResult, Result, ToSql, Value, convert_to_at_placeholders};
+use rsql_driver::{
+    ColumnInfo, DynConnectionRef, Metadata, Result, ResultSchema, TypedConnection, TypedDriver,
+    ValueRef, convert_to_at_placeholders,
+};
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use std::collections::HashMap;
-use std::string::ToString;
-use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query, QueryItem, Row};
+use std::sync::Arc;
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use url::Url;
@@ -16,23 +17,25 @@ use url::Url;
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "sqlserver"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
         let password = parsed_url.password().map(ToString::to_string);
-        let connection = Connection::new(url, password).await?;
-        Ok(Box::new(connection))
+        Connection::new(url, password).await
     }
 
     fn supports_file_type(&self, _file_type: &FileType) -> bool {
         false
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
 
 #[derive(Debug)]
 pub struct Connection {
@@ -206,17 +209,24 @@ fn parse_server(server: &str) -> (String, Option<u16>) {
     (trimmed.to_string(), None)
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = SqlServerQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
         let sql = convert_to_at_placeholders(sql);
-        let values = rsql_driver::to_values(params);
         let mut query = Query::new(sql);
-        for value in &values {
+        for value in params {
             bind_tiberius_value(&mut query, value);
         }
         let result = query
@@ -227,44 +237,53 @@ impl rsql_driver::Connection for Connection {
         Ok(rows)
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
         let sql = convert_to_at_placeholders(sql);
-        let values = rsql_driver::to_values(params);
         let mut query = Query::new(sql);
-        for value in &values {
+        for value in params {
             bind_tiberius_value(&mut query, value);
         }
         let mut query_stream = query
             .query(&mut self.client)
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let mut columns: Vec<String> = Vec::new();
 
-        let mut native_rows: Vec<Row> = Vec::new();
-        while let Some(item) = query_stream
-            .try_next()
+        let (schema, col_kinds) = match query_stream
+            .columns()
             .await
             .map_err(|error| IoError(error.to_string()))?
         {
-            match item {
-                QueryItem::Metadata(meta) if meta.result_index() == 0 => {
-                    for column in meta.columns() {
-                        columns.push(column.name().to_string());
-                    }
+            Some(columns) => {
+                let mut col_infos = Vec::with_capacity(columns.len());
+                let mut kinds = Vec::with_capacity(columns.len());
+                for col in columns {
+                    let col_type = col.column_type();
+                    col_infos.push(ColumnInfo::with_type(
+                        col.name(),
+                        tiberius_to_data_type(col_type),
+                        format!("{col_type:?}"),
+                        None,
+                    ));
+                    kinds.push(SqlServerColKind::from_column_type(col_type));
                 }
-                QueryItem::Row(row) if row.result_index() == 0 => {
-                    native_rows.push(row);
-                }
-                _ => {}
+                (ResultSchema::new(col_infos), Arc::from(kinds))
             }
-        }
+            None => (ResultSchema::empty(), Arc::from([])),
+        };
 
-        let query_result = SqlServerQueryResult::new(columns, native_rows);
-        Ok(Box::new(query_result))
+        Ok(SqlServerQueryResult::new(schema, col_kinds, query_stream))
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        metadata::get_metadata(self).await
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = metadata::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
@@ -272,23 +291,283 @@ impl rsql_driver::Connection for Connection {
     }
 }
 
-fn bind_tiberius_value<'a>(query: &mut Query<'a>, value: &'a Value) {
+fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) {
     match value {
-        Value::Null => query.bind(Option::<String>::None),
-        Value::Bool(v) => query.bind(*v),
-        Value::I8(v) => query.bind(i16::from(*v)),
-        Value::I16(v) => query.bind(*v),
-        Value::I32(v) => query.bind(*v),
-        Value::I64(v) => query.bind(*v),
-        Value::U8(v) => query.bind(*v),
-        Value::U16(v) => query.bind(i32::from(*v)),
-        Value::U32(v) => query.bind(i64::from(*v)),
-        Value::U64(v) => query.bind((*v).cast_signed()),
-        Value::F32(v) => query.bind(*v),
-        Value::F64(v) => query.bind(*v),
-        Value::String(v) => query.bind(v.as_str()),
-        Value::Bytes(v) => query.bind(v.as_slice()),
-        Value::Decimal(v) => query.bind(v.to_string()),
+        ValueRef::Null => query.bind(Option::<&str>::None),
+        ValueRef::Bool(v) => query.bind(*v),
+        ValueRef::I8(v) => query.bind(i16::from(*v)),
+        ValueRef::I16(v) => query.bind(*v),
+        ValueRef::I32(v) => query.bind(*v),
+        ValueRef::I64(v) => query.bind(*v),
+        ValueRef::U8(v) => query.bind(*v),
+        ValueRef::U16(v) => query.bind(i32::from(*v)),
+        ValueRef::U32(v) => query.bind(i64::from(*v)),
+        ValueRef::U64(v) => query.bind((*v).cast_signed()),
+        ValueRef::F32(v) => query.bind(*v),
+        ValueRef::F64(v) => query.bind(*v),
+        ValueRef::Str(v) => query.bind(*v),
+        ValueRef::Bytes(v) => query.bind(*v),
+        ValueRef::Decimal(v) => query.bind(*v),
+        ValueRef::Date(v) => {
+            if let Some(date) = chrono::NaiveDate::from_ymd_opt(
+                i32::from(v.year()),
+                u32::from(v.month().cast_unsigned()),
+                u32::from(v.day().cast_unsigned()),
+            ) {
+                query.bind(date);
+            } else {
+                query.bind(v.to_string());
+            }
+        }
+        ValueRef::Time(v) => {
+            if let Some(time) = chrono::NaiveTime::from_hms_nano_opt(
+                u32::from(v.hour().cast_unsigned()),
+                u32::from(v.minute().cast_unsigned()),
+                u32::from(v.second().cast_unsigned()),
+                v.subsec_nanosecond().cast_unsigned(),
+            ) {
+                query.bind(time);
+            } else {
+                query.bind(v.to_string());
+            }
+        }
+        ValueRef::DateTime(v) => {
+            if let (Some(date), Some(time)) = (
+                chrono::NaiveDate::from_ymd_opt(
+                    i32::from(v.year()),
+                    u32::from(v.month().cast_unsigned()),
+                    u32::from(v.day().cast_unsigned()),
+                ),
+                chrono::NaiveTime::from_hms_nano_opt(
+                    u32::from(v.hour().cast_unsigned()),
+                    u32::from(v.minute().cast_unsigned()),
+                    u32::from(v.second().cast_unsigned()),
+                    v.subsec_nanosecond().cast_unsigned(),
+                ),
+            ) {
+                query.bind(chrono::NaiveDateTime::new(date, time));
+            } else {
+                query.bind(v.to_string());
+            }
+        }
+        ValueRef::Uuid(v) => query.bind(*v),
         _ => query.bind(value.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::{ArrayRef, Driver as DynDriverTrait, Value};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_driver_identifier_and_file_type() {
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "sqlserver");
+        assert_eq!(DynDriverTrait::identifier(&driver), "sqlserver");
+        assert_eq!(format!("{driver:?}"), "Driver");
+        let ft = FileType::from_bytes(b"hello world");
+        assert!(!TypedDriver::supports_file_type(&driver, ft));
+        assert!(!DynDriverTrait::supports_file_type(&driver, ft));
+    }
+
+    #[test]
+    fn test_take_first() {
+        let mut map = HashMap::from([
+            ("user".to_string(), "alice".to_string()),
+            ("uid".to_string(), "bob".to_string()),
+            ("other".to_string(), "keep".to_string()),
+        ]);
+        assert_eq!(
+            take_first(&mut map, &["uid", "user"]),
+            Some("bob".to_string())
+        );
+        assert!(!map.contains_key("uid"));
+        assert!(!map.contains_key("user"));
+        assert_eq!(map.get("other").map(String::as_str), Some("keep"));
+        assert_eq!(take_first(&mut map, &["missing"]), None);
+    }
+
+    #[test]
+    fn test_parse_bool_and_encrypt() -> Result<()> {
+        assert!(parse_bool("true", "flag")?);
+        assert!(parse_bool("TRUE", "flag")?);
+        assert!(parse_bool("yes", "flag")?);
+        assert!(!parse_bool("false", "flag")?);
+        assert!(!parse_bool("NO", "flag")?);
+        assert!(matches!(parse_bool("maybe", "flag"), Err(InvalidUrl(_))));
+
+        assert!(matches!(
+            parse_encrypt("DANGER_PLAINTEXT")?,
+            EncryptionLevel::NotSupported
+        ));
+        assert!(matches!(
+            parse_encrypt("danger_plaintext")?,
+            EncryptionLevel::NotSupported
+        ));
+        assert!(matches!(parse_encrypt("true")?, EncryptionLevel::Required));
+        assert!(matches!(parse_encrypt("false")?, EncryptionLevel::Off));
+        assert!(matches!(parse_encrypt("bogus"), Err(InvalidUrl(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_legacy_encryption_and_server() -> Result<()> {
+        assert!(matches!(
+            parse_legacy_encryption("off")?,
+            EncryptionLevel::Off
+        ));
+        assert!(matches!(
+            parse_legacy_encryption("ON")?,
+            EncryptionLevel::On
+        ));
+        assert!(matches!(
+            parse_legacy_encryption("not_supported")?,
+            EncryptionLevel::NotSupported
+        ));
+        assert!(matches!(
+            parse_legacy_encryption("required")?,
+            EncryptionLevel::Required
+        ));
+        assert!(matches!(
+            parse_legacy_encryption("bogus"),
+            Err(InvalidUrl(_))
+        ));
+
+        assert_eq!(
+            parse_server("tcp:db.example.com,1434"),
+            ("db.example.com".to_string(), Some(1434))
+        );
+        assert_eq!(
+            parse_server("db.example.com, 1435"),
+            ("db.example.com".to_string(), Some(1435))
+        );
+        assert_eq!(
+            parse_server("tcp:db.example.com"),
+            ("db.example.com".to_string(), None)
+        );
+        assert_eq!(
+            parse_server("db.example.com,notaport"),
+            ("db.example.com,notaport".to_string(), None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_tiberius_value_all_variants() {
+        let bytes = [1u8, 2, 3];
+        let array_items = [Value::I32(1), Value::I32(2)];
+        let params = [
+            ValueRef::Null,
+            ValueRef::Bool(true),
+            ValueRef::I8(-8),
+            ValueRef::I16(-16),
+            ValueRef::I32(-32),
+            ValueRef::I64(-64),
+            ValueRef::I128(-128),
+            ValueRef::U8(8),
+            ValueRef::U16(16),
+            ValueRef::U32(32),
+            ValueRef::U64(64),
+            ValueRef::U128(128),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("hello"),
+            ValueRef::Bytes(&bytes),
+            ValueRef::Decimal(rust_decimal::Decimal::new(1234, 2)),
+            ValueRef::Date(jiff::civil::date(2024, 6, 15)),
+            ValueRef::Time(jiff::civil::time(12, 34, 56, 789_000_000)),
+            ValueRef::DateTime(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000)),
+            ValueRef::Uuid(uuid::Uuid::nil()),
+            ValueRef::Array(ArrayRef::Borrowed(&array_items)),
+        ];
+        let mut query = Query::new("SELECT @P1");
+        for value in &params {
+            bind_tiberius_value(&mut query, value);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connection_url_validation_and_handshake_failure() -> Result<()> {
+        let driver = Driver;
+        assert!(matches!(
+            TypedDriver::connect(&driver, "not a url").await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            DynDriverTrait::connect(&driver, "not a url").await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new("not a url", None).await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new(
+                "sqlserver://localhost?TrustServerCertificate=true&TrustServerCertificateCA=/ca.pem",
+                None
+            )
+            .await,
+            Err(InvalidUrl(_))
+        ));
+        #[cfg(not(windows))]
+        assert!(matches!(
+            Connection::new("sqlserver://localhost?IntegratedSecurity=true", None).await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new("sqlserver://localhost?IntegratedSecurity=bad", None).await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new("sqlserver://localhost?TrustServerCertificate=bad", None).await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new("sqlserver://localhost?encrypt=bad", None).await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new("sqlserver://localhost?encryption=bad", None).await,
+            Err(InvalidUrl(_))
+        ));
+
+        // Bind a local TCP listener that immediately drops accepted connections so
+        // Connection::new executes config construction, TCP connect, nodelay, and handshake error.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            }
+        });
+
+        let url1 = format!(
+            "sqlserver://sa:pass@127.0.0.1:{port}/mydb?server=tcp:127.0.0.1,{port}&database=otherdb&uid=sa&pwd=secret&TrustServerCertificate=true&encrypt=DANGER_PLAINTEXT&application%20name=rsql"
+        );
+        assert!(matches!(
+            TypedDriver::connect(&driver, &url1).await,
+            Err(IoError(_))
+        ));
+
+        let url2 = format!(
+            "sqlserver://127.0.0.1:{port}?TrustServerCertificateCA=/nonexistent/ca.pem&encryption=off&ApplicationName=rsql2"
+        );
+        assert!(matches!(
+            Connection::new(&url2, None).await,
+            Err(IoError(_))
+        ));
+
+        let url3 = format!("sqlserver://127.0.0.1:{port}");
+        assert!(matches!(
+            Connection::new(&url3, None).await,
+            Err(IoError(_))
+        ));
+
+        drop(accept_task.await);
+        Ok(())
     }
 }

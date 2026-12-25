@@ -1,7 +1,7 @@
 use indoc::indoc;
 use rsql_driver::{
-    Catalog, Column, Connection, ForeignKey, Index, Metadata, PrimaryKey, Result, Schema, Table,
-    Value, View,
+    Catalog, Column, Connection, ConnectionExt, ForeignKey, Index, Metadata, PrimaryKey,
+    QueryResultExt, Result, Schema, Table, ValueRef, View,
 };
 
 pub(crate) async fn get_metadata(connection: &mut dyn Connection) -> Result<Metadata> {
@@ -26,15 +26,16 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
     "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let catalog_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(name) = row.get_ref(0) else {
+            continue;
         };
-        let current = matches!(row.get(1), Some(Value::Bool(true)));
+        let catalog_name = name.to_string();
+        let current = matches!(row.get_ref(1), Ok(ValueRef::Bool(true)));
         let catalog = Catalog::new(catalog_name, current);
         catalogs.push(catalog);
     }
+    drop(query_result);
 
     for mut catalog in catalogs {
         retrieve_schemas(connection, &mut catalog).await?;
@@ -58,15 +59,16 @@ async fn retrieve_schemas(connection: &mut dyn Connection, catalog: &mut Catalog
     "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let schema_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(name) = row.get_ref(0) else {
+            continue;
         };
-        let current = matches!(row.get(1), Some(Value::Bool(true)));
+        let schema_name = name.to_string();
+        let current = matches!(row.get_ref(1), Ok(ValueRef::Bool(true)));
         let schema = Schema::new(schema_name, current);
         schemas.push(schema);
     }
+    drop(query_result);
 
     for mut schema in schemas {
         if schema.current() {
@@ -103,41 +105,33 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let view_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(view_name_ref) = row.get_ref(0) else {
+            continue;
         };
-        let column_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let view_name = view_name_ref.to_string();
+        let Ok(column_name_ref) = row.get_ref(1) else {
+            continue;
         };
-        let column_type = match row.get(2) {
-            Some(value) => {
-                let character_maximum_length = row.get(3).unwrap_or(&Value::Null);
-
-                if character_maximum_length.is_null() {
-                    value.to_string()
-                } else {
-                    format!("{value}({character_maximum_length})")
-                }
-            }
-            None => continue,
+        let column_name = column_name_ref.to_string();
+        let Ok(data_type_ref) = row.get_ref(2) else {
+            continue;
         };
-        let not_null = match row.get(4) {
-            Some(value) => value.to_string() == "NO",
-            None => continue,
+        let character_maximum_length = row.get_ref(3).unwrap_or(ValueRef::Null);
+        let column_type = if character_maximum_length.is_null() {
+            data_type_ref.to_string()
+        } else {
+            format!("{data_type_ref}({character_maximum_length})")
         };
-        let default_value = match row.get(5) {
-            Some(value) => {
-                if value.is_null() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            None => continue,
+        let Ok(is_nullable_ref) = row.get_ref(4) else {
+            continue;
         };
+        let not_null =
+            is_nullable_ref.as_str() == Some("NO") || is_nullable_ref.to_string() == "NO";
+        let Ok(default_ref) = row.get_ref(5) else {
+            continue;
+        };
+        let default_value = (!default_ref.is_null()).then(|| default_ref.to_string());
 
         let column = Column::new(column_name, column_type, not_null, default_value);
         if let Some(view) = schema.get_view_mut(&view_name) {
@@ -169,41 +163,33 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(table_name_ref) = row.get_ref(0) else {
+            continue;
         };
-        let column_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let table_name = table_name_ref.to_string();
+        let Ok(column_name_ref) = row.get_ref(1) else {
+            continue;
         };
-        let column_type = match row.get(2) {
-            Some(value) => {
-                let character_maximum_length = row.get(3).unwrap_or(&Value::Null);
-
-                if character_maximum_length.is_null() {
-                    value.to_string()
-                } else {
-                    format!("{value}({character_maximum_length})")
-                }
-            }
-            None => continue,
+        let column_name = column_name_ref.to_string();
+        let Ok(data_type_ref) = row.get_ref(2) else {
+            continue;
         };
-        let not_null = match row.get(4) {
-            Some(value) => value.to_string() == "NO",
-            None => continue,
+        let character_maximum_length = row.get_ref(3).unwrap_or(ValueRef::Null);
+        let column_type = if character_maximum_length.is_null() {
+            data_type_ref.to_string()
+        } else {
+            format!("{data_type_ref}({character_maximum_length})")
         };
-        let default_value = match row.get(5) {
-            Some(value) => {
-                if value.is_null() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            None => continue,
+        let Ok(is_nullable_ref) = row.get_ref(4) else {
+            continue;
         };
+        let not_null =
+            is_nullable_ref.as_str() == Some("NO") || is_nullable_ref.to_string() == "NO";
+        let Ok(default_ref) = row.get_ref(5) else {
+            continue;
+        };
+        let default_value = (!default_ref.is_null()).then(|| default_ref.to_string());
 
         let column = Column::new(column_name, column_type, not_null, default_value);
         if let Some(table) = schema.get_mut(&table_name) {
@@ -237,24 +223,23 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(table_name_ref) = row.get_ref(0) else {
+            continue;
         };
-        let index_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let table_name = table_name_ref.to_string();
+        let Ok(index_name_ref) = row.get_ref(1) else {
+            continue;
         };
-        let column_name = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let index_name = index_name_ref.to_string();
+        let Ok(column_name_ref) = row.get_ref(2) else {
+            continue;
         };
-        let unique = match row.get(3) {
-            Some(Value::Bool(value)) => *value,
-            _ => continue,
+        let column_name = column_name_ref.to_string();
+        let Ok(ValueRef::Bool(unique)) = row.get_ref(3) else {
+            continue;
         };
-        let Some(table) = schema.get_mut(table_name) else {
+        let Some(table) = schema.get_mut(&table_name) else {
             continue;
         };
 
@@ -289,20 +274,20 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(table_name_ref) = row.get_ref(0) else {
+            continue;
         };
-        let constraint_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let table_name = table_name_ref.to_string();
+        let Ok(constraint_name_ref) = row.get_ref(1) else {
+            continue;
         };
-        let column_name = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let constraint_name = constraint_name_ref.to_string();
+        let Ok(column_name_ref) = row.get_ref(2) else {
+            continue;
         };
-        let Some(table) = schema.get_mut(table_name) else {
+        let column_name = column_name_ref.to_string();
+        let Some(table) = schema.get_mut(&table_name) else {
             continue;
         };
 
@@ -339,28 +324,28 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let Ok(table_name_ref) = row.get_ref(0) else {
+            continue;
         };
-        let constraint_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let table_name = table_name_ref.to_string();
+        let Ok(constraint_name_ref) = row.get_ref(1) else {
+            continue;
         };
-        let column_name = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let constraint_name = constraint_name_ref.to_string();
+        let Ok(column_name_ref) = row.get_ref(2) else {
+            continue;
         };
-        let referenced_table = match row.get(3) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let column_name = column_name_ref.to_string();
+        let Ok(referenced_table_ref) = row.get_ref(3) else {
+            continue;
         };
-        let referenced_column = match row.get(4) {
-            Some(value) => value.to_string(),
-            None => continue,
+        let referenced_table = referenced_table_ref.to_string();
+        let Ok(referenced_column_ref) = row.get_ref(4) else {
+            continue;
         };
-        let Some(table) = schema.get_mut(table_name) else {
+        let referenced_column = referenced_column_ref.to_string();
+        let Some(table) = schema.get_mut(&table_name) else {
             continue;
         };
 
@@ -379,4 +364,309 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::{MemoryQueryResult, MockConnection, Value};
+
+    fn mem_result(cols: &[&str], rows: Vec<Vec<Value>>) -> MemoryQueryResult {
+        MemoryQueryResult::new(cols.iter().map(|c| (*c).to_string()).collect(), rows)
+    }
+
+    fn mock_view_result() -> MemoryQueryResult {
+        mem_result(
+            &[
+                "TABLE_NAME",
+                "COLUMN_NAME",
+                "DATA_TYPE",
+                "CHARACTER_MAXIMUM_LENGTH",
+                "IS_NULLABLE",
+                "COLUMN_DEFAULT",
+            ],
+            vec![
+                vec![],
+                vec![Value::String("v_short".to_string())],
+                vec![
+                    Value::String("v_short".to_string()),
+                    Value::String("c".to_string()),
+                ],
+                vec![
+                    Value::String("v_short".to_string()),
+                    Value::String("c".to_string()),
+                    Value::String("int".to_string()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::String("v_short".to_string()),
+                    Value::String("c".to_string()),
+                    Value::String("int".to_string()),
+                    Value::Null,
+                    Value::String("NO".to_string()),
+                ],
+                vec![
+                    Value::String("active_users".to_string()),
+                    Value::String("id".to_string()),
+                    Value::String("int".to_string()),
+                    Value::Null,
+                    Value::String("NO".to_string()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::String("active_users".to_string()),
+                    Value::String("email".to_string()),
+                    Value::String("nvarchar".to_string()),
+                    Value::I32(100),
+                    Value::String("YES".to_string()),
+                    Value::String("''".to_string()),
+                ],
+            ],
+        )
+    }
+
+    fn mock_table_result() -> MemoryQueryResult {
+        mem_result(
+            &[
+                "table_name",
+                "column_name",
+                "data_type",
+                "character_maximum_length",
+                "is_nullable",
+                "column_default",
+            ],
+            vec![
+                vec![],
+                vec![Value::String("t_short".to_string())],
+                vec![
+                    Value::String("t_short".to_string()),
+                    Value::String("c".to_string()),
+                ],
+                vec![
+                    Value::String("t_short".to_string()),
+                    Value::String("c".to_string()),
+                    Value::String("int".to_string()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::String("t_short".to_string()),
+                    Value::String("c".to_string()),
+                    Value::String("int".to_string()),
+                    Value::Null,
+                    Value::String("NO".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("id".to_string()),
+                    Value::String("int".to_string()),
+                    Value::Null,
+                    Value::String("NO".to_string()),
+                    Value::Null,
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("email".to_string()),
+                    Value::String("nvarchar".to_string()),
+                    Value::I32(255),
+                    Value::String("YES".to_string()),
+                    Value::String("none".to_string()),
+                ],
+            ],
+        )
+    }
+
+    fn mock_index_result() -> MemoryQueryResult {
+        mem_result(
+            &["table_name", "index_name", "column_name", "is_unique"],
+            vec![
+                vec![],
+                vec![Value::String("users".to_string())],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("ix".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("ix".to_string()),
+                    Value::String("id".to_string()),
+                    Value::I32(1),
+                ],
+                vec![
+                    Value::String("missing".to_string()),
+                    Value::String("ix_missing".to_string()),
+                    Value::String("id".to_string()),
+                    Value::Bool(true),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("ix_users_email".to_string()),
+                    Value::String("email".to_string()),
+                    Value::Bool(true),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("ix_users_email".to_string()),
+                    Value::String("id".to_string()),
+                    Value::Bool(true),
+                ],
+            ],
+        )
+    }
+
+    fn mock_pk_result() -> MemoryQueryResult {
+        mem_result(
+            &["table_name", "constraint_name", "column_name"],
+            vec![
+                vec![],
+                vec![Value::String("users".to_string())],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("pk".to_string()),
+                ],
+                vec![
+                    Value::String("missing".to_string()),
+                    Value::String("pk_missing".to_string()),
+                    Value::String("id".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("PK_users".to_string()),
+                    Value::String("id".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("PK_users".to_string()),
+                    Value::String("email".to_string()),
+                ],
+            ],
+        )
+    }
+
+    fn mock_fk_result() -> MemoryQueryResult {
+        mem_result(
+            &[
+                "table_name",
+                "constraint_name",
+                "column_name",
+                "referenced_table_name",
+                "referenced_column_name",
+            ],
+            vec![
+                vec![],
+                vec![Value::String("users".to_string())],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("fk".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("fk".to_string()),
+                    Value::String("id".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("fk".to_string()),
+                    Value::String("id".to_string()),
+                    Value::String("orgs".to_string()),
+                ],
+                vec![
+                    Value::String("missing".to_string()),
+                    Value::String("FK_missing".to_string()),
+                    Value::String("id".to_string()),
+                    Value::String("orgs".to_string()),
+                    Value::String("id".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("FK_users_orgs".to_string()),
+                    Value::String("id".to_string()),
+                    Value::String("orgs".to_string()),
+                    Value::String("id".to_string()),
+                ],
+                vec![
+                    Value::String("users".to_string()),
+                    Value::String("FK_users_orgs".to_string()),
+                    Value::String("email".to_string()),
+                    Value::String("orgs".to_string()),
+                    Value::String("email".to_string()),
+                ],
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn test_get_metadata_via_mock_connection() -> Result<()> {
+        let mut mock = MockConnection::new();
+        mock.expect_query().returning(|sql, _params| {
+            let result = if sql.contains("sys.databases") {
+                mem_result(
+                    &["name", "current_database"],
+                    vec![
+                        vec![],
+                        vec![Value::String("master".to_string()), Value::Bool(true)],
+                        vec![Value::String("tempdb".to_string()), Value::Bool(false)],
+                    ],
+                )
+            } else if sql.contains("sys.schemas") {
+                mem_result(
+                    &["name", "current_schema"],
+                    vec![
+                        vec![],
+                        vec![Value::String("dbo".to_string()), Value::Bool(true)],
+                        vec![Value::String("guest".to_string()), Value::Bool(false)],
+                    ],
+                )
+            } else if sql.contains("INFORMATION_SCHEMA.VIEWS") {
+                mock_view_result()
+            } else if sql.contains("information_schema.columns") {
+                mock_table_result()
+            } else if sql.contains("sys.indexes") {
+                mock_index_result()
+            } else if sql.contains("sys.key_constraints") {
+                mock_pk_result()
+            } else {
+                mock_fk_result()
+            };
+            Ok(Box::pin(result))
+        });
+
+        let metadata = get_metadata(&mut mock).await?;
+        assert_eq!(metadata.catalogs().len(), 2);
+        let catalog = metadata.current_catalog();
+        assert_eq!(catalog.map(Catalog::name), Some("master"));
+        if let Some(catalog) = catalog {
+            assert_eq!(catalog.schemas().len(), 2);
+            let schema = catalog.current_schema();
+            assert_eq!(schema.map(Schema::name), Some("dbo"));
+            if let Some(schema) = schema {
+                assert_eq!(schema.tables().len(), 1);
+                assert_eq!(schema.views().len(), 1);
+                if let Some(users) = schema.get("users") {
+                    assert_eq!(users.columns().len(), 2);
+                    assert_eq!(
+                        users.get_column("email").map(Column::data_type),
+                        Some("nvarchar(255)")
+                    );
+                    assert_eq!(
+                        users.get_column("email").and_then(Column::default),
+                        Some("none")
+                    );
+                    assert_eq!(
+                        users.get_index("ix_users_email").map(Index::columns),
+                        Some(&["email".to_string(), "id".to_string()][..])
+                    );
+                    assert_eq!(users.primary_key().map(PrimaryKey::name), Some("PK_users"));
+                    assert!(users.get_foreign_key("FK_users_orgs").is_some());
+                }
+                if let Some(view) = schema.get_view("active_users") {
+                    assert_eq!(view.columns().len(), 2);
+                    assert_eq!(
+                        view.get_column("email").map(Column::data_type),
+                        Some("nvarchar(100)")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

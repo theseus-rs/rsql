@@ -27,7 +27,7 @@ indicatif = { workspace = true }
 indoc = { workspace = true }
 regex = { workspace = true }
 rsql_core = { path = "../rsql_core", version = "0.21.0" }
-rsql_driver = { path = "../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../rsql_driver", version = "0.21.0", features = ["full"] }
 rsql_drivers = { path = "../rsql_drivers", version = "0.21.0" }
 rsql_formatters = { path = "../rsql_formatters", version = "0.21.0" }
 rust-i18n = { workspace = true }
@@ -53,7 +53,6 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["async_tokio"] }
-mockall = { workspace = true }
 test-log = { workspace = true }
 tokio = { workspace = true }
 

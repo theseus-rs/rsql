@@ -2,13 +2,14 @@ use crate::Results::{Execute, Query};
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
-use crate::truncate::truncate_value;
+use crate::truncate::TruncatedValueRef;
 use crate::writers::Output;
 use crate::{Highlighter, Results};
 use async_trait::async_trait;
-use indexmap::IndexMap;
-use rsql_drivers::Value;
-use serde_json::{json, to_string_pretty};
+use rsql_drivers::{QueryResultExt, ResultSchema, Row};
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use serde_json::json;
 use std::io::Write;
 
 /// A formatter for JSON.
@@ -21,20 +22,43 @@ impl crate::Formatter for Formatter {
         "json"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         format_json(options, false, results, output).await
     }
 }
 
+struct StreamingRowObject<'a> {
+    schema: &'a ResultSchema,
+    row: &'a dyn Row,
+    max_cell_bytes: usize,
+}
+
+impl Serialize for StreamingRowObject<'_> {
+    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.schema.len()))?;
+        for (idx, col) in self.schema.columns().iter().enumerate() {
+            let val = self.row.get_ref(idx).map_err(serde::ser::Error::custom)?;
+            map.serialize_entry(
+                col.name(),
+                &TruncatedValueRef::new(val, self.max_cell_bytes),
+            )?;
+        }
+        map.end()
+    }
+}
+
 pub(crate) async fn format_json(
     options: &FormatterOptions,
     jsonl: bool,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
     let highlighter = Highlighter::new(options, "json");
@@ -42,7 +66,7 @@ pub(crate) async fn format_json(
         Query(query_result) => query_result,
         Execute(rows_affected) => {
             if options.footer {
-                return write_footer(options, results, 0, output).await;
+                return write_footer(options, results, 0, output);
             }
             let payload = json!({ "rows_affected": rows_affected }).to_string();
             writeln!(output, "{}", highlighter.highlight(payload.as_str())?)?;
@@ -51,36 +75,91 @@ pub(crate) async fn format_json(
         }
     };
 
-    let mut json_rows: Vec<IndexMap<&String, Value>> = Vec::new();
-    let columns = query_result.columns().to_vec();
+    let schema = std::sync::Arc::clone(query_result.schema());
+    let highlight = highlighter.is_active();
     let mut rows: u64 = 0;
-    while let Some(row) = query_result.next().await {
-        let mut json_row: IndexMap<&String, Value> = IndexMap::new();
 
-        if rows > 0 && jsonl {
-            writeln!(output)?;
+    if jsonl {
+        let mut line_buf = Vec::with_capacity(256);
+        while let Some(row) = query_result.next().await? {
+            if rows > 0 {
+                writeln!(output)?;
+            }
+            let obj = StreamingRowObject {
+                schema: &schema,
+                row,
+                max_cell_bytes: options.max_cell_bytes,
+            };
+            if highlight {
+                line_buf.clear();
+                serde_json::to_writer(&mut line_buf, &obj)?;
+                let text =
+                    std::str::from_utf8(&line_buf).map_err(|e| crate::Error::IoError(e.into()))?;
+                write!(output, "{}", highlighter.highlight(text)?)?;
+            } else {
+                serde_json::to_writer(&mut *output, &obj)?;
+            }
+            rows += 1;
         }
-
-        for (column, data) in columns.iter().zip(row) {
-            json_row.insert(column, truncate_value(data, options.max_cell_bytes));
-        }
-        if jsonl {
-            let json = json!(json_row).to_string();
-            write!(output, "{}", highlighter.highlight(json.as_str())?)?;
-        } else {
-            json_rows.push(json_row);
-        }
-
-        rows += 1;
+        writeln!(output)?;
+        return write_footer(options, results, rows, output);
     }
 
-    if !jsonl {
-        let json = to_string_pretty(&json!(json_rows))?;
-        write!(output, "{}", highlighter.highlight(json.as_str())?)?;
+    // Pretty-printed JSON array streamed row-by-row with ZERO intermediate DOM or Value clones!
+    if highlight {
+        let mut buf = Vec::with_capacity(4096);
+        rows = write_pretty_json_array(&mut buf, query_result, &schema, options.max_cell_bytes)
+            .await?;
+        let text = String::from_utf8(buf)?;
+        write!(output, "{}", highlighter.highlight(text.as_str())?)?;
+    } else {
+        rows =
+            write_pretty_json_array(output, query_result, &schema, options.max_cell_bytes).await?;
     }
 
     writeln!(output)?;
-    write_footer(options, results, rows, output).await
+    write_footer(options, results, rows, output)
+}
+
+async fn write_pretty_json_array<W: Write>(
+    writer: &mut W,
+    query_result: &mut rsql_drivers::BoxQueryResult<'_>,
+    schema: &ResultSchema,
+    max_cell_bytes: usize,
+) -> Result<u64> {
+    let mut rows: u64 = 0;
+    let mut row_buf = Vec::with_capacity(256);
+
+    while let Some(row) = query_result.next().await? {
+        if rows == 0 {
+            writer.write_all(b"[\n")?;
+        } else {
+            writer.write_all(b",\n")?;
+        }
+        row_buf.clear();
+        let obj = StreamingRowObject {
+            schema,
+            row,
+            max_cell_bytes,
+        };
+        serde_json::to_writer_pretty(&mut row_buf, &obj)?;
+        // Indent every line of the object by 2 spaces to match `serde_json::to_string_pretty(&array)`.
+        for (line_idx, line) in row_buf.split(|&b| b == b'\n').enumerate() {
+            if line_idx > 0 {
+                writer.write_all(b"\n")?;
+            }
+            writer.write_all(b"  ")?;
+            writer.write_all(line)?;
+        }
+        rows += 1;
+    }
+
+    if rows == 0 {
+        writer.write_all(b"[]")?;
+    } else {
+        writer.write_all(b"\n]")?;
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -119,7 +198,7 @@ mod test {
             elapsed: Duration::from_nanos(9),
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["id".to_string(), "data".to_string()],
             vec![
                 vec![Value::I64(1), Value::Bytes(b"bytes".to_vec())],
@@ -181,7 +260,7 @@ mod test {
             max_cell_bytes: 5,
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["text".to_string()],
             vec![vec![Value::String("hello world".to_string())]],
         )));

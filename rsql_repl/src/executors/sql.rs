@@ -2,7 +2,7 @@ use crate::commands::LoopCondition;
 use crate::executors::{Error, Result};
 use indicatif::ProgressStyle;
 use rsql_core::Configuration;
-use rsql_drivers::{Connection, LimitQueryResult, StatementMetadata};
+use rsql_drivers::{Connection, ConnectionExt, LimitQueryResult, StatementMetadata};
 use rsql_formatters;
 use rsql_formatters::writers::Output;
 use rsql_formatters::{FormatterManager, Results};
@@ -49,7 +49,8 @@ impl<'a> SqlExecutor<'a> {
         let mut options = self.configuration.get_formatter_options();
 
         let limit = self.configuration.results_limit;
-        let mut results = self.execute_sql(sql, limit).await?;
+        let mut results =
+            Self::execute_sql(self.configuration, self.connection, sql, limit).await?;
         options.elapsed = start.elapsed();
         formatter
             .format(&options, &mut results, self.output)
@@ -61,42 +62,52 @@ impl<'a> SqlExecutor<'a> {
     ///
     /// This function is split out so that it can be instrumented and a visual progress indicator
     /// can be shown without leaving artifacts in the output when the results are formatted.
-    #[instrument(skip(self, sql, limit))]
-    async fn execute_sql(&mut self, sql: &str, limit: usize) -> Result<Results> {
+    #[instrument(skip(configuration, connection, sql, limit))]
+    async fn execute_sql<'c>(
+        configuration: &Configuration,
+        connection: &'c mut dyn Connection,
+        sql: &str,
+        limit: usize,
+    ) -> Result<Results<'c>> {
         Span::current().pb_set_style(&ProgressStyle::with_template(
             "{span_child_prefix}{spinner}",
         )?);
-        if self.configuration.read_only && !self.connection.is_read_only_sql(sql) {
+        let statement_metadata = connection.parse_sql(sql);
+        if configuration.read_only
+            && (matches!(
+                statement_metadata,
+                StatementMetadata::DDL | StatementMetadata::DML
+            ) || !connection.is_read_only_sql(sql))
+        {
             return Err(Error::ReadOnlyViolation);
         }
 
-        let statement_metadata = self.connection.parse_sql(sql);
         let is_select = matches!(statement_metadata, StatementMetadata::Query);
 
         let results = if is_select {
-            let query_results = match self.configuration.query_timeout {
+            let query_results = match configuration.query_timeout {
                 Some(timeout) if !timeout.is_zero() => {
-                    tokio::time::timeout(timeout, self.connection.query(sql, &[]))
+                    tokio::time::timeout(timeout, connection.query(sql, &[]))
                         .await
                         .map_err(|_elapsed| Error::QueryTimeout { timeout })??
                 }
-                _ => self.connection.query(sql, &[]).await?,
+                _ => connection.query(sql, &[]).await?,
             };
 
             if limit == 0 {
                 Results::Query(query_results)
             } else {
                 let limit_query_result = LimitQueryResult::new(query_results, limit);
-                Results::Query(Box::new(limit_query_result))
+                Results::Query(Box::pin(limit_query_result))
             }
         } else {
-            let rows_affected = match self.configuration.query_timeout {
+            let rows_affected = match configuration.query_timeout {
                 Some(timeout) if !timeout.is_zero() => {
-                    tokio::time::timeout(timeout, self.connection.execute(sql, &[]))
+                    tokio::time::timeout(timeout, connection.execute(sql, &[]))
                         .await
                         .map_err(|_elapsed| Error::QueryTimeout { timeout })??
                 }
-                _ => self.connection.execute(sql, &[]).await?,
+                _ => connection.execute(sql, &[]).await?,
             };
             Results::Execute(rows_affected)
         };
@@ -187,7 +198,6 @@ mod tests {
     #[tokio::test]
     async fn test_execute_results_query() -> anyhow::Result<()> {
         let configuration = Configuration::default();
-        let formatter_manager = FormatterManager::default();
         let mut connection = MockConnection::new();
         let sql = "SELECT * FROM foo";
         let limit = 42;
@@ -197,13 +207,10 @@ mod tests {
             .returning(|_| StatementMetadata::Query);
         connection
             .expect_query()
-            .returning(|_, _| Ok(Box::<MemoryQueryResult>::default()));
+            .returning(|_, _| Ok(Box::pin(MemoryQueryResult::default())));
         let connection = &mut connection as &mut dyn Connection;
-        let output = &mut Output::default();
 
-        let mut executor = SqlExecutor::new(&configuration, &formatter_manager, connection, output);
-
-        let results = executor.execute_sql(sql, limit).await?;
+        let results = SqlExecutor::execute_sql(&configuration, connection, sql, limit).await?;
         assert!(results.is_query());
 
         Ok(())
@@ -212,7 +219,6 @@ mod tests {
     #[tokio::test]
     async fn test_execute_results_execute() -> anyhow::Result<()> {
         let configuration = Configuration::default();
-        let formatter_manager = FormatterManager::default();
         let mut connection = MockConnection::new();
         let sql = "INSERT INTO foo";
         connection
@@ -224,11 +230,8 @@ mod tests {
             .with(sql, vec![])
             .returning(|_, _| Ok(42));
         let connection = &mut connection as &mut dyn Connection;
-        let output = &mut Output::default();
 
-        let mut executor = SqlExecutor::new(&configuration, &formatter_manager, connection, output);
-
-        let results = executor.execute_sql(sql, 0).await?;
+        let results = SqlExecutor::execute_sql(&configuration, connection, sql, 0).await?;
         assert!(results.is_execute());
         if let Results::Execute(results) = results {
             assert_eq!(results, 42);
@@ -243,15 +246,16 @@ mod tests {
             read_only: true,
             ..Default::default()
         };
-        let formatter_manager = FormatterManager::default();
         let mut connection = MockConnection::new();
         let connection = &mut connection as &mut dyn Connection;
-        let output = &mut Output::default();
 
-        let mut executor = SqlExecutor::new(&configuration, &formatter_manager, connection, output);
-        let result = executor
-            .execute_sql("DELETE FROM users WHERE id = 1", 0)
-            .await;
+        let result = SqlExecutor::execute_sql(
+            &configuration,
+            connection,
+            "DELETE FROM users WHERE id = 1",
+            0,
+        )
+        .await;
         assert!(matches!(result, Err(Error::ReadOnlyViolation)));
     }
 
@@ -261,16 +265,13 @@ mod tests {
             read_only: true,
             ..Default::default()
         };
-        let formatter_manager = FormatterManager::default();
         let mut connection = MockConnection::new();
         connection
             .expect_query()
-            .returning(|_, _| Ok(Box::<MemoryQueryResult>::default()));
+            .returning(|_, _| Ok(Box::pin(MemoryQueryResult::default())));
         let connection = &mut connection as &mut dyn Connection;
-        let output = &mut Output::default();
 
-        let mut executor = SqlExecutor::new(&configuration, &formatter_manager, connection, output);
-        let result = executor.execute_sql("SELECT 1", 10).await?;
+        let result = SqlExecutor::execute_sql(&configuration, connection, "SELECT 1", 10).await?;
         assert!(result.is_query());
         Ok(())
     }

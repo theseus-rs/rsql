@@ -14,12 +14,12 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
-file_type = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 rsql_driver_sqlite = { path = "../sqlite", default-features = false, version = "0.21.0" }
 rusqlite = { workspace = true, features = ["bundled-full"] }
+smallvec = { workspace = true }
 sqlparser = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 url = { workspace = true }
 
 [dev-dependencies]

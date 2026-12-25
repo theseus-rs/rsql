@@ -7,7 +7,7 @@ use aws_config::Region;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
 use rsql_driver::Error::IoError;
-use rsql_driver::{Driver, DriverManager, Result, Value};
+use rsql_driver::{ConnectionExt, Driver, DriverManager, QueryResultExt, Result, Value};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -68,16 +68,26 @@ async fn test_s3_driver_minio() -> Result<()> {
         .query("SELECT id, name FROM users ORDER BY id", &[])
         .await?;
 
-    assert_eq!(query_result.columns(), vec!["id", "name"]);
+    let cols: Vec<&str> = query_result.schema().column_names().collect();
+    assert_eq!(cols, vec!["id", "name"]);
     assert_eq!(
-        query_result.next().await.cloned(),
+        query_result
+            .next()
+            .await?
+            .map(rsql_driver::Row::to_owned_values)
+            .transpose()?,
         Some(vec![Value::I64(1), Value::String("John Doe".to_string())])
     );
     assert_eq!(
-        query_result.next().await.cloned(),
+        query_result
+            .next()
+            .await?
+            .map(rsql_driver::Row::to_owned_values)
+            .transpose()?,
         Some(vec![Value::I64(2), Value::String("Jane Smith".to_string())])
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     connection.close().await?;
     Ok(())

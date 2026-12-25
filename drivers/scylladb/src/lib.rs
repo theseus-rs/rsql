@@ -11,5 +11,6 @@ mod config;
 mod connection;
 mod convert;
 mod metadata;
+mod results;
 
 pub use connection::{Connection, Driver};

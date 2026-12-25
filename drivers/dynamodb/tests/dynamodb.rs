@@ -12,7 +12,7 @@ use aws_sdk_dynamodb::types::{
     ScalarAttributeType,
 };
 use rsql_driver::Error::IoError;
-use rsql_driver::{Driver, Result, Value};
+use rsql_driver::{ConnectionExt, Driver, QueryResultExt, Result, Value};
 use std::env;
 use testcontainers_modules::dynamodb_local::DynamoDb;
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -67,18 +67,19 @@ async fn test_dynamodb_driver() -> Result<()> {
     let mut query_result = connection
         .query("SELECT id, name FROM users WHERE id = 1", &[])
         .await?;
-    let columns = query_result.columns();
-    assert!(columns.contains(&"id".to_string()));
-    assert!(columns.contains(&"name".to_string()));
+    let columns: Vec<&str> = query_result.schema().column_names().collect();
+    assert!(columns.contains(&"id"));
+    assert!(columns.contains(&"name"));
 
     let row = query_result
         .next()
-        .await
-        .cloned()
-        .ok_or_else(|| IoError("No row found".to_string()))?;
+        .await?
+        .ok_or_else(|| IoError("No row found".to_string()))?
+        .to_owned_values()?;
     assert!(row.contains(&Value::I128(1)));
     assert!(row.contains(&Value::String("John Doe".to_string())));
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     test_schema(&mut *connection).await?;
 
@@ -94,15 +95,14 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> Result<()>
     let schema = catalog
         .current_schema()
         .ok_or_else(|| IoError("No current schema".to_string()))?;
-    assert!(schema.tables().iter().any(|table| table.name() == "users"));
+    assert!(schema.tables().any(|table| table.name() == "users"));
 
     let user_table = schema
         .get("users")
         .ok_or_else(|| IoError("Missing users table".to_string()))?;
     let user_indexes = user_table
         .indexes()
-        .iter()
-        .map(|index| index.name())
+        .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert!(user_indexes.contains(&"id"));
     assert!(user_indexes.contains(&"name"));

@@ -1,66 +1,87 @@
-use crate::error::{Error, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use icu::calendar::Date as IcuDate;
-use icu::datetime::DateTimeFormatter;
-use icu::datetime::fieldsets;
-use icu::decimal::DecimalFormatter;
-use icu::decimal::input::Decimal as IcuDecimal;
-use icu::decimal::options::DecimalFormatterOptions;
-use icu::locale::Locale as IcuLocale;
-use icu::locale::locale;
-use icu::time::DateTime as IcuDateTime;
-use icu::time::Time as IcuTime;
 use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime, Time};
-use jiff_icu::ConvertFrom;
 use rust_decimal::Decimal;
-use serde::{Serialize, Serializer};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::str::FromStr;
+use std::ops::Deref;
 use uuid::Uuid;
 
+#[cfg(feature = "format")]
+use crate::error::{Error, Result as DriverResult};
+#[cfg(feature = "format")]
+use icu::calendar::Date as IcuDate;
+#[cfg(feature = "format")]
+use icu::datetime::DateTimeFormatter;
+#[cfg(feature = "format")]
+use icu::datetime::fieldsets;
+#[cfg(feature = "format")]
+use icu::decimal::DecimalFormatter;
+#[cfg(feature = "format")]
+use icu::decimal::input::Decimal as IcuDecimal;
+#[cfg(feature = "format")]
+use icu::decimal::options::DecimalFormatterOptions;
+#[cfg(feature = "format")]
+use icu::locale::{Locale as IcuLocale, locale};
+#[cfg(feature = "format")]
+use icu::time::{DateTime as IcuDateTime, Time as IcuTime};
+#[cfg(feature = "format")]
+use jiff_icu::ConvertFrom;
+#[cfg(feature = "format")]
+use std::cell::OnceCell;
+#[cfg(feature = "format")]
+use std::str::FromStr;
+
+#[cfg(feature = "serde")]
+use serde::{Serialize, Serializer};
+
 /// Caches ICU formatters for a given locale to avoid repeated construction.
+#[cfg(feature = "format")]
 #[derive(Debug)]
 pub struct ValueFormatter {
     locale_name: String,
+    icu_locale: IcuLocale,
     decimal_formatter: DecimalFormatter,
-    date_formatter: DateTimeFormatter<fieldsets::YMD>,
-    time_formatter: DateTimeFormatter<fieldsets::T>,
-    datetime_formatter: DateTimeFormatter<fieldsets::YMDT>,
+    date_formatter: OnceCell<Option<DateTimeFormatter<fieldsets::YMD>>>,
+    time_formatter: OnceCell<Option<DateTimeFormatter<fieldsets::T>>>,
+    datetime_formatter: OnceCell<Option<DateTimeFormatter<fieldsets::YMDT>>>,
 }
 
+#[cfg(feature = "format")]
 impl ValueFormatter {
-    /// Create a new `ValueFormatter` for the given locale string (e.g. "en", "de", "fr").
-    /// Falls back to "en" if the locale cannot be parsed.
+    /// Create a new `ValueFormatter` for the given locale string (e.g. `"en"`, `"de"`, `"fr"`).
+    /// Falls back to `"en"` if the locale cannot be parsed.
+    ///
+    /// Date/time/datetime ICU formatters are initialized lazily on first use so queries without
+    /// temporal formatting avoid constructing unused calendar/time tables.
     ///
     /// # Errors
-    /// Returns an error if ICU cannot construct a formatter for the locale.
-    pub fn new(locale: &str) -> Result<Self> {
+    /// Returns an error if ICU cannot construct a decimal formatter for the locale.
+    pub fn new(locale: &str) -> DriverResult<Self> {
         let icu_locale = IcuLocale::from_str(locale).unwrap_or(locale!("en"));
         let locale_name = locale.to_string();
 
         let decimal_formatter =
             DecimalFormatter::try_new((&icu_locale).into(), DecimalFormatterOptions::default())
                 .map_err(|error| Error::ConversionError(error.to_string()))?;
-        let date_formatter =
-            DateTimeFormatter::try_new((&icu_locale).into(), fieldsets::YMD::medium())
-                .map_err(|error| Error::ConversionError(error.to_string()))?;
-        let time_formatter =
-            DateTimeFormatter::try_new((&icu_locale).into(), fieldsets::T::medium())
-                .map_err(|error| Error::ConversionError(error.to_string()))?;
-        let datetime_formatter =
-            DateTimeFormatter::try_new((&icu_locale).into(), fieldsets::YMDT::medium())
-                .map_err(|error| Error::ConversionError(error.to_string()))?;
 
         Ok(Self {
             locale_name,
+            icu_locale,
             decimal_formatter,
-            date_formatter,
-            time_formatter,
-            datetime_formatter,
+            date_formatter: OnceCell::new(),
+            time_formatter: OnceCell::new(),
+            datetime_formatter: OnceCell::new(),
         })
+    }
+
+    /// Create a lightweight `ValueFormatter` that only initializes the integer decimal formatter.
+    ///
+    /// # Errors
+    /// Returns an error if ICU cannot construct a decimal formatter for the locale.
+    pub fn integer_only(locale: &str) -> DriverResult<Self> {
+        Self::new(locale)
     }
 
     /// Get the locale name string.
@@ -75,43 +96,133 @@ impl ValueFormatter {
         self.decimal_formatter.format_to_string(&value.into())
     }
 
-    /// Format a jiff Date using the cached date formatter.
-    #[must_use]
-    pub fn format_date(&self, value: &Date) -> String {
-        let icu_date = IcuDate::convert_from(*value);
-        self.date_formatter.format(&icu_date).to_string()
+    /// Write a formatted integer directly into `out` without allocating an intermediate `String`.
+    ///
+    /// # Errors
+    /// Returns `fmt::Error` if writing to `out` fails.
+    pub fn write_integer<T: Into<IcuDecimal>>(
+        &self,
+        value: T,
+        out: &mut impl fmt::Write,
+    ) -> fmt::Result {
+        write!(out, "{}", self.decimal_formatter.format(&value.into()))
     }
 
-    /// Format a jiff Time using the cached time formatter.
+    /// Format a jiff `Date` using the cached date formatter.
+    #[must_use]
+    pub fn format_date(&self, value: &Date) -> String {
+        let formatter = self.date_formatter.get_or_init(|| {
+            DateTimeFormatter::try_new((&self.icu_locale).into(), fieldsets::YMD::medium()).ok()
+        });
+        if let Some(formatter) = formatter {
+            let icu_date = IcuDate::convert_from(*value);
+            formatter.format(&icu_date).to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// Format a jiff `Time` using the cached time formatter.
     #[must_use]
     pub fn format_time(&self, value: &Time) -> String {
-        let icu_time = IcuTime::convert_from(*value);
-        self.time_formatter.format(&icu_time).to_string()
+        let formatter = self.time_formatter.get_or_init(|| {
+            DateTimeFormatter::try_new((&self.icu_locale).into(), fieldsets::T::medium()).ok()
+        });
+        if let Some(formatter) = formatter {
+            let icu_time = IcuTime::convert_from(*value);
+            formatter.format(&icu_time).to_string()
+        } else {
+            value.to_string()
+        }
     }
 
     /// Format a jiff `DateTime` using the cached datetime formatter.
     #[must_use]
     pub fn format_datetime(&self, value: &DateTime) -> String {
-        let icu_dt = IcuDateTime::convert_from(*value);
-        self.datetime_formatter.format(&icu_dt).to_string()
+        let formatter = self.datetime_formatter.get_or_init(|| {
+            DateTimeFormatter::try_new((&self.icu_locale).into(), fieldsets::YMDT::medium()).ok()
+        });
+        if let Some(formatter) = formatter {
+            let icu_dt = IcuDateTime::convert_from(*value);
+            formatter.format(&icu_dt).to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// Write a locale-formatted [`ValueRef`] directly into `out`.
+    ///
+    /// # Errors
+    /// Returns `fmt::Error` if writing to `out` fails.
+    pub fn write_value_ref(&self, value: &ValueRef<'_>, out: &mut impl fmt::Write) -> fmt::Result {
+        match value {
+            ValueRef::Null => out.write_str("null"),
+            ValueRef::Bool(v) => out.write_str(if *v { "true" } else { "false" }),
+            ValueRef::Bytes(bytes) => write_base64(bytes, out),
+            ValueRef::I8(v) => self.write_integer(*v, out),
+            ValueRef::I16(v) => self.write_integer(*v, out),
+            ValueRef::I32(v) => self.write_integer(*v, out),
+            ValueRef::I64(v) => self.write_integer(*v, out),
+            ValueRef::I128(v) => self.write_integer(*v, out),
+            ValueRef::U8(v) => self.write_integer(*v, out),
+            ValueRef::U16(v) => self.write_integer(*v, out),
+            ValueRef::U32(v) => self.write_integer(*v, out),
+            ValueRef::U64(v) => self.write_integer(*v, out),
+            ValueRef::U128(v) => self.write_integer(*v, out),
+            ValueRef::F32(v) => write_f32(*v, out),
+            ValueRef::F64(v) => write_f64(*v, out),
+            ValueRef::Str(v) => out.write_str(v),
+            ValueRef::Decimal(v) => write!(out, "{v}"),
+            ValueRef::Date(v) => write!(out, "{v}"),
+            ValueRef::Time(v) => write!(out, "{v}"),
+            ValueRef::DateTime(v) => write!(out, "{v}"),
+            ValueRef::Uuid(v) => {
+                let mut buf = Uuid::encode_buffer();
+                out.write_str(v.hyphenated().encode_lower(&mut buf))
+            }
+            ValueRef::Array(items) => {
+                let locale = self.locale_name();
+                let list_delimiter = t!("list_delimiter", locale = locale);
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.write_str(list_delimiter.as_ref())?;
+                    }
+                    self.write_value_ref(&item.as_ref(), out)?;
+                }
+                Ok(())
+            }
+            ValueRef::Map(entries) => {
+                let locale = self.locale_name();
+                let key_value_delimiter = t!("key_value_delimiter", locale = locale);
+                let list_delimiter = t!("list_delimiter", locale = locale);
+                for (index, (key, val)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.write_str(list_delimiter.as_ref())?;
+                    }
+                    self.write_value_ref(&key.as_ref(), out)?;
+                    out.write_str(key_value_delimiter.as_ref())?;
+                    self.write_value_ref(&val.as_ref(), out)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Format a [`ValueRef`] as a locale-aware `String`.
+    #[must_use]
+    pub fn format_value_ref(&self, value: &ValueRef<'_>) -> String {
+        if let ValueRef::Str(s) = value {
+            return (*s).to_string();
+        }
+        let mut out = String::new();
+        self.write_value_ref(value, &mut out).unwrap_or_default();
+        out
     }
 }
 
-/// A typed value stored in a query result cell or passed as a SQL parameter.
+/// A compact, owned typed value stored in a query result cell or parameter list.
 ///
-/// # Examples
-///
-/// ```
-/// use rsql_driver::{Value, ValueFormatter};
-///
-/// let value = Value::I64(1_000_000);
-/// assert!(value.is_numeric());
-/// assert!(!value.is_null());
-///
-/// let formatter = ValueFormatter::new("en")?;
-/// assert_eq!(value.to_formatted_string(&formatter), "1,000,000");
-/// # Ok::<(), rsql_driver::Error>(())
-/// ```
+/// `Value::Map` is heap-boxed so that `size_of::<Value>()` stays at 32 bytes (down from 80 bytes).
 #[derive(Clone, Debug)]
 pub enum Value {
     /// SQL `NULL` value.
@@ -158,78 +269,179 @@ pub enum Value {
     Uuid(Uuid),
     /// Ordered list of values.
     Array(Vec<Self>),
-    /// Ordered map of key-value pairs.
-    Map(IndexMap<Self, Self>),
+    /// Ordered map of key-value pairs (boxed to keep `Value` compact).
+    Map(Box<IndexMap<Self, Self>>),
 }
 
-impl Value {
-    /// Formats this value as a locale-aware string using the given [`ValueFormatter`].
+// Compile-time guarantee that `Value` stays compact (<= 32 bytes on 64-bit targets).
+const _: () = assert!(size_of::<Value>() <= 32);
+
+/// Borrowed or boxed view over an array of [`Value`]s used inside [`ValueRef`].
+#[derive(Clone, Debug)]
+pub enum ArrayRef<'a> {
+    /// Zero-copy slice view into an existing array.
+    Borrowed(&'a [Value]),
+    /// Owned fallback when decoded on the fly from a wire buffer.
+    Owned(Box<[Value]>),
+}
+
+impl ArrayRef<'_> {
+    /// Returns the underlying slice of [`Value`]s.
     #[must_use]
-    pub fn to_formatted_string(&self, formatter: &ValueFormatter) -> String {
+    pub fn as_slice(&self) -> &[Value] {
         match self {
-            Self::Null => "null".to_string(),
-            Self::Bool(value) => value.to_string(),
-            Self::Bytes(bytes) => STANDARD.encode(bytes),
-            Self::I8(value) => formatter.format_integer(*value),
-            Self::I16(value) => formatter.format_integer(*value),
-            Self::I32(value) => formatter.format_integer(*value),
-            Self::I64(value) => formatter.format_integer(*value),
-            Self::I128(value) => formatter.format_integer(*value),
-            Self::U8(value) => formatter.format_integer(*value),
-            Self::U16(value) => formatter.format_integer(*value),
-            Self::U32(value) => formatter.format_integer(*value),
-            Self::U64(value) => formatter.format_integer(*value),
-            Self::U128(value) => formatter.format_integer(*value),
-            Self::F32(value) => value.to_string(),
-            Self::F64(value) => value.to_string(),
-            Self::String(value) => value.clone(),
-            Self::Decimal(value) => value.to_string(),
-            Self::Date(value) => {
-                // TODO: add localized date formatting
-                // formatter.format_date(value)
-                value.to_string()
-            }
-            Self::Time(value) => {
-                // TODO: add localized time formatting
-                // formatter.format_time(value)
-                value.to_string()
-            }
-            Self::DateTime(value) => {
-                // TODO: add localized datetime formatting
-                // formatter.format_datetime(value)
-                value.to_string()
-            }
-            Self::Uuid(value) => value.to_string(),
-            Self::Array(value) => {
-                let locale = formatter.locale_name();
-                let list_delimiter = t!("list_delimiter", locale = locale).to_string();
-                value
-                    .iter()
-                    .map(|value| value.to_formatted_string(formatter))
-                    .collect::<Vec<String>>()
-                    .join(list_delimiter.as_str())
-            }
-            Self::Map(value) => {
-                let locale = formatter.locale_name();
-                let key_value_delimiter = t!("key_value_delimiter", locale = locale).to_string();
-                let list_delimiter = t!("list_delimiter", locale = locale).to_string();
-                value
-                    .iter()
-                    .map(|(key, value)| {
-                        format!(
-                            "{}{}{}",
-                            key.to_formatted_string(formatter),
-                            key_value_delimiter,
-                            value.to_formatted_string(formatter)
-                        )
-                    })
-                    .collect::<Vec<String>>()
-                    .join(list_delimiter.as_str())
-            }
+            Self::Borrowed(slice) => slice,
+            Self::Owned(boxed) => boxed,
         }
     }
 
-    /// Returns `true` if this value is [`Value::Null`].
+    /// Converts this view into an owned `Vec<Value>`.
+    #[must_use]
+    pub fn to_owned_vec(&self) -> Vec<Value> {
+        match self {
+            Self::Borrowed(slice) => slice.to_vec(),
+            Self::Owned(boxed) => boxed.to_vec(),
+        }
+    }
+}
+
+impl Deref for ArrayRef<'_> {
+    type Target = [Value];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for ArrayRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ArrayRef<'_> {}
+
+impl Hash for ArrayRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+/// Borrowed or boxed view over an [`IndexMap<Value, Value>`] used inside [`ValueRef`].
+#[derive(Clone, Debug)]
+pub enum MapRef<'a> {
+    /// Zero-copy view into an existing map.
+    Borrowed(&'a IndexMap<Value, Value>),
+    /// Owned fallback when decoded on the fly from a wire buffer.
+    Owned(Box<IndexMap<Value, Value>>),
+}
+
+impl MapRef<'_> {
+    /// Returns a reference to the underlying map.
+    #[must_use]
+    pub fn as_map(&self) -> &IndexMap<Value, Value> {
+        match self {
+            Self::Borrowed(map) => map,
+            Self::Owned(boxed) => boxed,
+        }
+    }
+
+    /// Clones this map into an owned boxed [`IndexMap`].
+    #[must_use]
+    pub fn to_owned_map(&self) -> Box<IndexMap<Value, Value>> {
+        Box::new(self.as_map().clone())
+    }
+}
+
+impl Deref for MapRef<'_> {
+    type Target = IndexMap<Value, Value>;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_map()
+    }
+}
+
+impl PartialEq for MapRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.as_map();
+        let b = other.as_map();
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|((ak, av), (bk, bv))| ak == bk && av == bv)
+    }
+}
+
+impl Eq for MapRef<'_> {}
+
+impl Hash for MapRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for (k, v) in self.as_map() {
+            k.hash(state);
+            v.hash(state);
+        }
+    }
+}
+
+/// Zero-copy borrowed view of a SQL cell value or parameter.
+///
+/// Strings (`&'a str`) and binary payloads (`&'a [u8]`) borrow directly from the driver's row or
+/// chunk buffer without allocation.
+#[derive(Clone, Debug)]
+pub enum ValueRef<'a> {
+    /// SQL `NULL` value.
+    Null,
+    /// Boolean value.
+    Bool(bool),
+    /// Borrowed binary byte slice.
+    Bytes(&'a [u8]),
+    /// Signed 8-bit integer.
+    I8(i8),
+    /// Signed 16-bit integer.
+    I16(i16),
+    /// Signed 32-bit integer.
+    I32(i32),
+    /// Signed 64-bit integer.
+    I64(i64),
+    /// Signed 128-bit integer.
+    I128(i128),
+    /// Unsigned 8-bit integer.
+    U8(u8),
+    /// Unsigned 16-bit integer.
+    U16(u16),
+    /// Unsigned 32-bit integer.
+    U32(u32),
+    /// Unsigned 64-bit integer.
+    U64(u64),
+    /// Unsigned 128-bit integer.
+    U128(u128),
+    /// 32-bit floating-point number.
+    F32(f32),
+    /// 64-bit floating-point number.
+    F64(f64),
+    /// Borrowed UTF-8 string slice.
+    Str(&'a str),
+    /// Fixed-point decimal number.
+    Decimal(Decimal),
+    /// Calendar date without a time component.
+    Date(Date),
+    /// Wall-clock time without a date component.
+    Time(Time),
+    /// Civil date and time without a time zone.
+    DateTime(DateTime),
+    /// Universally unique identifier (UUID).
+    Uuid(Uuid),
+    /// Borrowed or boxed array view.
+    Array(ArrayRef<'a>),
+    /// Borrowed or boxed map view.
+    Map(MapRef<'a>),
+}
+
+// Compile-time guarantee that `ValueRef` stays compact (<= 32 bytes on 64-bit targets).
+const _: () = assert!(size_of::<ValueRef<'_>>() <= 32);
+
+impl<'a> ValueRef<'a> {
+    /// Returns `true` if this value is [`ValueRef::Null`].
     #[must_use]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -238,96 +450,195 @@ impl Value {
     /// Returns `true` if this value is an integer, floating-point, or decimal number.
     #[must_use]
     pub const fn is_numeric(&self) -> bool {
-        #[expect(
-            clippy::match_like_matches_macro,
-            reason = "grouped by signed, unsigned, and floating-point numeric types for readability"
-        )]
+        matches!(
+            self,
+            Self::I8(_)
+                | Self::I16(_)
+                | Self::I32(_)
+                | Self::I64(_)
+                | Self::I128(_)
+                | Self::U8(_)
+                | Self::U16(_)
+                | Self::U32(_)
+                | Self::U64(_)
+                | Self::U128(_)
+                | Self::F32(_)
+                | Self::F64(_)
+                | Self::Decimal(_)
+        )
+    }
+
+    /// Returns the borrowed string slice if this is [`ValueRef::Str`].
+    #[must_use]
+    pub const fn as_str(&self) -> Option<&'a str> {
         match self {
-            Self::I8(_) | Self::I16(_) | Self::I32(_) | Self::I64(_) | Self::I128(_) => true,
-            Self::U8(_) | Self::U16(_) | Self::U32(_) | Self::U64(_) | Self::U128(_) => true,
-            Self::F32(_) | Self::F64(_) | Self::Decimal(_) => true,
-            _ => false,
+            Self::Str(s) => Some(s),
+            _ => None,
         }
     }
-}
 
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let string_value = match self {
-            Self::Null => "null".to_string(),
-            Self::Bool(value) => value.to_string(),
-            Self::Bytes(bytes) => STANDARD.encode(bytes),
-            Self::I8(value) => value.to_string(),
-            Self::I16(value) => value.to_string(),
-            Self::I32(value) => value.to_string(),
-            Self::I64(value) => value.to_string(),
-            Self::I128(value) => value.to_string(),
-            Self::U8(value) => value.to_string(),
-            Self::U16(value) => value.to_string(),
-            Self::U32(value) => value.to_string(),
-            Self::U64(value) => value.to_string(),
-            Self::U128(value) => value.to_string(),
-            Self::F32(value) => value.to_string(),
-            Self::F64(value) => value.to_string(),
-            Self::String(value) => value.clone(),
-            Self::Decimal(value) => value.to_string(),
-            Self::Date(value) => value.to_string(),
-            Self::Time(value) => value.to_string(),
-            Self::DateTime(value) => value.to_string(),
-            Self::Uuid(value) => value.to_string(),
-            Self::Array(value) => value
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<String>>()
-                .join(", "),
-            Self::Map(value) => value
-                .iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect::<Vec<String>>()
-                .join(", "),
-        };
-        write!(f, "{string_value}")
-    }
-}
-
-impl Eq for Value {}
-
-impl Hash for Value {
-    fn hash<H: Hasher>(&self, state: &mut H) {
+    /// Returns the borrowed byte slice if this is [`ValueRef::Bytes`].
+    #[must_use]
+    pub const fn as_bytes(&self) -> Option<&'a [u8]> {
         match self {
-            Self::Null => 0.hash(state),
-            Self::Bool(value) => value.hash(state),
-            Self::Bytes(value) => value.hash(state),
-            Self::I8(value) => value.hash(state),
-            Self::I16(value) => value.hash(state),
-            Self::I32(value) => value.hash(state),
-            Self::I64(value) => value.hash(state),
-            Self::I128(value) => value.hash(state),
-            Self::U8(value) => value.hash(state),
-            Self::U16(value) => value.hash(state),
-            Self::U32(value) => value.hash(state),
-            Self::U64(value) => value.hash(state),
-            Self::U128(value) => value.hash(state),
-            Self::F32(value) => value.to_bits().hash(state),
-            Self::F64(value) => value.to_bits().hash(state),
-            Self::String(value) => value.hash(state),
-            Self::Decimal(value) => value.hash(state),
-            Self::Date(value) => value.hash(state),
-            Self::Time(value) => value.hash(state),
-            Self::DateTime(value) => value.hash(state),
-            Self::Uuid(value) => value.hash(state),
-            Self::Array(value) => value.hash(state),
-            Self::Map(value) => {
-                for (key, value) in value {
-                    key.hash(state);
-                    value.hash(state);
+            Self::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns a boolean if this is [`ValueRef::Bool`].
+    #[must_use]
+    pub const fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns an `i64` if this value fits losslessly into `i64`.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I8(v) => Some(i64::from(*v)),
+            Self::I16(v) => Some(i64::from(*v)),
+            Self::I32(v) => Some(i64::from(*v)),
+            Self::I64(v) => Some(*v),
+            Self::U8(v) => Some(i64::from(*v)),
+            Self::U16(v) => Some(i64::from(*v)),
+            Self::U32(v) => Some(i64::from(*v)),
+            Self::U64(v) => i64::try_from(*v).ok(),
+            Self::I128(v) => i64::try_from(*v).ok(),
+            Self::U128(v) => i64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns an `f64` if this value is floating-point or a small integer.
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::F32(v) => Some(f64::from(*v)),
+            Self::F64(v) => Some(*v),
+            Self::I8(v) => Some(f64::from(*v)),
+            Self::I16(v) => Some(f64::from(*v)),
+            Self::I32(v) => Some(f64::from(*v)),
+            Self::U8(v) => Some(f64::from(*v)),
+            Self::U16(v) => Some(f64::from(*v)),
+            Self::U32(v) => Some(f64::from(*v)),
+            _ => None,
+        }
+    }
+
+    /// Converts this borrowed view into an owned [`Value`].
+    #[must_use]
+    pub fn to_owned(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(v) => Value::Bool(*v),
+            Self::Bytes(v) => Value::Bytes((*v).to_vec()),
+            Self::I8(v) => Value::I8(*v),
+            Self::I16(v) => Value::I16(*v),
+            Self::I32(v) => Value::I32(*v),
+            Self::I64(v) => Value::I64(*v),
+            Self::I128(v) => Value::I128(*v),
+            Self::U8(v) => Value::U8(*v),
+            Self::U16(v) => Value::U16(*v),
+            Self::U32(v) => Value::U32(*v),
+            Self::U64(v) => Value::U64(*v),
+            Self::U128(v) => Value::U128(*v),
+            Self::F32(v) => Value::F32(*v),
+            Self::F64(v) => Value::F64(*v),
+            Self::Str(v) => Value::String((*v).to_string()),
+            Self::Decimal(v) => Value::Decimal(*v),
+            Self::Date(v) => Value::Date(*v),
+            Self::Time(v) => Value::Time(*v),
+            Self::DateTime(v) => Value::DateTime(*v),
+            Self::Uuid(v) => Value::Uuid(*v),
+            Self::Array(v) => Value::Array(v.to_owned_vec()),
+            Self::Map(v) => Value::Map(v.to_owned_map()),
+        }
+    }
+
+    /// Consumes this view, moving owned nested payloads without cloning when possible.
+    #[must_use]
+    pub fn into_owned(self) -> Value {
+        match self {
+            Self::Array(ArrayRef::Owned(boxed)) => Value::Array(boxed.into_vec()),
+            Self::Map(MapRef::Owned(boxed)) => Value::Map(boxed),
+            other => other.to_owned(),
+        }
+    }
+
+    /// Formats this value as a locale-aware string using the given [`ValueFormatter`].
+    #[cfg(feature = "format")]
+    #[must_use]
+    pub fn to_formatted_string(&self, formatter: &ValueFormatter) -> String {
+        formatter.format_value_ref(self)
+    }
+
+    /// Writes this value's unlocalized display representation directly into `out`.
+    ///
+    /// # Errors
+    /// Returns `fmt::Error` if writing fails.
+    pub fn write_display(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        match self {
+            Self::Null => out.write_str("null"),
+            Self::Bool(v) => out.write_str(if *v { "true" } else { "false" }),
+            Self::Bytes(bytes) => write_base64(bytes, out),
+            Self::I8(v) => write_int(*v, out),
+            Self::I16(v) => write_int(*v, out),
+            Self::I32(v) => write_int(*v, out),
+            Self::I64(v) => write_int(*v, out),
+            Self::I128(v) => write_int(*v, out),
+            Self::U8(v) => write_int(*v, out),
+            Self::U16(v) => write_int(*v, out),
+            Self::U32(v) => write_int(*v, out),
+            Self::U64(v) => write_int(*v, out),
+            Self::U128(v) => write_int(*v, out),
+            Self::F32(v) => write_f32(*v, out),
+            Self::F64(v) => write_f64(*v, out),
+            Self::Str(v) => out.write_str(v),
+            Self::Decimal(v) => write!(out, "{v}"),
+            Self::Date(v) => write!(out, "{v}"),
+            Self::Time(v) => write!(out, "{v}"),
+            Self::DateTime(v) => write!(out, "{v}"),
+            Self::Uuid(v) => {
+                let mut buf = Uuid::encode_buffer();
+                out.write_str(v.hyphenated().encode_lower(&mut buf))
+            }
+            Self::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.write_str(", ")?;
+                    }
+                    item.as_ref().write_display(out)?;
                 }
+                Ok(())
+            }
+            Self::Map(entries) => {
+                for (index, (key, val)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.write_str(", ")?;
+                    }
+                    key.as_ref().write_display(out)?;
+                    out.write_char('=')?;
+                    val.as_ref().write_display(out)?;
+                }
+                Ok(())
             }
         }
     }
 }
 
-impl PartialEq for Value {
+impl fmt::Display for ValueRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_display(f)
+    }
+}
+
+impl Eq for ValueRef<'_> {}
+
+impl PartialEq for ValueRef<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Null, Self::Null) => true,
@@ -345,31 +656,52 @@ impl PartialEq for Value {
             (Self::U128(a), Self::U128(b)) => a == b,
             (Self::F32(a), Self::F32(b)) => a == b,
             (Self::F64(a), Self::F64(b)) => a == b,
-            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
             (Self::Decimal(a), Self::Decimal(b)) => a == b,
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Time(a), Self::Time(b)) => a == b,
             (Self::DateTime(a), Self::DateTime(b)) => a == b,
             (Self::Uuid(a), Self::Uuid(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => a == b,
-            (Self::Map(a), Self::Map(b)) => {
-                if a.len() != b.len() {
-                    return false;
-                }
-
-                // Compare keys and values in an order-dependent manner
-                a.iter()
-                    .zip(b.iter())
-                    .all(|((a_key, a_value), (b_key, b_value))| {
-                        a_key == b_key && a_value == b_value
-                    })
-            }
+            (Self::Map(a), Self::Map(b)) => a == b,
             _ => false,
         }
     }
 }
 
-impl Serialize for Value {
+impl Hash for ValueRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(v) => v.hash(state),
+            Self::Bytes(v) => v.hash(state),
+            Self::I8(v) => v.hash(state),
+            Self::I16(v) => v.hash(state),
+            Self::I32(v) => v.hash(state),
+            Self::I64(v) => v.hash(state),
+            Self::I128(v) => v.hash(state),
+            Self::U8(v) => v.hash(state),
+            Self::U16(v) => v.hash(state),
+            Self::U32(v) => v.hash(state),
+            Self::U64(v) => v.hash(state),
+            Self::U128(v) => v.hash(state),
+            Self::F32(v) => v.to_bits().hash(state),
+            Self::F64(v) => v.to_bits().hash(state),
+            Self::Str(v) => v.hash(state),
+            Self::Decimal(v) => v.hash(state),
+            Self::Date(v) => v.hash(state),
+            Self::Time(v) => v.hash(state),
+            Self::DateTime(v) => v.hash(state),
+            Self::Uuid(v) => v.hash(state),
+            Self::Array(v) => v.hash(state),
+            Self::Map(v) => v.hash(state),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for ValueRef<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -382,24 +714,181 @@ impl Serialize for Value {
             Self::I16(value) => serializer.serialize_i16(*value),
             Self::I32(value) => serializer.serialize_i32(*value),
             Self::I64(value) => serializer.serialize_i64(*value),
-            Self::I128(value) => serializer.serialize_str(&value.to_string()),
+            Self::I128(value) => {
+                let mut buf = itoa::Buffer::new();
+                serializer.serialize_str(buf.format(*value))
+            }
             Self::U8(value) => serializer.serialize_u8(*value),
             Self::U16(value) => serializer.serialize_u16(*value),
             Self::U32(value) => serializer.serialize_u32(*value),
             Self::U64(value) => serializer.serialize_u64(*value),
-            Self::U128(value) => serializer.serialize_str(&value.to_string()),
+            Self::U128(value) => {
+                let mut buf = itoa::Buffer::new();
+                serializer.serialize_str(buf.format(*value))
+            }
             Self::F32(value) => serializer.serialize_f32(*value),
             Self::F64(value) => serializer.serialize_f64(*value),
-            Self::String(value) => serializer.serialize_str(value),
-            Self::Decimal(value) => serializer.serialize_str(&value.to_string()),
-            Self::Date(value) => serializer.serialize_str(&value.to_string()),
-            Self::Time(value) => serializer.serialize_str(&value.to_string()),
-            Self::DateTime(value) => serializer.serialize_str(&value.to_string()),
-            Self::Uuid(value) => serializer.serialize_str(&value.to_string()),
-            Self::Array(value) => value.serialize(serializer),
-            Self::Map(value) => value.serialize(serializer),
+            Self::Str(value) => serializer.serialize_str(value),
+            Self::Decimal(value) => serializer.collect_str(value),
+            Self::Date(value) => serializer.collect_str(value),
+            Self::Time(value) => serializer.collect_str(value),
+            Self::DateTime(value) => serializer.collect_str(value),
+            Self::Uuid(value) => {
+                let mut buf = Uuid::encode_buffer();
+                serializer.serialize_str(value.hyphenated().encode_lower(&mut buf))
+            }
+            Self::Array(value) => value.as_slice().serialize(serializer),
+            Self::Map(value) => value.as_map().serialize(serializer),
         }
     }
+}
+
+impl Value {
+    /// Creates a boxed [`Value::Map`] from an [`IndexMap`].
+    #[must_use]
+    pub fn map(map: IndexMap<Self, Self>) -> Self {
+        Self::Map(Box::new(map))
+    }
+
+    /// Borrows this owned [`Value`] as a zero-copy [`ValueRef`].
+    #[must_use]
+    pub fn as_ref(&self) -> ValueRef<'_> {
+        match self {
+            Self::Null => ValueRef::Null,
+            Self::Bool(v) => ValueRef::Bool(*v),
+            Self::Bytes(v) => ValueRef::Bytes(v.as_slice()),
+            Self::I8(v) => ValueRef::I8(*v),
+            Self::I16(v) => ValueRef::I16(*v),
+            Self::I32(v) => ValueRef::I32(*v),
+            Self::I64(v) => ValueRef::I64(*v),
+            Self::I128(v) => ValueRef::I128(*v),
+            Self::U8(v) => ValueRef::U8(*v),
+            Self::U16(v) => ValueRef::U16(*v),
+            Self::U32(v) => ValueRef::U32(*v),
+            Self::U64(v) => ValueRef::U64(*v),
+            Self::U128(v) => ValueRef::U128(*v),
+            Self::F32(v) => ValueRef::F32(*v),
+            Self::F64(v) => ValueRef::F64(*v),
+            Self::String(v) => ValueRef::Str(v.as_str()),
+            Self::Decimal(v) => ValueRef::Decimal(*v),
+            Self::Date(v) => ValueRef::Date(*v),
+            Self::Time(v) => ValueRef::Time(*v),
+            Self::DateTime(v) => ValueRef::DateTime(*v),
+            Self::Uuid(v) => ValueRef::Uuid(*v),
+            Self::Array(v) => ValueRef::Array(ArrayRef::Borrowed(v.as_slice())),
+            Self::Map(v) => ValueRef::Map(MapRef::Borrowed(v.as_ref())),
+        }
+    }
+
+    /// Formats this value as a locale-aware string using the given [`ValueFormatter`].
+    #[cfg(feature = "format")]
+    #[must_use]
+    pub fn to_formatted_string(&self, formatter: &ValueFormatter) -> String {
+        formatter.format_value_ref(&self.as_ref())
+    }
+
+    /// Returns `true` if this value is [`Value::Null`].
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Returns `true` if this value is an integer, floating-point, or decimal number.
+    #[must_use]
+    pub const fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::I8(_)
+                | Self::I16(_)
+                | Self::I32(_)
+                | Self::I64(_)
+                | Self::I128(_)
+                | Self::U8(_)
+                | Self::U16(_)
+                | Self::U32(_)
+                | Self::U64(_)
+                | Self::U128(_)
+                | Self::F32(_)
+                | Self::F64(_)
+                | Self::Decimal(_)
+        )
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_ref().write_display(f)
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for Value {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.as_ref().serialize(serializer)
+    }
+}
+
+fn write_int<T: itoa::Integer>(value: T, out: &mut impl fmt::Write) -> fmt::Result {
+    let mut buf = itoa::Buffer::new();
+    out.write_str(buf.format(value))
+}
+
+fn write_f32(value: f32, out: &mut impl fmt::Write) -> fmt::Result {
+    if value.is_finite() {
+        let mut buf = ryu::Buffer::new();
+        let formatted = buf.format_finite(value);
+        // Match Rust's Display for whole-number floats (`1.0` -> `"1"`, `1.25` -> `"1.25"`).
+        out.write_str(formatted.strip_suffix(".0").unwrap_or(formatted))
+    } else {
+        write!(out, "{value}")
+    }
+}
+
+fn write_f64(value: f64, out: &mut impl fmt::Write) -> fmt::Result {
+    if value.is_finite() {
+        let mut buf = ryu::Buffer::new();
+        let formatted = buf.format_finite(value);
+        out.write_str(formatted.strip_suffix(".0").unwrap_or(formatted))
+    } else {
+        write!(out, "{value}")
+    }
+}
+
+/// Encodes `bytes` as standard base64 directly into `out` in small stack chunks (zero heap alloc).
+///
+/// # Errors
+/// Returns `fmt::Error` if writing to `out` fails.
+pub fn write_base64(bytes: &[u8], out: &mut impl fmt::Write) -> fmt::Result {
+    // Process in multiples of 3 bytes (48 bytes -> 64 base64 chars) so chunks align cleanly.
+    const CHUNK_IN: usize = 48;
+    const CHUNK_OUT: usize = 64;
+    let mut encoded = [0u8; CHUNK_OUT];
+    for chunk in bytes.chunks(CHUNK_IN) {
+        let len = STANDARD
+            .encode_slice(chunk, &mut encoded)
+            .map_err(|_err| fmt::Error)?;
+        let slice = encoded.get(..len).ok_or(fmt::Error)?;
+        let text = std::str::from_utf8(slice).map_err(|_err| fmt::Error)?;
+        out.write_str(text)?;
+    }
+    Ok(())
 }
 
 impl From<Option<Self>> for Value {
@@ -565,15 +1054,16 @@ impl From<serde_json::Value> for Value {
             }
             serde_json::Value::String(value) => Self::String(value),
             serde_json::Value::Array(value) => {
-                let value = value.into_iter().map(Self::from).collect::<Vec<Self>>();
-                Self::Array(value)
+                let mut values = Vec::with_capacity(value.len());
+                values.extend(value.into_iter().map(Self::from));
+                Self::Array(values)
             }
             serde_json::Value::Object(value) => {
-                let value = value
-                    .into_iter()
-                    .map(|(key, value)| (Self::String(key), Self::from(value)))
-                    .collect::<IndexMap<Self, Self>>();
-                Self::Map(value)
+                let mut map = IndexMap::with_capacity(value.len());
+                for (key, val) in value {
+                    map.insert(Self::String(key), Self::from(val));
+                }
+                Self::Map(Box::new(map))
             }
         }
     }
@@ -587,7 +1077,13 @@ impl From<Vec<Self>> for Value {
 
 impl From<IndexMap<Self, Self>> for Value {
     fn from(value: IndexMap<Self, Self>) -> Self {
-        Self::Map(value)
+        Self::Map(Box::new(value))
+    }
+}
+
+impl<'a> From<ValueRef<'a>> for Value {
+    fn from(value: ValueRef<'a>) -> Self {
+        value.into_owned()
     }
 }
 
@@ -596,585 +1092,328 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use jiff::civil;
-    use jiff::civil::DateTime;
-    use serde_json::json;
     use std::str::FromStr;
-    use uuid::Uuid;
 
-    fn en_formatter() -> ValueFormatter {
-        ValueFormatter::new("en").expect("English value formatter")
+    #[test]
+    fn test_value_and_value_ref_size() {
+        assert!(size_of::<Value>() <= 32);
+        assert!(size_of::<ValueRef<'_>>() <= 32);
     }
 
     #[test]
-    fn test_null() {
-        let fmt = en_formatter();
-        assert!(Value::Null.is_null());
-        assert!(!Value::Null.is_numeric());
-        assert_eq!(Value::Null.to_formatted_string(&fmt), "null");
+    fn test_display_zero_alloc_variants() -> Result<()> {
         assert_eq!(Value::Null.to_string(), "null");
-        assert_eq!(json!(Value::Null), json!(serde_json::Value::Null));
-    }
-
-    #[test]
-    fn test_bool() {
-        let fmt = en_formatter();
-        assert!(!Value::Bool(true).is_null());
-        assert!(!Value::Bool(true).is_numeric());
-        assert_eq!(Value::Bool(true).to_formatted_string(&fmt), "true");
         assert_eq!(Value::Bool(true).to_string(), "true");
-        assert_eq!(json!(Value::Bool(true)), json!(true));
-    }
-
-    #[test]
-    fn test_bytes() {
-        let fmt = en_formatter();
-        assert!(!Value::Bytes(vec![114, 117, 115, 116]).is_null());
-        assert!(!Value::Bytes(vec![114, 117, 115, 116]).is_numeric());
+        assert_eq!(Value::Bytes(b"rust".to_vec()).to_string(), "cnVzdA==");
+        assert_eq!(Value::I64(-42).to_string(), "-42");
+        assert_eq!(Value::F64(1.0).to_string(), "1");
+        assert_eq!(Value::F64(1.25).to_string(), "1.25");
+        assert_eq!(Value::String("hello".to_string()).to_string(), "hello");
         assert_eq!(
-            Value::Bytes(vec![114, 117, 115, 116]).to_formatted_string(&fmt),
-            "cnVzdA=="
+            Value::Date(civil::date(2024, 1, 2)).to_string(),
+            "2024-01-02"
         );
         assert_eq!(
-            Value::Bytes(vec![114, 117, 115, 116]).to_string(),
-            "cnVzdA=="
+            Value::Decimal(Decimal::from_str("12.34")?).to_string(),
+            "12.34"
         );
         assert_eq!(
-            json!(Value::Bytes(vec![114, 117, 115, 116])),
-            serde_json::Value::Array(vec![
-                serde_json::Value::Number(serde_json::Number::from(114)),
-                serde_json::Value::Number(serde_json::Number::from(117)),
-                serde_json::Value::Number(serde_json::Number::from(115)),
-                serde_json::Value::Number(serde_json::Number::from(116))
-            ])
+            Value::Array(vec![Value::I32(1), Value::I32(2)]).to_string(),
+            "1, 2"
         );
-    }
-
-    #[test]
-    fn test_i8() {
-        let fmt = en_formatter();
-        assert!(!Value::I8(i8::MIN).is_null());
-        assert!(Value::I8(i8::MIN).is_numeric());
-        assert_eq!(Value::I8(i8::MIN).to_formatted_string(&fmt), "-128");
-        assert_eq!(Value::I8(i8::MAX).to_formatted_string(&fmt), "127");
-
-        assert_eq!(Value::I8(i8::MIN).to_string(), "-128");
-        assert_eq!(Value::I8(i8::MAX).to_string(), "127");
-
-        assert_eq!(json!(Value::I8(i8::MIN)), json!(i8::MIN));
-        assert_eq!(json!(Value::I8(i8::MAX)), json!(i8::MAX));
-    }
-
-    #[test]
-    fn test_i16() {
-        let fmt = en_formatter();
-        assert!(!Value::I16(i16::MIN).is_null());
-        assert!(Value::I16(i16::MIN).is_numeric());
-        assert_eq!(Value::I16(i16::MIN).to_formatted_string(&fmt), "-32,768");
-        assert_eq!(Value::I16(i16::MAX).to_formatted_string(&fmt), "32,767");
-
-        assert_eq!(Value::I16(i16::MIN).to_string(), "-32768");
-        assert_eq!(Value::I16(i16::MAX).to_string(), "32767");
-
-        assert_eq!(json!(Value::I16(i16::MIN)), json!(i16::MIN));
-        assert_eq!(json!(Value::I16(i16::MAX)), json!(i16::MAX));
-    }
-
-    #[test]
-    fn test_i32() {
-        let fmt = en_formatter();
-        assert!(!Value::I32(i32::MIN).is_null());
-        assert!(Value::I32(i32::MIN).is_numeric());
-        assert_eq!(
-            Value::I32(i32::MIN).to_formatted_string(&fmt),
-            "-2,147,483,648"
-        );
-        assert_eq!(
-            Value::I32(i32::MAX).to_formatted_string(&fmt),
-            "2,147,483,647"
-        );
-
-        assert_eq!(Value::I32(i32::MIN).to_string(), "-2147483648");
-        assert_eq!(Value::I32(i32::MAX).to_string(), "2147483647");
-
-        assert_eq!(json!(Value::I32(i32::MIN)), json!(i32::MIN));
-        assert_eq!(json!(Value::I32(i32::MAX)), json!(i32::MAX));
-    }
-
-    #[test]
-    fn test_i64() {
-        let fmt = en_formatter();
-        assert!(!Value::I64(i64::MIN).is_null());
-        assert!(Value::I64(i64::MIN).is_numeric());
-        assert_eq!(
-            Value::I64(i64::MIN).to_formatted_string(&fmt),
-            "-9,223,372,036,854,775,808"
-        );
-        assert_eq!(
-            Value::I64(i64::MAX).to_formatted_string(&fmt),
-            "9,223,372,036,854,775,807"
-        );
-
-        assert_eq!(Value::I64(i64::MIN).to_string(), "-9223372036854775808");
-        assert_eq!(Value::I64(i64::MAX).to_string(), "9223372036854775807");
-
-        assert_eq!(json!(Value::I64(i64::MIN)), json!(i64::MIN));
-        assert_eq!(json!(Value::I64(i64::MAX)), json!(i64::MAX));
-    }
-
-    #[test]
-    fn test_i128() {
-        let fmt = en_formatter();
-        assert!(!Value::I128(i128::MIN).is_null());
-        assert!(Value::I128(i128::MIN).is_numeric());
-        assert_eq!(
-            Value::I128(i128::MIN).to_formatted_string(&fmt),
-            "-170,141,183,460,469,231,731,687,303,715,884,105,728"
-        );
-        assert_eq!(
-            Value::I128(i128::MAX).to_formatted_string(&fmt),
-            "170,141,183,460,469,231,731,687,303,715,884,105,727"
-        );
-
-        assert_eq!(
-            Value::I128(i128::MIN).to_string(),
-            "-170141183460469231731687303715884105728"
-        );
-        assert_eq!(
-            Value::I128(i128::MAX).to_string(),
-            "170141183460469231731687303715884105727"
-        );
-    }
-
-    #[test]
-    fn test_u8() {
-        let fmt = en_formatter();
-        assert!(!Value::U8(u8::MAX).is_null());
-        assert!(Value::U8(u8::MAX).is_numeric());
-        assert_eq!(Value::U8(u8::MAX).to_formatted_string(&fmt), "255");
-        assert_eq!(Value::U8(u8::MAX).to_string(), "255");
-        assert_eq!(json!(Value::U8(u8::MAX)), json!(u8::MAX));
-    }
-
-    #[test]
-    fn test_u16() {
-        let fmt = en_formatter();
-        assert!(!Value::U16(u16::MAX).is_null());
-        assert!(Value::U16(u16::MAX).is_numeric());
-        assert_eq!(Value::U16(u16::MAX).to_formatted_string(&fmt), "65,535");
-        assert_eq!(Value::U16(u16::MAX).to_string(), "65535");
-        assert_eq!(json!(Value::U16(u16::MAX)), json!(u16::MAX));
-    }
-
-    #[test]
-    fn test_u32() {
-        let fmt = en_formatter();
-        assert!(!Value::U32(u32::MAX).is_null());
-        assert!(Value::U32(u32::MAX).is_numeric());
-        assert_eq!(
-            Value::U32(u32::MAX).to_formatted_string(&fmt),
-            "4,294,967,295"
-        );
-        assert_eq!(Value::U32(u32::MAX).to_string(), "4294967295");
-        assert_eq!(json!(Value::U32(u32::MAX)), json!(u32::MAX));
-    }
-
-    #[test]
-    fn test_u64() {
-        let fmt = en_formatter();
-        assert!(!Value::U64(u64::MAX).is_null());
-        assert!(Value::U64(u64::MAX).is_numeric());
-        assert_eq!(
-            Value::U64(u64::MAX).to_formatted_string(&fmt),
-            "18,446,744,073,709,551,615"
-        );
-        assert_eq!(Value::U64(u64::MAX).to_string(), "18446744073709551615");
-        assert_eq!(json!(Value::U64(u64::MAX)), json!(u64::MAX));
-    }
-
-    #[test]
-    fn test_u128() {
-        let fmt = en_formatter();
-        assert!(!Value::U128(u128::MAX).is_null());
-        assert!(Value::U128(u128::MAX).is_numeric());
-        assert_eq!(
-            Value::U128(u128::MAX).to_formatted_string(&fmt),
-            "340,282,366,920,938,463,463,374,607,431,768,211,455"
-        );
-        assert_eq!(
-            Value::U128(u128::MAX).to_string(),
-            "340282366920938463463374607431768211455"
-        );
-    }
-
-    #[test]
-    fn test_f32() {
-        let fmt = en_formatter();
-        assert!(!Value::F32(12_345.678).is_null());
-        assert!(Value::F32(12_345.678).is_numeric());
-        assert!(
-            Value::F32(12_345.678)
-                .to_formatted_string(&fmt)
-                .starts_with("12345.")
-        );
-        assert!(Value::F32(12_345.678).to_string().starts_with("12345."));
-        assert_eq!(json!(Value::F32(12_345.0)), json!(12_345.0));
-    }
-
-    #[test]
-    fn test_f64() {
-        let fmt = en_formatter();
-        assert!(!Value::F64(12_345.678_90).is_null());
-        assert!(Value::F64(12_345.678_90).is_numeric());
-        assert!(
-            Value::F64(12_345.678_90)
-                .to_formatted_string(&fmt)
-                .starts_with("12345.")
-        );
-        assert!(Value::F64(12_345.678_90).to_string().starts_with("12345."));
-        assert_eq!(json!(Value::F64(12_345.678_90)), json!(12_345.678_90));
-    }
-
-    #[test]
-    fn test_string() {
-        let fmt = en_formatter();
-        assert!(!Value::String("foo".to_string()).is_null());
-        assert!(!Value::String("foo".to_string()).is_numeric());
-        assert_eq!(
-            Value::String("foo".to_string()).to_formatted_string(&fmt),
-            "foo"
-        );
-        assert_eq!(Value::String("foo".to_string()).to_string(), "foo");
-        assert_eq!(
-            json!(Value::String("foo".to_string())),
-            json!("foo".to_string())
-        );
-    }
-
-    #[test]
-    fn test_decimal() {
-        let fmt = en_formatter();
-        let decimal = Decimal::from_str("12345.6789").expect("Invalid decimal");
-        assert!(!Value::Decimal(decimal).is_null());
-        assert!(Value::Decimal(decimal).is_numeric());
-        assert_eq!(
-            Value::Decimal(decimal).to_formatted_string(&fmt),
-            "12345.6789"
-        );
-        assert_eq!(Value::Decimal(decimal).to_string(), "12345.6789");
-        assert_eq!(
-            json!(Value::Decimal(decimal)),
-            json!("12345.6789".to_string())
-        );
-    }
-
-    #[test]
-    fn test_date() {
-        let fmt = en_formatter();
-        let date = civil::date(2000, 12, 31);
-        assert!(!Value::Date(date).is_null());
-        assert!(!Value::Date(date).is_numeric());
-        assert_eq!(Value::Date(date).to_formatted_string(&fmt), "2000-12-31");
-        assert_eq!(Value::Date(date).to_string(), "2000-12-31");
-        assert_eq!(json!(Value::Date(date)), json!("2000-12-31"));
-    }
-
-    #[test]
-    fn test_time() {
-        let fmt = en_formatter();
-        let time = civil::time(12, 13, 14, 15);
-        assert!(!Value::Time(time).is_null());
-        assert!(!Value::Time(time).is_numeric());
-        assert_eq!(
-            Value::Time(time).to_formatted_string(&fmt),
-            "12:13:14.000000015"
-        );
-        assert_eq!(Value::Time(time).to_string(), "12:13:14.000000015");
-        assert_eq!(json!(Value::Time(time)), json!("12:13:14.000000015"));
-    }
-
-    #[test]
-    fn test_datetime() {
-        let fmt = en_formatter();
-        let date = civil::date(2000, 12, 31);
-        let time = civil::time(12, 13, 14, 15);
-        let date_time = DateTime::from_parts(date, time);
-        assert!(!Value::DateTime(date_time).is_null());
-        assert!(!Value::DateTime(date_time).is_numeric());
-        assert_eq!(
-            Value::DateTime(date_time).to_formatted_string(&fmt),
-            "2000-12-31T12:13:14.000000015"
-        );
-        assert_eq!(
-            Value::DateTime(date_time).to_string(),
-            "2000-12-31T12:13:14.000000015"
-        );
-        assert_eq!(
-            json!(Value::DateTime(date_time)),
-            json!("2000-12-31T12:13:14.000000015")
-        );
-    }
-
-    #[test]
-    fn test_uuid() -> Result<()> {
-        let fmt = en_formatter();
-        let uuid = "acf5b3e3-4099-4f34-81c7-5803cbc87a2d";
-        assert!(!Value::Uuid(Uuid::from_str(uuid)?).is_null());
-        assert!(!Value::Uuid(Uuid::from_str(uuid)?).is_numeric());
-        assert_eq!(
-            Value::Uuid(Uuid::from_str(uuid)?).to_formatted_string(&fmt),
-            uuid
-        );
-        assert_eq!(Value::Uuid(Uuid::from_str(uuid)?).to_string(), uuid);
-        assert_eq!(json!(Value::Uuid(Uuid::from_str(uuid)?)), json!(uuid));
+        let mut map = IndexMap::new();
+        map.insert(Value::String("a".to_string()), Value::I32(1));
+        map.insert(Value::String("b".to_string()), Value::I32(2));
+        assert_eq!(Value::from(map).to_string(), "a=1, b=2");
         Ok(())
     }
 
     #[test]
-    fn test_array() -> Result<()> {
-        let fmt = en_formatter();
-        let array = vec![
+    fn test_value_ref_roundtrip() {
+        let orig = Value::String("zero-copy".to_string());
+        let vref = orig.as_ref();
+        assert_eq!(vref.as_str(), Some("zero-copy"));
+        assert_eq!(vref.to_owned(), orig);
+    }
+
+    #[cfg(feature = "format")]
+    #[test]
+    fn test_value_formatter() -> Result<()> {
+        let fmt = ValueFormatter::new("en")?;
+        assert_eq!(Value::I64(1_000_000).to_formatted_string(&fmt), "1,000,000");
+        assert_eq!(
+            ValueRef::Str("abc").to_formatted_string(&fmt),
+            "abc".to_string()
+        );
+        let int_fmt = ValueFormatter::integer_only("en")?;
+        assert_eq!(int_fmt.format_integer(12345), "12,345");
+        Ok(())
+    }
+
+    fn all_sample_values() -> Vec<Value> {
+        let mut map = IndexMap::new();
+        map.insert(Value::String("k1".to_string()), Value::I32(1));
+        map.insert(Value::String("k2".to_string()), Value::Bool(false));
+        vec![
             Value::Null,
             Value::Bool(true),
-            Value::I8(1),
-            Value::I16(2),
-            Value::I32(3),
-            Value::I64(12345),
-            Value::I128(128),
-            Value::U8(5),
-            Value::U16(6),
-            Value::U32(7),
-            Value::U64(8),
+            Value::Bool(false),
+            Value::Bytes(vec![b'a'; 60]),
+            Value::I8(-8),
+            Value::I16(-16),
+            Value::I32(-32),
+            Value::I64(-64),
+            Value::I128(-128),
+            Value::U8(8),
+            Value::U16(16),
+            Value::U32(32),
+            Value::U64(64),
             Value::U128(128),
-            Value::F32(9.1),
-            Value::F64(10.42),
-            Value::String("foo".to_string()),
-            Value::Date(civil::date(2000, 12, 31)),
-            Value::Time(civil::time(12, 13, 14, 15)),
-            Value::DateTime(civil::datetime(2000, 12, 31, 12, 13, 14, 15)),
-            Value::Uuid(Uuid::from_str("acf5b3e3-4099-4f34-81c7-5803cbc87a2d")?),
+            Value::F32(1.0),
+            Value::F32(1.25),
+            Value::F32(f32::INFINITY),
+            Value::F64(2.0),
+            Value::F64(2.5),
+            Value::F64(f64::NEG_INFINITY),
+            Value::String("hello".to_string()),
+            Value::Decimal(Decimal::new(1234, 2)),
+            Value::Date(civil::date(2025, 3, 15)),
+            Value::Time(civil::time(9, 8, 7, 0)),
+            Value::DateTime(civil::datetime(2025, 3, 15, 9, 8, 7, 0)),
+            Value::Uuid(Uuid::nil()),
+            Value::Array(vec![Value::I32(1), Value::String("x".to_string())]),
+            Value::map(map),
+        ]
+    }
+
+    #[test]
+    fn test_all_variants_display_eq_hash_and_conversions() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let values = all_sample_values();
+        for (i, val) in values.iter().enumerate() {
+            let vref = val.as_ref();
+            assert_eq!(vref.to_owned(), *val);
+            assert_eq!(Value::from(vref.clone()), *val);
+            assert_eq!(val.to_string(), vref.to_string());
+            assert_eq!(val.is_null(), vref.is_null());
+            assert_eq!(val.is_numeric(), vref.is_numeric());
+            assert_eq!(val, val);
+            assert_eq!(vref, vref);
+
+            let mut h1 = DefaultHasher::new();
+            let mut h2 = DefaultHasher::new();
+            val.hash(&mut h1);
+            vref.hash(&mut h2);
+            assert_eq!(h1.finish(), h2.finish());
+
+            if i > 0 {
+                assert_ne!(val, &values[0]);
+                assert_ne!(vref, values[0].as_ref());
+            }
+        }
+    }
+
+    #[test]
+    fn test_value_ref_accessors() {
+        assert!(ValueRef::Null.is_null());
+        assert!(!ValueRef::Null.is_numeric());
+        assert_eq!(ValueRef::Null.as_str(), None);
+        assert_eq!(ValueRef::Null.as_bytes(), None);
+        assert_eq!(ValueRef::Null.as_bool(), None);
+        assert_eq!(ValueRef::Null.as_i64(), None);
+        assert_eq!(ValueRef::Null.as_f64(), None);
+        assert_eq!(ValueRef::Bytes(b"ab").as_bytes(), Some(&b"ab"[..]));
+        assert_eq!(ValueRef::Bool(true).as_bool(), Some(true));
+        assert_eq!(ValueRef::Str("s").as_str(), Some("s"));
+
+        let i64_cases = [
+            (ValueRef::I8(-1), Some(-1)),
+            (ValueRef::I16(-2), Some(-2)),
+            (ValueRef::I32(-3), Some(-3)),
+            (ValueRef::I64(-4), Some(-4)),
+            (ValueRef::U8(5), Some(5)),
+            (ValueRef::U16(6), Some(6)),
+            (ValueRef::U32(7), Some(7)),
+            (ValueRef::U64(8), Some(8)),
+            (ValueRef::U64(u64::MAX), None),
+            (ValueRef::I128(9), Some(9)),
+            (ValueRef::I128(i128::MAX), None),
+            (ValueRef::U128(10), Some(10)),
+            (ValueRef::U128(u128::MAX), None),
         ];
+        for (vref, expected) in i64_cases {
+            assert_eq!(vref.as_i64(), expected);
+        }
+
+        let f64_cases = [
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::I8(1),
+            ValueRef::I16(2),
+            ValueRef::I32(3),
+            ValueRef::U8(4),
+            ValueRef::U16(5),
+            ValueRef::U32(6),
+        ];
+        for vref in f64_cases {
+            assert!(vref.as_f64().is_some());
+        }
+    }
+
+    #[test]
+    fn test_owned_array_and_map_ref() {
+        let owned_arr = ArrayRef::Owned(vec![Value::I32(1), Value::I32(2)].into_boxed_slice());
+        assert_eq!(owned_arr.len(), 2);
+        assert_eq!(owned_arr.to_owned_vec(), vec![Value::I32(1), Value::I32(2)]);
         assert_eq!(
-            Value::Array(array.clone()).to_formatted_string(&fmt),
-            "null, true, 1, 2, 3, 12,345, 128, 5, 6, 7, 8, 128, 9.1, 10.42, foo, 2000-12-31, 12:13:14.000000015, 2000-12-31T12:13:14.000000015, acf5b3e3-4099-4f34-81c7-5803cbc87a2d"
+            ValueRef::Array(owned_arr).into_owned(),
+            Value::Array(vec![Value::I32(1), Value::I32(2)])
         );
+
+        let mut m1 = IndexMap::new();
+        m1.insert(Value::I32(1), Value::String("a".to_string()));
+        let owned_map = MapRef::Owned(Box::new(m1.clone()));
+        assert_eq!(owned_map.len(), 1);
+        assert_eq!(*owned_map.to_owned_map(), m1);
+        assert_eq!(owned_map, MapRef::Borrowed(&m1));
         assert_eq!(
-            Value::Array(array.clone()).to_string(),
-            "null, true, 1, 2, 3, 12345, 128, 5, 6, 7, 8, 128, 9.1, 10.42, foo, 2000-12-31, 12:13:14.000000015, 2000-12-31T12:13:14.000000015, acf5b3e3-4099-4f34-81c7-5803cbc87a2d"
+            ValueRef::Map(owned_map).into_owned(),
+            Value::Map(Box::new(m1))
         );
-        assert_eq!(json!(Value::Array(array.clone())), json!(array));
+    }
+
+    #[test]
+    fn test_value_from_primitive_impls() {
+        let pairs = [
+            (Value::from(None), Value::Null),
+            (Value::from(Some(Value::Bool(true))), Value::Bool(true)),
+            (Value::from(true), Value::Bool(true)),
+            (Value::from(vec![1u8, 2]), Value::Bytes(vec![1, 2])),
+            (Value::from(-1i8), Value::I8(-1)),
+            (Value::from(1u8), Value::U8(1)),
+            (Value::from(-2i16), Value::I16(-2)),
+            (Value::from(2u16), Value::U16(2)),
+            (Value::from(-3i32), Value::I32(-3)),
+            (Value::from(3u32), Value::U32(3)),
+            (Value::from(-4i64), Value::I64(-4)),
+            (Value::from(4u64), Value::U64(4)),
+            (Value::from(-5isize), Value::I64(-5)),
+            (Value::from(5usize), Value::U64(5)),
+            (Value::from(-6i128), Value::I128(-6)),
+            (Value::from(6u128), Value::U128(6)),
+            (Value::from(1.5f32), Value::F32(1.5)),
+            (Value::from(2.5f64), Value::F64(2.5)),
+            (Value::from("abc"), Value::String("abc".to_string())),
+            (
+                Value::from("abc".to_string()),
+                Value::String("abc".to_string()),
+            ),
+            (Value::from(Decimal::ZERO), Value::Decimal(Decimal::ZERO)),
+            (
+                Value::from(civil::date(2025, 1, 1)),
+                Value::Date(civil::date(2025, 1, 1)),
+            ),
+            (
+                Value::from(civil::time(1, 2, 3, 0)),
+                Value::Time(civil::time(1, 2, 3, 0)),
+            ),
+            (
+                Value::from(civil::datetime(2025, 1, 1, 1, 2, 3, 0)),
+                Value::DateTime(civil::datetime(2025, 1, 1, 1, 2, 3, 0)),
+            ),
+            (Value::from(Uuid::nil()), Value::Uuid(Uuid::nil())),
+            (
+                Value::from(vec![Value::I8(1)]),
+                Value::Array(vec![Value::I8(1)]),
+            ),
+        ];
+        for (actual, expected) in pairs {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(feature = "format")]
+    #[test]
+    fn test_value_formatter_all_variants_and_fallback() -> Result<()> {
+        let fmt = ValueFormatter::new("invalid!!!locale")?;
+        assert_eq!(fmt.locale_name(), "invalid!!!locale");
+
+        let en = ValueFormatter::new("en")?;
+        assert_ne!(en.format_date(&civil::date(2025, 3, 15)), "");
+        assert_ne!(en.format_time(&civil::time(14, 30, 0, 0)), "");
+        assert_ne!(
+            en.format_datetime(&civil::datetime(2025, 3, 15, 14, 30, 0, 0)),
+            ""
+        );
+        // Calling a second time hits initialized OnceCell
+        assert_ne!(en.format_date(&civil::date(2025, 3, 16)), "");
+
+        for val in all_sample_values() {
+            let formatted = val.to_formatted_string(&en);
+            assert_ne!(formatted, "");
+        }
         Ok(())
     }
 
+    #[cfg(feature = "serde")]
     #[test]
-    fn test_map() {
-        let fmt = en_formatter();
-        let mut map = IndexMap::new();
-        map.insert(Value::String("foo".to_string()), Value::I32(123));
-        map.insert(Value::String("bar".to_string()), Value::I32(456));
-        map.insert(Value::String("baz".to_string()), Value::I32(789));
-        assert_eq!(
-            "foo=123, bar=456, baz=789",
-            Value::Map(map.clone()).to_formatted_string(&fmt)
-        );
-        assert_eq!(
-            "foo=123, bar=456, baz=789",
-            Value::Map(map.clone()).to_string()
-        );
-        assert_eq!(json!(Value::Map(map.clone())), json!(map.clone()));
-    }
-
-    #[test]
-    fn test_from_option() {
-        let value: Option<Value> = None;
-        assert_eq!(Value::from(value), Value::Null);
-    }
-
-    #[test]
-    fn test_from_bool() {
-        assert_eq!(Value::from(true), Value::Bool(true));
-    }
-
-    #[test]
-    fn test_from_vec_u8() {
-        assert_eq!(Value::from(vec![42]), Value::Bytes(vec![42]));
-    }
-
-    #[test]
-    fn test_from_i8() {
-        assert_eq!(Value::from(i8::MIN), Value::I8(i8::MIN));
-    }
-
-    #[test]
-    fn test_from_u8() {
-        assert_eq!(Value::from(u8::MAX), Value::U8(u8::MAX));
-    }
-
-    #[test]
-    fn test_from_i16() {
-        assert_eq!(Value::from(i16::MIN), Value::I16(i16::MIN));
-    }
-
-    #[test]
-    fn test_from_u16() {
-        assert_eq!(Value::from(u16::MAX), Value::U16(u16::MAX));
-    }
-
-    #[test]
-    fn test_from_i32() {
-        assert_eq!(Value::from(i32::MIN), Value::I32(i32::MIN));
-    }
-
-    #[test]
-    fn test_from_u32() {
-        assert_eq!(Value::from(u32::MAX), Value::U32(u32::MAX));
-    }
-
-    #[test]
-    fn test_from_i64() {
-        assert_eq!(Value::from(i64::MIN), Value::I64(i64::MIN));
-    }
-
-    #[test]
-    fn test_from_u64() {
-        assert_eq!(Value::from(u64::MAX), Value::U64(u64::MAX));
-    }
-
-    #[test]
-    fn test_from_isize() {
-        assert_eq!(Value::from(isize::MIN), Value::I64(isize::MIN as i64));
-    }
-
-    #[test]
-    fn test_from_usize() {
-        assert_eq!(Value::from(usize::MAX), Value::U64(usize::MAX as u64));
-    }
-
-    #[test]
-    fn test_from_i128() {
-        assert_eq!(Value::from(i128::MIN), Value::I128(i128::MIN));
-    }
-
-    #[test]
-    fn test_from_u128() {
-        assert_eq!(Value::from(u128::MAX), Value::U128(u128::MAX));
-    }
-
-    #[test]
-    fn test_from_f32() {
-        assert_eq!(Value::from(42.1f32), Value::F32(42.1f32));
-    }
-
-    #[test]
-    fn test_from_f64() {
-        assert_eq!(Value::from(42.1f64), Value::F64(42.1f64));
-    }
-
-    #[test]
-    fn test_from_str() {
-        assert_eq!(Value::from("foo"), Value::String("foo".to_string()));
-    }
-
-    #[test]
-    fn test_from_string() {
-        assert_eq!(
-            Value::from("foo".to_string()),
-            Value::String("foo".to_string())
-        );
-    }
-
-    #[test]
-    fn test_from_decimal() {
-        let decimal = Decimal::from_str("42.1").expect("Invalid decimal");
-        assert_eq!(Value::from(decimal), Value::Decimal(decimal));
-    }
-
-    #[test]
-    fn test_from_date() {
-        let date = civil::date(2000, 12, 31);
-        assert_eq!(Value::from(date), Value::Date(date));
-    }
-
-    #[test]
-    fn test_from_time() {
-        let time = civil::time(12, 13, 14, 15);
-        assert_eq!(Value::from(time), Value::Time(time));
-    }
-
-    #[test]
-    fn test_from_date_time() {
-        let date_time = civil::datetime(2000, 12, 31, 12, 13, 14, 15);
-        assert_eq!(Value::from(date_time), Value::DateTime(date_time));
-    }
-
-    #[test]
-    fn test_from_uuid() -> Result<()> {
-        let uuid = "acf5b3e3-4099-4f34-81c7-5803cbc87a2d";
-        assert_eq!(
-            Value::from(Uuid::from_str(uuid)?),
-            Value::Uuid(Uuid::from_str(uuid)?)
-        );
+    fn test_value_and_value_ref_serialize_all_variants() -> Result<()> {
+        for val in all_sample_values() {
+            // Skip non-finite floats which serde_json serializes as null
+            let json_val = serde_json::to_string(&val)?;
+            let json_ref = serde_json::to_string(&val.as_ref())?;
+            assert_eq!(json_val, json_ref);
+        }
         Ok(())
     }
 
     #[cfg(feature = "json")]
     #[test]
-    fn test_from_json() {
-        let json = json!(
-            {
-                "null": null,
-                "bool": true,
-                "i64": -123,
-                "u64": 123,
-                "f64": 1.23,
-                "string": "foo",
-                "array": [true, 42],
-                "map": {"key": "value"}
-            }
+    fn test_from_serde_json_value() {
+        let json = serde_json::json!({
+            "null": null,
+            "bool": true,
+            "uint": 42,
+            "int": -7,
+            "float": 1.25,
+            "str": "hi",
+            "arr": [1, "two"]
+        });
+        let val = Value::from(json);
+        let Value::Map(map) = val else {
+            panic!("expected Value::Map");
+        };
+        assert_eq!(
+            map.get(&Value::String("null".to_string())),
+            Some(&Value::Null)
         );
-        let value = Value::from(json);
-        let expected = Value::Map(
-            vec![
-                (Value::String("null".to_string()), Value::Null),
-                (Value::String("bool".to_string()), Value::Bool(true)),
-                (Value::String("i64".to_string()), Value::I64(-123)),
-                (Value::String("u64".to_string()), Value::U64(123)),
-                (Value::String("f64".to_string()), Value::F64(1.23)),
-                (
-                    Value::String("string".to_string()),
-                    Value::String("foo".to_string()),
-                ),
-                (
-                    Value::String("array".to_string()),
-                    Value::Array(vec![Value::Bool(true), Value::U64(42)]),
-                ),
-                (
-                    Value::String("map".to_string()),
-                    Value::Map(
-                        vec![(
-                            Value::String("key".to_string()),
-                            Value::String("value".to_string()),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    ),
-                ),
-            ]
-            .into_iter()
-            .collect(),
+        assert_eq!(
+            map.get(&Value::String("bool".to_string())),
+            Some(&Value::Bool(true))
         );
-        assert_eq!(expected, value);
-    }
-
-    #[test]
-    fn test_from_vec_value() {
-        let array = vec![Value::Bool(true), Value::I8(42)];
-        assert_eq!(Value::from(array.clone()), Value::Array(array));
-    }
-
-    #[test]
-    fn test_from_index_map() {
-        let mut map = IndexMap::new();
-        map.insert(Value::String("foo".to_string()), Value::I32(123));
-        assert_eq!(Value::from(map.clone()), Value::Map(map.clone()));
+        assert_eq!(
+            map.get(&Value::String("uint".to_string())),
+            Some(&Value::U64(42))
+        );
+        assert_eq!(
+            map.get(&Value::String("int".to_string())),
+            Some(&Value::I64(-7))
+        );
+        assert_eq!(
+            map.get(&Value::String("float".to_string())),
+            Some(&Value::F64(1.25))
+        );
+        assert_eq!(
+            map.get(&Value::String("str".to_string())),
+            Some(&Value::String("hi".to_string()))
+        );
+        assert_eq!(
+            map.get(&Value::String("arr".to_string())),
+            Some(&Value::Array(vec![
+                Value::U64(1),
+                Value::String("two".to_string())
+            ]))
+        );
     }
 }

@@ -11,4 +11,5 @@ mod driver;
 mod metadata;
 mod results;
 
-pub use driver::Driver;
+pub use driver::{Connection, Driver};
+pub use results::DuckDbQueryResult;

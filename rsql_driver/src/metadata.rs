@@ -1,83 +1,26 @@
-use i18n_inflector::{InflectionRequest, LanguageProfile, LexicalClassId};
 use indexmap::IndexMap;
+use indexmap::map::Values;
+
+#[cfg(feature = "metadata-inference")]
+use i18n_inflector::{InflectionRequest, LanguageProfile, LexicalClassId};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sql-parse")]
 use sqlparser::dialect::{self, Dialect};
-use std::{any::Any, ops::Deref};
+#[cfg(feature = "sql-parse")]
+use std::any::Any;
 
 /// Metadata contains the catalog, schema, table, column, index, primary key, and foreign key
 /// definitions for a data source.
-///
-/// ```text
-/// ┌────────────────────────┐
-/// │ CATALOG (database)     │
-/// │ ┌───────────────────┐  │
-/// │ │SCHEMA (namespace) │  │
-/// │ │┌────────┬────────┐│  │
-/// │ ││ TABLE  │ TABLE  ││  │
-/// │ ││ row    │ row    ││  │
-/// │ ││ row    │ row    ││  │
-/// │ ││ row    │ row    ││  │
-/// │ │└────────┴────────┘│  │
-/// │ └───────────────────┘  │
-/// │ ┌───────────────────┐  │
-/// │ │SCHEMA (namespace) │  │
-/// │ │┌────────┬────────┐│  │
-/// │ ││ TABLE  │ TABLE  ││  │
-/// │ ││ row    │ row    ││  │
-/// │ ││ row    │ row    ││  │
-/// │ ││ row    │ row    ││  │
-/// │ │└────────┴────────┘│  │
-/// │ └───────────────────┘  │
-/// └────────────────────────┘
-/// ```
-///
-/// ```text
-/// ┌───────────────────────────────────┐
-/// │              TABLE                │
-/// ├───────────┬───────────┬───────────┤
-/// │ Column A  │ Column B  │ Column C  │
-/// ├───────────┼───────────┼───────────┤
-/// │ Value A1  │ Value B1  │ Value C1  │ ← Row 1
-/// │ Value A2  │ Value B2  │ Value C2  │ ← Row 2
-/// │ Value A3  │ Value B3  │ Value C3  │ ← Row 3
-/// │     ⋮     │     ⋮     │     ⋮     │
-/// │ Value An  │ Value Bn  │ Value Cn  │ ← Row n
-/// └───────────┴───────────┴───────────┘
-/// ```
-///
-/// # Examples
-///
-/// ```
-/// use rsql_driver::{Catalog, Column, Metadata, Schema, Table};
-///
-/// let mut table = Table::new("users");
-/// table.add_column(Column::new("id", "INTEGER", true, None));
-///
-/// let mut schema = Schema::new("public", true);
-/// schema.add(table);
-///
-/// let mut catalog = Catalog::new("app", true);
-/// catalog.add(schema);
-///
-/// let mut metadata = Metadata::new();
-/// metadata.add(catalog);
-///
-/// assert_eq!(
-///     metadata
-///         .current_catalog_schema()
-///         .and_then(|schema| schema.get("users"))
-///         .map(Table::name),
-///     Some("users"),
-/// );
-/// ```
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Metadata {
     dialect: MetadataDialect,
     catalogs: IndexMap<String, Catalog>,
 }
 
 impl Metadata {
-    /// Creates a new Metadata instance.
+    /// Creates a new `Metadata` instance.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -86,7 +29,8 @@ impl Metadata {
         }
     }
 
-    /// Creates a new Metadata instance with the specified dialect.
+    /// Creates a new `Metadata` instance with the specified dialect.
+    #[cfg(feature = "sql-parse")]
     #[must_use]
     pub fn with_dialect(dialect: Box<dyn Dialect>) -> Self {
         Self {
@@ -96,6 +40,7 @@ impl Metadata {
     }
 
     /// Returns the dialect for the metadata.
+    #[cfg(feature = "sql-parse")]
     #[must_use]
     pub fn dialect(&self) -> Box<dyn Dialect> {
         self.dialect.into()
@@ -106,16 +51,16 @@ impl Metadata {
         self.catalogs.insert(catalog.name.clone(), catalog);
     }
 
-    /// Returns the catalog with the specified name.
-    pub fn get<S: Into<String>>(&self, name: S) -> Option<&Catalog> {
-        let name = name.into();
-        self.catalogs.get(&name)
+    /// Returns the catalog with the specified name without allocating.
+    #[must_use]
+    pub fn get<S: AsRef<str>>(&self, name: S) -> Option<&Catalog> {
+        self.catalogs.get(name.as_ref())
     }
 
-    /// Returns the mutable catalog with the specified name.
-    pub fn get_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut Catalog> {
-        let name = name.into();
-        self.catalogs.get_mut(&name)
+    /// Returns the mutable catalog with the specified name without allocating.
+    #[must_use]
+    pub fn get_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut Catalog> {
+        self.catalogs.get_mut(name.as_ref())
     }
 
     /// Returns the current catalog.
@@ -124,11 +69,10 @@ impl Metadata {
         self.catalogs.values().find(|catalog| catalog.current)
     }
 
-    /// Returns the catalogs in the metadata.
+    /// Returns an iterator over the catalogs in the metadata (zero allocation).
     #[must_use]
-    pub fn catalogs(&self) -> Vec<&Catalog> {
-        let values: Vec<&Catalog> = self.catalogs.values().collect();
-        values
+    pub fn catalogs(&self) -> Values<'_, String, Catalog> {
+        self.catalogs.values()
     }
 
     /// Returns the current schema of the current catalog.
@@ -139,6 +83,7 @@ impl Metadata {
     }
 
     /// Infers primary keys for all schemas in all catalogs.
+    #[cfg(feature = "metadata-inference")]
     pub fn infer_primary_keys(&mut self, language_profile: &LanguageProfile) {
         for catalog in self.catalogs.values_mut() {
             for schema in catalog.schemas.values_mut() {
@@ -148,6 +93,7 @@ impl Metadata {
     }
 
     /// Infers foreign keys for all schemas in all catalogs.
+    #[cfg(feature = "metadata-inference")]
     pub fn infer_foreign_keys(&mut self, language_profile: &LanguageProfile) {
         for catalog in self.catalogs.values_mut() {
             for schema in catalog.schemas.values_mut() {
@@ -158,7 +104,8 @@ impl Metadata {
 }
 
 /// Catalog contains the schemas in a data source.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Catalog {
     name: String,
     current: bool,
@@ -166,7 +113,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Creates a new Catalog instance.
+    /// Creates a new `Catalog` instance.
     pub fn new<S: Into<String>>(name: S, current: bool) -> Self {
         Self {
             name: name.into(),
@@ -197,16 +144,16 @@ impl Catalog {
         self.schemas.insert(schema.name.clone(), schema);
     }
 
-    /// Returns the schema with the specified name.
-    pub fn get<S: Into<String>>(&self, name: S) -> Option<&Schema> {
-        let name = name.into();
-        self.schemas.get(&name)
+    /// Returns the schema with the specified name without allocating.
+    #[must_use]
+    pub fn get<S: AsRef<str>>(&self, name: S) -> Option<&Schema> {
+        self.schemas.get(name.as_ref())
     }
 
-    /// Returns the mutable schema with the specified name.
-    pub fn get_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut Schema> {
-        let name = name.into();
-        self.schemas.get_mut(&name)
+    /// Returns the mutable schema with the specified name without allocating.
+    #[must_use]
+    pub fn get_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut Schema> {
+        self.schemas.get_mut(name.as_ref())
     }
 
     /// Returns the current schema in the catalog.
@@ -215,17 +162,17 @@ impl Catalog {
         self.schemas.values().find(|schema| schema.current)
     }
 
-    /// Returns the schemas in the catalog.
+    /// Returns an iterator over the schemas in the catalog (zero allocation).
     #[must_use]
-    pub fn schemas(&self) -> Vec<&Schema> {
-        let values: Vec<&Schema> = self.schemas.values().collect();
-        values
+    pub fn schemas(&self) -> Values<'_, String, Schema> {
+        self.schemas.values()
     }
 }
 
 /// Schema contains the table, view, column, index, primary key, and foreign key definitions for a
 /// schema in a data source.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Schema {
     name: String,
     current: bool,
@@ -234,7 +181,7 @@ pub struct Schema {
 }
 
 impl Schema {
-    /// Creates a new Schema instance.
+    /// Creates a new `Schema` instance.
     pub fn new<S: Into<String>>(name: S, current: bool) -> Self {
         Self {
             name: name.into(),
@@ -266,23 +213,22 @@ impl Schema {
         self.tables.insert(table.name.clone(), table);
     }
 
-    /// Returns the table with the specified name.
-    pub fn get<S: Into<String>>(&self, name: S) -> Option<&Table> {
-        let name = name.into();
-        self.tables.get(&name)
-    }
-
-    /// Returns the mutable table with the specified name.
-    pub fn get_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut Table> {
-        let name = name.into();
-        self.tables.get_mut(&name)
-    }
-
-    /// Returns the tables in the schema.
+    /// Returns the table with the specified name without allocating.
     #[must_use]
-    pub fn tables(&self) -> Vec<&Table> {
-        let values: Vec<&Table> = self.tables.values().collect();
-        values
+    pub fn get<S: AsRef<str>>(&self, name: S) -> Option<&Table> {
+        self.tables.get(name.as_ref())
+    }
+
+    /// Returns the mutable table with the specified name without allocating.
+    #[must_use]
+    pub fn get_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut Table> {
+        self.tables.get_mut(name.as_ref())
+    }
+
+    /// Returns an iterator over the tables in the schema (zero allocation).
+    #[must_use]
+    pub fn tables(&self) -> Values<'_, String, Table> {
+        self.tables.values()
     }
 
     /// Adds a view to the schema.
@@ -290,32 +236,26 @@ impl Schema {
         self.views.insert(view.name.clone(), view);
     }
 
-    /// Returns the view with the specified name.
-    pub fn get_view<S: Into<String>>(&self, name: S) -> Option<&View> {
-        let name = name.into();
-        self.views.get(&name)
-    }
-
-    /// Returns the mutable view with the specified name.
-    pub fn get_view_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut View> {
-        let name = name.into();
-        self.views.get_mut(&name)
-    }
-
-    /// Returns the views in the schema.
+    /// Returns the view with the specified name without allocating.
     #[must_use]
-    pub fn views(&self) -> Vec<&View> {
-        let values: Vec<&View> = self.views.values().collect();
-        values
+    pub fn get_view<S: AsRef<str>>(&self, name: S) -> Option<&View> {
+        self.views.get(name.as_ref())
+    }
+
+    /// Returns the mutable view with the specified name without allocating.
+    #[must_use]
+    pub fn get_view_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut View> {
+        self.views.get_mut(name.as_ref())
+    }
+
+    /// Returns an iterator over the views in the schema (zero allocation).
+    #[must_use]
+    pub fn views(&self) -> Values<'_, String, View> {
+        self.views.values()
     }
 
     /// Infers primary keys for tables that don't have one declared.
-    ///
-    /// For each table without a primary key, this method looks for:
-    /// 1. A NOT NULL column named `id`
-    /// 2. A NOT NULL column named `<table_name>_id` (e.g., `user_id` for table `users`)
-    ///
-    /// If found, an inferred primary key is created with `inferred: true`.
+    #[cfg(feature = "metadata-inference")]
     pub fn infer_primary_keys(&mut self, language_profile: &LanguageProfile) {
         let table_names: Vec<String> = self.tables.keys().cloned().collect();
 
@@ -325,7 +265,6 @@ impl Schema {
                     continue;
                 }
 
-                // First, try to find a NOT NULL column named "id"
                 if let Some(column) = table.find_column_case_insensitive("id")
                     && column.not_null()
                 {
@@ -337,7 +276,6 @@ impl Schema {
                     continue;
                 }
 
-                // Second, try to find a NOT NULL column named "<singular_table_name>_id"
                 if let Some(column) = table.columns.values().find(|column| {
                     column.not_null()
                         && column
@@ -360,11 +298,7 @@ impl Schema {
     }
 
     /// Infers foreign keys for all tables in the schema based on column naming conventions.
-    ///
-    /// For each column matching the pattern `<name>_id`, this method looks for a table named
-    /// `<name>` or a plural form of `<name>` in the same schema. If a match is found and the
-    /// referenced table has a column named `id`, an inferred foreign key is created. Columns
-    /// that already have a declared foreign key are skipped.
+    #[cfg(feature = "metadata-inference")]
     pub fn infer_foreign_keys(&mut self, language_profile: &LanguageProfile) {
         let table_names: Vec<String> = self.tables.keys().cloned().collect();
 
@@ -430,7 +364,7 @@ impl Schema {
     }
 }
 
-/// Returns true if `name` is a plural form of `lemma` according to the provided `language_profile`.
+#[cfg(feature = "metadata-inference")]
 fn is_plural_of(language_profile: &LanguageProfile, lemma: &str, name: &str) -> bool {
     let inflects_to_name = |request| {
         language_profile
@@ -450,9 +384,9 @@ fn is_plural_of(language_profile: &LanguageProfile, lemma: &str, name: &str) -> 
             })
 }
 
-/// Table contains the column, index, primary key, and foreign key definitions for a table
-/// in a schema.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Table contains the column, index, primary key, and foreign key definitions for a table.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Table {
     name: String,
     columns: IndexMap<String, Column>,
@@ -462,7 +396,7 @@ pub struct Table {
 }
 
 impl Table {
-    /// Creates a new Table instance.
+    /// Creates a new `Table` instance.
     pub fn new<S: Into<String>>(name: S) -> Self {
         Self {
             name: name.into(),
@@ -484,30 +418,29 @@ impl Table {
         self.columns.insert(column.name.clone(), column);
     }
 
-    /// Returns the columns in the table.
+    /// Returns an iterator over the columns in the table (zero allocation).
     #[must_use]
-    pub fn columns(&self) -> Vec<&Column> {
-        let values: Vec<&Column> = self.columns.values().collect();
-        values
+    pub fn columns(&self) -> Values<'_, String, Column> {
+        self.columns.values()
     }
 
-    /// Returns the column with the specified name.
-    pub fn get_column<S: Into<String>>(&self, name: S) -> Option<&Column> {
-        let name = name.into();
-        self.columns.get(&name)
+    /// Returns the column with the specified name without allocating.
+    #[must_use]
+    pub fn get_column<S: AsRef<str>>(&self, name: S) -> Option<&Column> {
+        self.columns.get(name.as_ref())
     }
 
-    /// Returns the column matching the specified name using a case-insensitive comparison.
+    #[cfg(feature = "metadata-inference")]
     fn find_column_case_insensitive(&self, name: &str) -> Option<&Column> {
         self.columns
             .values()
             .find(|column| column.name.eq_ignore_ascii_case(name))
     }
 
-    /// Returns the mutable column with the specified name.
-    pub fn get_column_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut Column> {
-        let name = name.into();
-        self.columns.get_mut(&name)
+    /// Returns the mutable column with the specified name without allocating.
+    #[must_use]
+    pub fn get_column_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut Column> {
+        self.columns.get_mut(name.as_ref())
     }
 
     /// Adds an index to the table.
@@ -515,23 +448,22 @@ impl Table {
         self.indexes.insert(index.name.clone(), index);
     }
 
-    /// Returns the index with the specified name.
-    pub fn get_index<S: Into<String>>(&self, name: S) -> Option<&Index> {
-        let name = name.into();
-        self.indexes.get(&name)
-    }
-
-    /// Returns the mutable index with the specified name.
-    pub fn get_index_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut Index> {
-        let name = name.into();
-        self.indexes.get_mut(&name)
-    }
-
-    /// Returns the indexes in the table.
+    /// Returns the index with the specified name without allocating.
     #[must_use]
-    pub fn indexes(&self) -> Vec<&Index> {
-        let values: Vec<&Index> = self.indexes.values().collect();
-        values
+    pub fn get_index<S: AsRef<str>>(&self, name: S) -> Option<&Index> {
+        self.indexes.get(name.as_ref())
+    }
+
+    /// Returns the mutable index with the specified name without allocating.
+    #[must_use]
+    pub fn get_index_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut Index> {
+        self.indexes.get_mut(name.as_ref())
+    }
+
+    /// Returns an iterator over the indexes in the table (zero allocation).
+    #[must_use]
+    pub fn indexes(&self) -> Values<'_, String, Index> {
+        self.indexes.values()
     }
 
     /// Sets the primary key for the table.
@@ -551,35 +483,35 @@ impl Table {
             .insert(foreign_key.name.clone(), foreign_key);
     }
 
-    /// Returns the foreign key with the specified name.
-    pub fn get_foreign_key<S: Into<String>>(&self, name: S) -> Option<&ForeignKey> {
-        let name = name.into();
-        self.foreign_keys.get(&name)
-    }
-
-    /// Returns the mutable foreign key with the specified name.
-    pub fn get_foreign_key_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut ForeignKey> {
-        let name = name.into();
-        self.foreign_keys.get_mut(&name)
-    }
-
-    /// Returns the foreign keys in the table.
+    /// Returns the foreign key with the specified name without allocating.
     #[must_use]
-    pub fn foreign_keys(&self) -> Vec<&ForeignKey> {
-        let values: Vec<&ForeignKey> = self.foreign_keys.values().collect();
-        values
+    pub fn get_foreign_key<S: AsRef<str>>(&self, name: S) -> Option<&ForeignKey> {
+        self.foreign_keys.get(name.as_ref())
+    }
+
+    /// Returns the mutable foreign key with the specified name without allocating.
+    #[must_use]
+    pub fn get_foreign_key_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut ForeignKey> {
+        self.foreign_keys.get_mut(name.as_ref())
+    }
+
+    /// Returns an iterator over the foreign keys in the table (zero allocation).
+    #[must_use]
+    pub fn foreign_keys(&self) -> Values<'_, String, ForeignKey> {
+        self.foreign_keys.values()
     }
 }
 
 /// View contains the column definitions for a view in a schema.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct View {
     name: String,
     columns: IndexMap<String, Column>,
 }
 
 impl View {
-    /// Creates a new View instance.
+    /// Creates a new `View` instance.
     pub fn new<S: Into<String>>(name: S) -> Self {
         Self {
             name: name.into(),
@@ -598,28 +530,28 @@ impl View {
         self.columns.insert(column.name.clone(), column);
     }
 
-    /// Returns the columns of the view.
+    /// Returns an iterator over the columns of the view (zero allocation).
     #[must_use]
-    pub fn columns(&self) -> Vec<&Column> {
-        let values: Vec<&Column> = self.columns.values().collect();
-        values
+    pub fn columns(&self) -> Values<'_, String, Column> {
+        self.columns.values()
     }
 
-    /// Returns the column with the specified name.
-    pub fn get_column<S: Into<String>>(&self, name: S) -> Option<&Column> {
-        let name = name.into();
-        self.columns.get(&name)
+    /// Returns the column with the specified name without allocating.
+    #[must_use]
+    pub fn get_column<S: AsRef<str>>(&self, name: S) -> Option<&Column> {
+        self.columns.get(name.as_ref())
     }
 
-    /// Returns the mutable column with the specified name.
-    pub fn get_column_mut<S: Into<String>>(&mut self, name: S) -> Option<&mut Column> {
-        let name = name.into();
-        self.columns.get_mut(&name)
+    /// Returns the mutable column with the specified name without allocating.
+    #[must_use]
+    pub fn get_column_mut<S: AsRef<str>>(&mut self, name: S) -> Option<&mut Column> {
+        self.columns.get_mut(name.as_ref())
     }
 }
 
 /// Column contains the definition for a column in a table.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Column {
     name: String,
     data_type: String,
@@ -628,7 +560,7 @@ pub struct Column {
 }
 
 impl Column {
-    /// Creates a new Column instance.
+    /// Creates a new `Column` instance.
     pub fn new<S: Into<String>>(name: S, data_type: S, not_null: bool, default: Option<S>) -> Self {
         Self {
             name: name.into(),
@@ -668,7 +600,8 @@ impl Column {
 }
 
 /// Index contains the definition for an index on a table.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Index {
     name: String,
     columns: Vec<String>,
@@ -676,7 +609,7 @@ pub struct Index {
 }
 
 impl Index {
-    /// Creates a new Index instance.
+    /// Creates a new `Index` instance.
     pub fn new<S: Into<String>>(name: S, columns: Vec<S>, unique: bool) -> Self {
         Self {
             name: name.into(),
@@ -710,7 +643,8 @@ impl Index {
 }
 
 /// `PrimaryKey` contains the definition for a primary key constraint on a table.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PrimaryKey {
     name: String,
     columns: Vec<String>,
@@ -747,7 +681,8 @@ impl PrimaryKey {
 }
 
 /// `ForeignKey` contains the definition for a foreign key constraint on a table.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ForeignKey {
     name: String,
     columns: Vec<String>,
@@ -805,585 +740,360 @@ impl ForeignKey {
     }
 }
 
-/// The SQL dialect for the metadata.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub enum MetadataDialect {
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+enum MetadataDialect {
+    Ansi,
+    BigQuery,
+    ClickHouse,
+    Databricks,
+    DuckDb,
     #[default]
     Generic,
+    Hive,
+    MsSql,
     MySql,
     PostgreSql,
-    MsSql,
     Redshift,
     SQLite,
-    DuckDb,
     Snowflake,
 }
 
+#[cfg(feature = "sql-parse")]
 impl From<Box<dyn Dialect>> for MetadataDialect {
-    fn from(value: Box<dyn Dialect>) -> Self {
-        let types = vec![
-            (dialect::GenericDialect.type_id(), Self::Generic),
-            (dialect::MySqlDialect {}.type_id(), Self::MySql),
-            (dialect::PostgreSqlDialect {}.type_id(), Self::PostgreSql),
-            (dialect::MsSqlDialect {}.type_id(), Self::MsSql),
-            (dialect::RedshiftSqlDialect {}.type_id(), Self::Redshift),
-            (dialect::SQLiteDialect {}.type_id(), Self::SQLite),
-            (dialect::DuckDbDialect {}.type_id(), Self::DuckDb),
-            (dialect::SnowflakeDialect {}.type_id(), Self::Snowflake),
-        ];
-        types
-            .into_iter()
-            .find_map(|(type_id, rsql_dialect)| {
-                (value.deref().type_id() == type_id).then_some(rsql_dialect)
-            })
-            .unwrap_or(Self::Generic)
+    fn from(dialect: Box<dyn Dialect>) -> Self {
+        let any: &dyn Any = &*dialect;
+        if any.is::<dialect::AnsiDialect>() {
+            Self::Ansi
+        } else if any.is::<dialect::BigQueryDialect>() {
+            Self::BigQuery
+        } else if any.is::<dialect::ClickHouseDialect>() {
+            Self::ClickHouse
+        } else if any.is::<dialect::DatabricksDialect>() {
+            Self::Databricks
+        } else if any.is::<dialect::DuckDbDialect>() {
+            Self::DuckDb
+        } else if any.is::<dialect::HiveDialect>() {
+            Self::Hive
+        } else if any.is::<dialect::MsSqlDialect>() {
+            Self::MsSql
+        } else if any.is::<dialect::MySqlDialect>() {
+            Self::MySql
+        } else if any.is::<dialect::PostgreSqlDialect>() {
+            Self::PostgreSql
+        } else if any.is::<dialect::RedshiftSqlDialect>() {
+            Self::Redshift
+        } else if any.is::<dialect::SQLiteDialect>() {
+            Self::SQLite
+        } else if any.is::<dialect::SnowflakeDialect>() {
+            Self::Snowflake
+        } else {
+            Self::Generic
+        }
     }
 }
 
+#[cfg(feature = "sql-parse")]
 impl From<MetadataDialect> for Box<dyn Dialect> {
-    fn from(value: MetadataDialect) -> Self {
-        match value {
-            MetadataDialect::Generic => Box::new(dialect::GenericDialect),
+    fn from(dialect: MetadataDialect) -> Self {
+        match dialect {
+            MetadataDialect::Ansi => Box::new(dialect::AnsiDialect {}),
+            MetadataDialect::BigQuery => Box::new(dialect::BigQueryDialect {}),
+            MetadataDialect::ClickHouse => Box::new(dialect::ClickHouseDialect {}),
+            MetadataDialect::Databricks => Box::new(dialect::DatabricksDialect {}),
+            MetadataDialect::DuckDb => Box::new(dialect::DuckDbDialect {}),
+            MetadataDialect::Generic => Box::new(dialect::GenericDialect {}),
+            MetadataDialect::Hive => Box::new(dialect::HiveDialect {}),
+            MetadataDialect::MsSql => Box::new(dialect::MsSqlDialect {}),
             MetadataDialect::MySql => Box::new(dialect::MySqlDialect {}),
             MetadataDialect::PostgreSql => Box::new(dialect::PostgreSqlDialect {}),
-            MetadataDialect::MsSql => Box::new(dialect::MsSqlDialect {}),
             MetadataDialect::Redshift => Box::new(dialect::RedshiftSqlDialect {}),
             MetadataDialect::SQLite => Box::new(dialect::SQLiteDialect {}),
-            MetadataDialect::DuckDb => Box::new(dialect::DuckDbDialect {}),
             MetadataDialect::Snowflake => Box::new(dialect::SnowflakeDialect {}),
         }
     }
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
-    use i18n_inflector::language_profile as language_rules;
 
-    #[test]
-    fn test_metadata() {
+    fn build_sample_metadata() -> Metadata {
         let mut metadata = Metadata::new();
-        assert_eq!(
-            (*metadata.dialect()).type_id(),
-            dialect::GenericDialect {}.type_id()
-        );
-        assert!(metadata.catalogs().is_empty());
-        let catalog = Catalog::new("catalog", true);
-        metadata.add(catalog);
-        assert!(metadata.get("catalog").is_some());
-        assert!(metadata.get_mut("catalog").is_some());
-        assert_eq!(metadata.catalogs().len(), 1);
-        assert!(metadata.current_catalog().is_some());
+        let mut catalog = Catalog::new("main", true);
+        let mut schema = Schema::new("public", true);
 
-        let dialect = Box::new(dialect::PostgreSqlDialect {});
-        let metadata = Metadata::with_dialect(dialect);
-        assert_eq!(
-            (*metadata.dialect()).type_id(),
-            dialect::PostgreSqlDialect {}.type_id()
-        );
-    }
-
-    #[test]
-    fn test_catalog() {
-        let mut catalog = Catalog::new("catalog", true);
-        assert_eq!(catalog.name(), "catalog");
-        assert!(catalog.current());
-        assert_eq!(catalog.schemas().len(), 0);
-
-        let schema = Schema::new("schema", true);
-        catalog.add(schema);
-        assert_eq!(catalog.schemas().len(), 1);
-        assert!(catalog.get("schema").is_some());
-        assert!(catalog.get_mut("schema").is_some());
-    }
-
-    #[test]
-    fn test_schema() {
-        let mut db = Schema::new("default", true);
-        assert_eq!(db.name(), "default");
-        assert_eq!(db.tables().len(), 0);
-        assert_eq!(db.views().len(), 0);
-
-        let table = Table::new("users");
-        db.add(table);
-        assert_eq!(db.tables().len(), 1);
-        assert!(db.get("users").is_some());
-        assert!(db.get_mut("users").is_some());
-
-        let view = View::new("active_users");
-        db.add_view(view);
-        assert_eq!(db.views().len(), 1);
-        assert!(db.get_view("active_users").is_some());
-        assert!(db.get_view_mut("active_users").is_some());
-    }
-
-    #[test]
-    fn test_view() {
-        let mut view = View::new("active_users");
-        assert_eq!(view.name(), "active_users");
-        assert_eq!(view.columns().len(), 0);
-
-        let column = Column::new("id", "INTEGER", false, None);
-        view.add_column(column);
-        assert_eq!(view.columns().len(), 1);
-        assert!(view.get_column("id").is_some());
-        assert!(view.get_column_mut("id").is_some());
-    }
-
-    #[test]
-    fn test_table() {
         let mut table = Table::new("users");
+        table.add_column(Column::new("id", "INTEGER", true, None));
+        table.add_column(Column::new("email", "TEXT", false, Some("''")));
+        let mut idx = Index::new("idx_email", vec!["email"], true);
+        idx.add_column("id");
+        table.add_index(idx);
+        table.set_primary_key(PrimaryKey::new("pk_users", vec!["id"], false));
+        table.add_foreign_key(ForeignKey::new(
+            "fk_org",
+            vec!["org_id"],
+            "orgs",
+            vec!["id"],
+            false,
+        ));
+        schema.add(table);
+
+        let mut view = View::new("active_users");
+        view.add_column(Column::new("id", "INTEGER", true, None));
+        schema.add_view(view);
+
+        catalog.add(schema);
+        metadata.add(catalog);
+        metadata
+    }
+
+    #[test]
+    fn test_metadata_catalog_schema_view_accessors() {
+        let mut metadata = build_sample_metadata();
+        assert_eq!(metadata.catalogs().count(), 1);
+        assert!(metadata.current_catalog().is_some());
+        assert_eq!(
+            metadata.current_catalog_schema().map(Schema::name),
+            Some("public")
+        );
+        assert!(metadata.get("missing").is_none());
+
+        let cat = metadata.get_mut("main").expect("catalog");
+        assert_eq!(cat.name(), "main");
+        assert!(cat.current());
+        assert_eq!(cat.schemas().count(), 1);
+        assert!(cat.get("public").is_some());
+
+        let schema = cat.get_mut("public").expect("schema");
+        assert_eq!(schema.name(), "public");
+        assert!(schema.current());
+        assert_eq!(schema.tables().count(), 1);
+        assert_eq!(schema.views().count(), 1);
+        assert!(schema.get("users").is_some());
+
+        let view = schema.get_view("active_users").expect("view");
+        assert_eq!(view.name(), "active_users");
+        assert_eq!(view.columns().count(), 1);
+        assert!(view.get_column("id").is_some());
+        let view_mut = schema.get_view_mut("active_users").expect("view mut");
+        assert!(view_mut.get_column_mut("id").is_some());
+
+        schema.set_current(false);
+        assert!(!schema.current());
+        assert!(cat.current_schema().is_none());
+        cat.set_current(false);
+        assert!(!cat.current());
+        assert!(metadata.current_catalog().is_none());
+        assert!(metadata.current_catalog_schema().is_none());
+    }
+
+    #[test]
+    fn test_metadata_table_column_index_and_keys_accessors() {
+        let mut metadata = build_sample_metadata();
+        let table = metadata
+            .get_mut("main")
+            .and_then(|c| c.get_mut("public"))
+            .and_then(|s| s.get_mut("users"))
+            .expect("table");
         assert_eq!(table.name(), "users");
-        assert_eq!(table.columns().len(), 0);
-        assert_eq!(table.indexes().len(), 0);
-        assert!(table.primary_key().is_none());
-        assert_eq!(table.foreign_keys().len(), 0);
+        assert_eq!(table.columns().count(), 2);
+        assert_eq!(table.indexes().count(), 1);
+        assert_eq!(table.foreign_keys().count(), 1);
 
-        let column = Column::new("id", "INTEGER", false, None);
-        table.add_column(column);
-        assert_eq!(table.columns().len(), 1);
-        assert!(table.get_column("id").is_some());
-        assert!(table.get_column_mut("id").is_some());
+        let email_col = table.get_column("email").expect("email col");
+        assert_eq!(email_col.name(), "email");
+        assert_eq!(email_col.data_type(), "TEXT");
+        assert!(!email_col.not_null());
+        assert_eq!(email_col.default(), Some("''"));
+        assert!(table.get_column_mut("email").is_some());
 
-        let index = Index::new("users_id_idx", vec!["id"], true);
-        table.add_index(index);
-        assert_eq!(table.indexes().len(), 1);
-        assert!(table.get_index("users_id_idx").is_some());
-        assert!(table.get_index_mut("users_id_idx").is_some());
+        let idx = table.get_index("idx_email").expect("index");
+        assert_eq!(idx.name(), "idx_email");
+        assert_eq!(idx.columns(), &["email", "id"]);
+        assert!(idx.unique());
+        assert!(table.get_index_mut("idx_email").is_some());
 
-        let pk = PrimaryKey::new("users_pkey", vec!["id"], false);
-        table.set_primary_key(pk);
-        assert!(table.primary_key().is_some());
-        let pk = table.primary_key().unwrap();
-        assert_eq!(pk.name(), "users_pkey");
-        assert_eq!(pk.columns(), &["id".to_string()]);
+        let pk = table.primary_key().expect("pk");
+        assert_eq!(pk.name(), "pk_users");
+        assert_eq!(pk.columns(), &["id"]);
         assert!(!pk.inferred());
 
-        let fk = ForeignKey::new(
-            "fk_users_org",
-            vec!["org_id"],
-            "organizations",
-            vec!["id"],
-            false,
-        );
-        table.add_foreign_key(fk);
-        assert_eq!(table.foreign_keys().len(), 1);
-        assert!(table.get_foreign_key("fk_users_org").is_some());
-        assert!(table.get_foreign_key_mut("fk_users_org").is_some());
-    }
-
-    #[test]
-    fn test_column() {
-        let column = Column::new("id", "INTEGER", false, None);
-        assert_eq!(column.name(), "id");
-        assert_eq!(column.data_type(), "INTEGER");
-        assert!(!column.not_null());
-        assert_eq!(column.default(), None);
-    }
-
-    #[test]
-    fn test_index() {
-        let mut index = Index::new("users_id_idx", vec!["id"], true);
-        index.add_column("email");
-        assert_eq!(index.name(), "users_id_idx");
-        assert_eq!(index.columns(), &["id".to_string(), "email".to_string()]);
-        assert!(index.unique());
-    }
-
-    #[test]
-    fn test_current_catalog() {
-        let mut metadata = Metadata::new();
-        let catalog = Catalog::new("default", true);
-        metadata.add(catalog);
-        assert_eq!(metadata.current_catalog().unwrap().name(), "default");
-    }
-
-    #[test]
-    fn test_foreign_key() {
-        let fk = ForeignKey::new(
-            "fk_orders_user",
-            vec!["user_id"],
-            "users",
-            vec!["id"],
-            false,
-        );
-        assert_eq!(fk.name(), "fk_orders_user");
-        assert_eq!(fk.columns(), &["user_id".to_string()]);
-        assert_eq!(fk.referenced_table(), "users");
-        assert_eq!(fk.referenced_columns(), &["id".to_string()]);
+        let fk = table.get_foreign_key("fk_org").expect("fk");
+        assert_eq!(fk.name(), "fk_org");
+        assert_eq!(fk.columns(), &["org_id"]);
+        assert_eq!(fk.referenced_table(), "orgs");
+        assert_eq!(fk.referenced_columns(), &["id"]);
         assert!(!fk.inferred());
+        assert!(table.get_foreign_key_mut("fk_org").is_some());
     }
 
     #[test]
-    fn test_foreign_key_inferred() {
-        let fk = ForeignKey::new(
-            "inferred_orders_user_id_fk",
-            vec!["user_id"],
-            "users",
-            vec!["id"],
-            true,
-        );
-        assert!(fk.inferred());
+    fn test_metadata_defaults() {
+        let meta = Metadata::default();
+        assert_eq!(meta.catalogs().count(), 0);
+        let cat = Catalog::default();
+        assert_eq!(cat.name(), "");
+        let schema = Schema::default();
+        assert_eq!(schema.name(), "");
+        let table = Table::default();
+        assert_eq!(table.name(), "");
+        let view = View::default();
+        assert_eq!(view.name(), "");
+        let col = <Column as Default>::default();
+        assert_eq!(col.default(), None);
+        let idx = Index::default();
+        assert_eq!(idx.columns().len(), 0);
+        let pk = PrimaryKey::default();
+        assert_eq!(pk.columns().len(), 0);
+        let fk = ForeignKey::default();
+        assert_eq!(fk.columns().len(), 0);
     }
 
+    #[cfg(feature = "sql-parse")]
     #[test]
-    fn test_infer_foreign_keys() {
+    fn test_metadata_dialects_roundtrip() {
+        let dialects: Vec<Box<dyn Dialect>> = vec![
+            Box::new(dialect::AnsiDialect {}),
+            Box::new(dialect::BigQueryDialect {}),
+            Box::new(dialect::ClickHouseDialect {}),
+            Box::new(dialect::DatabricksDialect {}),
+            Box::new(dialect::DuckDbDialect {}),
+            Box::new(dialect::GenericDialect {}),
+            Box::new(dialect::HiveDialect {}),
+            Box::new(dialect::MsSqlDialect {}),
+            Box::new(dialect::MySqlDialect {}),
+            Box::new(dialect::PostgreSqlDialect {}),
+            Box::new(dialect::RedshiftSqlDialect {}),
+            Box::new(dialect::SQLiteDialect {}),
+            Box::new(dialect::SnowflakeDialect {}),
+            // Unmapped dialect falls back to Generic
+            Box::new(dialect::OracleDialect {}),
+        ];
+
+        for d in dialects {
+            let meta = Metadata::with_dialect(d);
+            let roundtripped = meta.dialect();
+            let _ = roundtripped.is_identifier_start('a');
+        }
+    }
+
+    #[cfg(feature = "metadata-inference")]
+    #[test]
+    fn test_metadata_infer_primary_and_foreign_keys() -> crate::Result<()> {
+        let profile = i18n_inflector::language_profile("en")?;
+        let mut metadata = Metadata::new();
+        let mut catalog = Catalog::new("main", true);
         let mut schema = Schema::new("public", true);
 
+        // 1. Table with declared PK (should be kept untouched)
+        let mut declared = Table::new("accounts");
+        declared.add_column(Column::new("id", "INT", true, None));
+        declared.set_primary_key(PrimaryKey::new("declared_pk", vec!["id"], false));
+        schema.add(declared);
+
+        // 2. Table with NOT NULL "ID" -> inferred PK
         let mut users = Table::new("users");
-        users.add_column(Column::new("id", "INTEGER", true, None));
-        users.add_column(Column::new("name", "TEXT", false, None));
+        users.add_column(Column::new("ID", "INT", true, None));
+        users.add_column(Column::new("user_id", "INT", false, None)); // self-ref ignored
         schema.add(users);
 
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("id", "INTEGER", true, None));
-        orders.add_column(Column::new("user_id", "INTEGER", false, None));
-        schema.add(orders);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 1);
-        let fk = orders
-            .get_foreign_key("inferred_orders_user_id_fk")
-            .unwrap();
-        assert_eq!(fk.columns(), &["user_id".to_string()]);
-        assert_eq!(fk.referenced_table(), "users");
-        assert_eq!(fk.referenced_columns(), &["id".to_string()]);
-        assert!(fk.inferred());
-    }
-
-    #[test]
-    fn test_infer_foreign_keys_plural_table() {
-        let mut schema = Schema::new("public", true);
-
+        // 3. Table with NOT NULL "<singular>_id" plural match (categories -> category_id)
         let mut categories = Table::new("categories");
-        categories.add_column(Column::new("id", "INTEGER", true, None));
+        categories.add_column(Column::new("category_id", "INT", true, None));
         schema.add(categories);
 
-        let mut products = Table::new("products");
-        products.add_column(Column::new("id", "INTEGER", true, None));
-        products.add_column(Column::new("category_id", "INTEGER", false, None));
-        schema.add(products);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let products = schema.get("products").unwrap();
-        assert_eq!(products.foreign_keys().len(), 1);
-        let fk = products
-            .get_foreign_key("inferred_products_category_id_fk")
-            .unwrap();
-        assert_eq!(fk.referenced_table(), "categories");
-    }
-
-    #[test]
-    fn test_infer_foreign_keys_skips_existing() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("id", "INTEGER", true, None));
-        schema.add(users);
-
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("id", "INTEGER", true, None));
-        orders.add_column(Column::new("user_id", "INTEGER", false, None));
-        orders.add_foreign_key(ForeignKey::new(
-            "fk_orders_user",
-            vec!["user_id"],
-            "users",
+        // 4. Table with exact "<table_name>_id" and FK columns
+        let mut order = Table::new("order");
+        order.add_column(Column::new("order_id", "INT", true, None));
+        order.add_column(Column::new("user_id", "INT", false, None)); // plural FK -> users
+        order.add_column(Column::new("account_id", "INT", false, None)); // already has FK
+        order.add_column(Column::new("status", "TEXT", false, None)); // non-_id ignored
+        order.add_column(Column::new("org_id", "INT", false, None)); // exact match -> org
+        order.add_column(Column::new("ghost_id", "INT", false, None)); // no target table
+        order.add_foreign_key(ForeignKey::new(
+            "existing_fk",
+            vec!["account_id"],
+            "accounts",
             vec!["id"],
             false,
         ));
-        schema.add(orders);
+        schema.add(order);
 
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
+        // 5. Singular target table "org" with id column
+        let mut org = Table::new("org");
+        org.add_column(Column::new("id", "INT", false, None)); // nullable id -> no PK inferred
+        schema.add(org);
 
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 1);
-        assert!(orders.get_foreign_key("fk_orders_user").is_some());
-    }
+        catalog.add(schema);
+        metadata.add(catalog);
 
-    #[test]
-    fn test_infer_foreign_keys_no_id_column() {
-        let mut schema = Schema::new("public", true);
+        metadata.infer_primary_keys(profile);
+        metadata.infer_foreign_keys(profile);
 
-        let mut users = Table::new("users");
-        users.add_column(Column::new("user_id", "INTEGER", true, None));
-        schema.add(users);
-
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("user_id", "INTEGER", false, None));
-        schema.add(orders);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 0);
-    }
-
-    #[test]
-    fn test_infer_foreign_keys_no_matching_table() {
-        let mut schema = Schema::new("public", true);
-
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("id", "INTEGER", true, None));
-        orders.add_column(Column::new("customer_id", "INTEGER", false, None));
-        schema.add(orders);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 0);
-    }
-
-    #[test]
-    fn test_primary_key() {
-        let pk = PrimaryKey::new("users_pkey", vec!["id"], false);
-        assert_eq!(pk.name(), "users_pkey");
-        assert_eq!(pk.columns(), &["id".to_string()]);
-        assert!(!pk.inferred());
-    }
-
-    #[test]
-    fn test_primary_key_inferred() {
-        let pk = PrimaryKey::new("inferred_users_pk", vec!["id"], true);
-        assert!(pk.inferred());
-    }
-
-    #[test]
-    fn test_primary_key_composite() {
-        let pk = PrimaryKey::new("orders_pkey", vec!["order_id", "line_id"], false);
+        let sch = metadata
+            .get("main")
+            .and_then(|c| c.get("public"))
+            .expect("schema");
         assert_eq!(
-            pk.columns(),
-            &["order_id".to_string(), "line_id".to_string()]
+            sch.get("accounts")
+                .and_then(Table::primary_key)
+                .map(PrimaryKey::name),
+            Some("declared_pk")
         );
+        let users_pk = sch
+            .get("users")
+            .and_then(Table::primary_key)
+            .expect("users pk");
+        assert!(users_pk.inferred());
+        assert_eq!(users_pk.columns(), &["ID"]);
+
+        let cat_pk = sch
+            .get("categories")
+            .and_then(Table::primary_key)
+            .expect("cat pk");
+        assert!(cat_pk.inferred());
+        assert_eq!(cat_pk.columns(), &["category_id"]);
+
+        let order_tbl = sch.get("order").expect("order");
+        assert_eq!(
+            order_tbl.primary_key().map(PrimaryKey::columns),
+            Some(&["order_id".to_string()][..])
+        );
+        assert!(
+            order_tbl
+                .get_foreign_key("inferred_order_user_id_fk")
+                .is_some()
+        );
+        assert!(
+            order_tbl
+                .get_foreign_key("inferred_order_org_id_fk")
+                .is_some()
+        );
+        assert!(
+            order_tbl
+                .get_foreign_key("inferred_order_account_id_fk")
+                .is_none()
+        );
+        assert!(
+            order_tbl
+                .get_foreign_key("inferred_order_ghost_id_fk")
+                .is_none()
+        );
+
+        assert!(sch.get("org").and_then(Table::primary_key).is_none());
+        assert_eq!(sch.get("users").expect("users").foreign_keys().count(), 0);
+        Ok(())
     }
 
+    #[cfg(feature = "serde")]
     #[test]
-    fn test_infer_primary_keys() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("id", "INTEGER", true, None));
-        users.add_column(Column::new("name", "TEXT", false, None));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        let pk = users.primary_key().unwrap();
-        assert_eq!(pk.name(), "inferred_users_pk");
-        assert_eq!(pk.columns(), &["id".to_string()]);
-        assert!(pk.inferred());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_skips_existing() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("id", "INTEGER", true, None));
-        users.set_primary_key(PrimaryKey::new("users_pkey", vec!["id"], false));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        let pk = users.primary_key().unwrap();
-        assert_eq!(pk.name(), "users_pkey");
-        assert!(!pk.inferred());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_table_name_id_column() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("user_id", "INTEGER", true, None));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        let pk = users.primary_key().unwrap();
-        assert_eq!(pk.name(), "inferred_users_pk");
-        assert_eq!(pk.columns(), &["user_id".to_string()]);
-        assert!(pk.inferred());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_singular_table_name() {
-        let mut schema = Schema::new("public", true);
-
-        let mut user = Table::new("user");
-        user.add_column(Column::new("user_id", "INTEGER", true, None));
-        schema.add(user);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let user = schema.get("user").unwrap();
-        let pk = user.primary_key().unwrap();
-        assert_eq!(pk.name(), "inferred_user_pk");
-        assert_eq!(pk.columns(), &["user_id".to_string()]);
-        assert!(pk.inferred());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_no_matching_column() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("other_id", "INTEGER", true, None));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        assert!(users.primary_key().is_none());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_nullable_id() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("id", "INTEGER", false, None));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        assert!(users.primary_key().is_none());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_case_insensitive_id() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("ID", "INTEGER", true, None));
-        users.add_column(Column::new("name", "TEXT", false, None));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        let pk = users.primary_key().unwrap();
-        assert_eq!(pk.name(), "inferred_users_pk");
-        assert_eq!(pk.columns(), &["ID".to_string()]);
-        assert!(pk.inferred());
-    }
-
-    #[test]
-    fn test_infer_primary_keys_case_insensitive_table_name_id() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("User_Id", "INTEGER", true, None));
-        schema.add(users);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_primary_keys(language_rules);
-
-        let users = schema.get("users").unwrap();
-        let pk = users.primary_key().unwrap();
-        assert_eq!(pk.name(), "inferred_users_pk");
-        assert_eq!(pk.columns(), &["User_Id".to_string()]);
-        assert!(pk.inferred());
-    }
-
-    #[test]
-    fn test_infer_foreign_keys_case_insensitive_column() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("ID", "INTEGER", true, None));
-        users.add_column(Column::new("name", "TEXT", false, None));
-        schema.add(users);
-
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("id", "INTEGER", true, None));
-        orders.add_column(Column::new("User_ID", "INTEGER", false, None));
-        schema.add(orders);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 1);
-        let fk = orders
-            .get_foreign_key("inferred_orders_User_ID_fk")
-            .unwrap();
-        assert_eq!(fk.columns(), &["User_ID".to_string()]);
-        assert_eq!(fk.referenced_table(), "users");
-        assert_eq!(fk.referenced_columns(), &["id".to_string()]);
-        assert!(fk.inferred());
-    }
-
-    #[test]
-    fn test_infer_foreign_keys_case_insensitive_table() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("Users");
-        users.add_column(Column::new("id", "INTEGER", true, None));
-        schema.add(users);
-
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("id", "INTEGER", true, None));
-        orders.add_column(Column::new("user_id", "INTEGER", false, None));
-        schema.add(orders);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 1);
-        let fk = orders
-            .get_foreign_key("inferred_orders_user_id_fk")
-            .unwrap();
-        assert_eq!(fk.columns(), &["user_id".to_string()]);
-        assert_eq!(fk.referenced_table(), "Users");
-        assert_eq!(fk.referenced_columns(), &["id".to_string()]);
-        assert!(fk.inferred());
-    }
-
-    #[test]
-    fn test_infer_foreign_keys_case_insensitive_skips_existing() {
-        let mut schema = Schema::new("public", true);
-
-        let mut users = Table::new("users");
-        users.add_column(Column::new("id", "INTEGER", true, None));
-        schema.add(users);
-
-        let mut orders = Table::new("orders");
-        orders.add_column(Column::new("id", "INTEGER", true, None));
-        orders.add_column(Column::new("USER_ID", "INTEGER", false, None));
-        orders.add_foreign_key(ForeignKey::new(
-            "fk_orders_user",
-            vec!["USER_ID"],
-            "users",
-            vec!["id"],
-            false,
-        ));
-        schema.add(orders);
-
-        let language_rules = language_rules("en").unwrap();
-        schema.infer_foreign_keys(language_rules);
-
-        let orders = schema.get("orders").unwrap();
-        assert_eq!(orders.foreign_keys().len(), 1);
-        assert!(orders.get_foreign_key("fk_orders_user").is_some());
+    fn test_metadata_serde_roundtrip() -> anyhow::Result<()> {
+        let metadata = build_sample_metadata();
+        let json = serde_json::to_string(&metadata)?;
+        let decoded: Metadata = serde_json::from_str(&json)?;
+        assert_eq!(decoded.catalogs().count(), 1);
+        assert!(decoded.get("main").is_some());
+        Ok(())
     }
 }

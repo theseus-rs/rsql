@@ -15,38 +15,66 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
-async-trait = { workspace = true }
 base64 = { workspace = true }
-file_type = { workspace = true }
-i18n_inflector = { workspace = true }
-icu = { workspace = true }
-jiff-icu = { workspace = true }
-indexmap = { workspace = true, features = ["serde"] }
-jiff = { workspace = true, features = ["serde"] }
-mockall = { workspace = true }
-rust_decimal = { workspace = true, features = ["serde-with-str"] }
-rust-i18n = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+file_type = { workspace = true, optional = true }
+i18n_inflector = { workspace = true, optional = true }
+icu = { workspace = true, optional = true }
+indexmap = { workspace = true }
+itoa = { workspace = true }
+jiff = { workspace = true }
+jiff-icu = { workspace = true, optional = true }
+pin-project-lite = { workspace = true }
+rsql_driver_macros = { path = "../rsql_driver_macros", optional = true, version = "0.21.0" }
+rust-i18n = { workspace = true, optional = true }
+rust_decimal = { workspace = true }
+ryu = { workspace = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true, features = ["preserve_order"] }
-sqlparser = { workspace = true }
+smallvec = { workspace = true }
+sqlparser = { workspace = true, optional = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+anyhow = { workspace = true }
 rsql_driver_test_utils = { path = "../drivers/test_utils", version = "0.21.0" }
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [features]
 default = []
-json = ["dep:serde_json"]
+derive = ["dep:rsql_driver_macros"]
+file-type = ["dep:file_type"]
+format = ["dep:icu", "dep:jiff-icu", "dep:rust-i18n"]
+full = [
+    "derive",
+    "file-type",
+    "format",
+    "json",
+    "metadata-inference",
+    "serde",
+    "sql-parse",
+]
+json = ["serde", "dep:serde_json"]
+metadata-inference = ["dep:i18n_inflector"]
+serde = [
+    "dep:serde",
+    "indexmap/serde",
+    "jiff/serde",
+    "rust_decimal/serde-with-str",
+    "uuid/serde",
+]
+sql-parse = ["dep:sqlparser"]
 
 [package.metadata.docs.rs]
 all-features = true

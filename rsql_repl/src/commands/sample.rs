@@ -2,7 +2,7 @@ use crate::commands::Error::{InvalidOption, MissingArguments};
 use crate::commands::schema::DialectStyle;
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
-use rsql_drivers::LimitQueryResult;
+use rsql_drivers::{ConnectionExt, LimitQueryResult};
 use rsql_formatters::Results;
 use rust_i18n::t;
 use std::time::Instant;
@@ -90,7 +90,7 @@ impl ShellCommand for Command {
         };
 
         let limited = LimitQueryResult::new(query_result, limit);
-        let mut results = Results::Query(Box::new(limited));
+        let mut results = Results::Query(Box::pin(limited));
         let mut formatter_options = configuration.get_formatter_options();
         formatter_options.elapsed = start.elapsed();
 
@@ -155,7 +155,7 @@ mod tests {
             .returning(move || Ok(metadata.clone()));
         connection.expect_query().returning(|sql, _| {
             assert_eq!(sql, r#"SELECT * FROM "users" LIMIT 2"#);
-            Ok(Box::new(MemoryQueryResult::new(
+            Ok(Box::pin(MemoryQueryResult::new(
                 vec!["id".to_string(), "name".to_string()],
                 vec![
                     vec![Value::I64(1), Value::String("alice".to_string())],

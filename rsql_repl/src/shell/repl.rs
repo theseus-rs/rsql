@@ -7,8 +7,8 @@ use crate::shell::helper::ReplHelper;
 use colored::Colorize;
 use rsql_core::{Configuration, EditMode};
 use rsql_drivers::{Connection, DriverManager};
-use rsql_formatters::FormatterManager;
 use rsql_formatters::writers::Output;
+use rsql_formatters::{FormatterManager, Highlighter};
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
 use rustyline::history::{DefaultHistory, FileHistory};
@@ -100,7 +100,7 @@ impl Shell {
     /// Returns an error if the shell fails to execute.
     pub async fn execute(&mut self, args: &ShellArgs) -> Result<i32> {
         DriverManager::initialize()?;
-        let mut binding = DriverManager::connect(args.url.as_str()).await?;
+        let mut binding = DriverManager::connect_with_metadata_cache(args.url.as_str()).await?;
         let connection = binding.as_mut();
         let input = if let Some(file) = &args.file {
             Some(file.clone().contents()?)
@@ -166,9 +166,10 @@ impl Shell {
             Some(file) => String::from(file.to_string_lossy()),
             None => String::new(),
         };
+        let mut editor = self.editor(history_file.as_str(), connection).await?;
+        let mut snapshot = EditorConfigSnapshot::from_config(&self.configuration);
+
         loop {
-            // Create a new editor for each iteration in order to read any changes to the configuration.
-            let mut editor = self.editor(history_file.as_str(), connection).await?;
             let locale = self.configuration.locale.as_str();
             let prompt = t!(
                 "prompt",
@@ -194,6 +195,16 @@ impl Shell {
                         editor.save_history(history_file.as_str())?;
                     }
 
+                    if matches!(loop_condition, LoopCondition::Continue) {
+                        self.sync_editor(
+                            &mut editor,
+                            history_file.as_str(),
+                            connection,
+                            &mut snapshot,
+                        )
+                        .await?;
+                    }
+
                     loop_condition
                 }
                 Err(error) => self.handle_readline_error(&error),
@@ -203,6 +214,71 @@ impl Shell {
                 return Ok(exit_code);
             }
         }
+    }
+
+    async fn sync_editor(
+        &self,
+        editor: &mut Editor<ReplHelper, FileHistory>,
+        history_file: &str,
+        connection: &mut dyn Connection,
+        snapshot: &mut EditorConfigSnapshot,
+    ) -> Result<()> {
+        let metadata = connection.metadata().await?;
+        if let Some(helper) = editor.helper_mut() {
+            helper.completer.set_metadata(metadata);
+            if snapshot.smart_completions != self.configuration.smart_completions {
+                helper
+                    .completer
+                    .set_smart_completions(self.configuration.smart_completions);
+                snapshot.smart_completions = self.configuration.smart_completions;
+            }
+            if snapshot.color != self.configuration.color
+                || snapshot.theme != self.configuration.theme
+            {
+                let options = self.configuration.get_formatter_options();
+                helper.highlighter = Highlighter::new(&options, "sql");
+                snapshot.theme.clone_from(&self.configuration.theme);
+            }
+        }
+        if snapshot.color != self.configuration.color {
+            editor.set_color_mode(if self.configuration.color {
+                ColorMode::Forced
+            } else {
+                ColorMode::Disabled
+            });
+            snapshot.color = self.configuration.color;
+        }
+        if snapshot.edit_mode != self.configuration.edit_mode {
+            match self.configuration.edit_mode {
+                EditMode::Emacs => editor.set_edit_mode(rustyline::EditMode::Emacs),
+                EditMode::Vi => editor.set_edit_mode(rustyline::EditMode::Vi),
+            }
+            snapshot.edit_mode = self.configuration.edit_mode;
+        }
+        if self.configuration.history {
+            if snapshot.history {
+                if snapshot.history_ignore_dups != self.configuration.history_ignore_dups {
+                    editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
+                }
+                if snapshot.history_limit != self.configuration.history_limit
+                    && self.configuration.history_limit > 0
+                {
+                    editor.set_max_history_size(self.configuration.history_limit)?;
+                }
+            } else {
+                if let Err(error) = editor.load_history(history_file) {
+                    tracing::debug!("Failed to load history: {error}");
+                }
+                editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
+                if self.configuration.history_limit > 0 {
+                    editor.set_max_history_size(self.configuration.history_limit)?;
+                }
+            }
+        }
+        snapshot.history = self.configuration.history;
+        snapshot.history_ignore_dups = self.configuration.history_ignore_dups;
+        snapshot.history_limit = self.configuration.history_limit;
+        Ok(())
     }
 
     #[expect(
@@ -342,6 +418,34 @@ impl Shell {
         )?;
 
         Ok(true)
+    }
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent boolean configuration flags for incremental editor reconfiguration"
+)]
+struct EditorConfigSnapshot {
+    color: bool,
+    edit_mode: EditMode,
+    theme: String,
+    smart_completions: bool,
+    history: bool,
+    history_ignore_dups: bool,
+    history_limit: usize,
+}
+
+impl EditorConfigSnapshot {
+    fn from_config(configuration: &Configuration) -> Self {
+        Self {
+            color: configuration.color,
+            edit_mode: configuration.edit_mode,
+            theme: configuration.theme.clone(),
+            smart_completions: configuration.smart_completions,
+            history: configuration.history,
+            history_ignore_dups: configuration.history_ignore_dups,
+            history_limit: configuration.history_limit,
+        }
     }
 }
 

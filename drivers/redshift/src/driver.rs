@@ -1,31 +1,28 @@
-use async_trait::async_trait;
-use file_type::FileType;
 use rsql_driver::Error::InvalidUrl;
-use rsql_driver::{Metadata, QueryResult, Result, ToSql};
-use rsql_driver_postgresql::Connection as PgConnection;
+use rsql_driver::{Metadata, Result, Statement, TypedConnection, TypedDriver, ValueRef};
+use rsql_driver_postgresql::{Connection as PgConnection, PostgreSqlQueryResult};
 use sqlparser::dialect::{Dialect, RedshiftSqlDialect};
+use std::sync::Arc;
 use url::Url;
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "redshift"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
         let password = parsed_url.password().map(ToString::to_string);
-        let connection = Connection::new(url, password).await?;
-        Ok(Box::new(connection))
-    }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
+        Connection::new(url, password).await
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
 
 #[derive(Debug)]
 pub struct Connection {
@@ -34,6 +31,10 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Creates a new connection to the `Redshift` database.
+    ///
+    /// # Errors
+    /// Returns an error if the connection to the database fails.
     pub async fn new(url: &str, password: Option<String>) -> Result<Self> {
         let inner = PgConnection::new(url, password).await?;
         Ok(Self {
@@ -43,29 +44,203 @@ impl Connection {
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = PostgreSqlQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        self.inner.execute(sql, params).await
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_refs(sql, params).await
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        self.inner.query(sql, params).await
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.inner.query_refs(sql, params).await
+    }
+
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        self.inner.prepare(sql).await
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_prepared_refs(stmt, params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.inner.query_prepared_refs(stmt, params).await
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_batch(sql).await
     }
 
     async fn close(&mut self) -> Result<()> {
         self.inner.close().await
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
+    async fn is_healthy(&mut self) -> bool {
+        self.inner.is_healthy().await
+    }
+
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
         self.inner.metadata().await
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(RedshiftSqlDialect {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::Driver as DynDriverTrait;
+
+    #[test]
+    fn test_driver_identifier_and_debug() {
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "redshift");
+        assert_eq!(DynDriverTrait::identifier(&driver), "redshift");
+        assert_eq!(format!("{driver:?}"), "Driver");
+    }
+
+    #[tokio::test]
+    async fn test_driver_connect_invalid_url() {
+        let driver = Driver;
+        assert!(matches!(
+            TypedDriver::connect(&driver, "not a valid url").await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            DynDriverTrait::connect(&driver, "not a valid url").await,
+            Err(InvalidUrl(_))
+        ));
+    }
+
+    // postgresql_embedded does not publish a PostgreSQL asset for Windows ARM.
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn test_embedded_connection_full_lifecycle() -> Result<()> {
+        use rsql_driver::{QueryResult, QueryResultExt, RowExt, Value};
+
+        let url = "redshift://?embedded=true";
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, url).await?;
+        assert_eq!(conn.url(), url);
+        assert!(format!("{conn:?}").contains("Connection"));
+        assert!(conn.is_healthy().await);
+
+        let dialect = conn.dialect();
+        assert!(dialect.is_delimited_identifier_start('"'));
+
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rs_items (id INT4 PRIMARY KEY, name TEXT);
+                 INSERT INTO rs_items VALUES (1, 'alpha');",
+            )
+            .await?;
+
+        let inserted = conn
+            .execute_refs(
+                "INSERT INTO rs_items (id, name) VALUES (?, ?)",
+                &[ValueRef::I32(2), ValueRef::Str("beta")],
+            )
+            .await?;
+        assert_eq!(inserted, 1);
+
+        let mut qr = conn
+            .query_refs(
+                "SELECT id, name FROM rs_items WHERE id = ?",
+                &[ValueRef::I32(2)],
+            )
+            .await?;
+        assert_eq!(
+            qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name"]
+        );
+        let row = qr.next().await?;
+        assert!(row.is_some());
+        if let Some(row) = row {
+            assert_eq!(row.get::<i32>(0)?, 2);
+            assert_eq!(row.get::<&str>(1)?, "beta");
+        }
+        assert!(qr.next().await?.is_none());
+        drop(qr);
+
+        let insert_stmt = conn
+            .prepare("INSERT INTO rs_items (id, name) VALUES (?, ?)")
+            .await?;
+        let affected = conn
+            .execute_prepared_refs(&insert_stmt, &[ValueRef::I32(3), ValueRef::Str("gamma")])
+            .await?;
+        assert_eq!(affected, 1);
+
+        let select_stmt = conn
+            .prepare("SELECT id, name FROM rs_items WHERE id = ?")
+            .await?;
+        let mut qr = conn
+            .query_prepared_refs(&select_stmt, &[ValueRef::I32(3)])
+            .await?;
+        let row = qr.next().await?;
+        assert!(row.is_some());
+        if let Some(row) = row {
+            assert_eq!(
+                row.to_owned_values()?,
+                vec![Value::I32(3), Value::String("gamma".to_string())]
+            );
+        }
+        drop(qr);
+
+        let metadata = conn.metadata().await?;
+        assert!(metadata.current_catalog().is_some());
+
+        conn.close().await?;
+        assert!(!conn.is_healthy().await);
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn test_dyn_driver_connect() -> Result<()> {
+        let driver = Driver;
+        let mut conn = DynDriverTrait::connect(&driver, "redshift://?embedded=true").await?;
+        assert_eq!(conn.url(), "redshift://?embedded=true");
+        conn.close().await?;
+        Ok(())
     }
 }

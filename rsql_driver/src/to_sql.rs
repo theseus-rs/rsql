@@ -1,138 +1,218 @@
-use crate::Value;
+use crate::value::{Value, ValueRef};
+use jiff::civil::{Date, DateTime, Time};
+use rust_decimal::Decimal;
+use smallvec::SmallVec;
+use std::borrow::Cow;
+use uuid::Uuid;
 
-/// Trait for types that can be converted to a SQL parameter value.
+/// Trait for types that can be passed as a zero-copy SQL parameter.
+///
+/// Unlike the legacy `to_value(&self) -> Value` API, `as_value_ref` borrows `&str`, `String`,
+/// `&[u8]`, `Vec<u8>`, and `Value` directly without cloning or allocating.
 pub trait ToSql: Send + Sync {
-    /// Convert this value to a [`Value`] for use as a SQL parameter.
-    fn to_value(&self) -> Value;
+    /// Borrow this value as a [`ValueRef`] for use as a SQL parameter.
+    fn as_value_ref(&self) -> ValueRef<'_>;
 }
 
-/// Convert a slice of [`ToSql`] references into a [`Vec<Value>`] for use with
-/// [`Connection::execute`](crate::Connection::execute) and
-/// [`Connection::query`](crate::Connection::query).
+/// Stack-allocated parameter buffer for up to 8 parameters (zero heap allocation on common OLTP
+/// queries; spills to the heap only for > 8 parameters).
+pub type ParamRefs<'a> = SmallVec<[ValueRef<'a>; 8]>;
+
+/// Collects a slice of [`ToSql`] trait objects into borrowed [`ValueRef`]s without cloning
+/// string or byte payloads.
+#[must_use]
+pub fn collect_params<'a>(params: &'a [&'a dyn ToSql]) -> ParamRefs<'a> {
+    let mut refs = ParamRefs::with_capacity(params.len());
+    for param in params {
+        refs.push(param.as_value_ref());
+    }
+    refs
+}
+
+/// Converts a slice of [`ToSql`] references into owned [`Value`]s (primarily for mocks/tests).
+#[must_use]
 pub fn to_values(params: &[&dyn ToSql]) -> Vec<Value> {
-    params.iter().copied().map(ToSql::to_value).collect()
+    let mut out = Vec::with_capacity(params.len());
+    for param in params {
+        out.push(param.as_value_ref().into_owned());
+    }
+    out
 }
 
 impl ToSql for Value {
-    fn to_value(&self) -> Value {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        self.as_ref()
+    }
+}
+
+impl ToSql for ValueRef<'_> {
+    fn as_value_ref(&self) -> ValueRef<'_> {
         self.clone()
     }
 }
 
 impl ToSql for bool {
-    fn to_value(&self) -> Value {
-        Value::Bool(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Bool(*self)
     }
 }
 
 impl ToSql for i8 {
-    fn to_value(&self) -> Value {
-        Value::I8(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::I8(*self)
     }
 }
 
 impl ToSql for i16 {
-    fn to_value(&self) -> Value {
-        Value::I16(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::I16(*self)
     }
 }
 
 impl ToSql for i32 {
-    fn to_value(&self) -> Value {
-        Value::I32(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::I32(*self)
     }
 }
 
 impl ToSql for i64 {
-    fn to_value(&self) -> Value {
-        Value::I64(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::I64(*self)
     }
 }
 
 impl ToSql for i128 {
-    fn to_value(&self) -> Value {
-        Value::I128(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::I128(*self)
+    }
+}
+
+impl ToSql for isize {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::I64(*self as i64)
     }
 }
 
 impl ToSql for u8 {
-    fn to_value(&self) -> Value {
-        Value::U8(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::U8(*self)
     }
 }
 
 impl ToSql for u16 {
-    fn to_value(&self) -> Value {
-        Value::U16(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::U16(*self)
     }
 }
 
 impl ToSql for u32 {
-    fn to_value(&self) -> Value {
-        Value::U32(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::U32(*self)
     }
 }
 
 impl ToSql for u64 {
-    fn to_value(&self) -> Value {
-        Value::U64(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::U64(*self)
     }
 }
 
 impl ToSql for u128 {
-    fn to_value(&self) -> Value {
-        Value::U128(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::U128(*self)
+    }
+}
+
+impl ToSql for usize {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::U64(*self as u64)
     }
 }
 
 impl ToSql for f32 {
-    fn to_value(&self) -> Value {
-        Value::F32(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::F32(*self)
     }
 }
 
 impl ToSql for f64 {
-    fn to_value(&self) -> Value {
-        Value::F64(*self)
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::F64(*self)
     }
 }
 
 impl ToSql for str {
-    fn to_value(&self) -> Value {
-        Value::String(self.to_string())
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Str(self)
     }
 }
 
 impl ToSql for String {
-    fn to_value(&self) -> Value {
-        Value::String(self.clone())
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Str(self.as_str())
+    }
+}
+
+impl ToSql for Cow<'_, str> {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Str(self.as_ref())
     }
 }
 
 impl ToSql for [u8] {
-    fn to_value(&self) -> Value {
-        Value::Bytes(self.to_vec())
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Bytes(self)
     }
 }
 
 impl ToSql for Vec<u8> {
-    fn to_value(&self) -> Value {
-        Value::Bytes(self.clone())
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Bytes(self.as_slice())
+    }
+}
+
+impl ToSql for Decimal {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Decimal(*self)
+    }
+}
+
+impl ToSql for Date {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Date(*self)
+    }
+}
+
+impl ToSql for Time {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Time(*self)
+    }
+}
+
+impl ToSql for DateTime {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::DateTime(*self)
+    }
+}
+
+impl ToSql for Uuid {
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Uuid(*self)
     }
 }
 
 impl<T: ToSql> ToSql for Option<T> {
-    fn to_value(&self) -> Value {
+    fn as_value_ref(&self) -> ValueRef<'_> {
         match self {
-            Some(v) => v.to_value(),
-            None => Value::Null,
+            Some(v) => v.as_value_ref(),
+            None => ValueRef::Null,
         }
     }
 }
 
 impl<T: ToSql + ?Sized> ToSql for &T {
-    fn to_value(&self) -> Value {
-        (**self).to_value()
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        (**self).as_value_ref()
     }
 }
 
@@ -141,174 +221,132 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_to_sql_value() {
-        let value = Value::I32(42);
-        assert_eq!(value.to_value(), Value::I32(42));
-    }
-
-    #[test]
-    fn test_to_sql_value_null() {
-        let value = Value::Null;
-        assert_eq!(value.to_value(), Value::Null);
-    }
-
-    #[test]
-    fn test_to_sql_bool() {
-        assert_eq!(true.to_value(), Value::Bool(true));
-        assert_eq!(false.to_value(), Value::Bool(false));
-    }
-
-    #[test]
-    fn test_to_sql_i8() {
-        assert_eq!(42i8.to_value(), Value::I8(42));
-        assert_eq!(i8::MIN.to_value(), Value::I8(i8::MIN));
-        assert_eq!(i8::MAX.to_value(), Value::I8(i8::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_i16() {
-        assert_eq!(42i16.to_value(), Value::I16(42));
-        assert_eq!(i16::MIN.to_value(), Value::I16(i16::MIN));
-        assert_eq!(i16::MAX.to_value(), Value::I16(i16::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_i32() {
-        assert_eq!(42i32.to_value(), Value::I32(42));
-        assert_eq!(i32::MIN.to_value(), Value::I32(i32::MIN));
-        assert_eq!(i32::MAX.to_value(), Value::I32(i32::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_i64() {
-        assert_eq!(42i64.to_value(), Value::I64(42));
-        assert_eq!(i64::MIN.to_value(), Value::I64(i64::MIN));
-        assert_eq!(i64::MAX.to_value(), Value::I64(i64::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_i128() {
-        assert_eq!(42i128.to_value(), Value::I128(42));
-        assert_eq!(i128::MIN.to_value(), Value::I128(i128::MIN));
-        assert_eq!(i128::MAX.to_value(), Value::I128(i128::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_u8() {
-        assert_eq!(42u8.to_value(), Value::U8(42));
-        assert_eq!(u8::MIN.to_value(), Value::U8(u8::MIN));
-        assert_eq!(u8::MAX.to_value(), Value::U8(u8::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_u16() {
-        assert_eq!(42u16.to_value(), Value::U16(42));
-        assert_eq!(u16::MIN.to_value(), Value::U16(u16::MIN));
-        assert_eq!(u16::MAX.to_value(), Value::U16(u16::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_u32() {
-        assert_eq!(42u32.to_value(), Value::U32(42));
-        assert_eq!(u32::MIN.to_value(), Value::U32(u32::MIN));
-        assert_eq!(u32::MAX.to_value(), Value::U32(u32::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_u64() {
-        assert_eq!(42u64.to_value(), Value::U64(42));
-        assert_eq!(u64::MIN.to_value(), Value::U64(u64::MIN));
-        assert_eq!(u64::MAX.to_value(), Value::U64(u64::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_u128() {
-        assert_eq!(42u128.to_value(), Value::U128(42));
-        assert_eq!(u128::MIN.to_value(), Value::U128(u128::MIN));
-        assert_eq!(u128::MAX.to_value(), Value::U128(u128::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_f32() {
-        assert_eq!(1.5f32.to_value(), Value::F32(1.5));
-        assert_eq!(0.0f32.to_value(), Value::F32(0.0));
-        assert_eq!(f32::MIN.to_value(), Value::F32(f32::MIN));
-        assert_eq!(f32::MAX.to_value(), Value::F32(f32::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_f64() {
-        assert_eq!(1.5f64.to_value(), Value::F64(1.5));
-        assert_eq!(0.0f64.to_value(), Value::F64(0.0));
-        assert_eq!(f64::MIN.to_value(), Value::F64(f64::MIN));
-        assert_eq!(f64::MAX.to_value(), Value::F64(f64::MAX));
-    }
-
-    #[test]
-    fn test_to_sql_str() {
-        assert_eq!("hello".to_value(), Value::String("hello".to_string()));
-        assert_eq!("".to_value(), Value::String(String::new()));
-    }
-
-    #[test]
-    fn test_to_sql_string() {
-        assert_eq!(
-            String::from("hello").to_value(),
-            Value::String("hello".to_string())
-        );
-        assert_eq!(String::new().to_value(), Value::String(String::new()));
-    }
-
-    #[test]
-    fn test_to_sql_bytes_slice() {
-        let bytes: &[u8] = &[1, 2, 3];
-        assert_eq!(bytes.to_value(), Value::Bytes(vec![1, 2, 3]));
-        let empty: &[u8] = &[];
-        assert_eq!(empty.to_value(), Value::Bytes(vec![]));
-    }
-
-    #[test]
-    fn test_to_sql_vec_u8() {
-        assert_eq!(vec![1u8, 2, 3].to_value(), Value::Bytes(vec![1, 2, 3]));
-        assert_eq!(Vec::<u8>::new().to_value(), Value::Bytes(vec![]));
-    }
-
-    #[test]
-    fn test_to_sql_option_some() {
-        assert_eq!(Some(42i32).to_value(), Value::I32(42));
-        assert_eq!(
-            Some("hello".to_string()).to_value(),
-            Value::String("hello".to_string())
-        );
-        assert_eq!(Some(true).to_value(), Value::Bool(true));
-    }
-
-    #[test]
-    fn test_to_sql_option_none() {
-        assert_eq!(Option::<i32>::None.to_value(), Value::Null);
-        assert_eq!(Option::<String>::None.to_value(), Value::Null);
-        assert_eq!(Option::<bool>::None.to_value(), Value::Null);
-    }
-
-    #[test]
-    fn test_to_sql_reference() {
-        let val = 42i32;
-        assert_eq!(val.to_value(), Value::I32(42));
+    fn test_zero_copy_param_borrowing() {
         let s = String::from("hello");
-        assert_eq!(s.to_value(), Value::String("hello".to_string()));
+        let b = vec![1u8, 2, 3];
+        let id = 42i64;
+        let none: Option<i32> = None;
+        let params: [&dyn ToSql; 4] = [&id, &s, &b, &none];
+        let refs = collect_params(&params);
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0], ValueRef::I64(42));
+        assert_eq!(refs[1], ValueRef::Str("hello"));
+        assert_eq!(refs[2], ValueRef::Bytes(&[1, 2, 3]));
+        assert_eq!(refs[3], ValueRef::Null);
+        // Verify pointer identity (zero copy)
+        if let ValueRef::Str(borrowed) = refs[1] {
+            assert_eq!(borrowed.as_ptr(), s.as_ptr());
+        }
+        if let ValueRef::Bytes(borrowed) = refs[2] {
+            assert_eq!(borrowed.as_ptr(), b.as_ptr());
+        }
     }
 
     #[test]
-    fn test_to_sql_dyn_trait() {
-        let params: Vec<&dyn ToSql> = vec![&42i32, &"hello", &true];
-        assert_eq!(params[0].to_value(), Value::I32(42));
-        assert_eq!(params[1].to_value(), Value::String("hello".to_string()));
-        assert_eq!(params[2].to_value(), Value::Bool(true));
-    }
+    fn test_all_to_sql_types_and_to_values() {
+        let val = Value::I32(10);
+        let vref = ValueRef::Str("ref");
+        let b_val = true;
+        let i8_val = -8i8;
+        let i16_val = -16i16;
+        let i32_val = -32i32;
+        let i64_val = -64i64;
+        let i128_val = -128i128;
+        let isize_val = -1isize;
+        let u8_val = 8u8;
+        let u16_val = 16u16;
+        let u32_val = 32u32;
+        let u64_val = 64u64;
+        let u128_val = 128u128;
+        let usize_val = 1usize;
+        let f32_val = 1.5f32;
+        let f64_val = 2.5f64;
+        let str_val = "borrowed";
+        let string_val = String::from("owned");
+        let cow_val = Cow::Borrowed("cow");
+        let bytes_slice: &[u8] = b"ab";
+        let bytes_vec = vec![3u8, 4];
+        let dec_val = Decimal::new(1234, 2);
+        let date_val = Date::constant(2025, 3, 15);
+        let time_val = Time::constant(10, 20, 30, 0);
+        let dt_val = DateTime::constant(2025, 3, 15, 10, 20, 30, 0);
+        let uuid_val = Uuid::nil();
+        let some_val = Some(99i32);
+        let none_val: Option<i32> = None;
+        let ref_to_i32 = &i32_val;
 
-    #[test]
-    fn test_to_sql_dyn_trait_empty() {
-        let params: Vec<&dyn ToSql> = vec![];
-        assert!(params.is_empty());
+        // > 8 params also exercises SmallVec heap spill
+        let params: [&dyn ToSql; 30] = [
+            &val,
+            &vref,
+            &b_val,
+            &i8_val,
+            &i16_val,
+            &i32_val,
+            &i64_val,
+            &i128_val,
+            &isize_val,
+            &u8_val,
+            &u16_val,
+            &u32_val,
+            &u64_val,
+            &u128_val,
+            &usize_val,
+            &f32_val,
+            &f64_val,
+            &str_val,
+            &string_val,
+            &cow_val,
+            &bytes_slice,
+            &bytes_vec,
+            &dec_val,
+            &date_val,
+            &time_val,
+            &dt_val,
+            &uuid_val,
+            &some_val,
+            &none_val,
+            &ref_to_i32,
+        ];
+
+        let expected = [
+            ValueRef::I32(10),
+            ValueRef::Str("ref"),
+            ValueRef::Bool(true),
+            ValueRef::I8(-8),
+            ValueRef::I16(-16),
+            ValueRef::I32(-32),
+            ValueRef::I64(-64),
+            ValueRef::I128(-128),
+            ValueRef::I64(-1),
+            ValueRef::U8(8),
+            ValueRef::U16(16),
+            ValueRef::U32(32),
+            ValueRef::U64(64),
+            ValueRef::U128(128),
+            ValueRef::U64(1),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("borrowed"),
+            ValueRef::Str("owned"),
+            ValueRef::Str("cow"),
+            ValueRef::Bytes(b"ab"),
+            ValueRef::Bytes(&[3, 4]),
+            ValueRef::Decimal(dec_val),
+            ValueRef::Date(date_val),
+            ValueRef::Time(time_val),
+            ValueRef::DateTime(dt_val),
+            ValueRef::Uuid(uuid_val),
+            ValueRef::I32(99),
+            ValueRef::Null,
+            ValueRef::I32(-32),
+        ];
+
+        let refs = collect_params(&params);
+        assert_eq!(refs.as_slice(), &expected);
+
+        let owned = to_values(&params);
+        let expected_owned: Vec<Value> = expected.iter().map(ValueRef::to_owned).collect();
+        assert_eq!(owned, expected_owned);
     }
 }

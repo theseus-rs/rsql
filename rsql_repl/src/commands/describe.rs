@@ -91,9 +91,9 @@ impl ShellCommand for Command {
 
         // Collect columns from either a table or a view
         let columns_iter: Vec<&rsql_drivers::Column> = if let Some(table) = table {
-            table.columns()
+            table.columns().collect()
         } else if let Some(view) = view {
-            view.columns()
+            view.columns().collect()
         } else {
             return Err(InvalidOption {
                 command_name: self.name(locale),
@@ -165,7 +165,7 @@ impl ShellCommand for Command {
         }
 
         let query_result = MemoryQueryResult::new(table_column_labels, table_column_rows);
-        let mut table_results = Results::Query(Box::new(query_result));
+        let mut table_results = Results::Query(Box::pin(query_result));
 
         let formatter_options = &mut configuration.get_formatter_options();
         let result_format = &configuration.results_format;
@@ -190,7 +190,7 @@ impl ShellCommand for Command {
             if !indexes_column_rows.is_empty() {
                 let query_result =
                     MemoryQueryResult::new(indexes_column_labels, indexes_column_rows);
-                let mut indexes_results = Results::Query(Box::new(query_result));
+                let mut indexes_results = Results::Query(Box::pin(query_result));
                 writeln!(output)?;
                 formatter
                     .format(formatter_options, &mut indexes_results, output)
@@ -199,7 +199,7 @@ impl ShellCommand for Command {
 
             if !pk_rows.is_empty() {
                 let query_result = MemoryQueryResult::new(pk_column_labels, pk_rows);
-                let mut pk_results = Results::Query(Box::new(query_result));
+                let mut pk_results = Results::Query(Box::pin(query_result));
                 writeln!(output)?;
                 formatter
                     .format(formatter_options, &mut pk_results, output)
@@ -208,7 +208,7 @@ impl ShellCommand for Command {
 
             if !fk_rows.is_empty() {
                 let query_result = MemoryQueryResult::new(fk_column_labels, fk_rows);
-                let mut fk_results = Results::Query(Box::new(query_result));
+                let mut fk_results = Results::Query(Box::pin(query_result));
                 writeln!(output)?;
                 formatter
                     .format(formatter_options, &mut fk_results, output)

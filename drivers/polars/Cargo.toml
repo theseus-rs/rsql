@@ -14,14 +14,15 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 indexmap = { workspace = true }
 jiff = { workspace = true }
-polars = { workspace = true, features = ["ipc", "parquet", "polars-sql"] }
+polars = { workspace = true, features = ["ipc", "lazy", "parquet", "polars-sql"] }
 polars-sql = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
 tokio = { workspace = true, features = ["sync"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
 [dev-dependencies]
-polars = { workspace = true, features = ["lazy"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

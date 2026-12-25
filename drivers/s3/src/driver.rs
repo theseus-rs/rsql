@@ -1,56 +1,55 @@
-use async_trait::async_trait;
 use aws_config::{AppName, Region};
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
 use file_type::FileType;
 use rsql_driver::Error::IoError;
-use rsql_driver::{DriverManager, Result};
+use rsql_driver::{BoxFuture, Connection, DriverManager, Result, ScopedConnection};
 use std::collections::HashMap;
 use std::env;
 use std::fs::create_dir_all;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::debug;
 use url::Url;
 
 const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Driver that connects to a Simple Storage Service (S3).
-///
-/// For a list of supported environment variables, see:
-/// <https://docs.aws.amazon.com/sdkref/latest/guide/settings-reference.html#EVarSettings>.
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
 impl rsql_driver::Driver for Driver {
     fn identifier(&self) -> &'static str {
         "s3"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let temp_dir = TempDir::new()?;
-        let (file_path, file_type) = self.retrieve_file(url, temp_dir.path()).await?;
-        let file_path = file_path.to_string_lossy().to_string();
-        #[cfg(target_os = "windows")]
-        let file_path = file_path.replace(':', "%3A").replace('\\', "/");
+    fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Connection>>> {
+        Box::pin(async move {
+            let temp_dir = TempDir::new()?;
+            let (file_path, file_type) = Self::retrieve_file(url, temp_dir.path()).await?;
+            let file_path = file_path.to_string_lossy().to_string();
+            #[cfg(target_os = "windows")]
+            let file_path = file_path.replace(':', "%3A").replace('\\', "/");
 
-        debug!("temp_dir: {temp_dir:?}; file_path: {file_path}");
-        let driver = DriverManager::get_by_file_type(file_type)?;
-        match driver {
-            Some(driver) => {
-                let (_url, parameters) = url.split_once('?').unwrap_or((url, ""));
-                let url = format!("{}://{file_path}?{parameters}", driver.identifier());
-                let connection = driver.connect(url.as_str()).await?;
-                Ok(connection)
+            debug!("temp_dir: {temp_dir:?}; file_path: {file_path}");
+            let driver = DriverManager::get_by_file_type(file_type)?;
+            match driver {
+                Some(driver) => {
+                    let (_url, parameters) = url.split_once('?').unwrap_or((url, ""));
+                    let target_url = format!("{}://{file_path}?{parameters}", driver.identifier());
+                    let connection = driver.connect(target_url.as_str()).await?;
+                    Ok(Box::new(ScopedConnection::new(connection, temp_dir))
+                        as Box<dyn Connection>)
+                }
+                None => Err(IoError(format!(
+                    "{file_path:?}: {:?}",
+                    file_type.media_types()
+                ))),
             }
-            None => Err(IoError(format!(
-                "{file_path:?}: {:?}",
-                file_type.media_types()
-            ))),
-        }
+        })
     }
 
     fn supports_file_type(&self, _file_type: &FileType) -> bool {
@@ -59,21 +58,17 @@ impl rsql_driver::Driver for Driver {
 }
 
 impl Driver {
-    /// Retrieves a file from an S3 bucket and stores it in a temporary directory.
-    async fn retrieve_file(&self, url: &str, temp_dir: &Path) -> Result<(PathBuf, &FileType)> {
+    async fn retrieve_file(url: &str, temp_dir: &Path) -> Result<(PathBuf, &'static FileType)> {
         let parsed_url = Url::parse(url)?;
         let parameters: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
         let use_endpoint_url = parameters.contains_key("scheme");
         let path = parsed_url.path().trim_start_matches('/');
         let (bucket, key) = if use_endpoint_url {
-            // If the URL is a path style, use the first part of the path as the bucket
-            // (e.g. s3://host:port/bucket/key)
             let Some((bucket, key)) = path.split_once('/') else {
                 return Err(IoError("Invalid S3 URL; no bucket".to_string()));
             };
             (bucket, key)
         } else {
-            // If the URL is a S3 URI, use the host as the bucket (e.g. s3://bucket/key)
             let Some(host) = parsed_url.host_str() else {
                 return Err(IoError("Invalid S3 URL; no bucket (host) ".to_string()));
             };
@@ -120,15 +115,17 @@ impl Driver {
 
         create_dir_all(temp_dir)?;
         let file_path = temp_dir.join(file_name);
-        let mut file = File::create_new(&file_path)
+        let file = File::create_new(&file_path)
             .await
             .map_err(|error| IoError(error.to_string()))?;
+        let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
 
         while let Some(bytes) = object.body.try_next().await.map_err(|error| {
             IoError(format!("Failed to read from S3 download stream: {error:?}"))
         })? {
-            file.write_all(&bytes).await?;
+            writer.write_all(&bytes).await?;
         }
+        writer.flush().await?;
 
         let content_type = object
             .content_type
@@ -137,15 +134,11 @@ impl Driver {
         Ok((file_path, file_type))
     }
 
-    fn file_type(content_type: &str, file_path: &PathBuf) -> Result<&'static FileType> {
-        // Ignore generic content types and try to determine the file type from the extension
-        // or bytes
-        let content_type = content_type.trim().to_lowercase();
+    fn file_type(content_type: &str, file_path: &Path) -> Result<&'static FileType> {
+        let content_type = content_type.trim().to_ascii_lowercase();
         if !["text/plain", "application/octet-stream"].contains(&content_type.as_str()) {
-            let file_types = FileType::from_media_type(content_type.to_lowercase());
-            if !file_types.is_empty()
-                && let Some(file_type) = file_types.first()
-            {
+            let file_types = FileType::from_media_type(content_type);
+            if let Some(file_type) = file_types.first() {
                 return Ok(file_type);
             }
         }
@@ -154,9 +147,6 @@ impl Driver {
         Ok(file_type)
     }
 
-    /// Extracts credentials from the URL and returns them as a `Credentials` object.
-    /// If the URL does not contain credentials, returns `None` so the AWS SDK falls back to its
-    /// standard environment and configuration providers.
     fn credentials(parsed_url: &Url, parameters: &HashMap<String, String>) -> Option<Credentials> {
         let username = parsed_url.username();
         if username.is_empty() {
@@ -173,27 +163,63 @@ impl Driver {
         ))
     }
 
-    /// Extracts the region from the URL query parameters and returns it as a `Region` object.
-    /// If omitted, returns `None` so the AWS SDK falls back to its standard environment and
-    /// configuration providers.
     fn region(parameters: &HashMap<String, String>) -> Option<Region> {
         parameters
             .get("region")
             .map(|region| Region::new(region.clone()))
     }
 
-    /// Extracts the endpoint URL from the URL and returns it as a string.
     fn endpoint_url(parsed_url: &Url, parameters: &HashMap<String, String>) -> Option<String> {
-        if let Some(host) = parsed_url.host_str() {
+        parsed_url.host_str().map(|host| {
             let port = parsed_url.port().unwrap_or(443);
-            let scheme = parameters
-                .get("scheme")
-                .cloned()
-                .unwrap_or_else(|| "https".to_string());
-            let endpoint_url = format!("{scheme}://{host}:{port}");
-            Some(endpoint_url)
-        } else {
-            None
+            let scheme = parameters.get("scheme").map_or("https", String::as_str);
+            format!("{scheme}://{host}:{port}")
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::Driver as _;
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions intentionally panic on mismatch"
+    )]
+    #[test]
+    fn test_driver_metadata_and_helpers() -> Result<()> {
+        assert_eq!(Driver.identifier(), "s3");
+        if let Some(ft) = FileType::from_media_type("text/csv").first() {
+            assert!(!Driver.supports_file_type(ft));
         }
+
+        let parsed = Url::parse(
+            "s3://access:secret@localhost:9000/bucket/key.csv?region=us-east-1&scheme=http&session_token=tok",
+        )?;
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+
+        let creds = Driver::credentials(&parsed, &params);
+        assert!(creds.is_some());
+        assert_eq!(
+            Driver::region(&params).map(|r| r.as_ref().to_string()),
+            Some("us-east-1".to_string())
+        );
+        assert_eq!(
+            Driver::endpoint_url(&parsed, &params),
+            Some("http://localhost:9000".to_string())
+        );
+
+        let no_user = Url::parse("s3://bucket/key.csv")?;
+        assert!(Driver::credentials(&no_user, &HashMap::new()).is_none());
+
+        let dir = TempDir::new()?;
+        let csv_path = dir.path().join("sample.csv");
+        std::fs::write(&csv_path, "a,b\n1,2\n")?;
+        let ft = Driver::file_type("text/csv", &csv_path)?;
+        assert!(ft.media_types().contains(&"text/csv"));
+        let fallback = Driver::file_type("text/plain", &csv_path)?;
+        assert_ne!(fallback.extensions(), [] as [&str; 0]);
+        Ok(())
     }
 }

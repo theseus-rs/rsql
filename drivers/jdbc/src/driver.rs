@@ -1,36 +1,35 @@
-use async_trait::async_trait;
-use file_type::FileType;
-use rsql_driver::Result;
+use rsql_driver::{Result, TypedDriver, impl_dyn_driver};
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = crate::Connection;
+
     fn identifier(&self) -> &'static str {
         "jdbc"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        Ok(Box::new(
-            crate::Connection::new(url, crate::Options::parse(url)?).await?,
-        ))
-    }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
+        crate::Connection::new(url, crate::Options::parse(url)?).await
     }
 }
+
+impl_dyn_driver!(Driver);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsql_driver::Driver as _;
+    use rsql_driver::FileType;
 
     #[test]
     fn identifier_and_file_type() {
         let driver = Driver;
-        assert_eq!(driver.identifier(), "jdbc");
-        assert!(!driver.supports_file_type(FileType::from_bytes(b"SQLite format 3\0")));
+        assert_eq!(TypedDriver::identifier(&driver), "jdbc");
+        assert_eq!(rsql_driver::Driver::identifier(&driver), "jdbc");
+        assert!(!rsql_driver::Driver::supports_file_type(
+            &driver,
+            FileType::from_bytes(b"SQLite format 3\0"),
+        ));
     }
 }

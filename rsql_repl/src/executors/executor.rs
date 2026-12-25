@@ -10,6 +10,12 @@ use rsql_formatters::{FormatterManager, FormatterOptions, Highlighter};
 use rustyline::history::DefaultHistory;
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::LazyLock;
+
+static DEFAULT_COMMAND_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "static regex pattern is valid")]
+    Regex::new(r"(?ms)^\s*(\..*?|.*?;|.*)\s*$").expect("valid default command regex")
+});
 
 /// Parses and executes sequences of SQL statements and REPL commands.
 pub struct Executor<'a> {
@@ -41,9 +47,15 @@ impl<'a> Executor<'a> {
     }
 
     fn parse_commands(&self, contents: &str) -> Result<Vec<String>> {
-        let command_identifier = regex::escape(&self.configuration.command_identifier);
-        let pattern = format!(r"(?ms)^\s*({command_identifier}.*?|.*?;|.*)\s*$");
-        let regex = Regex::new(pattern.as_str())?;
+        let dynamic_regex;
+        let regex = if self.configuration.command_identifier == "." {
+            &*DEFAULT_COMMAND_REGEX
+        } else {
+            let command_identifier = regex::escape(&self.configuration.command_identifier);
+            let pattern = format!(r"(?ms)^\s*({command_identifier}.*?|.*?;|.*)\s*$");
+            dynamic_regex = Regex::new(pattern.as_str())?;
+            &dynamic_regex
+        };
         let commands: Vec<String> = regex
             .find_iter(contents)
             .map(|mat| mat.as_str().trim().to_string())
@@ -75,28 +87,30 @@ impl<'a> Executor<'a> {
             return Ok(LoopCondition::Continue);
         }
 
-        let options = FormatterOptions {
-            color: self.configuration.color,
-            ..Default::default()
-        };
-        let helper = Highlighter::new(&options, "sql");
-        let locale = self.configuration.locale.as_str();
-        let echo = t!("echo_command", locale = locale);
-        let off = t!("off", locale = locale);
-        let echo_off = format!("{}{} {}", self.configuration.command_identifier, echo, off);
+        if self.configuration.echo != EchoMode::Off {
+            let locale = self.configuration.locale.as_str();
+            let echo = t!("echo_command", locale = locale);
+            let off = t!("off", locale = locale);
+            let echo_off = format!("{}{} {}", self.configuration.command_identifier, echo, off);
 
-        if input != echo_off {
-            if self.configuration.echo == EchoMode::On {
-                let input = helper.highlight(input)?;
-                writeln!(self.output, "{input}")?;
-            } else if self.configuration.echo == EchoMode::Prompt {
-                let prompt = t!(
-                    "prompt",
-                    locale = locale,
-                    program_name = self.configuration.program_name,
-                );
-                let input = helper.highlight(input)?;
-                writeln!(self.output, "{prompt}{input}")?;
+            if input != echo_off {
+                let options = FormatterOptions {
+                    color: self.configuration.color,
+                    ..Default::default()
+                };
+                let helper = Highlighter::new(&options, "sql");
+                if self.configuration.echo == EchoMode::On {
+                    let input = helper.highlight(input)?;
+                    writeln!(self.output, "{input}")?;
+                } else if self.configuration.echo == EchoMode::Prompt {
+                    let prompt = t!(
+                        "prompt",
+                        locale = locale,
+                        program_name = self.configuration.program_name,
+                    );
+                    let input = helper.highlight(input)?;
+                    writeln!(self.output, "{prompt}{input}")?;
+                }
             }
         }
 

@@ -42,7 +42,7 @@ impl ShellCommand for Command {
                     Some(table) => vec![table],
                     None => Vec::new(),
                 },
-                None => schema.tables(),
+                None => schema.tables().collect(),
             };
 
             for table in tables {
@@ -56,7 +56,7 @@ impl ShellCommand for Command {
         }
 
         let query_result = MemoryQueryResult::new(columns, rows);
-        let mut results = Results::Query(Box::new(query_result));
+        let mut results = Results::Query(Box::pin(query_result));
         let formatter_options = &mut configuration.get_formatter_options();
         let result_format = &configuration.results_format;
         let formatter = options.formatter_manager.get(result_format).ok_or(

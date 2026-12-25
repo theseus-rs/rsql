@@ -1,23 +1,26 @@
-use crate::connection::{invoke, java_string, jdbc_error};
+use crate::connection::{MethodCache, invoke_cached, java_string, jdbc_error};
 use ristretto_vm::{Reference, VM, Value as JavaValue};
-use rsql_driver::{Result, Value};
+use rsql_driver::{Result, Value, ValueRef};
 
 pub(crate) async fn bind_array(
     vm: &VM,
+    method_cache: &MethodCache,
     connection: &JavaValue,
     statement: &JavaValue,
     index: i32,
     values: &[Value],
 ) -> Result<()> {
-    let metadata = invoke(
+    let metadata = invoke_cached(
         vm,
+        method_cache,
         statement,
         "getParameterMetaData()Ljava/sql/ParameterMetaData;",
         &[],
     )
     .await?;
-    let name = invoke(
+    let name = invoke_cached(
         vm,
+        method_cache,
         &metadata,
         "getParameterTypeName(I)Ljava/lang/String;",
         &[JavaValue::Int(index)],
@@ -28,15 +31,17 @@ pub(crate) async fn bind_array(
     let base = array_element_type(&name);
     let name = java_string(vm, base).await?;
     let objects = object_array(vm, values).await?;
-    let array = invoke(
+    let array = invoke_cached(
         vm,
+        method_cache,
         connection,
         "createArrayOf(Ljava/lang/String;[Ljava/lang/Object;)Ljava/sql/Array;",
         &[name, objects],
     )
     .await?;
-    invoke(
+    invoke_cached(
         vm,
+        method_cache,
         statement,
         "setArray(ILjava/sql/Array;)V",
         &[JavaValue::Int(index), array],
@@ -49,7 +54,7 @@ async fn object_array(vm: &VM, values: &[Value]) -> Result<JavaValue> {
     let mut objects = Vec::with_capacity(values.len());
     let mut component = None;
     for value in values {
-        let object = Box::pin(boxed_value(vm, value)).await?;
+        let object = Box::pin(boxed_value_ref(vm, &value.as_ref())).await?;
         if !matches!(object, JavaValue::Object(None)) {
             let name = object
                 .as_reference()
@@ -76,47 +81,47 @@ async fn object_array(vm: &VM, values: &[Value]) -> Result<JavaValue> {
     Ok(JavaValue::new_object(vm.garbage_collector(), reference))
 }
 
-pub(crate) async fn boxed_value(vm: &VM, value: &Value) -> Result<JavaValue> {
+pub(crate) async fn boxed_value_ref(vm: &VM, value: &ValueRef<'_>) -> Result<JavaValue> {
     let (class, descriptor, argument) = match value {
-        Value::Null => return Ok(JavaValue::Object(None)),
-        Value::Bool(value) => ("java.lang.Boolean", "Z", JavaValue::Int(i32::from(*value))),
-        Value::I8(value) => ("java.lang.Byte", "B", JavaValue::Int(i32::from(*value))),
-        Value::I16(value) => ("java.lang.Short", "S", JavaValue::Int(i32::from(*value))),
-        Value::I32(value) => ("java.lang.Integer", "I", JavaValue::Int(*value)),
-        Value::I64(value) => ("java.lang.Long", "J", JavaValue::Long(*value)),
-        Value::U8(value) => ("java.lang.Short", "S", JavaValue::Int(i32::from(*value))),
-        Value::U16(value) => ("java.lang.Integer", "I", JavaValue::Int(i32::from(*value))),
-        Value::U32(value) => ("java.lang.Long", "J", JavaValue::Long(i64::from(*value))),
-        Value::F32(value) => ("java.lang.Float", "F", JavaValue::Float(*value)),
-        Value::F64(value) => ("java.lang.Double", "D", JavaValue::Double(*value)),
-        Value::Bytes(value) => {
+        ValueRef::Null => return Ok(JavaValue::Object(None)),
+        ValueRef::Bool(v) => ("java.lang.Boolean", "Z", JavaValue::Int(i32::from(*v))),
+        ValueRef::I8(v) => ("java.lang.Byte", "B", JavaValue::Int(i32::from(*v))),
+        ValueRef::I16(v) => ("java.lang.Short", "S", JavaValue::Int(i32::from(*v))),
+        ValueRef::I32(v) => ("java.lang.Integer", "I", JavaValue::Int(*v)),
+        ValueRef::I64(v) => ("java.lang.Long", "J", JavaValue::Long(*v)),
+        ValueRef::U8(v) => ("java.lang.Short", "S", JavaValue::Int(i32::from(*v))),
+        ValueRef::U16(v) => ("java.lang.Integer", "I", JavaValue::Int(i32::from(*v))),
+        ValueRef::U32(v) => ("java.lang.Long", "J", JavaValue::Long(i64::from(*v))),
+        ValueRef::F32(v) => ("java.lang.Float", "F", JavaValue::Float(*v)),
+        ValueRef::F64(v) => ("java.lang.Double", "D", JavaValue::Double(*v)),
+        ValueRef::Bytes(bytes) => {
             return Ok(JavaValue::new_object(
                 vm.garbage_collector(),
-                Reference::from(value.clone()),
+                Reference::from(bytes.to_vec()),
             ));
         }
-        Value::Array(values) => return Box::pin(object_array(vm, values)).await,
-        Value::String(value) => return java_string(vm, value).await,
-        Value::Map(_) => {
+        ValueRef::Array(values) => return Box::pin(object_array(vm, values.as_slice())).await,
+        ValueRef::Str(text) => return java_string(vm, text).await,
+        ValueRef::Map(_) => {
             return java_string(vm, &serde_json::to_string(value).map_err(jdbc_error)?).await;
         }
-        Value::Uuid(value) => {
+        ValueRef::Uuid(uuid) => {
             return vm
                 .try_invoke(
                     "java.util.UUID",
                     "fromString(Ljava/lang/String;)Ljava/util/UUID;",
-                    &[value.to_string()],
+                    &[uuid.to_string()],
                 )
                 .await
                 .map_err(jdbc_error);
         }
-        Value::Date(_) | Value::Time(_) | Value::DateTime(_) => {
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) => {
             let (class, method) = match value {
-                Value::Date(_) => (
+                ValueRef::Date(_) => (
                     "java.sql.Date",
                     "valueOf(Ljava/lang/String;)Ljava/sql/Date;",
                 ),
-                Value::Time(_) => (
+                ValueRef::Time(_) => (
                     "java.time.LocalTime",
                     "parse(Ljava/lang/CharSequence;)Ljava/time/LocalTime;",
                 ),
@@ -130,7 +135,7 @@ pub(crate) async fn boxed_value(vm: &VM, value: &Value) -> Result<JavaValue> {
                 .await
                 .map_err(jdbc_error);
         }
-        Value::Decimal(_) | Value::I128(_) | Value::U64(_) | Value::U128(_) => (
+        ValueRef::Decimal(_) | ValueRef::I128(_) | ValueRef::U64(_) | ValueRef::U128(_) => (
             "java.math.BigDecimal",
             "Ljava/lang/String;",
             java_string(vm, &value.to_string()).await?,
@@ -185,7 +190,7 @@ mod tests {
             Value::F64(2.5),
             Value::Bytes(vec![1, 2, 3]),
             Value::String("hello".into()),
-            Value::Map(std::iter::once((Value::String("k".into()), Value::I32(1))).collect()),
+            Value::map(std::iter::once((Value::String("k".into()), Value::I32(1))).collect()),
             Value::Uuid(
                 "123e4567-e89b-12d3-a456-426614174000"
                     .parse()
@@ -197,7 +202,7 @@ mod tests {
             Value::Decimal("12.34".parse().expect("decimal")),
         ];
         for value in &values {
-            let boxed = boxed_value(&vm, value).await?;
+            let boxed = boxed_value_ref(&vm, &value.as_ref()).await?;
             assert_eq!(boxed.is_null(), value.is_null());
         }
 
@@ -211,9 +216,9 @@ mod tests {
             "[Ljava/lang/Object;"
         );
 
-        let bytes_array = boxed_value(
+        let bytes_array = boxed_value_ref(
             &vm,
-            &Value::Array(vec![Value::Bytes(vec![1, 2]), Value::Null]),
+            &Value::Array(vec![Value::Bytes(vec![1, 2]), Value::Null]).as_ref(),
         )
         .await?;
         assert_eq!(

@@ -1,26 +1,24 @@
-use async_trait::async_trait;
 use file_type::FileType;
-use polars::io::SerReader;
-use polars::prelude::{CsvParseOptions, CsvReadOptions, IntoLazy};
+use polars::prelude::{LazyCsvReader, LazyFileListReader, PlRefPath};
 use polars_sql::SQLContext;
 use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, UrlExtension};
+use rsql_driver::{Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
-use std::fmt::Debug;
 use std::fs::File;
 use url::Url;
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "delimited"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url)?;
         let query_parameters: HashMap<String, String> =
             parsed_url.query_pairs().into_owned().collect();
@@ -39,7 +37,10 @@ impl rsql_driver::Driver for Driver {
         };
         #[cfg(not(target_os = "windows"))]
         let file_name = parsed_url.to_file()?.to_string_lossy().to_string();
-        let file = File::open(&file_name)?;
+
+        // Verify file exists and is readable eagerly in connect().
+        let _file = File::open(&file_name)?;
+
         let has_header = query_parameters
             .get("has_header")
             .is_none_or(|value| value == "true");
@@ -83,30 +84,27 @@ impl rsql_driver::Driver for Driver {
             None => b',',
         };
 
-        let data_frame = CsvReadOptions::default()
+        let lazy_frame = LazyCsvReader::new(PlRefPath::new(file_name.as_str()))
             .with_has_header(has_header)
             .with_ignore_errors(ignore_errors)
             .with_infer_schema_length(infer_schema_length)
             .with_skip_rows(skip_rows)
             .with_skip_rows_after_header(skip_rows_after_header)
-            .with_parse_options(
-                CsvParseOptions::default()
-                    .with_eol_char(eol)
-                    .with_quote_char(quote)
-                    .with_separator(separator)
-                    .with_truncate_ragged_lines(truncate_ragged_lines),
-            )
-            .with_rechunk(true)
-            .into_reader_with_file_handle(file)
+            .with_eol_char(eol)
+            .with_quote_char(quote)
+            .with_separator(separator)
+            .with_truncate_ragged_lines(truncate_ragged_lines)
+            .with_cache(false)
+            .with_low_memory(true)
+            .with_glob(false)
             .finish()
             .map_err(|error| IoError(error.to_string()))?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();
-        context.register(table_name.as_str(), data_frame.lazy());
+        context.register(table_name.as_str(), lazy_frame);
 
-        let connection = Connection::new(url, context).await?;
-        Ok(Box::new(connection))
+        Connection::new(url, context).await
     }
 
     fn supports_file_type(&self, _file_type: &FileType) -> bool {
@@ -114,16 +112,22 @@ impl rsql_driver::Driver for Driver {
     }
 }
 
-fn string_to_ascii_char(value: &String) -> Result<u8> {
-    let chars = value.chars().collect::<Vec<char>>();
-    if chars.len() != 1 {
+rsql_driver::impl_dyn_driver!(Driver);
+
+fn string_to_ascii_char(value: &str) -> Result<u8> {
+    let mut chars = value.chars();
+    let Some(ch) = chars.next() else {
+        return Err(ConversionError(format!(
+            "Invalid character length; expected 1 character: {value}"
+        )));
+    };
+    if chars.next().is_some() {
         return Err(ConversionError(format!(
             "Invalid character length; expected 1 character: {value}"
         )));
     }
-    let char = chars.into_iter().next().unwrap_or_default();
-    if !char.is_ascii() {
-        return Err(ConversionError(format!("Invalid character: {char}")));
+    if !ch.is_ascii() {
+        return Err(ConversionError(format!("Invalid character: {ch}")));
     }
-    u8::try_from(char).map_err(|error| ConversionError(error.to_string()))
+    u8::try_from(ch).map_err(|error| ConversionError(error.to_string()))
 }

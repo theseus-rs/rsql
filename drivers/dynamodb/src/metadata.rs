@@ -1,13 +1,9 @@
 use aws_sdk_dynamodb::Client;
 use rsql_driver::Error::IoError;
-use rsql_driver::{Catalog, Column, Connection, Index, Metadata, Result, Schema, Table};
+use rsql_driver::{Catalog, Column, Index, Metadata, Result, Schema, Table};
 
-pub(crate) async fn get_metadata(connection: &dyn Connection, client: &Client) -> Result<Metadata> {
-    let mut metadata = Metadata::with_dialect(connection.dialect());
-
-    retrieve_catalogs(client, &mut metadata).await?;
-
-    Ok(metadata)
+pub(crate) async fn populate_metadata(metadata: &mut Metadata, client: &Client) -> Result<()> {
+    retrieve_catalogs(client, metadata).await
 }
 
 async fn retrieve_catalogs(client: &Client, metadata: &mut Metadata) -> Result<()> {

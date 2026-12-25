@@ -6053,21 +6053,7 @@ dependencies = [
  "cfg-if",
  "downcast",
  "fragile",
- "mockall_derive 0.13.1",
- "predicates",
- "predicates-tree",
-]
-
-[[package]]
-name = "mockall"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a6ceddfe3ce334925e96bf420fdb2dcee5bed6c632a168ece622676dadeaf8a"
-dependencies = [
- "cfg-if",
- "downcast",
- "fragile",
- "mockall_derive 0.15.0",
+ "mockall_derive",
  "predicates",
  "predicates-tree",
 ]
@@ -6077,18 +6063,6 @@ name = "mockall_derive"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ca3004c2efe9011bd4e461bd8256445052b9615405b4f7ea43fc8ca5c20898"
-dependencies = [
- "cfg-if",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "mockall_derive"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfe16fbe8a314aeec0b861ac24e60b1e123e97634bab045475b9d6a18416fd8"
 dependencies = [
  "cfg-if",
  "proc-macro2",
@@ -6740,15 +6714,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e54c163f843c4f0fcfca65b9b73ca6f93c37c8e86736d5a1e578c6e843eed0a0"
 dependencies = [
  "arrow 59.3.3",
- "async-trait",
  "bytemuck",
  "bytes",
  "chrono",
  "chrono-tz",
  "fallible-streaming-iterator",
  "flate2",
- "futures",
- "futures-util",
  "log",
  "lz4_flex 0.11.7",
  "lzokay-native",
@@ -6756,7 +6727,6 @@ dependencies = [
  "prost 0.13.5",
  "snafu",
  "snap",
- "tokio",
  "zstd 0.13.6",
 ]
 
@@ -9160,21 +9130,24 @@ name = "rsql_driver"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.23.1",
  "file_type",
  "getrandom 0.4.4",
  "i18n_inflector",
  "icu",
  "indexmap 2.15.0",
+ "itoa",
  "jiff 1.1.1",
  "jiff-icu",
- "mockall 0.15.0",
+ "pin-project-lite",
+ "rsql_driver_macros",
  "rsql_driver_test_utils",
  "rust-i18n",
  "rust_decimal",
+ "ryu",
  "serde",
  "serde_json",
+ "smallvec",
  "sqlparser 0.64.0",
  "thiserror 2.0.24",
  "tokio",
@@ -9187,7 +9160,6 @@ dependencies = [
 name = "rsql_driver_arrow"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9202,7 +9174,6 @@ dependencies = [
 name = "rsql_driver_avro"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9217,7 +9188,6 @@ dependencies = [
 name = "rsql_driver_brotli"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "brotli 9.1.6",
  "file_type",
  "rsql_driver",
@@ -9233,7 +9203,6 @@ dependencies = [
 name = "rsql_driver_bzip2"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "bzip2",
  "file_type",
  "rsql_driver",
@@ -9250,13 +9219,13 @@ name = "rsql_driver_clickhouse"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "clickhouse",
  "file_type",
+ "indexmap 2.15.0",
  "jiff 1.1.1",
  "rsql_driver",
- "serde",
- "serde_json",
+ "rust_decimal",
+ "sqlparser 0.64.0",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
@@ -9269,8 +9238,6 @@ name = "rsql_driver_cockroachdb"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "file_type",
  "rsql_driver",
  "rsql_driver_postgresql",
  "testcontainers",
@@ -9283,8 +9250,6 @@ name = "rsql_driver_cratedb"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "file_type",
  "rsql_driver",
  "rsql_driver_postgresql",
  "testcontainers",
@@ -9297,10 +9262,10 @@ dependencies = [
 name = "rsql_driver_csv"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "rsql_driver",
  "rsql_driver_delimited",
+ "rsql_driver_polars",
  "rsql_driver_test_utils",
  "tokio",
  "url",
@@ -9310,7 +9275,6 @@ dependencies = [
 name = "rsql_driver_delimited"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9325,7 +9289,6 @@ dependencies = [
 name = "rsql_driver_duckdb"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "duckdb",
  "file_type",
  "indoc",
@@ -9333,6 +9296,7 @@ dependencies = [
  "regex",
  "rsql_driver",
  "rsql_driver_test_utils",
+ "smallvec",
  "sqlparser 0.64.0",
  "tokio",
  "url",
@@ -9342,34 +9306,32 @@ dependencies = [
 name = "rsql_driver_dynamodb"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-dynamodb",
  "file_type",
  "indexmap 2.15.0",
  "rsql_driver",
+ "rust_decimal",
  "testcontainers-modules",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
+ "wiremock",
 ]
 
 [[package]]
 name = "rsql_driver_excel"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "calamine",
  "file_type",
- "indexmap 2.15.0",
  "polars",
  "polars-sql",
  "rsql_driver",
  "rsql_driver_polars",
  "rsql_driver_test_utils",
- "serde_json",
  "tokio",
  "url",
 ]
@@ -9378,7 +9340,6 @@ dependencies = [
 name = "rsql_driver_file"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "rsql_driver",
  "rsql_driver_csv",
@@ -9394,7 +9355,6 @@ dependencies = [
  "anyhow",
  "arrow-array 60.2.0",
  "arrow-flight",
- "async-trait",
  "file_type",
  "futures-util",
  "jiff 1.1.1",
@@ -9410,7 +9370,6 @@ dependencies = [
 name = "rsql_driver_fwf"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9426,7 +9385,6 @@ dependencies = [
 name = "rsql_driver_gzip"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "flate2",
  "rsql_driver",
@@ -9443,8 +9401,6 @@ name = "rsql_driver_h2"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "file_type",
  "rsql_driver",
  "rsql_driver_jdbc",
  "tempfile",
@@ -9455,7 +9411,6 @@ dependencies = [
 name = "rsql_driver_http"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "rsql_driver",
  "rsql_driver_csv",
@@ -9468,7 +9423,6 @@ dependencies = [
 name = "rsql_driver_https"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "futures-util",
  "reqwest 0.13.5",
@@ -9487,9 +9441,7 @@ name = "rsql_driver_jdbc"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "dirs",
- "file_type",
  "postgresql_embedded",
  "ristretto_resolver",
  "ristretto_vm",
@@ -9510,7 +9462,6 @@ dependencies = [
 name = "rsql_driver_json"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9525,7 +9476,6 @@ dependencies = [
 name = "rsql_driver_jsonl"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9540,7 +9490,6 @@ dependencies = [
 name = "rsql_driver_lz4"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "lz4",
  "rsql_driver",
@@ -9553,12 +9502,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsql_driver_macros"
+version = "0.21.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "rsql_driver_mariadb"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "file_type",
  "rsql_driver",
  "rsql_driver_mysql",
  "testcontainers",
@@ -9571,9 +9527,8 @@ name = "rsql_driver_mysql"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "chrono",
- "file_type",
+ "futures-util",
  "indoc",
  "jiff 1.1.1",
  "rsql_driver",
@@ -9591,10 +9546,10 @@ dependencies = [
 name = "rsql_driver_ods"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "rsql_driver",
  "rsql_driver_excel",
+ "rsql_driver_polars",
  "rsql_driver_test_utils",
  "tokio",
 ]
@@ -9604,7 +9559,6 @@ name = "rsql_driver_orc"
 version = "0.21.0"
 dependencies = [
  "arrow-array 59.3.3",
- "async-trait",
  "file_type",
  "orc-rust",
  "polars",
@@ -9620,7 +9574,6 @@ dependencies = [
 name = "rsql_driver_parquet"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9635,7 +9588,6 @@ dependencies = [
 name = "rsql_driver_polars"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "indexmap 2.15.0",
  "jiff 1.1.1",
  "polars",
@@ -9648,15 +9600,15 @@ dependencies = [
 name = "rsql_driver_postgres"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "bit-vec 0.9.1",
- "file_type",
+ "futures-util",
  "jiff 1.1.1",
  "postgresql_embedded",
  "rsql_driver",
  "rsql_driver_postgresql",
  "rust_decimal",
  "serde_json",
+ "smallvec",
  "sqlparser 0.64.0",
  "tokio",
  "tokio-postgres",
@@ -9669,10 +9621,10 @@ dependencies = [
 name = "rsql_driver_postgresql"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "bit-vec 0.8.0",
  "chrono",
  "file_type",
+ "futures-util",
  "indoc",
  "jiff 1.1.1",
  "postgresql_embedded",
@@ -9692,8 +9644,6 @@ name = "rsql_driver_redshift"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "file_type",
  "rsql_driver",
  "rsql_driver_postgresql",
  "sqlparser 0.64.0",
@@ -9707,12 +9657,11 @@ dependencies = [
 name = "rsql_driver_rusqlite"
 version = "0.21.0"
 dependencies = [
- "async-trait",
- "file_type",
  "rsql_driver",
  "rsql_driver_sqlite",
  "rsql_driver_test_utils",
  "rusqlite",
+ "smallvec",
  "sqlparser 0.64.0",
  "tokio",
  "url",
@@ -9722,7 +9671,6 @@ dependencies = [
 name = "rsql_driver_s3"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
@@ -9742,11 +9690,12 @@ name = "rsql_driver_scylladb"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bigdecimal",
  "chrono",
  "file_type",
  "futures-util",
+ "indexmap 2.15.0",
+ "jiff 1.1.1",
  "percent-encoding",
  "rcgen",
  "rsql_driver",
@@ -9766,13 +9715,13 @@ dependencies = [
 name = "rsql_driver_snowflake"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "base64 0.23.1",
  "file_type",
  "jiff 1.1.1",
  "jwt-simple",
  "reqwest 0.13.5",
  "rsql_driver",
+ "rust_decimal",
  "serde_json",
  "sha2 0.11.3",
  "sqlparser 0.64.0",
@@ -9786,9 +9735,9 @@ dependencies = [
 name = "rsql_driver_sqlite"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "form_urlencoded",
+ "futures-util",
  "indoc",
  "rsql_driver",
  "rsql_driver_test_utils",
@@ -9803,7 +9752,6 @@ name = "rsql_driver_sqlserver"
 version = "0.21.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "chrono",
  "file_type",
  "futures-util",
@@ -9818,6 +9766,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -9828,10 +9777,10 @@ version = "0.21.0"
 name = "rsql_driver_tsv"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "rsql_driver",
  "rsql_driver_delimited",
+ "rsql_driver_polars",
  "rsql_driver_test_utils",
  "tokio",
  "url",
@@ -9841,7 +9790,6 @@ dependencies = [
 name = "rsql_driver_xml"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "indexmap 2.15.0",
  "indoc",
@@ -9860,7 +9808,6 @@ dependencies = [
 name = "rsql_driver_xz"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "liblzma",
  "rsql_driver",
@@ -9876,7 +9823,6 @@ dependencies = [
 name = "rsql_driver_yaml"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "polars",
  "polars-sql",
@@ -9893,7 +9839,6 @@ dependencies = [
 name = "rsql_driver_zstd"
 version = "0.21.0"
 dependencies = [
- "async-trait",
  "file_type",
  "rsql_driver",
  "rsql_driver_csv",
@@ -9909,6 +9854,7 @@ dependencies = [
 name = "rsql_drivers"
 version = "0.21.0"
 dependencies = [
+ "criterion",
  "file_type",
  "getrandom 0.4.4",
  "indoc",
@@ -9956,6 +9902,7 @@ dependencies = [
  "rsql_driver_xz",
  "rsql_driver_yaml",
  "rsql_driver_zstd",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -9970,13 +9917,12 @@ dependencies = [
  "async-trait",
  "colored",
  "csv",
- "icu",
- "indexmap 2.15.0",
  "indoc",
  "jiff 1.1.1",
  "quick-xml 0.43.0",
  "rsql_drivers",
  "rust-i18n",
+ "serde",
  "serde-saphyr 3.1.0",
  "serde_json",
  "supports-color",
@@ -10004,7 +9950,6 @@ dependencies = [
  "icu",
  "indicatif",
  "indoc",
- "mockall 0.15.0",
  "regex",
  "rsql_core",
  "rsql_driver",
@@ -11586,7 +11531,7 @@ checksum = "8bf44577a1adf3dfd7fec3b8763074467e27b2ad35ff9157bc3f0a51bb0a3dd4"
 dependencies = [
  "crossterm 0.28.1",
  "log",
- "mockall 0.13.1",
+ "mockall",
  "scopeguard",
  "simplelog",
  "thiserror 2.0.24",

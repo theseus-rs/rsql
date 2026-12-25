@@ -1,22 +1,18 @@
-use async_trait::async_trait;
-use file_type::FileType;
-use rsql_driver::Result;
+use rsql_driver::{Result, TypedDriver};
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = rsql_driver_postgresql::Connection;
+
     fn identifier(&self) -> &'static str {
         "cockroachdb"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let driver = rsql_driver_postgresql::Driver;
-        driver.connect(url).await
-    }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
+        rsql_driver_postgresql::Driver.connect(url).await
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
