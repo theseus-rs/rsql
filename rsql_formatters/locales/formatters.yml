@@ -103,7 +103,6 @@ row:
   tg: "%{rows} сатр"
   th: "%{rows} แถว"
   tk: "%{rows} hatar"
-  tl: "%{rows} row"
   tlh: "%{rows} puy"
   tr: "%{rows} satır"
   tt: "%{rows} юл"
@@ -229,6 +228,7 @@ rows:
   vi: "%{rows} hàng"
   xh: "%{rows} imigca"
   yi: "%{rows} רייען"
+  yo: "%{rows} awọn ori ila"
   zh: "%{rows} 行"
   zu: "%{rows} imigqa"
 elapsed_format:
@@ -236,5 +236,10 @@ elapsed_format:
 footer_format:
   en: "%{rows} %{elapsed}"
   ar: "%{elapsed} %{rows}"
+  fa: "%{elapsed} %{rows}"
   he: "%{elapsed} %{rows}"
+  ps: "%{elapsed} %{rows}"
+  sd: "%{elapsed} %{rows}"
+  ug: "%{elapsed} %{rows}"
+  ur: "%{elapsed} %{rows}"
   yi: "%{elapsed} %{rows}"

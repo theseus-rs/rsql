@@ -165,9 +165,13 @@ impl CommandManager {
         None
     }
 
-    /// Gets a command by starts with prefix if it is unique.
+    /// Gets a command by exact name or unique prefix.
     #[must_use]
     pub fn get_starts_with(&self, locale: &str, prefix: &str) -> Option<&dyn ShellCommand> {
+        if let Some(exact) = self.get(locale, prefix) {
+            return Some(exact);
+        }
+
         let mut result: Option<&dyn ShellCommand> = None;
         for command in &self.commands {
             if command.name(locale).starts_with(prefix) {
@@ -214,9 +218,12 @@ impl Default for CommandManager {
         commands.add(Box::new(crate::commands::output::Command));
         commands.add(Box::new(crate::commands::primary::Command));
         commands.add(Box::new(crate::commands::print::Command));
+        commands.add(Box::new(crate::commands::profile::Command));
         commands.add(Box::new(crate::commands::quit::Command));
         commands.add(Box::new(crate::commands::read::Command));
         commands.add(Box::new(crate::commands::rows::Command));
+        commands.add(Box::new(crate::commands::sample::Command));
+        commands.add(Box::new(crate::commands::schema::Command));
         commands.add(Box::new(crate::commands::schemas::Command));
         commands.add(Box::new(crate::commands::sleep::Command));
         commands.add(Box::new(crate::commands::system::Command));
@@ -294,12 +301,25 @@ mod tests {
 
         let result = command_manager.get_starts_with(locale, "head");
         assert!(result.is_some());
+
+        // Exact matches win over longer commands sharing the same prefix (schema vs schemas)
+        let exact_schema = command_manager.get_starts_with(locale, "schema");
+        assert_eq!(
+            exact_schema.map(|cmd| cmd.name(locale)),
+            Some("schema".to_string())
+        );
+        let exact_schemas = command_manager.get_starts_with(locale, "schemas");
+        assert_eq!(
+            exact_schemas.map(|cmd| cmd.name(locale)),
+            Some("schemas".to_string())
+        );
+        assert!(command_manager.get_starts_with(locale, "schem").is_none());
     }
 
     #[test]
     fn test_command_manager_default() {
         let command_manager = CommandManager::default();
-        assert_eq!(command_manager.commands.len(), 32);
+        assert_eq!(command_manager.commands.len(), 35);
     }
 
     #[test]

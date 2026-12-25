@@ -46,12 +46,18 @@ pub mod output;
 pub mod primary;
 /// Print a string to the current output.
 pub mod print;
+/// Profile column statistics and top values for a table or view.
+pub mod profile;
 /// Quit the REPL.
 pub mod quit;
 /// Read and execute SQL and commands from a file.
 pub mod read;
 /// Toggle displaying the returned row count.
 pub mod rows;
+/// Display sample rows from a table or view.
+pub mod sample;
+/// Export schema metadata as JSON or SQL DDL.
+pub mod schema;
 /// List schemas in the current catalog.
 pub mod schemas;
 /// Pause execution for a specified duration.
