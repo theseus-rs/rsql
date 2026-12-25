@@ -10012,6 +10012,8 @@ dependencies = [
  "rsql_formatters",
  "rust-i18n",
  "rustyline",
+ "serde",
+ "serde_json",
  "sqlparser 0.64.0",
  "tempfile",
  "test-log",

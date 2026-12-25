@@ -38,9 +38,12 @@ a single word preceded by the command identifier (by default `.`, such as `.help
 | [`.output`](./output/index.md) | `[filename\|clipboard]` | Redirect output to a file, the clipboard, or back to stdout. |
 | [`.primary`](./primary/index.md) | `[table]` | Display primary keys for all tables or a specific table. |
 | [`.print`](./print/index.md) | `[string...]` | Print one or more strings (or a blank line) to the current output. |
+| [`.profile`](./profile/index.md) | `<table\|view> [top_k]` | Profile column statistics and top values for a table or view. |
 | [`.quit`](./quit/index.md) | — | Exit the CLI with status code `0`. |
 | [`.read`](./read/index.md) | `<filename>` | Read and execute SQL statements and dot-commands from a file. |
 | [`.rows`](./rows/index.md) | `[on\|off]` | Toggle display of row counts returned by queries. |
+| [`.sample`](./sample/index.md) | `<table\|view> [limit]` | Display sample rows from a table or view. |
+| [`.schema`](./schema/index.md) | `[table\|view] [--json\|--ddl]` | Export schema metadata as JSON or SQL DDL. |
 | [`.schemas`](./schemas/index.md) | — | List schemas in the current catalog. |
 | [`.sleep`](./sleep/index.md) | `[seconds]` | Pause execution for a number of seconds (default `1`). |
 | [`.system`](./system/index.md) | `<command> [args]` | Execute an operating system command directly. |

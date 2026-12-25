@@ -4,8 +4,15 @@ _version: 2
 
 list_delimiter:
   en: ", "
+  am: "፣ "
   ar: "، "
+  fa: "، "
   ja: "、"
+  my: "၊ "
+  ps: "، "
+  sd: "، "
+  ug: "، "
+  ur: "، "
   zh: "、"
 key_value_delimiter:
   en: "="
