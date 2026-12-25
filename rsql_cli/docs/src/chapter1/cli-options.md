@@ -16,6 +16,7 @@ session.
 
 | Flag | Environment Variable | Default | Description |
 |------|----------------------|---------|-------------|
+| `-p`, `--profile <NAME>` | `RSQL_PROFILE` | *(none)* | Connect using a named profile from `profiles.toml` / `rsql.toml` (loading secrets from the OS keystore). |
 | `-u`, `--url <URL>` | `DATABASE_URL` | `rusqlite://` | Connection URL for the target database, file, or remote resource. |
 | `-f`, `--file <FILE>` | — | *(none)* | Path to a script file of SQL statements and dot-commands, or `-` to read from standard input (`stdin`). |
 | `-- <COMMANDS>...` | — | *(none)* | Sequential list of SQL statements and/or dot-commands to execute non-interactively (one per argument). |
@@ -63,6 +64,28 @@ session.
   supplied, `-f`/`--file` takes precedence and the trailing commands are ignored.
 - **Reading from stdin:** Pass `-f -` (or `--file -`) to read SQL and dot-commands from standard
   input.
+
+## Named Profiles & OS Keystore
+
+Manage named connection profiles with `rsql profile`:
+
+```shell
+# Add a read-only profile (embedded password is moved into the OS keystore automatically)
+rsql profile add analytics --url "postgresql://ro:secret@db.example.com:5432/bi" --read-only --timeout 30s
+
+# Connect using the profile without exposing credentials on the command line
+rsql --profile analytics -- "SELECT COUNT(*) FROM events;"
+
+# List, inspect, rotate secrets, or remove profiles
+rsql profile list
+rsql profile show analytics
+rsql profile set-secret analytics --secret-stdin < secret.txt
+rsql profile delete-secret analytics
+rsql profile remove analytics
+```
+
+Secrets are stored in the platform OS keystore (macOS Keychain, Windows Credential Manager, or
+Linux Secret Service) and replaced with `${secret}` in `~/.rsql/profiles.toml`.
 
 ## Examples
 

@@ -10,16 +10,19 @@
 #[macro_use]
 extern crate rust_i18n;
 
+mod profile;
 mod update;
 mod version;
 
+use crate::profile::{ProfileArgs, execute_profile_command};
 use crate::update::check_for_newer_version;
-use anyhow::Result;
-use clap::{Parser, ValueEnum};
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use rsql_core::{
-    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, detect_agent, parse_duration,
-    resolve_agent_mode, resolve_agent_output_format,
+    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, OsKeystore, Profile,
+    ProfileStore, SecretStore, detect_agent, parse_duration, resolve_agent_mode,
+    resolve_agent_output_format,
 };
 use rsql_repl::commands::{ShellCommand, help, quit};
 use rsql_repl::shell::{ShellArgs, ShellBuilder};
@@ -60,6 +63,12 @@ enum Color {
     Never,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Manage named connection profiles and OS keystore secrets.
+    Profile(ProfileArgs),
+}
+
 #[derive(Debug, Default, Parser)]
 #[command(about = "A command-line SQL interface for databases, files, and cloud data sources.")]
 #[expect(
@@ -67,6 +76,10 @@ enum Color {
     reason = "matches clap CLI argument naming"
 )]
 pub(crate) struct Args {
+    /// Optional management subcommand (e.g. `profile`).
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// The shell arguments.
     #[clap(flatten)]
     shell_args: ShellArgs,
@@ -93,17 +106,41 @@ const DEFAULT_AGENT_MAX_CELL_BYTES: usize = 4096;
 #[tokio::main]
 async fn main() -> Result<()> {
     drop(dotenvy::dotenv());
-    let args = Args::try_parse()?;
+    let mut args = Args::try_parse()?;
 
     let program_name = "rsql";
     let version = env!("CARGO_PKG_VERSION");
     let detected_agent = detect_agent();
     let configuration_builder = ConfigurationBuilder::new(program_name, version).with_config();
-    let configuration = configure_from_args(
+    let stdout_supports_color = supports_color::on(Stream::Stdout).is_some();
+
+    if let Some(Command::Profile(profile_args)) = args.command.take() {
+        let configuration = configure_from_args(
+            configuration_builder,
+            &args,
+            None,
+            detected_agent.as_ref(),
+            stdout_supports_color,
+        )?;
+        let config_dir = configuration
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| env::current_dir().unwrap_or_default());
+        let store = ProfileStore::new(config_dir, program_name);
+        let keystore = OsKeystore::new();
+        let mut stdout = io::stdout();
+        let exit_code =
+            execute_profile_command(profile_args, &configuration, &store, &keystore, &mut stdout)?;
+        std::process::exit(exit_code);
+    }
+
+    let keystore = OsKeystore::new();
+    let configuration = configure_with_profile(
         configuration_builder,
-        &args,
+        &mut args,
         detected_agent.as_ref(),
-        supports_color::on(Stream::Stdout).is_some(),
+        stdout_supports_color,
+        &keystore,
     )?;
     let output = Output::new(Box::<StdoutWriter>::default());
 
@@ -111,9 +148,122 @@ async fn main() -> Result<()> {
     std::process::exit(exit_code);
 }
 
+fn configure_with_profile(
+    configuration_builder: ConfigurationBuilder,
+    args: &mut Args,
+    detected_agent: Option<&DetectedAgent>,
+    stdout_supports_color: bool,
+    keystore: &dyn SecretStore,
+) -> Result<Configuration> {
+    let base_config = configuration_builder.clone().build();
+    let profile = if let Some(profile_name) = args.shell_args.profile.clone() {
+        let config_dir = base_config
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| env::current_dir().unwrap_or_default());
+        let store = ProfileStore::new(config_dir, &base_config.program_name);
+        let Some(profile) = store.get(&profile_name)? else {
+            bail!("Profile '{profile_name}' not found");
+        };
+        let resolved_url = store.resolve_url(&profile_name, &profile, keystore)?;
+        args.shell_args.url = resolved_url;
+        Some(profile)
+    } else {
+        None
+    };
+
+    configure_from_args(
+        configuration_builder,
+        args,
+        profile.as_ref(),
+        detected_agent,
+        stdout_supports_color,
+    )
+}
+
+fn apply_profile_overrides(
+    mut configuration_builder: ConfigurationBuilder,
+    profile: &Profile,
+) -> Result<ConfigurationBuilder> {
+    if let Some(format) = &profile.format {
+        configuration_builder = configuration_builder.with_results_format(format);
+    }
+    if let Some(header) = profile.header {
+        configuration_builder = configuration_builder.with_results_header(header);
+    }
+    if let Some(footer) = profile.footer {
+        configuration_builder = configuration_builder.with_results_footer(footer);
+    }
+    if let Some(limit) = profile.limit {
+        configuration_builder = configuration_builder.with_results_limit(limit);
+    }
+    if let Some(max_cell_bytes) = profile.max_cell_bytes {
+        configuration_builder = configuration_builder.with_results_max_cell_bytes(max_cell_bytes);
+    }
+    if let Some(bail_on_error) = profile.bail_on_error {
+        configuration_builder = configuration_builder.with_bail_on_error(bail_on_error);
+    }
+    if let Some(read_only) = profile.read_only {
+        configuration_builder = configuration_builder.with_read_only(read_only);
+    }
+    if let Some(sql_only) = profile.sql_only {
+        configuration_builder = configuration_builder.with_sql_only(sql_only);
+    }
+    if let Some(timeout) = &profile.timeout {
+        let duration = parse_duration(timeout)?;
+        configuration_builder = configuration_builder.with_query_timeout(Some(duration));
+    }
+    Ok(configuration_builder)
+}
+
+fn apply_shell_arg_overrides(
+    mut configuration_builder: ConfigurationBuilder,
+    shell_args: &ShellArgs,
+) -> Result<ConfigurationBuilder> {
+    if let Some(format) = &shell_args.format {
+        configuration_builder = configuration_builder.with_results_format(format);
+    }
+    if let Some(header) = &shell_args.header {
+        configuration_builder = configuration_builder.with_results_header(*header);
+    }
+    if let Some(footer) = &shell_args.footer {
+        configuration_builder = configuration_builder.with_results_footer(*footer);
+    }
+    if let Some(timer) = &shell_args.timer {
+        configuration_builder = configuration_builder.with_results_timer(*timer);
+    }
+    if let Some(rows) = &shell_args.rows {
+        configuration_builder = configuration_builder.with_results_rows(*rows);
+    }
+    if let Some(changes) = &shell_args.changes {
+        configuration_builder = configuration_builder.with_results_changes(*changes);
+    }
+    if let Some(limit) = &shell_args.limit {
+        configuration_builder = configuration_builder.with_results_limit(*limit);
+    }
+    if let Some(max_cell_bytes) = &shell_args.max_cell_bytes {
+        configuration_builder = configuration_builder.with_results_max_cell_bytes(*max_cell_bytes);
+    }
+    if let Some(bail) = &shell_args.bail {
+        configuration_builder = configuration_builder.with_bail_on_error(*bail);
+    }
+    if let Some(read_only) = &shell_args.read_only {
+        configuration_builder = configuration_builder.with_read_only(*read_only);
+    }
+    if let Some(sql_only) = &shell_args.sql_only {
+        configuration_builder = configuration_builder.with_sql_only(*sql_only);
+    }
+    if let Some(timeout) = &shell_args.timeout {
+        let duration = parse_duration(timeout)?;
+        configuration_builder = configuration_builder.with_query_timeout(Some(duration));
+    }
+    Ok(configuration_builder)
+}
+
 fn configure_from_args(
     mut configuration_builder: ConfigurationBuilder,
     args: &Args,
+    profile: Option<&Profile>,
     detected_agent: Option<&DetectedAgent>,
     stdout_supports_color: bool,
 ) -> Result<Configuration> {
@@ -129,60 +279,41 @@ fn configure_from_args(
         .with_agent_mode(agent_mode)
         .with_color(color);
 
-    if let Some(format) = &args.shell_args.format {
-        configuration_builder = configuration_builder.with_results_format(format);
+    if let Some(profile) = profile {
+        configuration_builder = apply_profile_overrides(configuration_builder, profile)?;
     }
-    if let Some(header) = &args.shell_args.header {
-        configuration_builder = configuration_builder.with_results_header(*header);
-    }
-    if let Some(footer) = &args.shell_args.footer {
-        configuration_builder = configuration_builder.with_results_footer(*footer);
-    }
-    if let Some(timer) = &args.shell_args.timer {
-        configuration_builder = configuration_builder.with_results_timer(*timer);
-    }
-    if let Some(rows) = &args.shell_args.rows {
-        configuration_builder = configuration_builder.with_results_rows(*rows);
-    }
-    if let Some(changes) = &args.shell_args.changes {
-        configuration_builder = configuration_builder.with_results_changes(*changes);
-    }
-    if let Some(limit) = &args.shell_args.limit {
-        configuration_builder = configuration_builder.with_results_limit(*limit);
-    }
-    if let Some(max_cell_bytes) = &args.shell_args.max_cell_bytes {
-        configuration_builder = configuration_builder.with_results_max_cell_bytes(*max_cell_bytes);
-    }
-    if let Some(bail) = &args.shell_args.bail {
-        configuration_builder = configuration_builder.with_bail_on_error(*bail);
-    }
-    if let Some(read_only) = &args.shell_args.read_only {
-        configuration_builder = configuration_builder.with_read_only(*read_only);
-    }
-    if let Some(sql_only) = &args.shell_args.sql_only {
-        configuration_builder = configuration_builder.with_sql_only(*sql_only);
-    }
-    if let Some(timeout) = &args.shell_args.timeout {
-        let duration = parse_duration(timeout)?;
-        configuration_builder = configuration_builder.with_query_timeout(Some(duration));
-    }
+    configuration_builder = apply_shell_arg_overrides(configuration_builder, &args.shell_args)?;
 
     let mut configuration = configuration_builder.build();
+    let explicit_format = args.shell_args.format.as_deref().or_else(|| {
+        let profile = profile?;
+        profile.format.as_deref()
+    });
     configuration.results_format = resolve_agent_output_format(
-        args.shell_args.format.as_deref(),
+        explicit_format,
         agent_mode,
         args.version,
         &configuration.results_format,
     );
-    if args.shell_args.bail.is_none() && (agent_mode || is_non_interactive) {
+    let explicit_bail = args.shell_args.bail.or_else(|| {
+        let profile = profile?;
+        profile.bail_on_error
+    });
+    if explicit_bail.is_none() && (agent_mode || is_non_interactive) {
         configuration.bail_on_error = true;
     }
-    if args.shell_args.footer.is_none() && agent_mode {
+    let explicit_footer = args.shell_args.footer.or_else(|| {
+        let profile = profile?;
+        profile.footer
+    });
+    if explicit_footer.is_none() && agent_mode {
         configuration.results_footer = false;
     }
-    if args.shell_args.max_cell_bytes.is_none()
-        && agent_mode
-        && configuration.results_max_cell_bytes == 0
+    let explicit_max_cell_bytes = args.shell_args.max_cell_bytes.or_else(|| {
+        let profile = profile?;
+        profile.max_cell_bytes
+    });
+    if explicit_max_cell_bytes.is_none() && agent_mode && configuration.results_max_cell_bytes == 0
     {
         configuration.results_max_cell_bytes = DEFAULT_AGENT_MAX_CELL_BYTES;
     }
@@ -300,6 +431,7 @@ mod tests {
             ..Default::default()
         };
         let args = Args {
+            command: None,
             shell_args,
             agent: AgentFlag::No,
             color: Color::Never,
@@ -318,7 +450,7 @@ mod tests {
         let args = Args::default();
         let detected = DetectedAgent::new("claude");
         let builder = ConfigurationBuilder::new("rsql", "0.0.0");
-        let config = configure_from_args(builder, &args, Some(&detected), true)?;
+        let config = configure_from_args(builder, &args, None, Some(&detected), true)?;
 
         assert!(config.agent_mode);
         assert_eq!(config.results_format, "json");
@@ -333,7 +465,7 @@ mod tests {
     fn test_configure_from_args_agent_auto_not_detected() -> Result<()> {
         let args = Args::default();
         let builder = ConfigurationBuilder::new("rsql", "0.0.0");
-        let config = configure_from_args(builder, &args, None, true)?;
+        let config = configure_from_args(builder, &args, None, None, true)?;
 
         assert!(!config.agent_mode);
         assert_eq!(config.results_format, "psql");
@@ -354,6 +486,7 @@ mod tests {
             ConfigurationBuilder::new("rsql", "0.0.0"),
             &yes_args,
             None,
+            None,
             true,
         )?;
         assert!(config.agent_mode);
@@ -370,6 +503,7 @@ mod tests {
         let config = configure_from_args(
             ConfigurationBuilder::new("rsql", "0.0.0"),
             &no_args,
+            None,
             Some(&detected),
             true,
         )?;
@@ -398,6 +532,7 @@ mod tests {
         let config = configure_from_args(
             ConfigurationBuilder::new("rsql", "0.0.0"),
             &args,
+            None,
             Some(&detected),
             false,
         )?;
@@ -419,6 +554,7 @@ mod tests {
         let config = configure_from_args(
             ConfigurationBuilder::new("rsql", "0.0.0"),
             &args,
+            None,
             Some(&detected),
             true,
         )?;
@@ -445,6 +581,7 @@ mod tests {
             ConfigurationBuilder::new("rsql", "0.0.0"),
             &args,
             None,
+            None,
             true,
         )?;
         assert!(config.read_only);
@@ -469,9 +606,74 @@ mod tests {
             ConfigurationBuilder::new("rsql", "0.0.0"),
             &no_bail_args,
             None,
+            None,
             true,
         )?;
         assert!(!config.bail_on_error);
+        Ok(())
+    }
+
+    #[test]
+    fn test_configure_with_profile_resolves_keystore_secret_and_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = rsql_core::MemoryKeystore::new();
+        store.save(
+            "analytics_ro",
+            Profile {
+                url: "postgresql://ro:s3cr3t@db.local:5432/bi".to_string(),
+                format: Some("columnar".to_string()),
+                read_only: Some(true),
+                sql_only: Some(true),
+                limit: Some(200),
+                timeout: Some("20s".to_string()),
+                ..Default::default()
+            },
+            None,
+            &keystore,
+        )?;
+
+        let mut args = Args {
+            shell_args: ShellArgs {
+                profile: Some("analytics_ro".to_string()),
+                limit: Some(50),
+                ..Default::default()
+            },
+            agent: AgentFlag::No,
+            ..Default::default()
+        };
+        let builder = ConfigurationBuilder::new("rsql", "0.0.0").with_config_dir(dir.path());
+        let config = configure_with_profile(builder, &mut args, None, true, &keystore)?;
+
+        assert_eq!(
+            args.shell_args.url,
+            "postgresql://ro:s3cr3t@db.local:5432/bi"
+        );
+        assert_eq!(config.results_format, "columnar");
+        assert!(config.read_only);
+        assert!(config.sql_only);
+        assert_eq!(config.results_limit, 50);
+        assert_eq!(
+            config.query_timeout,
+            Some(std::time::Duration::from_secs(20))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_clap_parses_profile_subcommand_and_sql_commands() -> Result<()> {
+        let parsed_sql = Args::try_parse_from(["rsql", "--profile", "prod", "--", "SELECT 1"])?;
+        assert!(parsed_sql.command.is_none());
+        assert_eq!(parsed_sql.shell_args.profile.as_deref(), Some("prod"));
+        assert_eq!(parsed_sql.shell_args.commands, vec!["SELECT 1"]);
+
+        let parsed_subcmd = Args::try_parse_from(["rsql", "profile", "list"])?;
+        assert!(matches!(
+            parsed_subcmd.command,
+            Some(Command::Profile(ProfileArgs {
+                action: profile::ProfileAction::List
+            }))
+        ));
         Ok(())
     }
 
