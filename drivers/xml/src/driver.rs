@@ -423,6 +423,13 @@ mod tests {
     use rsql_driver::{ConnectionExt, QueryResultExt};
     use rsql_driver_test_utils::dataset_url;
 
+    fn xml_file_url(path: &std::path::Path) -> String {
+        Url::from_file_path(path)
+            .expect("valid file path")
+            .as_str()
+            .replacen("file://", "xml://", 1)
+    }
+
     #[test]
     fn test_driver_metadata_and_file_type() {
         let driver = Driver;
@@ -484,12 +491,7 @@ mod tests {
         let nested_xml =
             "<root><item><child><v>1</v></child></item><item><child><v>2</v></child></item></root>";
         std::fs::write(&tmp, nested_xml).expect("write nested xml");
-        let tmp_str = tmp.to_string_lossy().replace('\\', "/");
-        let nested_url = if tmp_str.starts_with('/') {
-            format!("xml://{tmp_str}")
-        } else {
-            format!("xml:///{tmp_str}")
-        };
+        let nested_url = xml_file_url(&tmp);
         let mut conn3 = rsql_driver::Driver::connect(&driver, &nested_url)
             .await
             .expect("nested connect");
@@ -506,12 +508,7 @@ mod tests {
         // Malformed XML file
         let bad = std::env::temp_dir().join(format!("rsql_xml_bad_{}.xml", std::process::id()));
         std::fs::write(&bad, "<root><unclosed></root>").expect("write bad xml");
-        let bad_str = bad.to_string_lossy().replace('\\', "/");
-        let bad_url = if bad_str.starts_with('/') {
-            format!("xml://{bad_str}")
-        } else {
-            format!("xml:///{bad_str}")
-        };
+        let bad_url = xml_file_url(&bad);
         let err = rsql_driver::Driver::connect(&driver, &bad_url).await;
         drop(std::fs::remove_file(&bad));
         assert!(err.is_err());
@@ -519,9 +516,10 @@ mod tests {
 
     #[test]
     fn test_xml_to_json_edge_cases() {
-        // Empty document -> {}
+        // Empty document and unclosed tag -> {}
         let empty = xml_to_json("").expect("empty");
         assert_eq!(empty, json!({}));
+        assert_eq!(xml_to_json("<unclosed>").expect("unclosed"), json!({}));
 
         // Comments, self-closing, empty tag, 3 repeated sibling elements, leading zeros, bools, floats
         let xml = r#"<?xml version="1.0"?>
@@ -553,6 +551,7 @@ mod tests {
         assert_eq!(infer_value("0"), json!(0));
         assert_eq!(infer_value("42"), json!(42));
         assert_eq!(infer_value("007"), json!("007"));
+        assert_eq!(infer_value("00.5"), json!("00.5"));
         assert_eq!(infer_value("0.5"), json!(0.5));
         assert_eq!(infer_value("0e2"), json!("0e2"));
         assert_eq!(infer_value("-12.5"), json!(-12.5));

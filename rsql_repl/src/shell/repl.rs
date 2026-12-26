@@ -653,4 +653,137 @@ mod test {
         assert!(!shell.invalid_command_help_available(invalid_command)?);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_repl_editor_history_vi_errors_and_agent_mode() {
+        // Editor with Vi mode and history enabled
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("hist.txt");
+        let cfg = Configuration {
+            color: false,
+            edit_mode: EditMode::Vi,
+            history: true,
+            history_file: Some(history_path.clone()),
+            history_limit: 100,
+            history_ignore_dups: true,
+            ..Default::default()
+        };
+        let shell = ShellBuilder::default().with_configuration(cfg).build();
+        let mut conn = MockConnection::new();
+        conn.expect_metadata()
+            .with()
+            .returning(|| Ok(Metadata::default()));
+        let editor = shell
+            .editor(&history_path.to_string_lossy(), &mut conn)
+            .await
+            .unwrap();
+        drop(editor);
+
+        // handle_readline_error with non-Interrupted error (color true and false)
+        let color_shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                color: true,
+                ..Default::default()
+            })
+            .build();
+        assert_eq!(
+            color_shell.handle_readline_error(&ReadlineError::Eof),
+            LoopCondition::Exit(1)
+        );
+        let plain_shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                color: false,
+                ..Default::default()
+            })
+            .build();
+        assert_eq!(
+            plain_shell.handle_readline_error(&ReadlineError::Eof),
+            LoopCondition::Exit(1)
+        );
+
+        // evaluate error in agent_mode (prints JSON error) and non-agent color=false
+        let mut agent_shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                agent_mode: true,
+                bail_on_error: true,
+                ..Default::default()
+            })
+            .with_command_manager(CommandManager::new())
+            .build();
+        let history = DefaultHistory::new();
+        let mut conn = MockConnection::new();
+        assert!(
+            agent_shell
+                .evaluate(&mut conn, &history, ".nonexistent".to_string())
+                .await
+                .is_err()
+        );
+
+        // invalid_command_help_available with color=false
+        let mut no_color_shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                color: false,
+                ..Default::default()
+            })
+            .build();
+        assert!(
+            no_color_shell
+                .invalid_command_help_available("foo".to_string())
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_repl_execute_exit_and_bail_error() {
+        let driver_id = "test-repl-exit-driver";
+        let mut mock_driver = MockDriver::new();
+        mock_driver.expect_identifier().returning(|| driver_id);
+        mock_driver.expect_supports_file_type().returning(|_| false);
+        mock_driver.expect_connect().returning(|_| {
+            let mut c = MockConnection::new();
+            c.expect_close().returning(|| Ok(()));
+            Ok(Box::new(c))
+        });
+        DriverManager::add(Arc::new(mock_driver)).unwrap();
+
+        let mut exit_shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                bail_on_error: true,
+                ..Default::default()
+            })
+            .with_command_manager(CommandManager::default())
+            .build();
+        let exit_args = ShellArgs {
+            url: format!("{driver_id}://"),
+            commands: vec![".exit 7".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(exit_shell.execute(&exit_args).await.unwrap(), 7);
+
+        let mut err_shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                bail_on_error: true,
+                ..Default::default()
+            })
+            .with_command_manager(CommandManager::new())
+            .build();
+        let err_args = ShellArgs {
+            url: format!("{driver_id}://"),
+            commands: vec![".bad".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(err_shell.execute(&err_args).await.unwrap(), 1);
+
+        // Execute commands from a file via ShellArgs::file
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut temp, b".exit 9\n").unwrap();
+        let file_arg: clap_stdin::FileOrStdin<String> =
+            temp.path().to_str().unwrap().parse().unwrap();
+        let file_args = ShellArgs {
+            url: format!("{driver_id}://"),
+            file: Some(file_arg),
+            ..Default::default()
+        };
+        assert_eq!(exit_shell.execute(&file_args).await.unwrap(), 9);
+    }
 }

@@ -467,6 +467,10 @@ mod tests {
         for (sql, expected) in [
             ("-- line comment\nSELECT 1", StatementMetadata::Query),
             (
+                "-- line comment\n// slash comment\nSELECT 1",
+                StatementMetadata::Query,
+            ),
+            (
                 "// slash comment\nINSERT INTO t VALUES (1)",
                 StatementMetadata::DML,
             ),
@@ -564,6 +568,13 @@ mod tests {
         assert!(TypedDriver::connect(&driver, "not a url").await.is_err());
         assert!(DynDriverTrait::connect(&driver, "not a url").await.is_err());
 
+        // Standard builder without TLS hitting refused port
+        assert!(
+            Connection::new("scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1")
+                .await
+                .is_err()
+        );
+
         // Standard builder with user, password, datacenter, keyspace, and TLS hitting refused port
         let rcgen::CertifiedKey { cert, .. } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
@@ -581,6 +592,8 @@ mod tests {
         let route_url =
             "scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1&client_route=127.0.0.1:1";
         assert!(Connection::new(route_url).await.is_err());
+        let bad_route_url = "scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1&client_route=bad";
+        assert!(Connection::new(bad_route_url).await.is_err());
         Ok(())
     }
 }

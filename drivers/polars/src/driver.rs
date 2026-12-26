@@ -435,6 +435,10 @@ mod test {
             TypedConnection::execute_refs(&mut connection, "SELECT * FROM users", &[]).await?;
         assert_eq!(affected, 3);
 
+        let qr = connection.query("SELECT id FROM users", &[]).await?;
+        assert!(format!("{qr:?}").contains("PolarsQueryResult"));
+        drop(qr);
+
         // Invalid SQL errors
         assert!(
             TypedConnection::query_refs(&mut connection, "SELECT * FROM nonexistent_table", &[])

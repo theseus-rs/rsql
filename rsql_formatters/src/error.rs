@@ -115,6 +115,12 @@ mod tests {
         let io_error = Error::from(serde_saphyr_error);
         assert!(matches!(io_error, Error::IoError(_)));
         assert_eq!(io_error.to_string(), message);
+
+        let ser_error = serde_saphyr::ser::Error::Message {
+            msg: "ser failure".to_string(),
+        };
+        let ser_io_error = Error::from(ser_error);
+        assert!(matches!(ser_io_error, Error::IoError(_)));
     }
 
     #[test]

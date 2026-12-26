@@ -134,4 +134,30 @@ mod test {
         connection.close().await?;
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_json_connect_options() {
+        let base = database_url();
+        let driver = Driver;
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?infer_schema_length=0"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?infer_schema_length=50"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?ignore_errors=true"))
+                .await
+                .is_err()
+        );
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?infer_schema_length=bad"))
+                .await
+                .is_err()
+        );
+    }
 }

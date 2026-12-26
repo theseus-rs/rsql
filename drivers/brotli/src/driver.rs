@@ -99,3 +99,29 @@ impl Driver {
         Ok(file_name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::Driver as _;
+
+    #[tokio::test]
+    async fn test_driver_errors_and_helpers() {
+        let driver = Driver;
+        assert_eq!(driver.identifier(), "brotli");
+        assert!(!driver.supports_file_type(FileType::from_bytes(b"")));
+
+        let dir = TempDir::new().unwrap();
+        assert!(Driver::decompress_file(&PathBuf::from("/"), dir.path()).is_err());
+        assert!(Driver::decompress_file(&dir.path().join("missing.csv.br"), dir.path()).is_err());
+
+        let corrupt = dir.path().join("corrupt.csv.br");
+        std::fs::write(&corrupt, b"not valid brotli bytes").expect("write corrupt file");
+        assert!(Driver::decompress_file(&corrupt, dir.path()).is_err());
+        let corrupt_url = Url::from_file_path(&corrupt)
+            .expect("valid file path")
+            .as_str()
+            .replacen("file://", "brotli://", 1);
+        assert!(driver.connect(&corrupt_url).await.is_err());
+    }
+}

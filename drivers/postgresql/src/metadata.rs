@@ -776,4 +776,62 @@ mod test {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_views_foreign_keys_and_defaults() -> Result<()> {
+        let driver = crate::Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+
+        let _ = connection
+            .execute(
+                "CREATE TABLE parents (\
+                    id INT4 NOT NULL PRIMARY KEY, \
+                    label VARCHAR(30) DEFAULT 'none'\
+                )",
+                &[],
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE TABLE children (\
+                    id INT4 NOT NULL, \
+                    seq INT4 NOT NULL, \
+                    parent_id INT4 REFERENCES parents(id), \
+                    PRIMARY KEY (id, seq)\
+                )",
+                &[],
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE VIEW parent_labels AS SELECT id, label FROM parents",
+                &[],
+            )
+            .await?;
+
+        let metadata = connection.metadata().await?;
+        let schema = metadata
+            .current_catalog()
+            .expect("catalog")
+            .current_schema()
+            .expect("schema");
+
+        let parents = schema.get("parents").expect("parents");
+        assert!(
+            parents
+                .get_column("label")
+                .and_then(Column::default)
+                .is_some()
+        );
+
+        let children = schema.get("children").expect("children");
+        assert_eq!(children.foreign_keys().len(), 1);
+        assert!(children.primary_key().is_some());
+
+        let view = schema.get_view("parent_labels").expect("view");
+        assert_eq!(view.columns().len(), 2);
+
+        connection.close().await?;
+        Ok(())
+    }
 }

@@ -227,6 +227,8 @@ fn create_table_sql(table_name: &str, headers: &HashMap<String, String>) -> Stri
 mod tests {
     use super::*;
     use rsql_driver::Driver as _;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn test_driver_metadata() {
@@ -262,5 +264,40 @@ mod tests {
         let fallback = Driver::file_type("application/octet-stream", &csv_path)?;
         assert_ne!(fallback.extensions(), [] as [&str; 0]);
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_https_headers_fallback_and_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_string("id,name\n1,a\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().expect("temp dir");
+        let url = format!("{}/?_headers=X-Custom=val;User-Agent=custom", server.uri());
+        let (req_headers, file_path, _ft, resp_headers) = Driver::retrieve_file(&url, dir.path())
+            .await
+            .expect("retrieve file");
+        assert_eq!(req_headers.get("X-Custom").map(String::as_str), Some("val"));
+        assert_eq!(
+            req_headers.get("User-Agent").map(String::as_str),
+            Some("custom")
+        );
+        assert!(file_path.ends_with("response"));
+        assert!(!resp_headers.is_empty());
+
+        // Malformed header error
+        let bad_url = format!("{}/?_headers=Bad%20Header=val", server.uri());
+        assert!(Driver::retrieve_file(&bad_url, dir.path()).await.is_err());
+
+        // Unregistered file type -> connect returns Err
+        let unreg = format!("{}/", server.uri());
+        assert!(Driver.connect(&unreg).await.is_err());
     }
 }

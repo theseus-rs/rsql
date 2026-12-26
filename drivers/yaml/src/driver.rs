@@ -290,12 +290,10 @@ mod tests {
     }
 
     fn yaml_file_url(path: &std::path::Path) -> String {
-        let path_str = path.to_string_lossy().replace('\\', "/");
-        if path_str.starts_with('/') {
-            format!("yaml://{path_str}")
-        } else {
-            format!("yaml:///{path_str}")
-        }
+        Url::from_file_path(path)
+            .expect("valid file path")
+            .as_str()
+            .replacen("file://", "yaml://", 1)
     }
 
     #[tokio::test(flavor = "multi_thread")]

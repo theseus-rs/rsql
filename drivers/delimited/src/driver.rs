@@ -131,3 +131,60 @@ fn string_to_ascii_char(value: &str) -> Result<u8> {
     }
     u8::try_from(ch).map_err(|error| ConversionError(error.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::Driver as DynDriver;
+    use rsql_driver_test_utils::dataset_url;
+
+    #[test]
+    fn test_string_to_ascii_char() {
+        assert_eq!(string_to_ascii_char(",").expect("comma"), b',');
+        assert!(string_to_ascii_char("").is_err());
+        assert!(string_to_ascii_char("ab").is_err());
+        assert!(string_to_ascii_char("é").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delimited_connect_options() {
+        let driver = Driver;
+        assert_eq!(DynDriver::identifier(&driver), "delimited");
+        assert!(!DynDriver::supports_file_type(
+            &driver,
+            FileType::from_bytes(b"")
+        ));
+
+        let base = dataset_url("delimited", "users.csv");
+        let conn = DynDriver::connect(
+            &driver,
+            &format!(
+                "{base}?has_header=true&ignore_errors=true&infer_schema_length=0&skip_rows=0&skip_rows_after_header=0&truncate_ragged_lines=true&eol=%0A&quote=%22&separator=%2C"
+            ),
+        )
+        .await
+        .expect("connect with all options");
+        assert!(conn.url().contains("truncate_ragged_lines=true"));
+
+        let conn2 = DynDriver::connect(&driver, &format!("{base}?infer_schema_length=50"))
+            .await
+            .expect("connect with infer_schema_length");
+        assert!(conn2.url().contains("infer_schema_length=50"));
+
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?infer_schema_length=bad"))
+                .await
+                .is_err()
+        );
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?skip_rows=bad"))
+                .await
+                .is_err()
+        );
+        assert!(
+            DynDriver::connect(&driver, &format!("{base}?skip_rows_after_header=bad"))
+                .await
+                .is_err()
+        );
+    }
+}

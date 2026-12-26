@@ -230,24 +230,27 @@ mod tests {
     #[test]
     fn rejects_invalid_options() {
         for url in [
-            "scylladb://user@localhost",
-            "scylladb://:pass@localhost",
-            "scylladb://localhost?ssl_cert=client.pem",
-            "scylladb://localhost?ssl_key=client.key",
-            "scylladb://localhost?sslmode=verify-full&client_route=route-a",
-            "scylladb://localhost?sslmode=disable&ssl_ca=ca.pem",
-            "scylladb://localhost?sslmode=require",
-            "scylladb://localhost?unknown=true",
-            "scylladb://localhost/one/two",
             "not a url",
             "http://localhost",
-            "scylladb:///ks",
+            "scylladb:///nohost",
+            "scylladb://user@localhost",
+            "scylladb://:pass@localhost",
+            "scylladb://%FF:pass@localhost",
+            "scylladb://user%ff:pass@localhost",
             "scylladb://localhost?node=",
             "scylladb://localhost?datacenter=dc1&datacenter=dc2",
+            "scylladb://localhost?sslmode=invalid",
+            "scylladb://localhost?sslmode=require",
             "scylladb://localhost?sslmode=verify-full&ssl_ca=",
             "scylladb://localhost?sslmode=verify-full&ssl_ca=a.pem&ssl_ca=b.pem",
+            "scylladb://localhost?ssl_cert=client.pem",
+            "scylladb://localhost?ssl_key=client.key",
+            "scylladb://localhost?ssl_ca=ca.pem",
+            "scylladb://localhost?sslmode=disable&ssl_ca=ca.pem",
+            "scylladb://localhost?sslmode=verify-full&client_route=route-a",
             "scylladb://localhost?client_route=",
-            "scylladb://%FF:pass@localhost",
+            "scylladb://localhost?unknown=true",
+            "scylladb://localhost/one/two",
         ] {
             assert!(Config::from_url(url).is_err(), "URL should fail: {url}");
         }

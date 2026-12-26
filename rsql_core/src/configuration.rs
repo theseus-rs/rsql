@@ -5,7 +5,7 @@ use indicatif::ProgressStyle;
 use rsql_formatters::FormatterOptions;
 use std::env;
 use std::fs::{OpenOptions, create_dir_all};
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -290,11 +290,15 @@ impl ConfigurationBuilder {
 fn create_subscriber(
     configuration: &Configuration,
 ) -> impl tracing::Subscriber + Send + Sync + use<> {
-    let progress_style = ProgressStyle::with_template(
-        "{span_child_prefix}{spinner} {span_name} [{elapsed_precise}] [{wide_bar}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-    )
-    .unwrap_or_else(|_| ProgressStyle::default_bar())
-    .progress_chars("=> ");
+    let enable_progress =
+        io::stderr().is_terminal() && env::var_os("TERM").is_none_or(|term| term != "dumb");
+    create_subscriber_with_progress(configuration, enable_progress)
+}
+
+fn create_subscriber_with_progress(
+    configuration: &Configuration,
+    enable_progress: bool,
+) -> impl tracing::Subscriber + Send + Sync + use<> {
     let file_appender = if configuration.log_level == LevelFilter::OFF {
         None
     } else {
@@ -319,18 +323,26 @@ fn create_subscriber(
         .map(|appender| tracing_subscriber::fmt::layer().with_writer(appender))
         // Filter before formatting, including spans enabled only for progress bars.
         .with_filter(log_level);
-    let indicatif_layer = IndicatifLayer::new()
-        .with_progress_style(progress_style)
-        // Progress bars consume spans, not events. Enabling events here would activate
-        // expensive dependency diagnostics, including Ristretto's per-instruction tracing.
-        .with_filter(IndicatifFilter::new(true));
+    let indicatif_layer = enable_progress.then(|| {
+        let progress_style = ProgressStyle::with_template(
+            "{span_child_prefix}{spinner} {span_name} [{elapsed_precise}] [{wide_bar}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
+        )
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("=> ");
+        IndicatifLayer::new()
+            .with_progress_style(progress_style)
+            .with_max_progress_bars(7, None)
+            // Progress bars consume spans, not events. Enabling events here would activate
+            // expensive dependency diagnostics, including Ristretto's per-instruction tracing.
+            .with_filter(IndicatifFilter::new(true))
+    });
     tracing_subscriber::registry()
         .with(log_layer)
         .with(indicatif_layer)
         // Per-layer filters can still return a positive event_enabled! hint. Apply the
         // event level globally as well so disabled diagnostics do no preparatory work.
         .with(filter_fn(move |metadata| {
-            metadata.is_span() || log_level >= *metadata.level()
+            (enable_progress && metadata.is_span()) || log_level >= *metadata.level()
         }))
 }
 
@@ -743,17 +755,41 @@ mod test {
                 log_level: level,
                 ..Configuration::default()
             };
+            tracing::subscriber::with_default(
+                create_subscriber_with_progress(&configuration, true),
+                || {
+                    assert_eq!(
+                        tracing::event_enabled!(tracing::Level::INFO),
+                        level >= LevelFilter::INFO
+                    );
+                    assert_eq!(
+                        tracing::event_enabled!(tracing::Level::DEBUG),
+                        level >= LevelFilter::DEBUG
+                    );
+                    assert!(!tracing::event_enabled!(tracing::Level::TRACE));
+                    assert!(!tracing::info_span!("connect").is_disabled());
+                    // Opening more spans than max_progress_bars must not panic when stderr is not a TTY.
+                    let spans: Vec<_> = (0..16)
+                        .map(|index| tracing::info_span!("concurrent", index))
+                        .collect();
+                    for span in &spans {
+                        let _guard = span.enter();
+                    }
+                    drop(spans);
+                },
+            );
             tracing::subscriber::with_default(create_subscriber(&configuration), || {
                 assert_eq!(
                     tracing::event_enabled!(tracing::Level::INFO),
                     level >= LevelFilter::INFO
                 );
-                assert_eq!(
-                    tracing::event_enabled!(tracing::Level::DEBUG),
-                    level >= LevelFilter::DEBUG
-                );
-                assert!(!tracing::event_enabled!(tracing::Level::TRACE));
-                assert!(!tracing::info_span!("connect").is_disabled());
+                let spans: Vec<_> = (0..16)
+                    .map(|index| tracing::info_span!("non_tty", index))
+                    .collect();
+                for span in &spans {
+                    let _guard = span.enter();
+                }
+                drop(spans);
             });
         }
     }
@@ -767,10 +803,13 @@ mod test {
             log_level: LevelFilter::INFO,
             ..Configuration::default()
         };
-        tracing::subscriber::with_default(create_subscriber(&configuration), || {
-            assert!(!tracing::event_enabled!(tracing::Level::DEBUG));
-            assert!(!tracing::info_span!("connect").is_disabled());
-        });
+        tracing::subscriber::with_default(
+            create_subscriber_with_progress(&configuration, true),
+            || {
+                assert!(!tracing::event_enabled!(tracing::Level::DEBUG));
+                assert!(!tracing::info_span!("connect").is_disabled());
+            },
+        );
     }
 
     #[test]
@@ -983,5 +1022,107 @@ mod test {
             .with_query_timeout(Some(Duration::ZERO))
             .build();
         assert_eq!(zero_timeout.query_timeout, None);
+    }
+
+    #[test]
+    fn test_load_configuration_all_options_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("custom.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+[global]
+bail_on_error = true
+read_only = true
+sql_only = true
+timeout = "12s"
+color = false
+command_identifier = "\\"
+echo = "prompt"
+locale = "en"
+
+[log]
+level = "info"
+rotation = "hourly"
+
+[shell]
+edit_mode = "vi"
+theme = "Solarized (dark)"
+
+[shell.history]
+enabled = false
+limit = 50
+ignore_dups = false
+
+[shell.smart]
+completions = false
+
+[results]
+changes = false
+footer = false
+format = "json"
+header = false
+limit = 25
+max_cell_bytes = 128
+rows = false
+timer = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = ConfigurationBuilder::new("custom", "1.0.0")
+            .with_config_dir(dir.path())
+            .build();
+        assert!(cfg.bail_on_error);
+        assert!(cfg.read_only);
+        assert!(cfg.sql_only);
+        assert_eq!(cfg.query_timeout, Some(Duration::from_secs(12)));
+        assert!(!cfg.color);
+        assert_eq!(cfg.command_identifier, "\\");
+        assert_eq!(cfg.echo, EchoMode::Prompt);
+        assert_eq!(cfg.log_level, LevelFilter::INFO);
+        assert_eq!(cfg.log_rotation, Rotation::HOURLY);
+        assert_eq!(cfg.edit_mode, EditMode::Vi);
+        assert_eq!(cfg.theme, "Solarized (dark)");
+        assert!(!cfg.history);
+        assert_eq!(cfg.history_limit, 50);
+        assert!(!cfg.history_ignore_dups);
+        assert!(!cfg.smart_completions);
+        assert!(!cfg.results_changes);
+        assert!(!cfg.results_footer);
+        assert_eq!(cfg.results_format, "json");
+        assert!(!cfg.results_header);
+        assert_eq!(cfg.results_limit, 25);
+        assert_eq!(cfg.results_max_cell_bytes, 128);
+        assert!(!cfg.results_rows);
+        assert!(!cfg.results_timer);
+    }
+
+    #[test]
+    fn test_load_configuration_rotations_edit_modes_and_durations() {
+        // Exercise minutely, never, invalid rotation, and invalid edit_mode
+        for (rotation, edit_mode, expect_err) in [
+            ("minutely", "emacs", false),
+            ("never", "emacs", false),
+            ("weekly", "emacs", true),
+            ("daily", "nano", true),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(
+                d.path().join("app.toml"),
+                format!(
+                    "[log]\nrotation = \"{rotation}\"\n[shell]\nedit_mode = \"{edit_mode}\"\ntheme = \"Solarized (dark)\"\n"
+                ),
+            )
+            .unwrap();
+            let cf = ConfigFile::new("app", d.path()).unwrap();
+            let mut c = Configuration::default();
+            assert_eq!(cf.load_configuration(&mut c).is_err(), expect_err);
+        }
+
+        // Parse duration error cases on suffixes
+        assert!(parse_duration("xms").is_err());
+        assert!(parse_duration("xm").is_err());
+        assert!(parse_duration("xh").is_err());
     }
 }

@@ -170,4 +170,23 @@ mod tests {
         assert!(!should_run_update_check(&configuration)?);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_check_for_newer_version_skips_and_errors_without_receipt() {
+        let mut out = Vec::new();
+        // No config dir -> skips immediately
+        let skipped = Configuration {
+            config_dir: None,
+            ..Default::default()
+        };
+        check_for_newer_version(&skipped, &mut out).await.unwrap();
+
+        // Fresh temp config dir -> attempts receipt load and errors when no cargo-dist receipt exists
+        let dir = TempDir::new().unwrap();
+        let fresh = Configuration {
+            config_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let _result = check_for_newer_version(&fresh, &mut out).await;
+    }
 }

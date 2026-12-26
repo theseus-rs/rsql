@@ -1179,6 +1179,25 @@ mod tests {
         assert!(value_to_cql(&Value::Array(vec![Value::I32(1)]), &vector_type).is_err());
         assert!(value_to_cql(&Value::I32(1), &tuple_type).is_err());
         assert!(value_to_cql(&Value::Array(Vec::new()), &tuple_type).is_err());
+
+        let udt_type = ColumnType::UserDefinedType {
+            frozen: false,
+            definition: Arc::new(UserDefinedType {
+                name: Cow::Borrowed("u"),
+                keyspace: Cow::Borrowed("ks"),
+                field_types: vec![(Cow::Borrowed("a"), ColumnType::Native(NativeType::Int))],
+            }),
+        };
+        assert!(value_to_cql(&Value::I32(1), &udt_type).is_err());
+
+        // Non-exhaustive fallback branches for cql_to_value & type_name
+        assert_eq!(cql_to_value(CqlValue::SmallInt(1)), Value::I16(1));
+        assert_eq!(cql_to_value(CqlValue::TinyInt(2)), Value::I8(2));
+        assert!(matches!(
+            cql_to_value(CqlValue::Time(CqlTime(0))),
+            Value::Time(_)
+        ));
+        assert_eq!(type_name(&udt_type), "ks.u");
     }
 
     #[test]

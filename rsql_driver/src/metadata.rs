@@ -1096,4 +1096,38 @@ mod tests {
         assert!(decoded.get("main").is_some());
         Ok(())
     }
+
+    #[cfg(feature = "sql-parse")]
+    #[test]
+    fn test_metadata_dialect_roundtrip() {
+        let dialects: Vec<Box<dyn Dialect>> = vec![
+            Box::new(dialect::GenericDialect),
+            Box::new(dialect::MySqlDialect {}),
+            Box::new(dialect::PostgreSqlDialect {}),
+            Box::new(dialect::MsSqlDialect {}),
+            Box::new(dialect::RedshiftSqlDialect {}),
+            Box::new(dialect::SQLiteDialect {}),
+            Box::new(dialect::DuckDbDialect {}),
+            Box::new(dialect::SnowflakeDialect {}),
+        ];
+        for dialect in dialects {
+            let expected_id = (*dialect).type_id();
+            let md = MetadataDialect::from(dialect);
+            let roundtrip: Box<dyn Dialect> = md.into();
+            assert_eq!((*roundtrip).type_id(), expected_id);
+        }
+    }
+
+    #[test]
+    fn test_metadata_set_current() {
+        let mut catalog = Catalog::new("c1", false);
+        assert!(!catalog.current());
+        catalog.set_current(true);
+        assert!(catalog.current());
+
+        let mut schema = Schema::new("s1", false);
+        assert!(!schema.current());
+        schema.set_current(true);
+        assert!(schema.current());
+    }
 }

@@ -704,4 +704,69 @@ read_only = true
         assert!(err.to_string().contains("set-secret"));
         Ok(())
     }
+
+    #[test]
+    fn test_profile_edge_cases_and_errors() {
+        // Placeholder already present or invalid URL in extract/inject/redact
+        let placeholder = format!("postgresql://u:{SECRET_PLACEHOLDER}@host/db");
+        assert_eq!(
+            extract_url_secret(&placeholder),
+            (placeholder.clone(), None)
+        );
+        assert_eq!(
+            extract_url_secret("not-a-url"),
+            ("not-a-url".to_string(), None)
+        );
+        assert_eq!(inject_url_secret("not-a-url", "sec"), "not-a-url");
+        assert_eq!(redact_url("not-a-url"), "not-a-url");
+        assert_eq!(
+            redact_url("postgresql://u:pw@host:5432/db?a=1#frag"),
+            "postgresql://u:***@host:5432/db?a=1#frag"
+        );
+        assert_eq!(
+            redact_url("postgresql://:pw@host/db"),
+            "postgresql://:***@host/db"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+
+        // Removing non-existent profile returns false
+        assert!(!store.remove("missing", &keystore).unwrap());
+        // set_secret / delete_secret on missing profile fail
+        assert!(store.set_secret("missing", "s", &keystore).is_err());
+        assert!(store.delete_secret("missing", &keystore).is_err());
+
+        // Profile with has_secret=true but no placeholder and missing secret in keystore falls back
+        let p = Profile {
+            url: "postgresql://u@host/db".to_string(),
+            has_secret: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            store.resolve_url("p", &p, &keystore).unwrap(),
+            "postgresql://u@host/db"
+        );
+
+        // Save, set_secret, delete_secret on managed profile
+        store
+            .save(
+                "managed",
+                Profile {
+                    url: "sqlite://a.db".to_string(),
+                    ..Default::default()
+                },
+                None,
+                &keystore,
+            )
+            .unwrap();
+        store.set_secret("managed", "s1", &keystore).unwrap();
+        assert_eq!(
+            keystore.get_secret("managed").unwrap().as_deref(),
+            Some("s1")
+        );
+        store.delete_secret("managed", &keystore).unwrap();
+        assert_eq!(keystore.get_secret("managed").unwrap(), None);
+    }
 }

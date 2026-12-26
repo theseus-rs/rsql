@@ -574,6 +574,11 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(
+            DynDriver::connect(&driver, "flightsql://127.0.0.1:1")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

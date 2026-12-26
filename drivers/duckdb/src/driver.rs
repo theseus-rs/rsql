@@ -1235,4 +1235,37 @@ mod test {
         assert!(rx9.await.expect("recv9").is_err());
         handle9.join().expect("join9");
     }
+
+    #[tokio::test]
+    async fn test_additional_data_types_and_interval_error() -> Result<()> {
+        let driver = Driver;
+        let mut conn = driver.connect(DATABASE_URL).await?;
+
+        let mut result = conn
+            .query(
+                "SELECT NULL, CAST(123456789012345678901234567890 AS HUGEINT), \
+                 TIMESTAMP_S '2022-01-01 00:00:00', TIMESTAMP_MS '2022-01-01 00:00:00.123', \
+                 TIMESTAMP_NS '2022-01-01 00:00:00.123456789'",
+                &[],
+            )
+            .await?;
+        let row = result.next().await?.expect("row");
+        assert_eq!(row.get_ref(0)?, ValueRef::Null);
+        assert!(matches!(
+            row.get_ref(1)?,
+            ValueRef::I128(123_456_789_012_345_678_901_234_567_890)
+                | ValueRef::Str("123456789012345678901234567890")
+        ));
+        assert!(matches!(row.get_ref(2)?, ValueRef::DateTime(_)));
+        assert!(matches!(row.get_ref(3)?, ValueRef::DateTime(_)));
+        assert!(matches!(row.get_ref(4)?, ValueRef::DateTime(_)));
+        assert!(result.next().await?.is_none());
+        drop(result);
+
+        // Unsupported DuckDB type (INTERVAL) triggers UnsupportedColumnType error
+        assert!(conn.query("SELECT INTERVAL 1 DAY", &[]).await.is_err());
+
+        conn.close().await?;
+        Ok(())
+    }
 }

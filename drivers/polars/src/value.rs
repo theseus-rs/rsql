@@ -370,8 +370,10 @@ mod test {
         let dur = AnyValue::Duration(500, TimeUnit::Milliseconds);
         assert!(matches!(dur.to_value(), Value::String(_)));
 
-        // Out-of-range date (within jiff Span days limit, exceeds max year 9999)
+        // Out-of-range date and time fall back to Null
         assert_eq!(polars_date_to_jiff(7_000_000), None);
+        assert_eq!(AnyValue::Date(7_000_000).to_value(), Value::Null);
+        assert_eq!(AnyValue::Time(i64::MAX).to_value(), Value::Null);
     }
 
     #[test]
@@ -444,6 +446,10 @@ mod test {
             ValueRef::Date(civil::date(2021, 1, 1))
         );
         assert_eq!(
+            any_value_to_value_ref(&AnyValue::Date(7_000_000)),
+            ValueRef::Null
+        );
+        assert_eq!(
             any_value_to_value_ref(&AnyValue::Datetime(
                 1_704_067_200_000,
                 TimeUnit::Milliseconds,
@@ -495,6 +501,10 @@ mod test {
         assert_eq!(
             any_value_to_value_ref(&AnyValue::Time(3_600_000_000_000)),
             ValueRef::Time(civil::time(1, 0, 0, 0))
+        );
+        assert_eq!(
+            any_value_to_value_ref(&AnyValue::Time(i64::MAX)),
+            ValueRef::Null
         );
 
         let list_series = Series::new("l".into(), &[1i32, 2i32]);
