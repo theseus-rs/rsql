@@ -19,12 +19,12 @@ file_type = { workspace = true }
 indoc = { workspace = true }
 jiff = { workspace = true }
 regex = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "sql-parse"] }
 smallvec = { workspace = true }
 sqlparser = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 url = { workspace = true }
 
 [dev-dependencies]
-rsql_driver_test_utils = { path = "../test_utils", version = "0.21.0" }
+rsql_driver_test_utils = { path = "../test_utils", version = "0.22.0" }
 tokio = { workspace = true, features = ["macros", "rt"] }

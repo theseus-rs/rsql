@@ -19,7 +19,7 @@ arrow-flight = { workspace = true, features = ["flight-sql"] }
 file_type = { workspace = true }
 futures-util = { workspace = true }
 jiff = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "sql-parse"] }
 tonic = { workspace = true }
 url = { workspace = true }
 
