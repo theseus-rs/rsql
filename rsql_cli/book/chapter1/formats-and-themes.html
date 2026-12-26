@@ -1,0 +1,326 @@
+<!DOCTYPE HTML>
+<html lang="en" class="sidebar-visible no-js oranda-dark">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Output Formats &amp; Themes - rsql</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="User guide for the rsql command-line SQL interface">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff" />
+
+        <link rel="icon" href="../favicon.svg">
+        <link rel="shortcut icon" href="../favicon.png">
+        <link rel="stylesheet" href="../css/variables.css">
+        <link rel="stylesheet" href="../css/general.css">
+        <link rel="stylesheet" href="../css/chrome.css">
+        <link rel="stylesheet" href="../css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="../fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="../highlight.css">
+        <link rel="stylesheet" href="../tomorrow-night.css">
+        <link rel="stylesheet" href="../ayu-highlight.css">
+        <link rel="stylesheet" href="../oranda-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+    </head>
+    <body>
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "../";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "oranda-dark" : "oranda-dark";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('orandamdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('orandamdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('orandamdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('no-js')
+            html.classList.remove('oranda-dark')
+            html.classList.add(theme);
+            html.classList.add('js');
+        </script>
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var html = document.querySelector('html');
+            var sidebar = 'hidden';
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            }
+            html.classList.remove('sidebar-visible');
+            html.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item expanded affix "><a href="../introduction/index.html">Introduction</a></li><li class="chapter-item expanded "><a href="../chapter1/index.html"><strong aria-hidden="true">1.</strong> Getting Started</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../chapter1/installation.html"><strong aria-hidden="true">1.1.</strong> Installation</a></li><li class="chapter-item expanded "><a href="../chapter1/first-query.html"><strong aria-hidden="true">1.2.</strong> First Query</a></li><li class="chapter-item expanded "><a href="../chapter1/cli-options.html"><strong aria-hidden="true">1.3.</strong> CLI Options & Environment Variables</a></li><li class="chapter-item expanded "><a href="../chapter1/formats-and-themes.html" class="active"><strong aria-hidden="true">1.4.</strong> Output Formats & Themes</a></li><li class="chapter-item expanded "><a href="../chapter1/repl-and-scripting.html"><strong aria-hidden="true">1.5.</strong> Interactive REPL & Scripting</a></li></ol></li><li class="chapter-item expanded "><a href="../chapter2/index.html"><strong aria-hidden="true">2.</strong> Commands</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../chapter2/bail/index.html"><strong aria-hidden="true">2.1.</strong> bail</a></li><li class="chapter-item expanded "><a href="../chapter2/catalogs/index.html"><strong aria-hidden="true">2.2.</strong> catalogs</a></li><li class="chapter-item expanded "><a href="../chapter2/changes/index.html"><strong aria-hidden="true">2.3.</strong> changes</a></li><li class="chapter-item expanded "><a href="../chapter2/clear/index.html"><strong aria-hidden="true">2.4.</strong> clear</a></li><li class="chapter-item expanded "><a href="../chapter2/color/index.html"><strong aria-hidden="true">2.5.</strong> color</a></li><li class="chapter-item expanded "><a href="../chapter2/completions/index.html"><strong aria-hidden="true">2.6.</strong> completions</a></li><li class="chapter-item expanded "><a href="../chapter2/describe/index.html"><strong aria-hidden="true">2.7.</strong> describe</a></li><li class="chapter-item expanded "><a href="../chapter2/drivers/index.html"><strong aria-hidden="true">2.8.</strong> drivers</a></li><li class="chapter-item expanded "><a href="../chapter2/echo/index.html"><strong aria-hidden="true">2.9.</strong> echo</a></li><li class="chapter-item expanded "><a href="../chapter2/exit/index.html"><strong aria-hidden="true">2.10.</strong> exit</a></li><li class="chapter-item expanded "><a href="../chapter2/footer/index.html"><strong aria-hidden="true">2.11.</strong> footer</a></li><li class="chapter-item expanded "><a href="../chapter2/foreign/index.html"><strong aria-hidden="true">2.12.</strong> foreign</a></li><li class="chapter-item expanded "><a href="../chapter2/format/index.html"><strong aria-hidden="true">2.13.</strong> format</a></li><li class="chapter-item expanded "><a href="../chapter2/header/index.html"><strong aria-hidden="true">2.14.</strong> header</a></li><li class="chapter-item expanded "><a href="../chapter2/help/index.html"><strong aria-hidden="true">2.15.</strong> help</a></li><li class="chapter-item expanded "><a href="../chapter2/history/index.html"><strong aria-hidden="true">2.16.</strong> history</a></li><li class="chapter-item expanded "><a href="../chapter2/indexes/index.html"><strong aria-hidden="true">2.17.</strong> indexes</a></li><li class="chapter-item expanded "><a href="../chapter2/limit/index.html"><strong aria-hidden="true">2.18.</strong> limit</a></li><li class="chapter-item expanded "><a href="../chapter2/locale/index.html"><strong aria-hidden="true">2.19.</strong> locale</a></li><li class="chapter-item expanded "><a href="../chapter2/output/index.html"><strong aria-hidden="true">2.20.</strong> output</a></li><li class="chapter-item expanded "><a href="../chapter2/primary/index.html"><strong aria-hidden="true">2.21.</strong> primary</a></li><li class="chapter-item expanded "><a href="../chapter2/print/index.html"><strong aria-hidden="true">2.22.</strong> print</a></li><li class="chapter-item expanded "><a href="../chapter2/profile/index.html"><strong aria-hidden="true">2.23.</strong> profile</a></li><li class="chapter-item expanded "><a href="../chapter2/quit/index.html"><strong aria-hidden="true">2.24.</strong> quit</a></li><li class="chapter-item expanded "><a href="../chapter2/read/index.html"><strong aria-hidden="true">2.25.</strong> read</a></li><li class="chapter-item expanded "><a href="../chapter2/rows/index.html"><strong aria-hidden="true">2.26.</strong> rows</a></li><li class="chapter-item expanded "><a href="../chapter2/sample/index.html"><strong aria-hidden="true">2.27.</strong> sample</a></li><li class="chapter-item expanded "><a href="../chapter2/schema/index.html"><strong aria-hidden="true">2.28.</strong> schema</a></li><li class="chapter-item expanded "><a href="../chapter2/schemas/index.html"><strong aria-hidden="true">2.29.</strong> schemas</a></li><li class="chapter-item expanded "><a href="../chapter2/sleep/index.html"><strong aria-hidden="true">2.30.</strong> sleep</a></li><li class="chapter-item expanded "><a href="../chapter2/system/index.html"><strong aria-hidden="true">2.31.</strong> system</a></li><li class="chapter-item expanded "><a href="../chapter2/tables/index.html"><strong aria-hidden="true">2.32.</strong> tables</a></li><li class="chapter-item expanded "><a href="../chapter2/tee/index.html"><strong aria-hidden="true">2.33.</strong> tee</a></li><li class="chapter-item expanded "><a href="../chapter2/timer/index.html"><strong aria-hidden="true">2.34.</strong> timer</a></li><li class="chapter-item expanded "><a href="../chapter2/views/index.html"><strong aria-hidden="true">2.35.</strong> views</a></li></ol></li><li class="chapter-item expanded "><a href="../chapter3/index.html"><strong aria-hidden="true">3.</strong> Drivers</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../chapter3/redshift.html"><strong aria-hidden="true">3.1.</strong> Amazon Redshift</a></li><li class="chapter-item expanded "><a href="../chapter3/arrow.html"><strong aria-hidden="true">3.2.</strong> Arrow IPC</a></li><li class="chapter-item expanded "><a href="../chapter3/avro.html"><strong aria-hidden="true">3.3.</strong> Avro</a></li><li class="chapter-item expanded "><a href="../chapter3/brotli.html"><strong aria-hidden="true">3.4.</strong> Brotli</a></li><li class="chapter-item expanded "><a href="../chapter3/bzip2.html"><strong aria-hidden="true">3.5.</strong> Bzip2</a></li><li class="chapter-item expanded "><a href="../chapter3/clickhouse.html"><strong aria-hidden="true">3.6.</strong> ClickHouse</a></li><li class="chapter-item expanded "><a href="../chapter3/cockroachdb.html"><strong aria-hidden="true">3.7.</strong> CockroachDB</a></li><li class="chapter-item expanded "><a href="../chapter3/cratedb.html"><strong aria-hidden="true">3.8.</strong> CrateDB</a></li><li class="chapter-item expanded "><a href="../chapter3/csv.html"><strong aria-hidden="true">3.9.</strong> CSV</a></li><li class="chapter-item expanded "><a href="../chapter3/delimited.html"><strong aria-hidden="true">3.10.</strong> Delimited text</a></li><li class="chapter-item expanded "><a href="../chapter3/duckdb.html"><strong aria-hidden="true">3.11.</strong> DuckDB</a></li><li class="chapter-item expanded "><a href="../chapter3/dynamodb.html"><strong aria-hidden="true">3.12.</strong> DynamoDB</a></li><li class="chapter-item expanded "><a href="../chapter3/excel.html"><strong aria-hidden="true">3.13.</strong> Excel</a></li><li class="chapter-item expanded "><a href="../chapter3/file.html"><strong aria-hidden="true">3.14.</strong> File detection</a></li><li class="chapter-item expanded "><a href="../chapter3/fwf.html"><strong aria-hidden="true">3.15.</strong> Fixed-width text</a></li><li class="chapter-item expanded "><a href="../chapter3/flightsql.html"><strong aria-hidden="true">3.16.</strong> FlightSQL</a></li><li class="chapter-item expanded "><a href="../chapter3/gzip.html"><strong aria-hidden="true">3.17.</strong> Gzip</a></li><li class="chapter-item expanded "><a href="../chapter3/h2.html"><strong aria-hidden="true">3.18.</strong> H2</a></li><li class="chapter-item expanded "><a href="../chapter3/http.html"><strong aria-hidden="true">3.19.</strong> HTTP</a></li><li class="chapter-item expanded "><a href="../chapter3/https.html"><strong aria-hidden="true">3.20.</strong> HTTPS</a></li><li class="chapter-item expanded "><a href="../chapter3/jdbc.html"><strong aria-hidden="true">3.21.</strong> JDBC</a></li><li class="chapter-item expanded "><a href="../chapter3/json.html"><strong aria-hidden="true">3.22.</strong> JSON</a></li><li class="chapter-item expanded "><a href="../chapter3/jsonl.html"><strong aria-hidden="true">3.23.</strong> JSON Lines</a></li><li class="chapter-item expanded "><a href="../chapter3/lz4.html"><strong aria-hidden="true">3.24.</strong> LZ4</a></li><li class="chapter-item expanded "><a href="../chapter3/mariadb.html"><strong aria-hidden="true">3.25.</strong> MariaDB</a></li><li class="chapter-item expanded "><a href="../chapter3/mysql.html"><strong aria-hidden="true">3.26.</strong> MySQL</a></li><li class="chapter-item expanded "><a href="../chapter3/ods.html"><strong aria-hidden="true">3.27.</strong> OpenDocument Spreadsheet</a></li><li class="chapter-item expanded "><a href="../chapter3/orc.html"><strong aria-hidden="true">3.28.</strong> ORC</a></li><li class="chapter-item expanded "><a href="../chapter3/parquet.html"><strong aria-hidden="true">3.29.</strong> Parquet</a></li><li class="chapter-item expanded "><a href="../chapter3/postgres.html"><strong aria-hidden="true">3.30.</strong> PostgreSQL (rust-postgres)</a></li><li class="chapter-item expanded "><a href="../chapter3/postgresql.html"><strong aria-hidden="true">3.31.</strong> PostgreSQL (SQLx)</a></li><li class="chapter-item expanded "><a href="../chapter3/s3.html"><strong aria-hidden="true">3.32.</strong> S3</a></li><li class="chapter-item expanded "><a href="../chapter3/scylladb.html"><strong aria-hidden="true">3.33.</strong> ScyllaDB</a></li><li class="chapter-item expanded "><a href="../chapter3/snowflake.html"><strong aria-hidden="true">3.34.</strong> Snowflake</a></li><li class="chapter-item expanded "><a href="../chapter3/sqlserver.html"><strong aria-hidden="true">3.35.</strong> SQL Server</a></li><li class="chapter-item expanded "><a href="../chapter3/rusqlite.html"><strong aria-hidden="true">3.36.</strong> SQLite (Rusqlite)</a></li><li class="chapter-item expanded "><a href="../chapter3/sqlite.html"><strong aria-hidden="true">3.37.</strong> SQLite (SQLx)</a></li><li class="chapter-item expanded "><a href="../chapter3/tsv.html"><strong aria-hidden="true">3.38.</strong> TSV</a></li><li class="chapter-item expanded "><a href="../chapter3/xml.html"><strong aria-hidden="true">3.39.</strong> XML</a></li><li class="chapter-item expanded "><a href="../chapter3/xz.html"><strong aria-hidden="true">3.40.</strong> XZ</a></li><li class="chapter-item expanded "><a href="../chapter3/yaml.html"><strong aria-hidden="true">3.41.</strong> YAML</a></li><li class="chapter-item expanded "><a href="../chapter3/zstd.html"><strong aria-hidden="true">3.42.</strong> Zstandard</a></li></ol></li><li class="chapter-item expanded "><a href="../appendix/index.html"><strong aria-hidden="true">4.</strong> Appendix</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="../appendix/rsql-toml.html"><strong aria-hidden="true">4.1.</strong> A - Configuration File (rsql.toml)</a></li><li class="chapter-item expanded "><a href="../appendix/supported-locales.html"><strong aria-hidden="true">4.2.</strong> B - Supported Locales</a></li></ol></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky bordered">
+                    <div class="left-buttons">
+                        <button id="sidebar-toggle" class="icon-button" type="button" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </button>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="oranda-dark">Oranda Dark</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="oranda-light">Oranda Light</button></li>
+
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">rsql</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://github.com/theseus-rs/rsql" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://github.com/theseus-rs/rsql/edit/main/rsql_cli/docs/src/chapter1/formats-and-themes.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="output-formats--themes"><a class="header" href="#output-formats--themes">Output Formats &amp; Themes</a></h1>
+<p><code>rsql</code> provides <strong>14 output formats</strong> for interactive exploration, documentation, and data export,
+along with <strong>7 built-in syntax-highlighting themes</strong> and automatic dark/light terminal detection.</p>
+<h2 id="output-formats"><a class="header" href="#output-formats">Output Formats</a></h2>
+<p>Set the output format using <code>--format &lt;format&gt;</code>, <code>RSQL_RESULTS_FORMAT</code>, <code>results.format</code> in
+<a href="../appendix/rsql-toml.html"><code>rsql.toml</code></a>, or the <a href="../chapter2/format/index.html"><code>.format</code></a> command
+during a session.</p>
+<h3 id="human-readable-table-formats"><a class="header" href="#human-readable-table-formats">Human-Readable Table Formats</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Format</th><th>Description</th><th>Best For</th></tr></thead><tbody>
+<tr><td><code>psql</code> <em>(default)</em></td><td>PostgreSQL-style ASCII table with header rule (<code>-+-</code>) and column dividers (<code>\|</code>).</td><td>Everyday interactive terminal queries.</td></tr>
+<tr><td><code>unicode</code></td><td>Box-drawing Unicode table borders (<code>┌─┬─┐</code>).</td><td>Clean terminal presentation with full Unicode support.</td></tr>
+<tr><td><code>ascii</code></td><td>Plain ASCII grid borders (<code>+---+---+</code>).</td><td>Terminals or logs without Unicode box-drawing support.</td></tr>
+<tr><td><code>plain</code></td><td>Aligned columns with no borders or dividers.</td><td>Minimal visual noise or quick copy-paste.</td></tr>
+<tr><td><code>sqlite</code></td><td>Classic SQLite pipe-delimited output (<code>col1\|col2</code>).</td><td>Compatibility with SQLite CLI workflows.</td></tr>
+<tr><td><code>expanded</code></td><td>Vertical key-value layout per row (<code>-[ RECORD 1 ]-</code>).</td><td>Wide tables with many columns or long text values.</td></tr>
+</tbody></table>
+</div>
+<h3 id="document--markup-formats"><a class="header" href="#document--markup-formats">Document &amp; Markup Formats</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Format</th><th>Description</th><th>Best For</th></tr></thead><tbody>
+<tr><td><code>markdown</code></td><td>GitHub Flavored Markdown pipe table.</td><td>Pasting query results into docs, issues, or PRs.</td></tr>
+<tr><td><code>html</code></td><td>Syntax-highlighted HTML <code>&lt;table&gt;</code> markup.</td><td>Embedding tables in web pages or reports.</td></tr>
+</tbody></table>
+</div>
+<h3 id="machine-readable--export-formats"><a class="header" href="#machine-readable--export-formats">Machine-Readable &amp; Export Formats</a></h3>
+<div class="table-wrapper"><table><thead><tr><th>Format</th><th>Description</th><th>Best For</th></tr></thead><tbody>
+<tr><td><code>csv</code></td><td>Comma-separated values (non-numeric fields quoted).</td><td>Spreadsheets and data pipelines.</td></tr>
+<tr><td><code>tsv</code></td><td>Tab-separated values.</td><td>Unix text processing (<code>awk</code>, <code>cut</code>) and spreadsheets.</td></tr>
+<tr><td><code>json</code></td><td>Pretty-printed JSON array of row objects (syntax-highlighted when color is enabled).</td><td>Scripting with <code>jq</code> and API workflows.</td></tr>
+<tr><td><code>jsonl</code></td><td>JSON Lines (one compact JSON object per line).</td><td>Streaming large exports and log pipelines.</td></tr>
+<tr><td><code>xml</code></td><td>Structured XML result document (syntax-highlighted when color is enabled).</td><td>XML-based integrations.</td></tr>
+<tr><td><code>yaml</code></td><td>YAML list of row mappings (syntax-highlighted when color is enabled).</td><td>Configuration workflows and <code>yq</code>.</td></tr>
+</tbody></table>
+</div>
+<h3 id="format-examples"><a class="header" href="#format-examples">Format Examples</a></h3>
+<p><strong><code>expanded</code></strong> (vertical record layout for wide rows):</p>
+<pre><code class="language-text">-[ RECORD 1 ]-
+id   | 1
+name | Ada Lovelace
+-[ RECORD 2 ]-
+id   | 2
+name | Grace Hopper
+</code></pre>
+<p><strong><code>json</code></strong>:</p>
+<pre><code class="language-json">[
+  {
+    &quot;id&quot;: 1,
+    &quot;name&quot;: &quot;Ada Lovelace&quot;
+  }
+]
+</code></pre>
+<p><strong><code>jsonl</code></strong>:</p>
+<pre><code class="language-json">{&quot;id&quot;:1,&quot;name&quot;:&quot;Ada Lovelace&quot;}
+{&quot;id&quot;:2,&quot;name&quot;:&quot;Grace Hopper&quot;}
+</code></pre>
+<h2 id="piping-machine-readable-formats"><a class="header" href="#piping-machine-readable-formats">Piping Machine-Readable Formats</a></h2>
+<p>By default, <code>rsql</code> prints a summary footer (such as <code>2 rows (1ms)</code>) after every result set, even
+when using machine-readable formats like <code>json</code>, <code>jsonl</code>, <code>csv</code>, <code>tsv</code>, <code>xml</code>, or <code>yaml</code>. That
+footer line will break strict parsers such as <code>jq</code>, <code>yq</code>, or CSV/XML readers.</p>
+<p>Always disable the footer when piping or saving structured output:</p>
+<pre><code class="language-shell"># CLI flag
+rsql -u &quot;csv://people.csv&quot; --format json --footer false -- &quot;SELECT * FROM people;&quot; | jq .
+
+# Or using dot-commands in a script or REPL
+rsql -u &quot;csv://people.csv&quot; -- &quot;.format csv&quot; &quot;.footer off&quot; &quot;.output export.csv&quot; &quot;SELECT * FROM people;&quot;
+</code></pre>
+<p>Tips for clean pipelines:</p>
+<ul>
+<li>Add <code>--header false</code> (or <code>.header off</code>) if you want <code>csv</code>/<code>tsv</code> rows without a header row.</li>
+<li>With the default <code>--color auto</code>, ANSI color codes are automatically disabled when stdout is piped
+or redirected. If you force color elsewhere, pass <code>--color never</code> to guarantee plain text.</li>
+</ul>
+<h2 id="syntax-highlighting--themes"><a class="header" href="#syntax-highlighting--themes">Syntax Highlighting &amp; Themes</a></h2>
+<p><code>rsql</code> uses <a href="https://github.com/trishume/syntect"><code>syntect</code></a> to syntax-highlight SQL input in the
+REPL and structured result formats (<code>json</code>, <code>jsonl</code>, <code>html</code>, <code>xml</code>, <code>yaml</code>). When stdout reports
+truecolor support, 24-bit ANSI escape sequences are used; otherwise <code>rsql</code> falls back to 256-color
+ANSI escapes.</p>
+<h3 id="built-in-themes"><a class="header" href="#built-in-themes">Built-in Themes</a></h3>
+<p>All 7 built-in <code>syntect</code> themes are supported:</p>
+<div class="table-wrapper"><table><thead><tr><th>Theme Name</th><th>Appearance</th><th>Default Role</th></tr></thead><tbody>
+<tr><td><code>Solarized (dark)</code></td><td>Dark</td><td>Default dark theme (<code>theme.dark</code>)</td></tr>
+<tr><td><code>base16-ocean.dark</code></td><td>Dark</td><td>Optional</td></tr>
+<tr><td><code>base16-eighties.dark</code></td><td>Dark</td><td>Optional</td></tr>
+<tr><td><code>base16-mocha.dark</code></td><td>Dark</td><td>Optional</td></tr>
+<tr><td><code>Solarized (light)</code></td><td>Light</td><td>Default light theme (<code>theme.light</code>)</td></tr>
+<tr><td><code>base16-ocean.light</code></td><td>Light</td><td>Optional</td></tr>
+<tr><td><code>InspiredGitHub</code></td><td>Light</td><td>Optional</td></tr>
+</tbody></table>
+</div>
+<h3 id="automatic-dark--light-detection"><a class="header" href="#automatic-dark--light-detection">Automatic Dark / Light Detection</a></h3>
+<p>When <code>[shell] theme</code> is <strong>not</strong> set in <a href="../appendix/rsql-toml.html"><code>rsql.toml</code></a>, <code>rsql</code> detects your
+terminal's background appearance on startup:</p>
+<ol>
+<li>Queries the terminal background color via <code>termbg</code> (20ms timeout).</li>
+<li>If terminal detection is unavailable, falls back to the operating system's light/dark appearance
+via <code>dark-light</code>.</li>
+<li>Selects <code>shell.theme.light</code> for light mode, or <code>shell.theme.dark</code> for dark mode (and as the
+fallback if the mode cannot be determined).</li>
+</ol>
+<h3 id="configuring-a-fixed-theme"><a class="header" href="#configuring-a-fixed-theme">Configuring a Fixed Theme</a></h3>
+<p>To override automatic detection in <code>~/.rsql/rsql.toml</code>, comment out <code>theme.light</code> and <code>theme.dark</code>
+and set <code>theme</code> directly:</p>
+<pre><code class="language-toml">[shell]
+# Comment out theme.light and theme.dark before setting theme!
+# theme.light = &quot;Solarized (light)&quot;
+# theme.dark = &quot;Solarized (dark)&quot;
+theme = &quot;base16-ocean.dark&quot;
+</code></pre>
+<blockquote>
+<p><strong>Important TOML note:</strong> Because <code>theme.light</code> and <code>theme.dark</code> define a nested <code>[shell.theme]</code>
+table in TOML, leaving either of them uncommented alongside <code>theme = &quot;...&quot;</code> makes the file invalid
+TOML. See <a href="../appendix/rsql-toml.html#themes">Configuration File (rsql.toml)</a> for details.</p>
+</blockquote>
+<h2 id="related"><a class="header" href="#related">Related</a></h2>
+<ul>
+<li><a href="../chapter2/format/index.html"><code>.format</code> command</a></li>
+<li><a href="../chapter2/footer/index.html"><code>.footer</code> command</a></li>
+<li><a href="../chapter2/header/index.html"><code>.header</code> command</a></li>
+<li><a href="../chapter2/color/index.html"><code>.color</code> command</a></li>
+<li><a href="../appendix/rsql-toml.html">Configuration File (rsql.toml)</a></li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../chapter1/cli-options.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next" href="../chapter1/repl-and-scripting.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../chapter1/cli-options.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next" href="../chapter1/repl-and-scripting.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr.min.js"></script>
+        <script src="../mark.min.js"></script>
+        <script src="../searcher.js"></script>
+
+        <script src="../clipboard.min.js"></script>
+        <script src="../highlight.js"></script>
+        <script src="../book.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+    </div>
+    </body>
+</html>
