@@ -21,7 +21,7 @@ colored = { workspace = true }
 csv = { workspace = true, optional = true }
 jiff = { workspace = true }
 quick-xml = { workspace = true, features = ["serialize"], optional = true }
-rsql_drivers = { path = "../rsql_drivers", version = "0.21.0" }
+rsql_drivers = { path = "../rsql_drivers", version = "0.22.0" }
 rust-i18n = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["preserve_order"], optional = true }

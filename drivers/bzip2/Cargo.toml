@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 bzip2 = { workspace = true }
 file_type = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type"] }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
@@ -25,6 +25,6 @@ url = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-rsql_driver_csv = { path = "../csv", version = "0.21.0" }
-rsql_driver_test_utils = { path = "../test_utils", version = "0.21.0" }
+rsql_driver_csv = { path = "../csv", version = "0.22.0" }
+rsql_driver_test_utils = { path = "../test_utils", version = "0.22.0" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

@@ -24,7 +24,7 @@ itoa = { workspace = true }
 jiff = { workspace = true }
 jiff-icu = { workspace = true, optional = true }
 pin-project-lite = { workspace = true }
-rsql_driver_macros = { path = "../rsql_driver_macros", optional = true, version = "0.21.0" }
+rsql_driver_macros = { path = "../rsql_driver_macros", optional = true, version = "0.22.0" }
 rust-i18n = { workspace = true, optional = true }
 rust_decimal = { workspace = true }
 ryu = { workspace = true }
@@ -47,7 +47,7 @@ uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-rsql_driver_test_utils = { path = "../drivers/test_utils", version = "0.21.0" }
+rsql_driver_test_utils = { path = "../drivers/test_utils", version = "0.22.0" }
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 

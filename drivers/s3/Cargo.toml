@@ -18,14 +18,14 @@ aws-credential-types = { workspace = true }
 aws-config = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 file_type = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-rsql_driver_csv = { path = "../csv", version = "0.21.0" }
+rsql_driver_csv = { path = "../csv", version = "0.22.0" }
 testcontainers-modules = { workspace = true, features = ["localstack", "minio"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

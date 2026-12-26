@@ -18,7 +18,7 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 indoc = { workspace = true }
 jiff = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "json", "sql-parse"] }
 rust_decimal = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sqlparser = { workspace = true }
