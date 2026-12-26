@@ -1,138 +1,321 @@
-use async_trait::async_trait;
-use file_type::FileType;
+use crate::results::{RusqliteQueryResult, push_rusqlite_row};
 use rsql_driver::Error::IoError;
-use rsql_driver::{Metadata, QueryResult, Result, StatementMetadata, ToSql, UrlExtension, Value};
-use sqlparser::ast::Statement;
+use rsql_driver::{
+    ColumnChunk, ColumnInfo, DataType, DynConnectionRef, Error, Metadata, Result, ResultSchema,
+    Statement, StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
+    default_match_statement,
+};
+use smallvec::SmallVec;
+use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, SQLiteDialect};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc as std_mpsc;
+use std::thread::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
+
+const FIRST_CHUNK_ROWS: usize = 128;
+const FIRST_CHUNK_INITIAL_CAP: usize = 4;
+const STREAM_CHUNK_ROWS: usize = 1024;
+const STREAM_CHANNEL_BOUND: usize = 4;
+const SCHEMA_CACHE_MAX: usize = 256;
+
+type ParamVec = SmallVec<[rusqlite::types::Value; 8]>;
+
+enum QueryInit {
+    Single(ColumnChunk),
+    Stream {
+        schema: Arc<ResultSchema>,
+        initial: ColumnChunk,
+        rx: mpsc::Receiver<Result<ColumnChunk>>,
+    },
+}
+
+enum WorkerCommand {
+    Execute {
+        sql: String,
+        params: ParamVec,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    ExecuteBatch {
+        sql: String,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    Prepare {
+        sql: String,
+        reply: oneshot::Sender<Result<Arc<ResultSchema>>>,
+    },
+    Query {
+        sql: String,
+        params: ParamVec,
+        schema: Option<Arc<ResultSchema>>,
+        reply: oneshot::Sender<Result<QueryInit>>,
+    },
+    IsHealthy {
+        reply: oneshot::Sender<bool>,
+    },
+    Close {
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "rusqlite"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let connection = Connection::new(url)?;
-        Ok(Box::new(connection))
-    }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
+    fn connect(&self, url: &str) -> impl Future<Output = Result<Self::Connection>> + Send {
+        std::future::ready(Connection::new(url))
     }
 }
 
-#[derive(Debug)]
+rsql_driver::impl_dyn_driver!(Driver);
+
 pub struct Connection {
     url: String,
-    connection: Arc<Mutex<rusqlite::Connection>>,
+    cmd_tx: Option<std_mpsc::Sender<WorkerCommand>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &self.url)
+            .field("open", &self.cmd_tx.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        drop(self.cmd_tx.take());
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+    }
 }
 
 impl Connection {
     pub(crate) fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
-        let connection = if let Ok(file_name) = parsed_url.to_file() {
-            rusqlite::Connection::open(file_name).map_err(|error| IoError(error.to_string()))?
-        } else {
-            rusqlite::Connection::open_in_memory().map_err(|error| IoError(error.to_string()))?
-        };
+        let file_path = parsed_url.to_file().ok();
 
-        Ok(Self {
-            url: url.to_string(),
-            connection: Arc::new(Mutex::new(connection)),
-        })
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+
+        let worker = std::thread::Builder::new()
+            .name("rsql-rusqlite".to_string())
+            .spawn(move || run_worker(file_path, &init_tx, &cmd_rx))
+            .map_err(|error| Error::connection(error.to_string()))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                url: url.to_string(),
+                cmd_tx: Some(cmd_tx),
+                worker: Some(worker),
+            }),
+            Ok(Err(err)) => {
+                drop(worker.join());
+                Err(err)
+            }
+            Err(_) => {
+                drop(worker.join());
+                Err(Error::connection(
+                    "rusqlite worker thread terminated during startup",
+                ))
+            }
+        }
+    }
+
+    fn send_cmd(&self, cmd: WorkerCommand) -> Result<()> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| Error::connection("rusqlite connection is closed"))?;
+        tx.send(cmd)
+            .map_err(|_err| Error::connection("rusqlite worker thread terminated"))
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = RusqliteQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "prepared statement borrows the locked SQLite connection guard for the entire execute"
-    )]
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values = rsql_driver::to_values(params);
-        let rusqlite_params = to_rusqlite_params(&values);
-        let rows = {
-            let connection = self
-                .connection
-                .lock()
-                .map_err(|error| IoError(error.to_string()))?;
-            let mut statement = connection
-                .prepare(sql)
-                .map_err(|error| IoError(error.to_string()))?;
-            statement
-                .execute(rusqlite::params_from_iter(rusqlite_params.iter()))
-                .map_err(|error| IoError(error.to_string()))?
-        };
-        Ok(rows as u64)
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Execute {
+            sql: sql.to_string(),
+            params: to_rusqlite_params(params),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped execute response"))?
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "prepared statement borrows the locked SQLite connection guard for the entire query"
-    )]
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values = rsql_driver::to_values(params);
-        let rusqlite_params = to_rusqlite_params(&values);
-        let (columns, rows) = {
-            let connection = self
-                .connection
-                .lock()
-                .map_err(|error| IoError(error.to_string()))?;
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Query {
+            sql: sql.to_string(),
+            params: to_rusqlite_params(params),
+            schema: None,
+            reply: reply_tx,
+        })?;
+        let init = reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped query response"))??;
+        Ok(match init {
+            QueryInit::Single(chunk) => RusqliteQueryResult::single(chunk),
+            QueryInit::Stream {
+                schema,
+                initial,
+                rx,
+            } => RusqliteQueryResult::streaming(schema, initial, rx),
+        })
+    }
 
-            let mut statement = connection
-                .prepare(sql)
-                .map_err(|error| IoError(error.to_string()))?;
-            let columns: Vec<String> = statement
-                .columns()
-                .map(|column| column.name().to_string())
-                .collect();
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Prepare {
+            sql: sql.to_string(),
+            reply: reply_tx,
+        })?;
+        let schema = reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped prepare response"))??;
+        Ok(Statement::new(sql, schema))
+    }
 
-            let mut query_rows = statement
-                .query(rusqlite::params_from_iter(rusqlite_params.iter()))
-                .map_err(|error| IoError(error.to_string()))?;
-            let mut rows = Vec::new();
-            while let Some(query_row) = query_rows
-                .next()
-                .map_err(|error| IoError(error.to_string()))?
-            {
-                let mut row = Vec::new();
-                for (index, _column_name) in columns.iter().enumerate() {
-                    let value = crate::results::convert_to_value(query_row, index)?;
-                    row.push(value);
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.execute_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let cached_schema = if stmt.schema().is_empty() {
+            None
+        } else {
+            Some(Arc::clone(stmt.schema()))
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Query {
+            sql: stmt.effective_sql().to_string(),
+            params: to_rusqlite_params(params),
+            schema: cached_schema,
+            reply: reply_tx,
+        })?;
+        let init = reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped query response"))??;
+        Ok(match init {
+            QueryInit::Single(chunk) => RusqliteQueryResult::single(chunk),
+            QueryInit::Stream {
+                schema,
+                initial,
+                rx,
+            } => RusqliteQueryResult::streaming(schema, initial, rx),
+        })
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::ExecuteBatch {
+            sql: sql.to_string(),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped batch response"))?
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        if let Some(tx) = self.cmd_tx.take() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send(WorkerCommand::Close { reply: reply_tx }).is_ok() {
+                let res = reply_rx
+                    .await
+                    .map_err(|_err| Error::connection("rusqlite worker dropped close response"))?;
+                if let Some(handle) = self.worker.take() {
+                    drop(handle.join());
                 }
-                rows.push(row);
+                return res;
             }
-            (columns, rows)
-        };
-
-        let query_result = crate::results::RusqliteQueryResult::new(columns, rows);
-        Ok(Box::new(query_result))
+        }
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+        Ok(())
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        rsql_driver_sqlite::get_metadata(self).await
+    async fn is_healthy(&mut self) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .send_cmd(WorkerCommand::IsHealthy { reply: reply_tx })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
+    }
+
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = rsql_driver_sqlite::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(SQLiteDialect {})
     }
 
-    fn match_statement(&self, statement: &Statement) -> StatementMetadata {
-        let default = self.default_match_statement(statement);
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        let default = default_match_statement(statement);
         match default {
             StatementMetadata::Unknown => match statement {
                 // missing: DETACH DATABASE
-                Statement::CreateVirtualTable { .. } | Statement::AttachDatabase { .. } => {
+                SqlStatement::CreateVirtualTable { .. } | SqlStatement::AttachDatabase { .. } => {
                     StatementMetadata::DDL
                 }
                 _ => StatementMetadata::Unknown,
@@ -142,33 +325,280 @@ impl rsql_driver::Connection for Connection {
     }
 }
 
-fn to_rusqlite_params(values: &[Value]) -> Vec<rusqlite::types::Value> {
-    values
-        .iter()
-        .map(|value| match value {
-            Value::Null => rusqlite::types::Value::Null,
-            Value::Bool(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::I8(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::I16(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::I32(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::I64(v) => rusqlite::types::Value::Integer(*v),
-            Value::U8(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::U16(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::U32(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            Value::U64(v) => rusqlite::types::Value::Integer((*v).cast_signed()),
-            Value::F32(v) => rusqlite::types::Value::Real(f64::from(*v)),
-            Value::F64(v) => rusqlite::types::Value::Real(*v),
-            Value::String(v) => rusqlite::types::Value::Text(v.clone()),
-            Value::Bytes(v) => rusqlite::types::Value::Blob(v.clone()),
-            _ => rusqlite::types::Value::Text(value.to_string()),
+fn run_worker(
+    file_path: Option<PathBuf>,
+    init_tx: &std_mpsc::SyncSender<Result<()>>,
+    cmd_rx: &std_mpsc::Receiver<WorkerCommand>,
+) {
+    let conn = match file_path {
+        Some(path) => rusqlite::Connection::open(path),
+        None => rusqlite::Connection::open_in_memory(),
+    };
+    let conn = match conn {
+        Ok(conn) => {
+            if init_tx.send(Ok(())).is_err() {
+                return;
+            }
+            conn
+        }
+        Err(err) => {
+            drop(init_tx.send(Err(Error::connection(err.to_string()))));
+            return;
+        }
+    };
+
+    let mut schema_cache: HashMap<String, Arc<ResultSchema>> = HashMap::new();
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::Execute { sql, params, reply } => {
+                let res = handle_execute(&conn, &sql, &params);
+                drop(reply.send(res));
+            }
+            WorkerCommand::ExecuteBatch { sql, reply } => {
+                schema_cache.clear();
+                let res = conn
+                    .execute_batch(&sql)
+                    .map(|()| 0)
+                    .map_err(map_rusqlite_error);
+                drop(reply.send(res));
+            }
+            WorkerCommand::Prepare { sql, reply } => {
+                let res = conn
+                    .prepare_cached(&sql)
+                    .map(|stmt| {
+                        let schema = build_schema(&stmt);
+                        if schema_cache.len() >= SCHEMA_CACHE_MAX {
+                            schema_cache.clear();
+                        }
+                        schema_cache.insert(sql.clone(), Arc::clone(&schema));
+                        schema
+                    })
+                    .map_err(map_rusqlite_error);
+                drop(reply.send(res));
+            }
+            WorkerCommand::Query {
+                sql,
+                params,
+                schema,
+                reply,
+            } => {
+                handle_query(&conn, &sql, &params, schema, &mut schema_cache, reply);
+            }
+            WorkerCommand::IsHealthy { reply } => {
+                let ok = conn.query_row("SELECT 1", [], |_| Ok(())).is_ok();
+                if reply.send(ok).is_err() {}
+            }
+            WorkerCommand::Close { reply } => {
+                let res = conn.close().map_err(|(_conn, err)| map_rusqlite_error(err));
+                drop(reply.send(res));
+                return;
+            }
+        }
+    }
+}
+
+fn handle_execute(conn: &rusqlite::Connection, sql: &str, params: &ParamVec) -> Result<u64> {
+    let mut stmt = conn.prepare_cached(sql).map_err(map_rusqlite_error)?;
+    let rows = stmt
+        .execute(rusqlite::params_from_iter(params.iter()))
+        .map_err(map_rusqlite_error)?;
+    Ok(rows as u64)
+}
+
+fn resolve_schema(
+    stmt: &rusqlite::Statement<'_>,
+    sql: &str,
+    col_count: usize,
+    provided_schema: Option<Arc<ResultSchema>>,
+    schema_cache: &mut HashMap<String, Arc<ResultSchema>>,
+) -> Arc<ResultSchema> {
+    if let Some(schema) = provided_schema
+        && schema.len() == col_count
+    {
+        return schema;
+    }
+    if let Some(cached) = schema_cache.get(sql)
+        && cached.len() == col_count
+    {
+        return Arc::clone(cached);
+    }
+    let built = build_schema(stmt);
+    if schema_cache.len() >= SCHEMA_CACHE_MAX {
+        schema_cache.clear();
+    }
+    schema_cache.insert(sql.to_string(), Arc::clone(&built));
+    built
+}
+
+fn handle_query(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &ParamVec,
+    provided_schema: Option<Arc<ResultSchema>>,
+    schema_cache: &mut HashMap<String, Arc<ResultSchema>>,
+    reply: oneshot::Sender<Result<QueryInit>>,
+) {
+    let mut stmt = match conn.prepare_cached(sql) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            drop(reply.send(Err(map_rusqlite_error(err))));
+            return;
+        }
+    };
+    let col_count = stmt.column_count();
+    let schema = resolve_schema(&stmt, sql, col_count, provided_schema, schema_cache);
+    let mut rows = match stmt.query(rusqlite::params_from_iter(params.iter())) {
+        Ok(rows) => rows,
+        Err(err) => {
+            drop(reply.send(Err(map_rusqlite_error(err))));
+            return;
+        }
+    };
+
+    let mut first_chunk = ColumnChunk::with_capacity(Arc::clone(&schema), FIRST_CHUNK_INITIAL_CAP);
+    let mut overflow_chunk: Option<ColumnChunk> = None;
+
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if first_chunk.row_count() < FIRST_CHUNK_ROWS {
+                    if let Err(err) = push_rusqlite_row(row, col_count, &mut first_chunk) {
+                        drop(reply.send(Err(err)));
+                        return;
+                    }
+                } else {
+                    let mut next_chunk =
+                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
+                    if let Err(err) = push_rusqlite_row(row, col_count, &mut next_chunk) {
+                        drop(reply.send(Err(err)));
+                        return;
+                    }
+                    overflow_chunk = Some(next_chunk);
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drop(reply.send(Err(map_rusqlite_error(err))));
+                return;
+            }
+        }
+    }
+
+    let Some(mut chunk) = overflow_chunk else {
+        drop(reply.send(Ok(QueryInit::Single(first_chunk))));
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
+    if reply
+        .send(Ok(QueryInit::Stream {
+            schema: Arc::clone(&schema),
+            initial: first_chunk,
+            rx,
+        }))
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if let Err(err) = push_rusqlite_row(row, col_count, &mut chunk) {
+                    drop(tx.blocking_send(Err(err)));
+                    return;
+                }
+                if chunk.row_count() >= STREAM_CHUNK_ROWS {
+                    let full = std::mem::replace(
+                        &mut chunk,
+                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS),
+                    );
+                    if tx.blocking_send(Ok(full)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                if chunk.row_count() > 0 {
+                    drop(tx.blocking_send(Ok(chunk)));
+                }
+                return;
+            }
+            Err(err) => {
+                drop(tx.blocking_send(Err(map_rusqlite_error(err))));
+                return;
+            }
+        }
+    }
+}
+
+fn build_schema(stmt: &rusqlite::Statement<'_>) -> Arc<ResultSchema> {
+    let columns: Vec<ColumnInfo> = stmt
+        .columns()
+        .map(|col| {
+            let native = col.decl_type().unwrap_or("");
+            // Keep logical DataType::Unknown so ColumnBuffer auto-specializes cleanly to each
+            // column's actual runtime SQLite storage class (dynamic affinity).
+            ColumnInfo::with_type(col.name(), DataType::Unknown, native, None)
         })
-        .collect()
+        .collect();
+    ResultSchema::new(columns)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used ergonomically as map_err(map_rusqlite_error)"
+)]
+pub(crate) fn map_rusqlite_error(error: rusqlite::Error) -> Error {
+    match &error {
+        rusqlite::Error::SqliteFailure(ffi_err, _) => {
+            let retryable = matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            );
+            Error::query_with_state(
+                error.to_string(),
+                Some(ffi_err.extended_code.to_string()),
+                retryable,
+            )
+        }
+        _ => IoError(error.to_string()),
+    }
+}
+
+fn to_rusqlite_params(params: &[ValueRef<'_>]) -> ParamVec {
+    let mut out = ParamVec::with_capacity(params.len());
+    for value in params {
+        let converted = match value {
+            ValueRef::Null => rusqlite::types::Value::Null,
+            ValueRef::Bool(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::I8(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::I16(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::I32(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::I64(v) => rusqlite::types::Value::Integer(*v),
+            ValueRef::U8(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::U16(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::U32(v) => rusqlite::types::Value::Integer(i64::from(*v)),
+            ValueRef::U64(v) => rusqlite::types::Value::Integer((*v).cast_signed()),
+            ValueRef::F32(v) => rusqlite::types::Value::Real(f64::from(*v)),
+            ValueRef::F64(v) => rusqlite::types::Value::Real(*v),
+            ValueRef::Str(v) => rusqlite::types::Value::Text((*v).to_string()),
+            ValueRef::Bytes(v) => rusqlite::types::Value::Blob((*v).to_vec()),
+            other => rusqlite::types::Value::Text(other.to_string()),
+        };
+        out.push(converted);
+    }
+    out
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use rsql_driver::Driver;
+    use crate::Driver;
+    use rsql_driver::{
+        ConnectionExt, Driver as _, LimitQueryResult, QueryResult, QueryResultExt, Result, RowExt,
+        Value,
+    };
     use rsql_driver_test_utils::dataset_url;
 
     const DATABASE_URL: &str = "rusqlite://";
@@ -178,6 +608,7 @@ mod test {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
         assert_eq!(DATABASE_URL, connection.url());
+        assert!(connection.is_healthy().await);
 
         connection.close().await?;
         Ok(())
@@ -193,16 +624,22 @@ mod test {
             .query("SELECT id, name FROM users ORDER BY id", &[])
             .await?;
 
-        assert_eq!(query_result.columns(), vec!["id", "name"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(1), Value::String("John Doe".to_string())])
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name"]
         );
+        let row = query_result.next().await?.expect("row 1");
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(2), Value::String("Jane Smith".to_string())])
+            row.to_owned_values()?,
+            vec![Value::I64(1), Value::String("John Doe".to_string())]
         );
-        assert!(query_result.next().await.is_none());
+        let row = query_result.next().await?.expect("row 2");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I64(2), Value::String("Jane Smith".to_string())]
+        );
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
@@ -232,18 +669,23 @@ mod test {
         let mut query_result = connection
             .query("SELECT t, nu, i, r, no FROM t1", &[])
             .await?;
-        assert_eq!(query_result.columns(), vec!["t", "nu", "i", "r", "no"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["t", "nu", "i", "r", "no"]
+        );
+        let row = query_result.next().await?.expect("row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![
                 Value::String("foo".to_string()),
                 Value::I64(123),
                 Value::I64(456),
                 Value::F64(789.123),
                 Value::Bytes(vec![42])
-            ])
+            ]
         );
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
@@ -255,14 +697,14 @@ mod test {
         let mut query_result = connection.query(sql, &[]).await?;
         let mut value: Option<Value> = None;
 
-        assert_eq!(query_result.columns().len(), 1);
+        assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await {
+        if let Some(row) = query_result.next().await? {
             assert_eq!(row.len(), 1);
-
-            value = row.first().cloned();
+            value = Some(row.get_ref(0)?.into_owned());
         }
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(value)
@@ -331,17 +773,291 @@ mod test {
             )
             .await?;
 
+        let row = query_result.next().await?.expect("row");
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![
+            row.to_owned_values()?,
+            vec![
                 Value::I64(1),
                 Value::String("Alice".to_string()),
                 Value::F64(95.5),
-            ])
+            ]
         );
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_and_early_limit_cancellation() -> Result<()> {
+        let driver = Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+
+        // Stream > 2000 rows (spans multiple chunks)
+        let sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3000) SELECT x, 'row_' || x AS label FROM cnt";
+        let mut result = connection.query(sql, &[]).await?;
+        let mut count = 0usize;
+        let mut last_id = 0i64;
+        while let Some(row) = result.next().await? {
+            last_id = row.get::<i64>(0)?;
+            let label = row.get::<&str>(1)?;
+            assert!(label.starts_with("row_"));
+            count += 1;
+        }
+        assert_eq!(count, 3000);
+        assert_eq!(last_id, 3000);
+        drop(result);
+
+        // Early limit cancellation on large scan + subsequent query works cleanly
+        let result = connection.query(sql, &[]).await?;
+        let mut limited = LimitQueryResult::new(result, 50);
+        let mut limited_count = 0usize;
+        while limited.next().await?.is_some() {
+            limited_count += 1;
+        }
+        assert_eq!(limited_count, 50);
+        assert!(limited.truncated());
+        drop(limited);
+
+        let stmt = connection.prepare("SELECT ? + 1 AS res").await?;
+        assert_eq!(
+            stmt.schema().column_names().collect::<Vec<_>>(),
+            vec!["res"]
+        );
+        let mut res = connection.query_prepared(&stmt, &[&41i64]).await?;
+        let row = res.next().await?.expect("row");
+        assert_eq!(row.get::<i64>(0)?, 42);
+        drop(res);
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prepared_batch_metadata_and_dialect() -> Result<()> {
+        use super::*;
+        use rsql_driver::Driver as DynDriverTrait;
+        use sqlparser::parser::Parser;
+
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "rusqlite");
+        assert_eq!(DynDriverTrait::identifier(&driver), "rusqlite");
+        assert_eq!(format!("{driver:?}"), "Driver");
+
+        assert!(TypedDriver::connect(&driver, "not a url").await.is_err());
+        assert!(
+            TypedDriver::connect(&driver, "rusqlite:///nonexistent_rsql_dir_xyz/test.db")
+                .await
+                .is_err()
+        );
+
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        assert!(format!("{conn:?}").contains("Connection"));
+        assert!(conn.is_healthy().await);
+
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'p');
+                 CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id), tag TEXT);
+                 CREATE INDEX idx_children_tag ON children (parent_id, tag);
+                 CREATE VIEW parent_view AS SELECT id, name FROM parents;",
+            )
+            .await?;
+
+        let insert_stmt = conn
+            .prepare("INSERT INTO parents (id, name) VALUES (?, ?)")
+            .await?;
+        let inserted = conn
+            .execute_prepared_refs(&insert_stmt, &[ValueRef::I64(1), ValueRef::Str("Alice")])
+            .await?;
+        assert_eq!(inserted, 1);
+
+        let select_stmt = conn
+            .prepare("SELECT id, name FROM parents WHERE id = ?")
+            .await?;
+        let mut qr = conn
+            .query_prepared_refs(&select_stmt, &[ValueRef::I64(1)])
+            .await?;
+        assert!(format!("{qr:?}").contains("RusqliteQueryResult"));
+        assert!(qr.next().await?.is_some());
+        drop(qr);
+
+        let uncached_stmt = Statement::new("SELECT id, name FROM parents", ResultSchema::empty());
+        let mut qr = conn.query_prepared_refs(&uncached_stmt, &[]).await?;
+        let mut batch_rows = 0usize;
+        while let Some(batch) = qr.next_batch().await? {
+            batch_rows += batch.num_rows();
+        }
+        assert_eq!(batch_rows, 1);
+        drop(qr);
+
+        let big_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200) SELECT x, CASE WHEN x % 2 = 0 THEN NULL ELSE 'v' END AS v FROM cnt";
+        let big_stmt = conn.prepare(big_sql).await?;
+        let mut big_qr = conn.query_prepared_refs(&big_stmt, &[]).await?;
+        assert_eq!(big_qr.schema().len(), 2);
+        let mut total = 0usize;
+        while let Some(batch) = big_qr.next_batch().await? {
+            total += batch.num_rows();
+        }
+        assert_eq!(total, 200);
+        drop(big_qr);
+
+        let metadata = conn.metadata().await?;
+        let schema = metadata
+            .current_catalog()
+            .and_then(rsql_driver::Catalog::current_schema);
+        assert!(schema.is_some());
+        if let Some(schema) = schema {
+            assert!(schema.get("parents").is_some());
+            assert!(schema.get("children").is_some());
+            assert!(schema.get_view("parent_view").is_some());
+        }
+
+        let dialect = conn.dialect();
+        for (sql, expected) in [
+            ("SELECT 1", StatementMetadata::Query),
+            (
+                "INSERT INTO parents VALUES (2, 'b')",
+                StatementMetadata::DML,
+            ),
+            ("CREATE TABLE t2 (id INT)", StatementMetadata::DDL),
+            (
+                "CREATE VIRTUAL TABLE vt USING fts5(content)",
+                StatementMetadata::DDL,
+            ),
+            ("ATTACH DATABASE ':memory:' AS aux", StatementMetadata::DDL),
+            ("PRAGMA table_list", StatementMetadata::Unknown),
+        ] {
+            let stmts = Parser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|e| Error::ConversionError(e.to_string()))?;
+            if let Some(stmt) = stmts.first() {
+                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
+            }
+        }
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cache_eviction_errors_params_and_close() -> Result<()> {
+        use super::*;
+        use rsql_driver::ArrayRef;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        for i in 0..260 {
+            let sql = format!("SELECT {i} AS c{i}");
+            let _ = conn.prepare(&sql).await?;
+        }
+        for i in 260..525 {
+            let sql = format!("SELECT {i} AS q{i}");
+            let mut qr = conn.query_refs(&sql, &[]).await?;
+            let _ = qr.next().await?;
+        }
+
+        assert!(conn.execute_refs("INVALID SQL", &[]).await.is_err());
+        assert!(conn.execute_batch("INVALID SQL").await.is_err());
+        assert!(conn.prepare("INVALID SQL").await.is_err());
+        assert!(conn.query_refs("INVALID SQL", &[]).await.is_err());
+        assert!(
+            conn.query_refs("SELECT json('invalid')", &[])
+                .await
+                .is_err()
+        );
+
+        let stream_err_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 300) SELECT CASE WHEN x = 200 THEN json('bad') ELSE x END FROM cnt";
+        let mut err_qr = conn.query_refs(stream_err_sql, &[]).await?;
+        let mut saw_err = false;
+        loop {
+            match err_qr.next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err);
+        drop(err_qr);
+
+        let bytes = [1u8, 2, 3];
+        let arr = [Value::I32(1)];
+        let all_params = to_rusqlite_params(&[
+            ValueRef::Null,
+            ValueRef::Bool(true),
+            ValueRef::I8(-1),
+            ValueRef::I16(-2),
+            ValueRef::I32(-3),
+            ValueRef::I64(-4),
+            ValueRef::I128(-5),
+            ValueRef::U8(1),
+            ValueRef::U16(2),
+            ValueRef::U32(3),
+            ValueRef::U64(4),
+            ValueRef::U128(5),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("hi"),
+            ValueRef::Bytes(&bytes),
+            ValueRef::Array(ArrayRef::Borrowed(&arr)),
+        ]);
+        assert_eq!(all_params.len(), 17);
+
+        conn.close().await?;
+        conn.close().await?;
+        assert!(!conn.is_healthy().await);
+        assert!(conn.execute_refs("SELECT 1", &[]).await.is_err());
+        assert!(conn.query_refs("SELECT 1", &[]).await.is_err());
+        assert!(conn.prepare("SELECT 1").await.is_err());
+        assert!(conn.execute_batch("SELECT 1").await.is_err());
+
+        let unclosed = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        drop(unclosed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_rusqlite_error_variants() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy,
+                extended_code: 5,
+            },
+            None,
+        );
+        let mapped = super::map_rusqlite_error(busy);
+        assert!(mapped.is_retryable());
+        assert_eq!(mapped.sqlstate(), Some("5"));
+
+        let locked = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseLocked,
+                extended_code: 6,
+            },
+            None,
+        );
+        assert!(super::map_rusqlite_error(locked).is_retryable());
+
+        let constraint = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: 19,
+            },
+            None,
+        );
+        let mapped = super::map_rusqlite_error(constraint);
+        assert!(!mapped.is_retryable());
+        assert_eq!(mapped.sqlstate(), Some("19"));
+
+        let other = rusqlite::Error::QueryReturnedNoRows;
+        assert!(matches!(
+            super::map_rusqlite_error(other),
+            super::IoError(_)
+        ));
     }
 }

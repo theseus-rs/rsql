@@ -11,7 +11,7 @@ use indoc::indoc;
 #[cfg(target_os = "linux")]
 use jiff::civil;
 #[cfg(target_os = "linux")]
-use rsql_driver::{Connection, Driver, Value};
+use rsql_driver::{Connection, ConnectionExt, Driver, QueryResult, QueryResultExt, Value};
 #[cfg(target_os = "linux")]
 use serde_json::json;
 #[cfg(target_os = "linux")]
@@ -31,7 +31,7 @@ async fn test_mysql_driver() -> anyhow::Result<()> {
     let mut connection = rsql_driver_mysql::Driver
         .connect(database_url.as_str())
         .await?;
-    assert_eq!(database_url, connection.url().as_str());
+    assert_eq!(database_url, connection.url());
 
     test_connection_interface(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
@@ -53,12 +53,20 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
     assert_eq!(rows, 1);
 
     let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
-    assert_eq!(query_result.columns(), vec!["id", "name"]);
     assert_eq!(
-        query_result.next().await.cloned(),
-        Some(vec![Value::I16(1), Value::String("foo".to_string())])
+        query_result.schema().column_names().collect::<Vec<_>>(),
+        vec!["id", "name"]
     );
-    assert!(query_result.next().await.is_none());
+    let row = query_result
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("row"))?;
+    assert_eq!(
+        row.to_owned_values()?,
+        vec![Value::I32(1), Value::String("foo".to_string())]
+    );
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     let metadata = connection.metadata().await?;
     let catalog = metadata
@@ -67,7 +75,7 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
     let schema = catalog
         .current_schema()
         .ok_or_else(|| anyhow::anyhow!("schema"))?;
-    assert!(schema.tables().iter().any(|table| table.name() == "person"));
+    assert!(schema.tables().any(|table| table.name() == "person"));
 
     Ok(())
 }
@@ -123,16 +131,20 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
               FROM data_types
         "};
     let mut query_result = connection.query(sql, &[]).await?;
+    let row = query_result
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("row"))?;
     assert_eq!(
-        query_result.next().await.cloned(),
-        Some(vec![
+        row.to_owned_values()?,
+        vec![
             Value::String("a".to_string()),
             Value::String("foo".to_string()),
             Value::String("foo".to_string()),
             Value::Bytes(b"foo".to_vec()),
             Value::Bytes(b"foo".to_vec()),
             Value::Bytes(b"foo".to_vec()),
-            Value::I16(127),
+            Value::I8(127),
             Value::I16(32_767),
             Value::I32(8_388_607),
             Value::I32(2_147_483_647),
@@ -140,15 +152,15 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
             Value::U64(18_446_744_073_709_551_615),
             Value::Decimal(rust_decimal::Decimal::from_str("123.45")?),
             Value::F32(123.0),
-            Value::F32(123.0),
+            Value::F64(123.0),
             Value::Date(civil::date(2022, 1, 1)),
             Value::Time(civil::time(14, 30, 0, 0)),
             Value::DateTime(civil::datetime(2022, 1, 1, 14, 30, 0, 0)),
             Value::DateTime(civil::datetime(2022, 1, 1, 14, 30, 0, 0)),
             Value::from(json!({"key": "value"}))
-        ])
+        ]
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
 
     Ok(())
 }

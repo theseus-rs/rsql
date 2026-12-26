@@ -12,5 +12,5 @@ mod metadata;
 mod results;
 mod value;
 
-pub use driver::Connection;
-pub use driver::get_table_name;
+pub use driver::{Connection, get_table_name};
+pub use results::PolarsQueryResult;

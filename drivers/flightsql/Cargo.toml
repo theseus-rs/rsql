@@ -16,11 +16,10 @@ workspace = true
 [dependencies]
 arrow-array = { workspace = true }
 arrow-flight = { workspace = true, features = ["flight-sql"] }
-async-trait = { workspace = true }
 file_type = { workspace = true }
 futures-util = { workspace = true }
 jiff = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 tonic = { workspace = true }
 url = { workspace = true }
 
@@ -28,4 +27,4 @@ url = { workspace = true }
 anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["arrow_flightsql"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "rt"] }

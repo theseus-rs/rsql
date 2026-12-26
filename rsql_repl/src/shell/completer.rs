@@ -1,5 +1,5 @@
 use std::matches;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rsql_core::Configuration;
 use rsql_drivers::{Metadata, Table};
@@ -193,22 +193,32 @@ impl Default for Suggestion {
 
 #[derive(Debug)]
 pub struct ReplCompleter {
-    metadata: Metadata,
+    metadata: Arc<Metadata>,
     smart_completions: bool,
 }
 
 impl ReplCompleter {
-    pub const fn with_config(configuration: &Configuration, metadata: Metadata) -> Self {
+    pub const fn with_config(configuration: &Configuration, metadata: Arc<Metadata>) -> Self {
         let mut completer = Self::new(metadata);
         completer.smart_completions = configuration.smart_completions;
         completer
     }
 
-    pub const fn new(metadata: Metadata) -> Self {
+    pub const fn new(metadata: Arc<Metadata>) -> Self {
         Self {
             metadata,
             smart_completions: true,
         }
+    }
+
+    pub(crate) fn set_metadata(&mut self, metadata: Arc<Metadata>) {
+        if !Arc::ptr_eq(&self.metadata, &metadata) {
+            self.metadata = metadata;
+        }
+    }
+
+    pub(crate) const fn set_smart_completions(&mut self, smart_completions: bool) {
+        self.smart_completions = smart_completions;
     }
 
     /// identifies table names and aliases in `tokens`
@@ -400,7 +410,6 @@ impl ReplCompleter {
                 .map_or_default(|schema| {
                     schema
                         .tables()
-                        .iter()
                         .filter(|table| table.name().starts_with(starts_with.trim()))
                         .map(|table| Pair {
                             display: format!("Table: {}", table.name()),
@@ -418,7 +427,6 @@ impl ReplCompleter {
                     };
                     table
                         .columns()
-                        .into_iter()
                         .filter(|column| column.name().starts_with(&prefix))
                         .map(|column| Pair {
                             display: format!("Column: {}", column.name()),
@@ -444,7 +452,6 @@ impl ReplCompleter {
             Suggestion::Schema => self.metadata.current_catalog().map_or_default(|catalog| {
                 catalog
                     .schemas()
-                    .iter()
                     .map(|schema| Pair {
                         display: format!("Schema: {}", schema.name()),
                         replacement: schema.name().to_string(),
@@ -783,7 +790,7 @@ mod test {
         assert!(candidates.iter().any(|c| c.replacement() == "orders"));
     }
 
-    fn create_mock_metadata() -> Metadata {
+    fn create_mock_metadata() -> Arc<Metadata> {
         let mut schema = Schema::new("public", true);
         let mut users_table = Table::new("users");
         users_table.add_column(Column::new("id", "INT", false, None));
@@ -801,7 +808,7 @@ mod test {
         let mut catalog = Catalog::new("default", true);
         catalog.add(schema);
         metadata.add(catalog);
-        metadata
+        Arc::new(metadata)
     }
 
     #[test]

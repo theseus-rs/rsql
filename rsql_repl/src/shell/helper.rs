@@ -7,6 +7,7 @@ use rustyline::completion::Completer;
 use rustyline::hint::{Hinter, HistoryHinter};
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Context, Helper};
+use std::sync::Arc;
 
 pub(crate) struct ReplHelper {
     pub(crate) highlighter: Highlighter,
@@ -16,7 +17,7 @@ pub(crate) struct ReplHelper {
 impl ReplHelper {
     #[cfg(test)]
     pub(crate) fn new(configuration: &Configuration) -> Self {
-        Self::new_with_metadata(configuration, Metadata::default())
+        Self::new_with_metadata(configuration, Arc::new(Metadata::default()))
     }
 
     pub(crate) async fn with_connection(
@@ -29,7 +30,10 @@ impl ReplHelper {
         ))
     }
 
-    pub(crate) fn new_with_metadata(configuration: &Configuration, metadata: Metadata) -> Self {
+    pub(crate) fn new_with_metadata(
+        configuration: &Configuration,
+        metadata: Arc<Metadata>,
+    ) -> Self {
         let options = configuration.get_formatter_options();
         let highlighter = Highlighter::new(&options, "sql");
         let completer = ReplCompleter::with_config(configuration, metadata);

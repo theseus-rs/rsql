@@ -1,37 +1,59 @@
 use crate::error::{Error, Result};
-use crate::{Metadata, ToSql, Value};
-use async_trait::async_trait;
-use sqlparser::ast::{Query, SetExpr, Statement, TableFactor};
-use sqlparser::dialect::{Dialect, GenericDialect};
-use sqlparser::parser::Parser;
-
-use i18n_inflector::language_profile;
+use crate::metadata::Metadata;
+use crate::result::{BoxQueryResult, QueryResult, QueryResultExt};
+use crate::row::FromRow;
+use crate::schema::ResultSchema;
+use crate::statement::Statement;
+use crate::to_sql::{ToSql, collect_params};
+use crate::value::{Value, ValueRef};
 use jiff::civil::DateTime;
 use jiff::tz::Offset;
-use jiff::{Timestamp, ToSpan};
+use jiff::{Span, Timestamp, ToSpan};
+use std::borrow::Cow;
 use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
-/// A single row of a query result.
-pub type Row = Vec<Value>;
+#[cfg(feature = "metadata-inference")]
+use i18n_inflector::language_profile;
+#[cfg(feature = "sql-parse")]
+use sqlparser::ast::{Query, SetExpr, Statement as SqlStatement, TableFactor};
+#[cfg(feature = "sql-parse")]
+use sqlparser::dialect::{Dialect, GenericDialect};
+#[cfg(feature = "sql-parse")]
+use sqlparser::parser::Parser;
+
+/// Boxed `Send` future alias used on the dyn-erased [`Connection`], [`Transaction`], and
+/// [`Driver`](crate::Driver) traits.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Convert `?` placeholders to numbered `$1, $2, ...` placeholders.
-/// Used by PostgreSQL-family drivers.
+///
+/// Returns [`Cow::Borrowed`] with zero heap allocation when `sql` contains no `?`.
 #[must_use]
-pub fn convert_to_numbered_placeholders(sql: &str) -> String {
+pub fn convert_to_numbered_placeholders(sql: &str) -> Cow<'_, str> {
     convert_question_marks(sql, "$")
 }
 
 /// Convert `?` placeholders to numbered `@P1, @P2, ...` placeholders.
-/// Used by SQL Server (tiberius) drivers.
+///
+/// Returns [`Cow::Borrowed`] with zero heap allocation when `sql` contains no `?`.
 #[must_use]
-pub fn convert_to_at_placeholders(sql: &str) -> String {
+pub fn convert_to_at_placeholders(sql: &str) -> Cow<'_, str> {
     convert_question_marks(sql, "@P")
 }
 
-fn convert_question_marks(sql: &str, prefix: &str) -> String {
-    let mut result = String::with_capacity(sql.len());
+fn convert_question_marks<'a>(sql: &'a str, prefix: &str) -> Cow<'a, str> {
+    if !sql.contains('?') {
+        return Cow::Borrowed(sql);
+    }
+
+    let mut result = String::with_capacity(sql.len() + 16);
     let mut param_index = 0u32;
     let mut chars = sql.chars();
+    let mut replaced = false;
+
     while let Some(ch) = chars.next() {
         match ch {
             '\'' => {
@@ -53,117 +75,20 @@ fn convert_question_marks(sql: &str, prefix: &str) -> String {
                 }
             }
             '?' => {
+                replaced = true;
                 param_index += 1;
                 result.push_str(prefix);
-                result.push_str(&param_index.to_string());
+                let mut buf = itoa::Buffer::new();
+                result.push_str(buf.format(param_index));
             }
             _ => result.push(ch),
         }
     }
-    result
-}
 
-/// Results from a query.
-#[async_trait]
-pub trait QueryResult: Debug + Send + Sync {
-    /// Returns the column names of the query result.
-    fn columns(&self) -> &[String];
-
-    /// Returns the next row in the query result, or `None` if there are no more rows.
-    async fn next(&mut self) -> Option<&Row>;
-
-    /// Returns `true` if additional rows existed beyond the configured row limit.
-    fn truncated(&self) -> bool {
-        false
-    }
-}
-
-/// Query result with a limit.
-#[derive(Debug)]
-pub struct LimitQueryResult {
-    inner: Box<dyn QueryResult>,
-    row_index: usize,
-    limit: usize,
-    checked_truncation: bool,
-    truncated: bool,
-}
-
-impl LimitQueryResult {
-    /// Creates a new [`LimitQueryResult`] wrapping `inner` and returning at most `limit` rows.
-    #[must_use]
-    pub fn new(inner: Box<dyn QueryResult>, limit: usize) -> Self {
-        Self {
-            inner,
-            row_index: 0,
-            limit,
-            checked_truncation: false,
-            truncated: false,
-        }
-    }
-}
-
-#[async_trait]
-impl QueryResult for LimitQueryResult {
-    fn columns(&self) -> &[String] {
-        self.inner.columns()
-    }
-
-    async fn next(&mut self) -> Option<&Row> {
-        if self.row_index >= self.limit {
-            if !self.checked_truncation {
-                self.checked_truncation = true;
-                if self.inner.next().await.is_some() {
-                    self.truncated = true;
-                }
-            }
-            return None;
-        }
-
-        let value = self.inner.next().await;
-        if value.is_some() {
-            self.row_index += 1;
-        }
-        value
-    }
-
-    fn truncated(&self) -> bool {
-        self.truncated || self.inner.truncated()
-    }
-}
-
-/// In-memory query result.
-#[derive(Clone, Debug, Default)]
-pub struct MemoryQueryResult {
-    columns: Vec<String>,
-    row_index: usize,
-    rows: Vec<Row>,
-}
-
-impl MemoryQueryResult {
-    /// Creates a new [`MemoryQueryResult`] with the given column names and rows.
-    #[must_use]
-    pub const fn new(columns: Vec<String>, rows: Vec<Row>) -> Self {
-        Self {
-            columns,
-            row_index: 0,
-            rows,
-        }
-    }
-}
-
-#[async_trait]
-impl QueryResult for MemoryQueryResult {
-    fn columns(&self) -> &[String] {
-        &self.columns
-    }
-
-    async fn next(&mut self) -> Option<&Row> {
-        if self.row_index >= self.rows.len() {
-            return None;
-        }
-        let row = &self.rows[self.row_index];
-        self.row_index += 1;
-        Some(row)
+    if replaced {
+        Cow::Owned(result)
+    } else {
+        Cow::Borrowed(sql)
     }
 }
 
@@ -171,6 +96,7 @@ impl QueryResult for MemoryQueryResult {
 ///
 /// Rejects DML, DDL, data-modifying CTEs, `SELECT ... INTO`, locking clauses, `COPY`, `ATTACH`,
 /// `PRAGMA` assignments, multi-statement writes, and unparseable SQL.
+#[cfg(feature = "sql-parse")]
 #[must_use]
 pub fn is_read_only_sql(dialect: &dyn Dialect, sql: &str) -> bool {
     let Ok(statements) = Parser::parse_sql(dialect, sql) else {
@@ -182,23 +108,24 @@ pub fn is_read_only_sql(dialect: &dyn Dialect, sql: &str) -> bool {
     statements.iter().all(is_read_only_statement)
 }
 
-fn is_read_only_statement(statement: &Statement) -> bool {
+#[cfg(feature = "sql-parse")]
+fn is_read_only_statement(statement: &SqlStatement) -> bool {
     match statement {
-        Statement::Query(query) => is_read_only_query(query),
-        Statement::Explain { statement, .. } => is_read_only_statement(statement),
-        Statement::ExplainTable { .. }
-        | Statement::ShowTables { .. }
-        | Statement::ShowColumns { .. }
-        | Statement::ShowDatabases { .. }
-        | Statement::ShowSchemas { .. }
-        | Statement::ShowViews { .. }
-        | Statement::ShowCreate { .. }
-        | Statement::ShowFunctions { .. }
-        | Statement::ShowVariable { .. }
-        | Statement::ShowVariables { .. }
-        | Statement::ShowStatus { .. }
-        | Statement::ShowCollation { .. } => true,
-        Statement::Pragma {
+        SqlStatement::Query(query) => is_read_only_query(query),
+        SqlStatement::Explain { statement, .. } => is_read_only_statement(statement),
+        SqlStatement::ExplainTable { .. }
+        | SqlStatement::ShowTables { .. }
+        | SqlStatement::ShowColumns { .. }
+        | SqlStatement::ShowDatabases { .. }
+        | SqlStatement::ShowSchemas { .. }
+        | SqlStatement::ShowViews { .. }
+        | SqlStatement::ShowCreate { .. }
+        | SqlStatement::ShowFunctions { .. }
+        | SqlStatement::ShowVariable { .. }
+        | SqlStatement::ShowVariables { .. }
+        | SqlStatement::ShowStatus { .. }
+        | SqlStatement::ShowCollation { .. } => true,
+        SqlStatement::Pragma {
             name,
             value,
             is_eq: false,
@@ -232,6 +159,7 @@ fn is_read_only_statement(statement: &Statement) -> bool {
     }
 }
 
+#[cfg(feature = "sql-parse")]
 fn is_read_only_query(query: &Query) -> bool {
     if !query.locks.is_empty() {
         return false;
@@ -247,6 +175,7 @@ fn is_read_only_query(query: &Query) -> bool {
     is_read_only_set_expr(&query.body)
 }
 
+#[cfg(feature = "sql-parse")]
 fn is_read_only_set_expr(expr: &SetExpr) -> bool {
     match expr {
         SetExpr::Select(select) => {
@@ -270,6 +199,7 @@ fn is_read_only_set_expr(expr: &SetExpr) -> bool {
     }
 }
 
+#[cfg(feature = "sql-parse")]
 fn is_read_only_table_factor(factor: &TableFactor) -> bool {
     match factor {
         TableFactor::Derived { subquery, .. } => is_read_only_query(subquery),
@@ -287,7 +217,7 @@ fn is_read_only_table_factor(factor: &TableFactor) -> bool {
 }
 
 /// Classification of a parsed SQL statement.
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StatementMetadata {
     /// Data Definition Language statement (e.g. `CREATE`, `ALTER`, `DROP`).
     DDL,
@@ -299,52 +229,369 @@ pub enum StatementMetadata {
     Unknown,
 }
 
-/// Connection to a data source.
-#[async_trait]
-pub trait Connection: Debug + Send + Sync {
-    /// Returns the connection URL.
-    fn url(&self) -> &String;
+/// Default SQL statement classification helper shared by drivers.
+#[cfg(feature = "sql-parse")]
+#[must_use]
+pub const fn default_match_statement(statement: &SqlStatement) -> StatementMetadata {
+    match statement {
+        SqlStatement::CreateSchema { .. }
+        | SqlStatement::CreateDatabase { .. }
+        | SqlStatement::CreateView { .. }
+        | SqlStatement::CreateIndex(_)
+        | SqlStatement::CreateTable(_)
+        | SqlStatement::CreateSequence { .. }
+        | SqlStatement::AlterTable { .. }
+        | SqlStatement::AlterIndex { .. }
+        | SqlStatement::Drop { .. } => StatementMetadata::DDL,
+        SqlStatement::Query(_) => StatementMetadata::Query,
+        SqlStatement::Insert(_) | SqlStatement::Update { .. } | SqlStatement::Delete(_) => {
+            StatementMetadata::DML
+        }
+        _ => StatementMetadata::Unknown,
+    }
+}
 
-    /// Executes a SQL statement with the given parameters and returns the number of affected rows.
+/// An active database transaction (see also [`SqlTransaction::begin`]).
+///
+/// Dropping a [`Transaction`] without calling [`Transaction::commit`] rolls back (or flags the
+/// underlying connection for rollback/cleanup).
+pub trait Transaction: Debug + Send {
+    /// Executes a SQL statement with zero-copy [`ValueRef`] parameters inside this transaction.
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p;
+
+    /// Executes a SQL query with zero-copy [`ValueRef`] parameters inside this transaction.
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p;
+
+    /// Prepares a SQL statement on the transactional connection.
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p;
+
+    /// Executes a prepared statement inside this transaction.
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p;
+
+    /// Queries a prepared statement inside this transaction.
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p;
+
+    /// Commits the transaction.
+    fn commit(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+
+    /// Explicitly rolls back the transaction.
+    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+}
+
+/// Default SQL-command-based transaction wrapper (`BEGIN` / `COMMIT` / `ROLLBACK`) for drivers
+/// that execute transaction control via SQL statements on `&mut dyn Connection`.
+#[derive(Debug)]
+pub struct SqlTransaction<'c, C: ?Sized> {
+    connection: &'c mut C,
+    finished: bool,
+}
+
+impl<'c, C: Connection + ?Sized> SqlTransaction<'c, C> {
+    /// Starts a transaction by executing `BEGIN` on `connection`.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the statement fails to execute.
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64>;
+    /// Returns an error if executing `BEGIN` fails.
+    pub async fn begin(connection: &'c mut C) -> Result<Self> {
+        connection.execute_refs("BEGIN", &[]).await?;
+        Ok(Self {
+            connection,
+            finished: false,
+        })
+    }
 
-    /// Executes a SQL query with the given parameters and returns a [`QueryResult`].
+    /// Executes a SQL statement with `&[&dyn ToSql]` parameters inside the transaction.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the query fails to execute.
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>>;
+    /// Returns an error if execution fails.
+    pub async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
+        let refs = collect_params(params);
+        self.connection.execute_refs(sql, &refs).await
+    }
 
-    /// Closes the connection and releases any associated resources.
+    /// Executes a SQL query with `&[&dyn ToSql]` parameters inside the transaction.
     ///
     /// # Errors
+    /// Returns an error if the query fails.
+    pub async fn query<'a>(
+        &'a mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<BoxQueryResult<'a>> {
+        let refs = collect_params(params);
+        self.connection.query_refs(sql, &refs).await
+    }
+
+    /// Commits the transaction.
     ///
-    /// Returns an error if closing the connection fails.
-    async fn close(&mut self) -> Result<()> {
+    /// # Errors
+    /// Returns an error if executing `COMMIT` fails.
+    pub async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        self.connection.execute_refs("COMMIT", &[]).await?;
         Ok(())
     }
 
-    /// Retrieves schema and table [`Metadata`] for the connected data source.
+    /// Rolls back the transaction.
     ///
     /// # Errors
-    ///
-    /// Returns an error if metadata retrieval fails.
-    async fn metadata(&mut self) -> Result<Metadata> {
-        let dialect = self.dialect();
-        let metadata = Metadata::with_dialect(dialect);
-        Ok(metadata)
+    /// Returns an error if executing `ROLLBACK` fails.
+    pub async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        self.connection.execute_refs("ROLLBACK", &[]).await?;
+        Ok(())
+    }
+}
+
+/// Zero-boxing concrete connection trait for static/generic high-performance service consumers.
+///
+/// Drivers implementing [`TypedConnection`] automatically get dyn-erased [`Connection`] support
+/// via [`DynConnection`].
+pub trait TypedConnection: Debug + Send {
+    /// Concrete streaming query result type borrowing this connection.
+    type QueryResult<'c>: QueryResult + Unpin + 'c
+    where
+        Self: 'c;
+
+    /// Returns the connection URL.
+    fn url(&self) -> &str;
+
+    /// Executes a SQL statement with zero-copy borrowed [`ValueRef`] parameters.
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p;
+
+    /// Executes a SQL query and returns a streaming [`QueryResult`] borrowing this connection.
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+    where
+        'c: 'p;
+
+    /// Prepares a SQL statement and returns an unbound [`Statement`] handle.
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> impl Future<Output = Result<Statement>> + Send
+    where
+        'c: 'p,
+    {
+        async move { Ok(Statement::new(sql, ResultSchema::empty())) }
+    }
+
+    /// Executes a previously prepared [`Statement`].
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        async move { self.execute_refs(stmt.sql(), params).await }
+    }
+
+    /// Queries a previously prepared [`Statement`].
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        async move { self.query_refs(stmt.sql(), params).await }
+    }
+
+    /// Executes a multi-statement SQL batch (e.g. migrations or bulk DDL/DML scripts).
+    fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        async move { self.execute_refs(sql, &[]).await }
+    }
+
+    /// Closes the connection and releases resources.
+    fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Lightweight health probe used by [`Pool`](crate::Pool) before/after checkout.
+    fn is_healthy(&mut self) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
+    /// Retrieves schema and table [`Metadata`] wrapped in `Arc`.
+    fn metadata(&mut self) -> impl Future<Output = Result<Arc<Metadata>>> + Send {
+        async move {
+            #[cfg(feature = "sql-parse")]
+            let metadata = Metadata::with_dialect(self.dialect());
+            #[cfg(not(feature = "sql-parse"))]
+            let metadata = Metadata::new();
+            Ok(Arc::new(metadata))
+        }
     }
 
     /// Returns the SQL [`Dialect`] used by this connection.
+    #[cfg(feature = "sql-parse")]
+    fn dialect(&self) -> Box<dyn Dialect> {
+        Box::new(GenericDialect)
+    }
+
+    /// Classifies a parsed SQL statement, allowing drivers to customize statement detection.
+    #[cfg(feature = "sql-parse")]
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        default_match_statement(statement)
+    }
+
+    /// Parses a SQL string and classifies it as [`StatementMetadata`].
+    #[cfg(feature = "sql-parse")]
+    fn parse_sql(&self, sql: &str) -> StatementMetadata {
+        let statements = Parser::parse_sql(self.dialect().as_ref(), sql).unwrap_or_default();
+        if let Some(statement) = statements.first() {
+            self.match_statement(statement)
+        } else if sql.len() > 6
+            && sql
+                .get(..6)
+                .is_some_and(|command| command.eq_ignore_ascii_case("select"))
+        {
+            StatementMetadata::Query
+        } else {
+            StatementMetadata::Unknown
+        }
+    }
+
+    /// Returns `true` if every statement in `sql` is permitted in read-only mode.
+    #[cfg(feature = "sql-parse")]
+    fn is_read_only_sql(&self, sql: &str) -> bool {
+        is_read_only_sql(self.dialect().as_ref(), sql)
+    }
+}
+
+/// Dyn-compatible connection to a data source.
+///
+/// Single-session `&mut self` connection supporting streaming [`BoxQueryResult`], zero-copy
+/// [`ValueRef`] parameters, unbound [`Statement`] handles, batch execution, and shared
+/// `Arc<Metadata>`.
+pub trait Connection: Debug + Send {
+    /// Returns the connection URL.
+    fn url(&self) -> &str;
+
+    /// Executes a SQL statement with zero-copy borrowed [`ValueRef`] parameters.
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p;
+
+    /// Executes a SQL query with zero-copy borrowed [`ValueRef`] parameters and returns a
+    /// streaming [`BoxQueryResult`] borrowing this connection.
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p;
+
+    /// Prepares a SQL statement and returns an unbound [`Statement`] handle.
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        let sql_owned: Arc<str> = Arc::from(sql);
+        Box::pin(async move { Ok(Statement::new(sql_owned, ResultSchema::empty())) })
+    }
+
+    /// Executes a previously prepared [`Statement`] with borrowed parameters.
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.execute_refs(stmt.sql(), params)
+    }
+
+    /// Queries a previously prepared [`Statement`] with borrowed parameters.
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.query_refs(stmt.sql(), params)
+    }
+
+    /// Executes a multi-statement SQL batch.
+    fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.execute_refs(sql, &[])
+    }
+
+    /// Closes the connection and releases any associated resources.
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Lightweight health probe used by connection pools.
+    fn is_healthy(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    /// Retrieves schema and table [`Metadata`] wrapped in `Arc`.
+    fn metadata(&mut self) -> BoxFuture<'_, Result<Arc<Metadata>>> {
+        #[cfg(feature = "sql-parse")]
+        let metadata = Metadata::with_dialect(self.dialect());
+        #[cfg(not(feature = "sql-parse"))]
+        let metadata = Metadata::new();
+        Box::pin(async move { Ok(Arc::new(metadata)) })
+    }
+
+    /// Returns the SQL [`Dialect`] used by this connection.
+    #[cfg(feature = "sql-parse")]
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(GenericDialect)
     }
 
     /// Parses a SQL string and classifies it as [`StatementMetadata`].
+    #[cfg(feature = "sql-parse")]
     fn parse_sql(&self, sql: &str) -> StatementMetadata {
         let statements = Parser::parse_sql(self.dialect().as_ref(), sql).unwrap_or_default();
 
@@ -361,52 +608,612 @@ pub trait Connection: Debug + Send + Sync {
         }
     }
 
-    /// Classifies a parsed SQL [`Statement`] using the default mapping.
-    fn default_match_statement(&self, statement: &Statement) -> StatementMetadata {
-        match statement {
-            Statement::CreateSchema { .. }
-            | Statement::CreateDatabase { .. }
-            | Statement::CreateView { .. }
-            | Statement::CreateIndex(_)
-            | Statement::CreateTable(_)
-            | Statement::CreateSequence { .. }
-            | Statement::AlterTable { .. }
-            | Statement::AlterIndex { .. }
-            | Statement::Drop { .. } => StatementMetadata::DDL,
-            Statement::Query(_) => StatementMetadata::Query,
-            Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => {
-                StatementMetadata::DML
-            }
-            _ => StatementMetadata::Unknown,
-        }
+    /// Classifies a parsed SQL statement using the default mapping.
+    #[cfg(feature = "sql-parse")]
+    fn default_match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        default_match_statement(statement)
     }
 
-    /// Classifies a parsed SQL [`Statement`], allowing drivers to customize statement detection.
-    fn match_statement(&self, statement: &Statement) -> StatementMetadata {
+    /// Classifies a parsed SQL statement, allowing drivers to customize statement detection.
+    #[cfg(feature = "sql-parse")]
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
         self.default_match_statement(statement)
     }
 
     /// Returns `true` if every statement in `sql` is permitted in read-only mode.
+    #[cfg(feature = "sql-parse")]
     fn is_read_only_sql(&self, sql: &str) -> bool {
         is_read_only_sql(self.dialect().as_ref(), sql)
     }
 }
 
-/// A [`Connection`] wrapper that caches [`Metadata`] with a one-minute TTL.
+/// Blanket adapter exposing any concrete [`TypedConnection`] as a dyn [`Connection`].
+#[derive(Debug)]
+pub struct DynConnection<C>(pub C);
+
+impl<C> DynConnection<C> {
+    /// Wraps a concrete [`TypedConnection`].
+    #[must_use]
+    pub const fn new(inner: C) -> Self {
+        Self(inner)
+    }
+
+    /// Unwraps and returns the inner concrete connection.
+    #[must_use]
+    pub fn into_inner(self) -> C {
+        self.0
+    }
+}
+
+impl<C: TypedConnection + 'static> Connection for DynConnection<C> {
+    fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_refs(sql, params))
+    }
+
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            let res = self.0.query_refs(sql, params).await?;
+            let boxed: BoxQueryResult<'c> = Box::pin(res);
+            Ok(boxed)
+        })
+    }
+
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.prepare(sql))
+    }
+
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_prepared_refs(stmt, params))
+    }
+
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            let res = self.0.query_prepared_refs(stmt, params).await?;
+            let boxed: BoxQueryResult<'c> = Box::pin(res);
+            Ok(boxed)
+        })
+    }
+
+    fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_batch(sql))
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.0.close())
+    }
+
+    fn is_healthy(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(self.0.is_healthy())
+    }
+
+    fn metadata(&mut self) -> BoxFuture<'_, Result<Arc<Metadata>>> {
+        Box::pin(self.0.metadata())
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn dialect(&self) -> Box<dyn Dialect> {
+        self.0.dialect()
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn parse_sql(&self, sql: &str) -> StatementMetadata {
+        self.0.parse_sql(sql)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        self.0.match_statement(statement)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn is_read_only_sql(&self, sql: &str) -> bool {
+        self.0.is_read_only_sql(sql)
+    }
+}
+
+/// Borrowing adapter exposing `&mut C` (where `C: TypedConnection`) as `&mut dyn Connection`
+/// with zero allocation (useful for shared metadata helpers).
+#[derive(Debug)]
+pub struct DynConnectionRef<'a, C: ?Sized>(pub &'a mut C);
+
+impl<C: TypedConnection + ?Sized> Connection for DynConnectionRef<'_, C> {
+    fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_refs(sql, params))
+    }
+
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            let res = self.0.query_refs(sql, params).await?;
+            let boxed: BoxQueryResult<'c> = Box::pin(res);
+            Ok(boxed)
+        })
+    }
+
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.prepare(sql))
+    }
+
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_prepared_refs(stmt, params))
+    }
+
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            let res = self.0.query_prepared_refs(stmt, params).await?;
+            let boxed: BoxQueryResult<'c> = Box::pin(res);
+            Ok(boxed)
+        })
+    }
+
+    fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_batch(sql))
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.0.close())
+    }
+
+    fn is_healthy(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(self.0.is_healthy())
+    }
+
+    fn metadata(&mut self) -> BoxFuture<'_, Result<Arc<Metadata>>> {
+        Box::pin(self.0.metadata())
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn dialect(&self) -> Box<dyn Dialect> {
+        self.0.dialect()
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn parse_sql(&self, sql: &str) -> StatementMetadata {
+        self.0.parse_sql(sql)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        self.0.match_statement(statement)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn is_read_only_sql(&self, sql: &str) -> bool {
+        self.0.is_read_only_sql(sql)
+    }
+}
+
+/// Ergonomic extension methods on [`Connection`] (and `dyn Connection`) accepting `&[&dyn ToSql]`
+/// with stack-allocated zero-copy [`ValueRef`] collection, typed `FromRow` queries, and RAII
+/// transactions.
+pub trait ConnectionExt: Connection {
+    /// Executes a SQL statement with `&[&dyn ToSql]` parameters (zero heap cloning of strings/bytes).
+    fn execute<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.execute_refs(sql, &refs).await
+        }
+    }
+
+    /// Executes a SQL query with `&[&dyn ToSql]` parameters and returns a streaming result cursor.
+    fn query<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<BoxQueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.query_refs(sql, &refs).await
+        }
+    }
+
+    /// Executes a previously prepared [`Statement`] with `&[&dyn ToSql]` parameters.
+    fn execute_prepared<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.execute_prepared_refs(stmt, &refs).await
+        }
+    }
+
+    /// Queries a previously prepared [`Statement`] with `&[&dyn ToSql]` parameters.
+    fn query_prepared<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<BoxQueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.query_prepared_refs(stmt, &refs).await
+        }
+    }
+
+    /// Executes a query and decodes all returned rows into `Vec<T>` via [`FromRow`].
+    fn query_as<'c, 'p, T>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<Vec<T>>> + Send
+    where
+        'c: 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_all_as::<T>().await
+        }
+    }
+
+    /// Executes a query and decodes the first row into `T`.
+    fn query_one_as<'c, 'p, T>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<T>> + Send
+    where
+        'c: 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_one_as::<T>().await
+        }
+    }
+
+    /// Executes a query and decodes the first row into `Option<T>`.
+    fn query_optional_as<'c, 'p, T>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<Option<T>>> + Send
+    where
+        'c: 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_optional_as::<T>().await
+        }
+    }
+
+    /// Starts an RAII SQL transaction on this connection.
+    fn begin(&mut self) -> impl Future<Output = Result<SqlTransaction<'_, Self>>> + Send {
+        SqlTransaction::begin(self)
+    }
+
+    /// Executes a query with a cooperative timeout (returns [`Error::Cancelled`] on timeout).
+    #[cfg(not(target_family = "wasm"))]
+    fn query_with_timeout<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+        timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<BoxQueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            tokio::time::timeout(timeout, self.query(sql, params))
+                .await
+                .map_err(|_elapsed| {
+                    Error::Cancelled(format!("query timed out after {timeout:?}"))
+                })?
+        }
+    }
+}
+
+impl<C: Connection + ?Sized> ConnectionExt for C {}
+
+/// Ergonomic extension methods on concrete [`TypedConnection`]s (zero dyn boxing).
+pub trait TypedConnectionExt: TypedConnection {
+    /// Executes a SQL statement with `&[&dyn ToSql]` parameters (zero boxing, zero payload cloning).
+    fn execute<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.execute_refs(sql, &refs).await
+        }
+    }
+
+    /// Executes a SQL query with `&[&dyn ToSql]` parameters (zero boxing, zero payload cloning).
+    fn query<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.query_refs(sql, &refs).await
+        }
+    }
+
+    /// Executes a prepared [`Statement`] with `&[&dyn ToSql]` parameters.
+    fn execute_prepared<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.execute_prepared_refs(stmt, &refs).await
+        }
+    }
+
+    /// Queries a prepared [`Statement`] with `&[&dyn ToSql]` parameters.
+    fn query_prepared<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        async move {
+            let refs = collect_params(params);
+            self.query_prepared_refs(stmt, &refs).await
+        }
+    }
+
+    /// Executes a query and decodes all returned rows into `Vec<T>` via [`FromRow`].
+    fn query_as<'c, 'p, T>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [&'p dyn ToSql],
+    ) -> impl Future<Output = Result<Vec<T>>> + Send
+    where
+        'c: 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_all_as::<T>().await
+        }
+    }
+}
+
+impl<C: TypedConnection + ?Sized> TypedConnectionExt for C {}
+
+/// Wrapper [`Connection`] that keeps a resource guard (such as a `tempfile::TempDir`) alive for
+/// the full lifetime of the inner connection.
 ///
-/// Cached metadata is invalidated whenever a [`StatementMetadata::DDL`] statement is executed via
-/// [`Connection::execute`]. When metadata is fetched, primary keys and foreign keys are
-/// automatically inferred using the configured locale.
+/// Used by compression (`gzip`, `zstd`, ...) and transport (`s3`, `http`/`https`) wrappers so
+/// lazy file scanners can read downloaded/decompressed temp files across multiple queries.
+#[derive(Debug)]
+pub struct ScopedConnection<G: Debug + Send> {
+    inner: Box<dyn Connection>,
+    _guard: G,
+}
+
+impl<G: Debug + Send> ScopedConnection<G> {
+    /// Wraps `inner` together with a drop guard `guard`.
+    #[must_use]
+    pub fn new(inner: Box<dyn Connection>, guard: G) -> Self {
+        Self {
+            inner,
+            _guard: guard,
+        }
+    }
+}
+
+impl<G: Debug + Send> Connection for ScopedConnection<G> {
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_refs(sql, params)
+    }
+
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.inner.query_refs(sql, params)
+    }
+
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        self.inner.prepare(sql)
+    }
+
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_prepared_refs(stmt, params)
+    }
+
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.inner.query_prepared_refs(stmt, params)
+    }
+
+    fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_batch(sql)
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.inner.close()
+    }
+
+    fn is_healthy(&mut self) -> BoxFuture<'_, bool> {
+        self.inner.is_healthy()
+    }
+
+    fn metadata(&mut self) -> BoxFuture<'_, Result<Arc<Metadata>>> {
+        self.inner.metadata()
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn dialect(&self) -> Box<dyn Dialect> {
+        self.inner.dialect()
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn parse_sql(&self, sql: &str) -> StatementMetadata {
+        self.inner.parse_sql(sql)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        self.inner.match_statement(statement)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn is_read_only_sql(&self, sql: &str) -> bool {
+        self.inner.is_read_only_sql(sql)
+    }
+}
+
+/// Opt-in [`Connection`] wrapper (intended for CLI/REPL) that caches `Arc<Metadata>` with a
+/// configurable TTL (default 1 minute).
+///
+/// Unlike v0.21:
+/// - Never forces `sqlparser` parsing on `execute()` when the metadata cache is empty.
+/// - Shares `Arc<Metadata>` in O(1) instead of deep-cloning the entire metadata tree.
 #[derive(Debug)]
 pub struct CachedMetadataConnection {
     connection: Box<dyn Connection>,
     locale: String,
-    metadata: Option<Metadata>,
+    metadata: Option<Arc<Metadata>>,
     timestamp: DateTime,
+    ttl: Span,
 }
 
 impl CachedMetadataConnection {
-    /// Creates a new [`CachedMetadataConnection`] wrapping the given `connection`.
+    /// Creates a new [`CachedMetadataConnection`] wrapping `connection` with a 1-minute TTL.
     #[must_use]
     pub fn new(connection: Box<dyn Connection>) -> Self {
         let now = Offset::UTC.to_datetime(Timestamp::now());
@@ -415,83 +1222,156 @@ impl CachedMetadataConnection {
             locale: "en".to_string(),
             metadata: None,
             timestamp: now,
+            ttl: 1.minute(),
         }
     }
 
-    /// Sets the locale used for table name inference (singularization/pluralization).
+    /// Sets the locale used for primary/foreign key inference.
     pub fn set_locale<S: Into<String>>(&mut self, locale: S) {
         self.locale = locale.into();
     }
+
+    /// Manually invalidates any cached metadata.
+    pub fn invalidate(&mut self) {
+        self.metadata = None;
+    }
 }
 
-#[async_trait]
 impl Connection for CachedMetadataConnection {
-    fn url(&self) -> &String {
+    fn url(&self) -> &str {
         self.connection.url()
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        if matches!(self.parse_sql(sql), StatementMetadata::DDL) {
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        // Only pay SQL parsing cost when there is actually cached metadata to invalidate.
+        #[cfg(feature = "sql-parse")]
+        if self.metadata.is_some() && matches!(self.parse_sql(sql), StatementMetadata::DDL) {
             self.metadata = None;
         }
-
-        self.connection.execute(sql, params).await
+        self.connection.execute_refs(sql, params)
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        let now = Offset::UTC.to_datetime(Timestamp::now());
-        let timestamp = self.timestamp.checked_add(1.minute())?;
+    fn metadata(&mut self) -> BoxFuture<'_, Result<Arc<Metadata>>> {
+        Box::pin(async move {
+            let now = Offset::UTC.to_datetime(Timestamp::now());
+            let expires_at = self.timestamp.checked_add(self.ttl)?;
+            if expires_at < now {
+                self.metadata = None;
+            }
 
-        if timestamp < now {
-            self.metadata = None;
-        }
+            if let Some(metadata) = &self.metadata {
+                return Ok(Arc::clone(metadata));
+            }
 
-        if let Some(metadata) = &self.metadata {
-            Ok(metadata.clone())
-        } else {
-            let mut metadata = self.connection.metadata().await?;
-            let language_profile = match language_profile(&self.locale) {
-                Ok(profile) => profile,
-                Err(_) => language_profile("en")?,
+            let metadata = self.connection.metadata().await?;
+
+            #[cfg(feature = "metadata-inference")]
+            let metadata = {
+                let mut owned = (*metadata).clone();
+                let profile = match language_profile(&self.locale) {
+                    Ok(profile) => profile,
+                    Err(_) => language_profile("en")?,
+                };
+                owned.infer_primary_keys(profile);
+                owned.infer_foreign_keys(profile);
+                Arc::new(owned)
             };
 
-            metadata.infer_primary_keys(language_profile);
-            metadata.infer_foreign_keys(language_profile);
-            self.metadata = Some(metadata.clone());
+            self.metadata = Some(Arc::clone(&metadata));
             self.timestamp = now;
             Ok(metadata)
-        }
+        })
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        self.connection.query(sql, params).await
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.connection.query_refs(sql, params)
     }
 
-    async fn close(&mut self) -> Result<()> {
-        self.connection.close().await
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        self.connection.prepare(sql)
     }
 
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.connection.execute_prepared_refs(stmt, params)
+    }
+
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.connection.query_prepared_refs(stmt, params)
+    }
+
+    fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.metadata = None;
+        self.connection.execute_batch(sql)
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.connection.close()
+    }
+
+    fn is_healthy(&mut self) -> BoxFuture<'_, bool> {
+        self.connection.is_healthy()
+    }
+
+    #[cfg(feature = "sql-parse")]
     fn dialect(&self) -> Box<dyn Dialect> {
         self.connection.dialect()
     }
 
-    fn match_statement(&self, statement: &Statement) -> StatementMetadata {
+    #[cfg(feature = "sql-parse")]
+    fn parse_sql(&self, sql: &str) -> StatementMetadata {
+        self.connection.parse_sql(sql)
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
         self.connection.match_statement(statement)
     }
 
+    #[cfg(feature = "sql-parse")]
     fn is_read_only_sql(&self, sql: &str) -> bool {
         self.connection.is_read_only_sql(sql)
     }
 }
 
 type MockExecuteFn = Box<dyn FnMut(&str, &[Value]) -> Result<u64> + Send + Sync>;
-type MockQueryFn = Box<dyn FnMut(&str, &[Value]) -> Result<Box<dyn QueryResult>> + Send + Sync>;
+type MockQueryFn = Box<dyn FnMut(&str, &[Value]) -> Result<BoxQueryResult<'static>> + Send + Sync>;
 type MockParseSqlFn = Box<dyn FnMut(&str) -> StatementMetadata + Send + Sync>;
 
 /// A mock implementation of [`Connection`] for testing.
-///
-/// Supports setting expectations via `expect_*` methods with `.returning()` closures.
-/// Execute and query expectations optionally support `.with()` for SQL matching.
 pub struct MockConnection {
     url: String,
     execute_fn: Option<MockExecuteFn>,
@@ -543,7 +1423,7 @@ impl MockQueryExpectation<'_> {
     /// Set the closure to call when the expectation is matched.
     pub fn returning<F>(self, f: F)
     where
-        F: FnMut(&str, &[Value]) -> Result<Box<dyn QueryResult>> + Send + Sync + 'static,
+        F: FnMut(&str, &[Value]) -> Result<BoxQueryResult<'static>> + Send + Sync + 'static,
     {
         self.mock.query_fn = Some(Box::new(f));
     }
@@ -629,7 +1509,7 @@ impl MockConnection {
         }
     }
 
-    /// Set an expectation for [`Connection::execute`].
+    /// Set an expectation for [`Connection::execute_refs`].
     pub const fn expect_execute(&mut self) -> MockExecuteExpectation<'_> {
         MockExecuteExpectation {
             mock: self,
@@ -637,7 +1517,7 @@ impl MockConnection {
         }
     }
 
-    /// Set an expectation for [`Connection::query`].
+    /// Set an expectation for [`Connection::query_refs`].
     pub const fn expect_query(&mut self) -> MockQueryExpectation<'_> {
         MockQueryExpectation { mock: self }
     }
@@ -652,7 +1532,7 @@ impl MockConnection {
         MockMetadataExpectation { mock: self }
     }
 
-    /// Set an expectation for [`Connection::parse_sql`].
+    /// Set an expectation for `parse_sql`.
     pub const fn expect_parse_sql(&mut self) -> MockParseSqlExpectation<'_> {
         MockParseSqlExpectation { mock: self }
     }
@@ -664,53 +1544,78 @@ impl Default for MockConnection {
     }
 }
 
-#[async_trait]
 impl Connection for MockConnection {
-    fn url(&self) -> &String {
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values: Vec<Value> = params.iter().copied().map(ToSql::to_value).collect();
-        if let Some(expected_sql) = &self.execute_sql
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        let values: Vec<Value> = params.iter().map(ValueRef::to_owned).collect();
+        let res = if let Some(expected_sql) = &self.execute_sql
             && sql != expected_sql
         {
-            return Err(Error::ConversionError(format!(
+            Err(Error::ConversionError(format!(
                 "MockConnection: expected SQL [{expected_sql}], received [{sql}]"
-            )));
-        }
-        let f = self.execute_fn.as_mut().ok_or_else(|| {
-            Error::ConversionError("MockConnection: execute called without expectation".to_string())
-        })?;
-        f(sql, &values)
+            )))
+        } else if let Some(f) = self.execute_fn.as_mut() {
+            f(sql, &values)
+        } else {
+            Err(Error::ConversionError(
+                "MockConnection: execute called without expectation".to_string(),
+            ))
+        };
+        Box::pin(async move { res })
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values: Vec<Value> = params.iter().copied().map(ToSql::to_value).collect();
-        let f = self.query_fn.as_mut().ok_or_else(|| {
-            Error::ConversionError("MockConnection: query called without expectation".to_string())
-        })?;
-        f(sql, &values)
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        let values: Vec<Value> = params.iter().map(ValueRef::to_owned).collect();
+        let res: Result<BoxQueryResult<'c>> = if let Some(f) = self.query_fn.as_mut() {
+            f(sql, &values).map(|qr| qr as BoxQueryResult<'c>)
+        } else {
+            Err(Error::ConversionError(
+                "MockConnection: query called without expectation".to_string(),
+            ))
+        };
+        Box::pin(async move { res })
     }
 
-    async fn close(&mut self) -> Result<()> {
-        if let Some(f) = self.close_fn.as_mut() {
+    fn close(&mut self) -> BoxFuture<'_, Result<()>> {
+        let res = if let Some(f) = self.close_fn.as_mut() {
             f()
         } else {
             Ok(())
-        }
+        };
+        Box::pin(async move { res })
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        if let Some(f) = self.metadata_fn.as_mut() {
-            f()
+    fn metadata(&mut self) -> BoxFuture<'_, Result<Arc<Metadata>>> {
+        let res = if let Some(f) = self.metadata_fn.as_mut() {
+            f().map(Arc::new)
         } else {
-            let dialect = self.dialect();
-            let metadata = Metadata::with_dialect(dialect);
-            Ok(metadata)
-        }
+            #[cfg(feature = "sql-parse")]
+            let metadata = Metadata::with_dialect(self.dialect());
+            #[cfg(not(feature = "sql-parse"))]
+            let metadata = Metadata::new();
+            Ok(Arc::new(metadata))
+        };
+        Box::pin(async move { res })
     }
 
+    #[cfg(feature = "sql-parse")]
     fn parse_sql(&self, sql: &str) -> StatementMetadata {
         let mut parse_sql_fn = self
             .parse_sql_fn
@@ -725,376 +1630,635 @@ impl Connection for MockConnection {
 
         if let Some(statement) = statements.first() {
             self.match_statement(statement)
+        } else if sql.len() >= 6
+            && sql
+                .get(..6)
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case("select"))
+        {
+            StatementMetadata::Query
         } else {
-            let command = sql.get(..6).unwrap_or("");
-            if command.to_lowercase() == "select" {
-                StatementMetadata::Query
-            } else {
-                StatementMetadata::Unknown
-            }
+            StatementMetadata::Unknown
         }
     }
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use super::*;
-    use crate::Value;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[tokio::test]
-    async fn test_memory_query_result_new() {
-        let columns = vec!["a".to_string()];
-        let rows = vec![vec![Value::String("foo".to_string())]];
-
-        let mut result = MemoryQueryResult::new(columns, rows);
-
-        let columns = result.columns();
-        let column = columns.first().expect("no column");
-        assert_eq!(column, &"a".to_string());
-
-        let row = result.next().await.expect("no row");
-        let value = row.first().expect("no value");
-        assert_eq!(value, &Value::String("foo".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_limit_query_result() {
-        let columns = vec!["id".to_string()];
-        let rows = vec![
-            vec![Value::I64(1)],
-            vec![Value::I64(2)],
-            vec![Value::I64(3)],
-            vec![Value::I64(4)],
-            vec![Value::I64(5)],
-        ];
-        let memory_result = MemoryQueryResult::new(columns, rows);
-        let mut result = LimitQueryResult::new(Box::new(memory_result), 2);
-
-        let columns = result.columns();
-        let column = columns.first().expect("no column");
-        assert_eq!(column, &"id".to_string());
-
-        let mut data: Vec<String> = Vec::new();
-        while let Some(row) = result.next().await {
-            let value = row.first().expect("no value");
-            data.push(value.to_string());
-        }
-
-        assert_eq!(data, ["1".to_string(), "2".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn test_limit_query_result_limit_exceeds_rows() {
-        let columns = vec!["id".to_string()];
-        let rows = vec![vec![Value::I64(1)]];
-        let memory_result = MemoryQueryResult::new(columns, rows);
-        let mut result = LimitQueryResult::new(Box::new(memory_result), 100);
-
-        let columns = result.columns();
-        let column = columns.first().expect("no column");
-        assert_eq!(column, &"id".to_string());
-
-        let mut data: Vec<String> = Vec::new();
-        while let Some(row) = result.next().await {
-            let value = row.first().expect("no value");
-            data.push(value.to_string());
-        }
-
-        assert_eq!(data, ["1".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn test_mock_connection_missing_expectations() {
-        let mut connection = MockConnection::new();
-        assert!(connection.execute("SELECT 1", &[]).await.is_err());
-        assert!(connection.query("SELECT 1", &[]).await.is_err());
+    #[test]
+    fn test_placeholder_conversion_zero_alloc_when_no_question_mark() {
+        let sql = "SELECT id, name FROM users WHERE id = 1";
         assert!(matches!(
-            connection.parse_sql("sel"),
-            StatementMetadata::Unknown
+            convert_to_numbered_placeholders(sql),
+            Cow::Borrowed(_)
         ));
+        assert!(matches!(convert_to_at_placeholders(sql), Cow::Borrowed(_)));
     }
 
-    #[derive(Debug, PartialEq)]
-    struct SampleConnection {
+    #[test]
+    fn test_placeholder_conversion_preserves_literals() {
+        let sql = "SELECT '?' FROM t WHERE a = ? AND b = ?";
+        assert_eq!(
+            convert_to_numbered_placeholders(sql),
+            "SELECT '?' FROM t WHERE a = $1 AND b = $2"
+        );
+        assert_eq!(
+            convert_to_at_placeholders(sql),
+            "SELECT '?' FROM t WHERE a = @P1 AND b = @P2"
+        );
+    }
+
+    #[test]
+    fn test_placeholder_conversion_only_in_quotes_returns_borrowed() {
+        let sql_single = "SELECT '?' FROM t";
+        assert!(matches!(
+            convert_to_numbered_placeholders(sql_single),
+            Cow::Borrowed(_)
+        ));
+        let sql_double = r#"SELECT "?" FROM "t?""#;
+        assert!(matches!(
+            convert_to_numbered_placeholders(sql_double),
+            Cow::Borrowed(_)
+        ));
+        let sql_mixed = r#"SELECT "col?" FROM t WHERE a = ? AND b = '?'"#;
+        assert_eq!(
+            convert_to_numbered_placeholders(sql_mixed),
+            r#"SELECT "col?" FROM t WHERE a = $1 AND b = '?'"#
+        );
+    }
+
+    #[cfg(feature = "sql-parse")]
+    #[test]
+    fn test_is_read_only_sql_allowed() {
+        use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+
+        let generic = GenericDialect {};
+        let pg = PostgreSqlDialect {};
+        let mysql = MySqlDialect {};
+        let sqlite = SQLiteDialect {};
+
+        let allowed: [(&dyn Dialect, &str); 24] = [
+            (&generic, "SELECT 1"),
+            (&generic, "SELECT 1; SELECT 2"),
+            (&generic, "SELECT * FROM a JOIN b ON a.id = b.id"),
+            (&generic, "SELECT * FROM (SELECT 1) AS sub"),
+            (&generic, "SELECT * FROM (a JOIN b ON a.id = b.id)"),
+            (&generic, "SELECT 1 UNION SELECT 2"),
+            (&generic, "VALUES (1, 2)"),
+            (&generic, "SHOW VIEWS"),
+            (&generic, "(SELECT 1)"),
+            (&generic, "WITH cte AS (SELECT 1) SELECT * FROM cte"),
+            (&generic, "EXPLAIN SELECT 1"),
+            (&mysql, "EXPLAIN users"),
+            (&mysql, "SHOW TABLES"),
+            (&mysql, "SHOW COLUMNS FROM t"),
+            (&mysql, "SHOW DATABASES"),
+            (&mysql, "SHOW CREATE TABLE t"),
+            (&mysql, "SHOW VARIABLES"),
+            (&mysql, "SHOW STATUS"),
+            (&mysql, "SHOW COLLATION"),
+            (&pg, "SHOW search_path"),
+            (&sqlite, "PRAGMA foreign_keys"),
+            (&sqlite, "PRAGMA table_info('users')"),
+            (&sqlite, "PRAGMA database_list"),
+            (&mysql, "SHOW FUNCTIONS"),
+        ];
+        for (dialect, sql) in allowed {
+            assert!(is_read_only_sql(dialect, sql), "expected allowed: {sql}");
+        }
+    }
+
+    #[cfg(feature = "sql-parse")]
+    #[test]
+    fn test_is_read_only_sql_blocked() {
+        use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
+
+        let generic = GenericDialect {};
+        let pg = PostgreSqlDialect {};
+        let sqlite = SQLiteDialect {};
+
+        let blocked: [(&dyn Dialect, &str); 20] = [
+            (&generic, ""),
+            (&generic, "SELECT FROM WHERE ???"),
+            (&generic, "INSERT INTO t VALUES (1)"),
+            (&generic, "UPDATE t SET a = 1"),
+            (&generic, "DELETE FROM t"),
+            (&generic, "CREATE TABLE t (a INT)"),
+            (&generic, "DROP TABLE t"),
+            (&generic, "EXPLAIN DELETE FROM t"),
+            (&generic, "SELECT * INTO new_t FROM old_t"),
+            (&generic, "SELECT * FROM t FOR UPDATE"),
+            (&generic, "SELECT * FROM (SELECT * FROM t FOR UPDATE) sub"),
+            (
+                &generic,
+                "SELECT * FROM (a JOIN (SELECT * FROM b FOR UPDATE) c ON a.id = c.id)",
+            ),
+            (&pg, "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"),
+            (
+                &pg,
+                "WITH d AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM d",
+            ),
+            (&sqlite, "PRAGMA foreign_keys = ON"),
+            (&sqlite, "PRAGMA journal_mode(wal)"),
+            (&sqlite, "ATTACH DATABASE 'x.db' AS x"),
+            (&pg, "COPY t TO '/tmp/x'"),
+            (&generic, "SELECT 1; DROP TABLE t"),
+            (&generic, "SELECT 1 UNION (SELECT * FROM t FOR UPDATE)"),
+        ];
+        for (dialect, sql) in blocked {
+            assert!(!is_read_only_sql(dialect, sql), "expected blocked: {sql}");
+        }
+    }
+
+    #[cfg(feature = "sql-parse")]
+    #[test]
+    fn test_default_match_statement_all_categories() {
+        let dialect = GenericDialect {};
+        let ddl_cases = [
+            "CREATE SCHEMA s",
+            "CREATE DATABASE d",
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE INDEX i ON t (a)",
+            "CREATE TABLE t (a INT)",
+            "CREATE SEQUENCE seq",
+            "ALTER TABLE t ADD COLUMN b INT",
+            "DROP TABLE t",
+        ];
+        for sql in ddl_cases {
+            let stmts = Parser::parse_sql(&dialect, sql).expect("parse ddl");
+            assert_eq!(default_match_statement(&stmts[0]), StatementMetadata::DDL);
+        }
+
+        let write_cases = [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+        ];
+        for sql in write_cases {
+            let stmts = Parser::parse_sql(&dialect, sql).expect("parse dml");
+            assert_eq!(default_match_statement(&stmts[0]), StatementMetadata::DML);
+        }
+
+        let query_stmts = Parser::parse_sql(&dialect, "SELECT 1").expect("parse query");
+        assert_eq!(
+            default_match_statement(&query_stmts[0]),
+            StatementMetadata::Query
+        );
+
+        let unknown_stmts = Parser::parse_sql(&dialect, "SHOW TABLES").expect("parse show");
+        assert_eq!(
+            default_match_statement(&unknown_stmts[0]),
+            StatementMetadata::Unknown
+        );
+    }
+
+    #[derive(Debug)]
+    struct DummyTypedConn {
         url: String,
     }
-    #[async_trait]
-    impl Connection for SampleConnection {
-        fn url(&self) -> &String {
+
+    impl TypedConnection for DummyTypedConn {
+        type QueryResult<'c> = crate::result::MemoryQueryResult;
+
+        fn url(&self) -> &str {
             &self.url
         }
 
-        async fn execute(&mut self, _sql: &str, _params: &[&dyn ToSql]) -> Result<u64> {
-            Ok(0)
+        fn execute_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            params: &'p [ValueRef<'p>],
+        ) -> impl Future<Output = Result<u64>> + Send
+        where
+            'c: 'p,
+        {
+            let count = params.len() as u64;
+            async move { Ok(count) }
         }
 
-        async fn metadata(&mut self) -> Result<Metadata> {
-            Ok(Metadata::default())
-        }
-
-        async fn query(
-            &mut self,
-            _sql: &str,
-            _params: &[&dyn ToSql],
-        ) -> Result<Box<dyn QueryResult>> {
-            Ok(Box::new(MemoryQueryResult::new(vec![], vec![])))
-        }
-
-        async fn close(&mut self) -> Result<()> {
-            Ok(())
+        fn query_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+        where
+            'c: 'p,
+        {
+            std::future::ready(Ok(crate::result::MemoryQueryResult::new(
+                vec!["id".to_string()],
+                vec![vec![Value::I64(42)]],
+            )))
         }
     }
 
-    #[test]
-    fn test_default_parse_sql() {
-        let connection = SampleConnection {
-            url: "test".to_string(),
+    #[derive(Debug)]
+    struct MinimalDynConn;
+
+    impl Connection for MinimalDynConn {
+        fn url(&self) -> &'static str {
+            "minimal://"
+        }
+
+        fn execute_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            params: &'p [ValueRef<'p>],
+        ) -> BoxFuture<'p, Result<u64>>
+        where
+            'c: 'p,
+        {
+            let count = params.len() as u64;
+            Box::pin(async move { Ok(count) })
+        }
+
+        fn query_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+        where
+            'c: 'p,
+        {
+            Box::pin(async {
+                Ok(Box::pin(crate::result::MemoryQueryResult::new(
+                    vec!["id".to_string()],
+                    vec![vec![Value::I64(7)]],
+                )) as BoxQueryResult<'c>)
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct SlowConn;
+
+    impl Connection for SlowConn {
+        fn url(&self) -> &'static str {
+            "slow://"
+        }
+
+        fn execute_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> BoxFuture<'p, Result<u64>>
+        where
+            'c: 'p,
+        {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn query_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+        where
+            'c: 'p,
+        {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(Box::pin(crate::result::MemoryQueryResult::default()) as BoxQueryResult<'c>)
+            })
+        }
+    }
+
+    #[cfg(feature = "sql-parse")]
+    fn assert_sql_parse_connection(conn: &dyn Connection) {
+        let _ = conn.dialect();
+        assert_eq!(conn.parse_sql("SELECT 1"), StatementMetadata::Query);
+        let stmts = Parser::parse_sql(&GenericDialect {}, "SELECT 1").expect("parse");
+        assert_eq!(conn.match_statement(&stmts[0]), StatementMetadata::Query);
+        assert!(conn.is_read_only_sql("SELECT 1"));
+    }
+
+    async fn exercise_conn_ref(typed: &mut DummyTypedConn) -> Result<()> {
+        let mut conn_ref = DynConnectionRef(typed);
+        assert_eq!(conn_ref.url(), "typed://db");
+        assert_eq!(conn_ref.execute("X", &[&1i32]).await?, 1);
+        let s = conn_ref.prepare("SELECT 1").await?;
+        assert_eq!(conn_ref.execute_prepared(&s, &[]).await?, 0);
+        let mut r = conn_ref.query_prepared(&s, &[]).await?;
+        assert_eq!(r.fetch_one_as::<(i64,)>().await?, (42,));
+        drop(r);
+        let mut r2 = conn_ref.query("SELECT 1", &[]).await?;
+        assert_eq!(r2.fetch_one_as::<(i64,)>().await?, (42,));
+        drop(r2);
+        assert_eq!(conn_ref.execute_batch("X").await?, 0);
+        assert!(conn_ref.is_healthy().await);
+        let _ = conn_ref.metadata().await?;
+        conn_ref.close().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_sql_parse_connection(&conn_ref);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_typed_dyn_and_ref_connection_delegation() -> Result<()> {
+        let mut typed = DummyTypedConn {
+            url: "typed://db".to_string(),
         };
-        let ddl_queries = vec![
-            "CREATE TABLE users (id INT, name VARCHAR(255))",
-            "ALTER TABLE products ADD COLUMN price DECIMAL(10, 2)",
-            "DROP VIEW old_view",
-            "CREATE INDEX idx_user_name ON users (name)",
-        ];
-
-        for query in ddl_queries {
-            let result = connection.parse_sql(query);
-            assert!(matches!(result, StatementMetadata::DDL));
-        }
-
-        let select_queries = vec![
-            "SELECT * FROM users",
-            "SELECT id, name FROM products WHERE price > 100",
-            "SELECT COUNT(*) FROM orders GROUP BY status",
-        ];
-
-        for query in select_queries {
-            let result = connection.parse_sql(query);
-            assert!(matches!(result, StatementMetadata::Query));
-        }
-
-        let data_manipulation_queries = vec![
-            "INSERT INTO users (id, name) VALUES (1, 'John')",
-            "UPDATE products SET price = 99.99 WHERE id = 1",
-            "DELETE FROM orders WHERE status = 'cancelled'",
-        ];
-
-        for query in data_manipulation_queries {
-            let result = connection.parse_sql(query);
-            assert!(matches!(result, StatementMetadata::DML));
-        }
-
-        let session_queries = vec![
-            "SET SESSION timezone = 'UTC'",
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-            "START TRANSACTION",
-            "COMMIT",
-            "ROLLBACK",
-        ];
-
-        for query in session_queries {
-            let result = connection.parse_sql(query);
-            assert!(matches!(result, StatementMetadata::Unknown));
-        }
-
-        let invalid_queries = vec!["UPDATE", "INSERT IN table", "DROP"];
-
-        for query in invalid_queries {
-            let result = connection.parse_sql(query);
-            assert!(matches!(result, StatementMetadata::Unknown));
-        }
-    }
-
-    #[test]
-    fn test_convert_to_numbered_placeholders() {
+        assert_eq!(typed.url(), "typed://db");
+        assert_eq!(typed.execute("INSERT ?", &[&1i32]).await?, 1);
+        let stmt = typed.prepare("SELECT ?").await?;
+        assert_eq!(typed.execute_prepared(&stmt, &[&1i32, &2i32]).await?, 2);
+        let mut q = typed.query_prepared(&stmt, &[]).await?;
+        assert_eq!(q.fetch_one_as::<(i64,)>().await?, (42,));
+        drop(q);
         assert_eq!(
-            convert_to_numbered_placeholders("SELECT * FROM users WHERE id = ? AND name = ?"),
-            "SELECT * FROM users WHERE id = $1 AND name = $2"
+            typed.query_as::<(i64,)>("SELECT 1", &[]).await?,
+            vec![(42,)]
         );
-    }
+        assert_eq!(typed.execute_batch("SELECT 1").await?, 0);
+        assert!(typed.is_healthy().await);
+        let _ = typed.metadata().await?;
+        typed.close().await?;
 
-    #[test]
-    fn test_convert_to_numbered_placeholders_no_params() {
+        #[cfg(feature = "sql-parse")]
+        let _ = typed.dialect();
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(typed.parse_sql("SELECT 1"), StatementMetadata::Query);
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(typed.parse_sql("SELECT ??? bad"), StatementMetadata::Query);
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(typed.parse_sql("???"), StatementMetadata::Unknown);
+        #[cfg(feature = "sql-parse")]
+        assert!(typed.is_read_only_sql("SELECT 1"));
+
+        exercise_conn_ref(&mut typed).await?;
+
+        // DynConnection delegation
+        let mut dyn_conn = DynConnection::new(typed);
+        assert_eq!(dyn_conn.url(), "typed://db");
+        assert_eq!(dyn_conn.execute("X", &[&1i32]).await?, 1);
+        let s = dyn_conn.prepare("SELECT 1").await?;
+        assert_eq!(dyn_conn.execute_prepared(&s, &[]).await?, 0);
+        let mut r = dyn_conn.query_prepared(&s, &[]).await?;
+        assert_eq!(r.fetch_one_as::<(i64,)>().await?, (42,));
+        drop(r);
         assert_eq!(
-            convert_to_numbered_placeholders("SELECT * FROM users"),
-            "SELECT * FROM users"
+            dyn_conn.query_one_as::<(i64,)>("SELECT 1", &[]).await?,
+            (42,)
         );
-    }
-
-    #[test]
-    fn test_convert_to_numbered_placeholders_in_string_literal() {
         assert_eq!(
-            convert_to_numbered_placeholders("SELECT * FROM users WHERE name = '?' AND id = ?"),
-            "SELECT * FROM users WHERE name = '?' AND id = $1"
+            dyn_conn
+                .query_optional_as::<(i64,)>("SELECT 1", &[])
+                .await?,
+            Some((42,))
         );
-    }
-
-    #[test]
-    fn test_convert_to_numbered_placeholders_in_quoted_identifier() {
         assert_eq!(
-            convert_to_numbered_placeholders(r#"SELECT * FROM "table?" WHERE id = ?"#),
-            r#"SELECT * FROM "table?" WHERE id = $1"#
+            dyn_conn.query_as::<(i64,)>("SELECT 1", &[]).await?,
+            vec![(42,)]
         );
+        assert_eq!(dyn_conn.execute_batch("X").await?, 0);
+        assert!(dyn_conn.is_healthy().await);
+        let _ = dyn_conn.metadata().await?;
+        dyn_conn.close().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_sql_parse_connection(&dyn_conn);
+        let inner = dyn_conn.into_inner();
+        assert_eq!(inner.url(), "typed://db");
+        Ok(())
     }
 
-    #[test]
-    fn test_convert_to_at_placeholders() {
+    #[tokio::test]
+    async fn test_connection_defaults_and_timeout() -> Result<()> {
+        let mut conn = MinimalDynConn;
+        assert_eq!(conn.url(), "minimal://");
+        let stmt = conn.prepare("SELECT 1").await?;
+        assert_eq!(conn.execute_prepared(&stmt, &[&1i32]).await?, 1);
+        let mut res = conn.query_prepared(&stmt, &[]).await?;
+        assert_eq!(res.fetch_one_as::<(i64,)>().await?, (7,));
+        drop(res);
+        assert_eq!(conn.execute_batch("SELECT 1").await?, 0);
+        assert!(conn.is_healthy().await);
+        let _ = conn.metadata().await?;
+        conn.close().await?;
+        let mut timed = conn
+            .query_with_timeout("SELECT 1", &[], std::time::Duration::from_secs(1))
+            .await?;
+        assert_eq!(timed.fetch_one_as::<(i64,)>().await?, (7,));
+        drop(timed);
+
+        #[cfg(feature = "sql-parse")]
+        assert_sql_parse_connection(&conn);
+        #[cfg(feature = "sql-parse")]
         assert_eq!(
-            convert_to_at_placeholders("SELECT * FROM users WHERE id = ? AND name = ?"),
-            "SELECT * FROM users WHERE id = @P1 AND name = @P2"
+            conn.parse_sql("SELECT ??? invalid"),
+            StatementMetadata::Query
         );
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(conn.parse_sql("???"), StatementMetadata::Unknown);
+
+        let mut slow = SlowConn;
+        assert_eq!(slow.url(), "slow://");
+        assert_eq!(slow.execute("X", &[]).await?, 0);
+        let err = slow
+            .query_with_timeout("SELECT 1", &[], std::time::Duration::from_millis(5))
+            .await
+            .expect_err("expected timeout");
+        assert!(matches!(err, Error::Cancelled(_)));
+        Ok(())
     }
 
-    #[test]
-    fn test_convert_to_at_placeholders_no_params() {
-        assert_eq!(
-            convert_to_at_placeholders("SELECT * FROM users"),
-            "SELECT * FROM users"
-        );
-    }
+    #[tokio::test]
+    async fn test_sql_transaction_commit_rollback_and_drop() -> Result<()> {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_exec = Arc::clone(&log);
 
-    #[test]
-    fn test_convert_to_at_placeholders_in_string_literal() {
-        assert_eq!(
-            convert_to_at_placeholders("SELECT * FROM users WHERE name = '?' AND id = ?"),
-            "SELECT * FROM users WHERE name = '?' AND id = @P1"
-        );
-    }
-
-    #[test]
-    fn test_convert_to_at_placeholders_in_quoted_identifier() {
-        assert_eq!(
-            convert_to_at_placeholders(r#"SELECT * FROM "table?" WHERE id = ?"#),
-            r#"SELECT * FROM "table?" WHERE id = @P1"#
-        );
-    }
-
-    fn counting_cached_connection() -> (CachedMetadataConnection, Arc<AtomicUsize>) {
-        let fetches = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&fetches);
         let mut mock = MockConnection::new();
-        mock.expect_metadata().returning(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Ok(Metadata::default())
+        mock.expect_execute().returning(move |sql, _params| {
+            log_exec.lock().expect("lock").push(sql.to_string());
+            Ok(1)
         });
-        (CachedMetadataConnection::new(Box::new(mock)), fetches)
-    }
+        mock.expect_query().returning(|_sql, _params| {
+            Ok(Box::pin(crate::result::MemoryQueryResult::new(
+                vec!["v".to_string()],
+                vec![vec![Value::I64(9)]],
+            )))
+        });
 
-    fn minutes_ago(minutes: i64) -> DateTime {
-        Offset::UTC
-            .to_datetime(Timestamp::now())
-            .checked_sub(minutes.minutes())
-            .expect("valid datetime")
-    }
+        let mut tx = mock.begin().await?;
+        assert_eq!(tx.execute("INSERT INTO t VALUES (?)", &[&1i32]).await?, 1);
+        let mut q = tx.query("SELECT 9", &[]).await?;
+        assert_eq!(q.fetch_one_as::<(i64,)>().await?, (9,));
+        drop(q);
+        tx.commit().await?;
 
-    #[tokio::test]
-    async fn test_cached_metadata_reused_after_connection_older_than_ttl() -> Result<()> {
-        let (mut connection, fetches) = counting_cached_connection();
-        // Simulate a connection that was opened longer ago than the cache TTL
-        connection.timestamp = minutes_ago(5);
+        let tx2 = mock.begin().await?;
+        tx2.rollback().await?;
 
-        let _ = connection.metadata().await?;
-        let _ = connection.metadata().await?;
-        let _ = connection.metadata().await?;
+        // Drop without commit/rollback
+        let _tx3 = mock.begin().await?;
 
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        let recorded = log.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "BEGIN",
+                "INSERT INTO t VALUES (?)",
+                "COMMIT",
+                "BEGIN",
+                "ROLLBACK",
+                "BEGIN"
+            ]
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_cached_metadata_refreshed_after_ttl() -> Result<()> {
-        let (mut connection, fetches) = counting_cached_connection();
+    async fn test_scoped_connection_drop_and_delegation() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        let _ = connection.metadata().await?;
-        connection.timestamp = minutes_ago(5);
-        let _ = connection.metadata().await?;
-        let _ = connection.metadata().await?;
+        #[derive(Debug)]
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
 
-        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut scoped =
+            ScopedConnection::new(Box::new(MinimalDynConn), DropFlag(Arc::clone(&dropped)));
+        assert_eq!(scoped.url(), "minimal://");
+        assert_eq!(scoped.execute("A", &[&1i32]).await?, 1);
+        let s = scoped.prepare("SELECT 1").await?;
+        assert_eq!(scoped.execute_prepared(&s, &[]).await?, 0);
+        let mut r = scoped.query_prepared(&s, &[]).await?;
+        assert_eq!(r.fetch_one_as::<(i64,)>().await?, (7,));
+        drop(r);
+        let mut r2 = scoped.query("SELECT 1", &[]).await?;
+        assert_eq!(r2.fetch_one_as::<(i64,)>().await?, (7,));
+        drop(r2);
+        assert_eq!(scoped.execute_batch("A").await?, 0);
+        assert!(scoped.is_healthy().await);
+        let _ = scoped.metadata().await?;
+        scoped.close().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_sql_parse_connection(&scoped);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(scoped);
+        assert!(dropped.load(Ordering::SeqCst));
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_limit_query_result_truncated_flag() {
-        let columns = vec!["id".to_string()];
-        let rows = vec![
-            vec![Value::I64(1)],
-            vec![Value::I64(2)],
-            vec![Value::I64(3)],
-        ];
-        let mut truncated_result =
-            LimitQueryResult::new(Box::new(MemoryQueryResult::new(columns.clone(), rows)), 2);
-        while truncated_result.next().await.is_some() {}
-        assert!(truncated_result.truncated());
+    async fn test_cached_metadata_connection_lifecycle() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let exact_rows = vec![vec![Value::I64(1)], vec![Value::I64(2)]];
-        let mut exact_result =
-            LimitQueryResult::new(Box::new(MemoryQueryResult::new(columns, exact_rows)), 2);
-        while exact_result.next().await.is_some() {}
-        assert!(!exact_result.truncated());
+        let meta_calls = Arc::new(AtomicUsize::new(0));
+        let meta_calls_clone = Arc::clone(&meta_calls);
+
+        let mut mock = MockConnection::new();
+        mock.expect_execute().returning(|_, _| Ok(1));
+        mock.expect_query().returning(|_, _| {
+            Ok(Box::pin(crate::result::MemoryQueryResult::new(
+                vec!["c".to_string()],
+                vec![vec![Value::I64(1)]],
+            )))
+        });
+        mock.expect_metadata().with().returning(move || {
+            meta_calls_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Metadata::new())
+        });
+
+        let mut cached = CachedMetadataConnection::new(Box::new(mock));
+        cached.set_locale("invalid_locale_fallback");
+        assert_eq!(cached.url(), "");
+
+        // Execute before cache is populated (no-op invalidation)
+        assert_eq!(cached.execute("CREATE TABLE t (id INT)", &[]).await?, 1);
+
+        // Miss -> fetches metadata (1)
+        let _ = cached.metadata().await?;
+        assert_eq!(meta_calls.load(Ordering::SeqCst), 1);
+
+        // Hit -> cached (still 1)
+        let _ = cached.metadata().await?;
+        assert_eq!(meta_calls.load(Ordering::SeqCst), 1);
+
+        // DML does NOT invalidate cache
+        assert_eq!(cached.execute("INSERT INTO t VALUES (1)", &[]).await?, 1);
+        let _ = cached.metadata().await?;
+        assert_eq!(meta_calls.load(Ordering::SeqCst), 1);
+
+        // DDL invalidates cache when sql-parse is enabled
+        assert_eq!(cached.execute("CREATE TABLE t2 (id INT)", &[]).await?, 1);
+        let _ = cached.metadata().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(meta_calls.load(Ordering::SeqCst), 2);
+
+        // execute_batch always invalidates cache
+        let before = meta_calls.load(Ordering::SeqCst);
+        assert_eq!(cached.execute_batch("SELECT 1").await?, 1);
+        let _ = cached.metadata().await?;
+        assert_eq!(meta_calls.load(Ordering::SeqCst), before + 1);
+
+        // Manual invalidate
+        let before = meta_calls.load(Ordering::SeqCst);
+        cached.invalidate();
+        let _ = cached.metadata().await?;
+        assert_eq!(meta_calls.load(Ordering::SeqCst), before + 1);
+
+        // TTL expiry refreshes cache
+        let before = meta_calls.load(Ordering::SeqCst);
+        cached.timestamp = cached.timestamp.checked_sub(5.minutes())?;
+        let _ = cached.metadata().await?;
+        assert_eq!(meta_calls.load(Ordering::SeqCst), before + 1);
+
+        // Pass-through methods
+        let stmt = cached.prepare("SELECT 1").await?;
+        assert_eq!(cached.execute_prepared(&stmt, &[]).await?, 1);
+        let mut r = cached.query_prepared(&stmt, &[]).await?;
+        assert_eq!(r.fetch_one_as::<(i64,)>().await?, (1,));
+        drop(r);
+        let mut r2 = cached.query("SELECT 1", &[]).await?;
+        assert_eq!(r2.fetch_one_as::<(i64,)>().await?, (1,));
+        drop(r2);
+        assert!(cached.is_healthy().await);
+        cached.close().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_sql_parse_connection(&cached);
+        Ok(())
     }
 
-    #[test]
-    fn test_is_read_only_sql() {
-        let pg_dialect = sqlparser::dialect::PostgreSqlDialect {};
-        let sqlite_dialect = sqlparser::dialect::SQLiteDialect {};
+    #[tokio::test]
+    async fn test_mock_connection_all_expectations_and_defaults() -> Result<()> {
+        let mut empty_mock = MockConnection::default();
+        assert_eq!(format!("{empty_mock:?}"), "MockConnection");
+        assert_eq!(empty_mock.url(), "");
+        assert!(empty_mock.execute("SELECT 1", &[]).await.is_err());
+        assert!(empty_mock.query("SELECT 1", &[]).await.is_err());
+        empty_mock.close().await?;
+        let _ = empty_mock.metadata().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(empty_mock.parse_sql("SELECT 1"), StatementMetadata::Query);
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(
+            empty_mock.parse_sql("SELECT ??? bad"),
+            StatementMetadata::Query
+        );
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(empty_mock.parse_sql("???"), StatementMetadata::Unknown);
 
-        let allowed = [
-            "SELECT 1",
-            "SELECT * FROM users WHERE id = 1",
-            "WITH cte AS (SELECT id FROM users) SELECT * FROM cte",
-            "SELECT id FROM a UNION ALL SELECT id FROM b",
-            "EXPLAIN SELECT * FROM users",
-            "EXPLAIN ANALYZE SELECT * FROM users",
-            "SHOW TABLES",
-            "SELECT * FROM (SELECT 1 AS x) sub",
-        ];
-        for sql in allowed {
-            assert!(
-                is_read_only_sql(&pg_dialect, sql),
-                "expected read-only to allow: {sql}"
-            );
-        }
+        let mut mock = MockConnection::new();
+        mock.expect_execute()
+            .with("DELETE FROM t", vec![])
+            .returning(|_, _| Ok(3));
+        assert!(mock.execute("WRONG SQL", &[]).await.is_err());
+        assert_eq!(mock.execute("DELETE FROM t", &[]).await?, 3);
 
-        assert!(is_read_only_sql(
-            &sqlite_dialect,
-            "PRAGMA table_info('users')"
-        ));
-        assert!(is_read_only_sql(&sqlite_dialect, "PRAGMA journal_mode"));
-        assert!(!is_read_only_sql(
-            &sqlite_dialect,
-            "PRAGMA journal_mode = 'WAL'"
-        ));
-        assert!(!is_read_only_sql(
-            &sqlite_dialect,
-            "PRAGMA journal_mode('WAL')"
-        ));
+        mock.expect_close()
+            .returning(|| Err(Error::connection("close failed")));
+        assert!(mock.close().await.is_err());
 
-        let blocked = [
-            "",
-            "   ",
-            "INSERT INTO users (id) VALUES (1)",
-            "UPDATE users SET name = 'x'",
-            "DELETE FROM users",
-            "CREATE TABLE t (id INT)",
-            "DROP TABLE users",
-            "ALTER TABLE users ADD COLUMN age INT",
-            "TRUNCATE TABLE users",
-            "SELECT 1; DROP TABLE users",
-            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
-            "SELECT * INTO backup_users FROM users",
-            "SELECT * FROM users FOR UPDATE",
-            "EXPLAIN ANALYZE DELETE FROM users",
-            "COPY users TO STDOUT",
-            "NOT VALID SQL ???",
-        ];
-        for sql in blocked {
-            assert!(
-                !is_read_only_sql(&pg_dialect, sql),
-                "expected read-only to block: {sql}"
-            );
-        }
+        #[cfg(feature = "sql-parse")]
+        mock.expect_parse_sql()
+            .with("CUSTOM")
+            .returning(|_| StatementMetadata::DDL);
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(mock.parse_sql("CUSTOM"), StatementMetadata::DDL);
+        Ok(())
     }
 }

@@ -1,14 +1,13 @@
 use crate::Connection;
-use crate::connection::{invoke, java_string, jdbc_error};
-use crate::results::read_result;
-use ristretto_vm::{VM, Value as JavaValue};
+use crate::connection::{invoke_cached, java_string, jdbc_error};
+use crate::results::JdbcQueryResult;
+use ristretto_vm::Value as JavaValue;
 use rsql_driver::{
-    Catalog, Column, ForeignKey, Index, Metadata, PrimaryKey, QueryResult, Result, Schema, Table,
-    Value, View,
+    Catalog, Column, ForeignKey, Index, Metadata, PrimaryKey, QueryResult, QueryResultExt, Result,
+    Row, Schema, Table, ValueRef, View,
 };
 use std::collections::BTreeMap;
-
-type Record = BTreeMap<String, Value>;
+use std::sync::Arc;
 
 enum TableKind {
     Table,
@@ -38,63 +37,139 @@ fn escape_pattern(name: &str, escape: &str) -> String {
         .replace('_', &format!("{escape}_"))
 }
 
-async fn records(
-    vm: &VM,
+async fn open_metadata_result<'c>(
+    connection: &'c Connection,
     metadata: &JavaValue,
-    method: &str,
+    method: &'static str,
     arguments: &[JavaValue],
-) -> Result<Vec<Record>> {
-    let result_set = invoke(vm, metadata, method, arguments).await?;
-    let result = read_result(vm, &result_set).await;
-    let close = invoke(vm, &result_set, "close()V", &[]).await;
-    let mut result = result?;
-    close?;
-    let columns = result.columns().to_vec();
-    let mut rows = Vec::new();
-    while let Some(row) = result.next().await {
-        rows.push(columns.iter().cloned().zip(row.iter().cloned()).collect());
-    }
-    Ok(rows)
-}
-
-fn is_unique(row: &Record) -> bool {
-    matches!(
-        row.get("NON_UNIQUE"),
-        Some(Value::Bool(false) | Value::I8(0) | Value::I16(0) | Value::I32(0) | Value::I64(0))
+) -> Result<JdbcQueryResult<'c>> {
+    let result_set = invoke_cached(
+        &connection.vm,
+        &connection.method_cache,
+        metadata,
+        method,
+        arguments,
     )
+    .await?;
+    match JdbcQueryResult::open(
+        Arc::clone(&connection.vm),
+        connection.method_cache.clone(),
+        result_set.clone(),
+        result_set.clone(),
+        Some(Arc::clone(&connection.pending_close)),
+    )
+    .await
+    {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            drop(
+                invoke_cached(
+                    &connection.vm,
+                    &connection.method_cache,
+                    &result_set,
+                    "close()V",
+                    &[],
+                )
+                .await,
+            );
+            Err(error)
+        }
+    }
 }
 
-fn string(record: &Record, name: &str) -> String {
-    record
-        .get(name)
-        .filter(|value| !value.is_null())
-        .map_or_default(ToString::to_string)
+fn row_is_unique(row: &dyn Row, index: Option<usize>) -> Result<bool> {
+    let Some(index) = index else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        row.get_ref(index)?,
+        ValueRef::Bool(false)
+            | ValueRef::I8(0)
+            | ValueRef::I16(0)
+            | ValueRef::I32(0)
+            | ValueRef::I64(0)
+    ))
 }
 
-fn optional(record: &Record, name: &str) -> Option<String> {
-    record
-        .get(name)
-        .filter(|value| !value.is_null())
-        .map(ToString::to_string)
+fn row_string(row: &dyn Row, index: Option<usize>) -> Result<String> {
+    let Some(index) = index else {
+        return Ok(String::new());
+    };
+    let value = row.get_ref(index)?;
+    if value.is_null() {
+        Ok(String::new())
+    } else if let ValueRef::Str(text) = value {
+        Ok(text.to_string())
+    } else {
+        Ok(value.to_string())
+    }
 }
 
-fn ordinal(record: &Record, name: &str) -> i32 {
-    string(record, name).parse().unwrap_or_default()
+fn row_optional(row: &dyn Row, index: Option<usize>) -> Result<Option<String>> {
+    let Some(index) = index else {
+        return Ok(None);
+    };
+    let value = row.get_ref(index)?;
+    if value.is_null() {
+        Ok(None)
+    } else if let ValueRef::Str(text) = value {
+        Ok(Some(text.to_string()))
+    } else {
+        Ok(Some(value.to_string()))
+    }
+}
+
+fn row_ordinal(row: &dyn Row, index: Option<usize>) -> Result<i32> {
+    let Some(index) = index else {
+        return Ok(0);
+    };
+    let value = row.get_ref(index)?;
+    if value.is_null() {
+        return Ok(0);
+    }
+    if let Some(number) = value.as_i64() {
+        return Ok(i32::try_from(number).unwrap_or_default());
+    }
+    if let ValueRef::Str(text) = value {
+        return Ok(text.parse().unwrap_or_default());
+    }
+    Ok(value.to_string().parse().unwrap_or_default())
+}
+
+fn row_is_not_null_flag(row: &dyn Row, index: Option<usize>) -> Result<bool> {
+    let Some(index) = index else {
+        return Ok(false);
+    };
+    Ok(matches!(row.get_ref(index)?, ValueRef::Str("NO")))
 }
 
 pub(crate) async fn metadata(connection: &Connection) -> Result<Metadata> {
     let vm = &connection.vm;
-    let jdbc = invoke(
+    let cache = &connection.method_cache;
+    let jdbc = invoke_cached(
         vm,
+        cache,
         &connection.inner,
         "getMetaData()Ljava/sql/DatabaseMetaData;",
         &[],
     )
     .await?;
-    let current_catalog =
-        invoke(vm, &connection.inner, "getCatalog()Ljava/lang/String;", &[]).await?;
-    let current_schema =
-        invoke(vm, &connection.inner, "getSchema()Ljava/lang/String;", &[]).await?;
+    let current_catalog = invoke_cached(
+        vm,
+        cache,
+        &connection.inner,
+        "getCatalog()Ljava/lang/String;",
+        &[],
+    )
+    .await?;
+    let current_schema = invoke_cached(
+        vm,
+        cache,
+        &connection.inner,
+        "getSchema()Ljava/lang/String;",
+        &[],
+    )
+    .await?;
     let catalog_name = if current_catalog.is_null() {
         String::new()
     } else {
@@ -106,23 +181,41 @@ pub(crate) async fn metadata(connection: &Connection) -> Result<Metadata> {
         current_schema.as_string().map_err(jdbc_error)?
     };
     let mut metadata = Metadata::new();
-    for record in records(vm, &jdbc, "getCatalogs()Ljava/sql/ResultSet;", &[]).await? {
-        let name = string(&record, "TABLE_CAT");
-        metadata.add(Catalog::new(name.clone(), name == catalog_name));
+
+    {
+        let mut catalogs =
+            open_metadata_result(connection, &jdbc, "getCatalogs()Ljava/sql/ResultSet;", &[])
+                .await?;
+        let cat_col = catalogs.schema().index_of_ignore_ascii_case("TABLE_CAT");
+        while let Some(row) = catalogs.next().await? {
+            let name = row_string(row, cat_col)?;
+            let is_current = name == catalog_name;
+            metadata.add(Catalog::new(name, is_current));
+        }
     }
     if metadata.get(&catalog_name).is_none() {
         metadata.add(Catalog::new(catalog_name.clone(), true));
     }
-    for record in records(vm, &jdbc, "getSchemas()Ljava/sql/ResultSet;", &[]).await? {
-        let name = string(&record, "TABLE_SCHEM");
-        let catalog = optional(&record, "TABLE_CATALOG").unwrap_or_else(|| catalog_name.clone());
-        if metadata.get(&catalog).is_none() {
-            metadata.add(Catalog::new(catalog.clone(), catalog == catalog_name));
-        }
-        if let Some(catalog) = metadata.get_mut(&catalog) {
-            catalog.add(Schema::new(name.clone(), name == schema_name));
+
+    {
+        let mut schemas =
+            open_metadata_result(connection, &jdbc, "getSchemas()Ljava/sql/ResultSet;", &[])
+                .await?;
+        let schem_col = schemas.schema().index_of_ignore_ascii_case("TABLE_SCHEM");
+        let cat_col = schemas.schema().index_of_ignore_ascii_case("TABLE_CATALOG");
+        while let Some(row) = schemas.next().await? {
+            let name = row_string(row, schem_col)?;
+            let catalog = row_optional(row, cat_col)?.unwrap_or_else(|| catalog_name.clone());
+            if metadata.get(&catalog).is_none() {
+                metadata.add(Catalog::new(catalog.clone(), catalog == catalog_name));
+            }
+            if let Some(catalog) = metadata.get_mut(&catalog) {
+                let is_current = name == schema_name;
+                catalog.add(Schema::new(name, is_current));
+            }
         }
     }
+
     let catalog = metadata
         .get_mut(&catalog_name)
         .ok_or_else(|| jdbc_error("Missing current catalog"))?;
@@ -132,21 +225,29 @@ pub(crate) async fn metadata(connection: &Connection) -> Result<Metadata> {
     let schema = catalog
         .get_mut(&schema_name)
         .ok_or_else(|| jdbc_error("Missing current schema"))?;
-    tables(vm, &jdbc, &current_catalog, &current_schema, schema).await?;
+    tables(connection, &jdbc, &current_catalog, &current_schema, schema).await?;
     Ok(metadata)
 }
 
 async fn tables(
-    vm: &VM,
+    connection: &Connection,
     jdbc: &JavaValue,
     current_catalog: &JavaValue,
     current_schema: &JavaValue,
     schema: &mut Schema,
 ) -> Result<()> {
-    let escape = invoke(vm, jdbc, "getSearchStringEscape()Ljava/lang/String;", &[])
-        .await?
-        .as_string()
-        .map_err(jdbc_error)?;
+    let vm = &connection.vm;
+    let cache = &connection.method_cache;
+    let escape = invoke_cached(
+        vm,
+        cache,
+        jdbc,
+        "getSearchStringEscape()Ljava/lang/String;",
+        &[],
+    )
+    .await?
+    .as_string()
+    .map_err(jdbc_error)?;
     let schema_pattern = if current_schema.is_null() {
         current_schema.clone()
     } else {
@@ -157,12 +258,39 @@ async fn tables(
         .await?
     };
     let wildcard = java_string(vm, "%").await?;
-    let tables = records(vm, jdbc, "getTables(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/ResultSet;", &[current_catalog.clone(), schema_pattern.clone(), wildcard, JavaValue::Object(None)]).await?;
-    for record in tables {
-        let Some(kind) = table_kind(&string(&record, "TABLE_TYPE")) else {
-            continue;
-        };
-        let name = string(&record, "TABLE_NAME");
+    let mut table_entries = Vec::new();
+    {
+        let mut table_rows = open_metadata_result(
+            connection,
+            jdbc,
+            "getTables(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/ResultSet;",
+            &[
+                current_catalog.clone(),
+                schema_pattern.clone(),
+                wildcard,
+                JavaValue::Object(None),
+            ],
+        )
+        .await?;
+        let type_col = table_rows.schema().index_of_ignore_ascii_case("TABLE_TYPE");
+        let name_col = table_rows.schema().index_of_ignore_ascii_case("TABLE_NAME");
+        while let Some(row) = table_rows.next().await? {
+            let kind = match type_col {
+                Some(idx) => match row.get_ref(idx)? {
+                    ValueRef::Str(text) => table_kind(text),
+                    ValueRef::Null => None,
+                    other => table_kind(&other.to_string()),
+                },
+                None => None,
+            };
+            let Some(kind) = kind else {
+                continue;
+            };
+            table_entries.push((kind, row_string(row, name_col)?));
+        }
+    }
+
+    for (kind, name) in table_entries {
         let arguments = [
             current_catalog.clone(),
             current_schema.clone(),
@@ -174,19 +302,7 @@ async fn tables(
             java_string(vm, &escape_pattern(&name, &escape)).await?,
             JavaValue::Object(None),
         ];
-        let mut columns = records(vm, jdbc, "getColumns(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;", &column_arguments).await?;
-        columns.sort_by_key(|record| ordinal(record, "ORDINAL_POSITION"));
-        let columns: Vec<Column> = columns
-            .iter()
-            .map(|record| {
-                Column::new(
-                    string(record, "COLUMN_NAME"),
-                    string(record, "TYPE_NAME"),
-                    string(record, "IS_NULLABLE") == "NO",
-                    optional(record, "COLUMN_DEF"),
-                )
-            })
-            .collect();
+        let columns = read_columns(connection, jdbc, &column_arguments).await?;
         match kind {
             TableKind::View => {
                 let mut view = View::new(name);
@@ -200,7 +316,7 @@ async fn tables(
                 for column in columns {
                     table.add_column(column);
                 }
-                keys(vm, jdbc, &arguments, &mut table).await?;
+                keys(connection, jdbc, &arguments, &mut table).await?;
                 schema.add(table);
             }
         }
@@ -208,56 +324,171 @@ async fn tables(
     Ok(())
 }
 
-async fn keys(vm: &VM, jdbc: &JavaValue, arguments: &[JavaValue], table: &mut Table) -> Result<()> {
-    let mut primary = records(vm, jdbc, "getPrimaryKeys(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;", arguments).await?;
-    primary.sort_by_key(|record| ordinal(record, "KEY_SEQ"));
-    if let Some(first) = primary.first() {
-        table.set_primary_key(PrimaryKey::new(
-            string(first, "PK_NAME"),
-            primary
-                .iter()
-                .map(|row| string(row, "COLUMN_NAME"))
-                .collect(),
-            false,
+async fn read_columns(
+    connection: &Connection,
+    jdbc: &JavaValue,
+    column_arguments: &[JavaValue],
+) -> Result<Vec<Column>> {
+    let mut rows = open_metadata_result(
+        connection,
+        jdbc,
+        "getColumns(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;",
+        column_arguments,
+    )
+    .await?;
+    let ord_col = rows.schema().index_of_ignore_ascii_case("ORDINAL_POSITION");
+    let name_col = rows.schema().index_of_ignore_ascii_case("COLUMN_NAME");
+    let type_col = rows.schema().index_of_ignore_ascii_case("TYPE_NAME");
+    let nullable_col = rows.schema().index_of_ignore_ascii_case("IS_NULLABLE");
+    let default_col = rows.schema().index_of_ignore_ascii_case("COLUMN_DEF");
+
+    let mut columns = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let ordinal = row_ordinal(row, ord_col)?;
+        let column = Column::new(
+            row_string(row, name_col)?,
+            row_string(row, type_col)?,
+            row_is_not_null_flag(row, nullable_col)?,
+            row_optional(row, default_col)?,
+        );
+        columns.push((ordinal, column));
+    }
+    columns.sort_by_key(|(ordinal, _)| *ordinal);
+    Ok(columns.into_iter().map(|(_, column)| column).collect())
+}
+
+async fn keys(
+    connection: &Connection,
+    jdbc: &JavaValue,
+    arguments: &[JavaValue],
+    table: &mut Table,
+) -> Result<()> {
+    read_primary_key(connection, jdbc, arguments, table).await?;
+    read_indexes(connection, jdbc, arguments, table).await?;
+    read_foreign_keys(connection, jdbc, arguments, table).await?;
+    Ok(())
+}
+
+async fn read_primary_key(
+    connection: &Connection,
+    jdbc: &JavaValue,
+    arguments: &[JavaValue],
+    table: &mut Table,
+) -> Result<()> {
+    let mut rows = open_metadata_result(
+        connection,
+        jdbc,
+        "getPrimaryKeys(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;",
+        arguments,
+    )
+    .await?;
+    let seq_col = rows.schema().index_of_ignore_ascii_case("KEY_SEQ");
+    let pk_name_col = rows.schema().index_of_ignore_ascii_case("PK_NAME");
+    let col_name_col = rows.schema().index_of_ignore_ascii_case("COLUMN_NAME");
+
+    let mut primary = Vec::new();
+    while let Some(row) = rows.next().await? {
+        primary.push((
+            row_ordinal(row, seq_col)?,
+            row_string(row, pk_name_col)?,
+            row_string(row, col_name_col)?,
         ));
     }
-    let mut index_arguments = arguments.to_vec();
-    index_arguments.extend([JavaValue::from(false), JavaValue::from(true)]);
-    let indexes = records(vm, jdbc, "getIndexInfo(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)Ljava/sql/ResultSet;", &index_arguments).await?;
-    let mut groups: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-    for row in indexes {
-        if let Some(name) = optional(&row, "INDEX_NAME") {
-            groups.entry(name).or_default().push(row);
+    primary.sort_by_key(|(seq, _, _)| *seq);
+    if let Some((_, pk_name, _)) = primary.first() {
+        let pk_name = pk_name.clone();
+        let columns = primary.into_iter().map(|(_, _, col)| col).collect();
+        table.set_primary_key(PrimaryKey::new(pk_name, columns, false));
+    }
+    Ok(())
+}
+
+async fn read_indexes(
+    connection: &Connection,
+    jdbc: &JavaValue,
+    arguments: &[JavaValue],
+    table: &mut Table,
+) -> Result<()> {
+    let mut index_arguments = Vec::with_capacity(arguments.len() + 2);
+    index_arguments.extend_from_slice(arguments);
+    index_arguments.push(JavaValue::from(false));
+    index_arguments.push(JavaValue::from(true));
+
+    let mut rows = open_metadata_result(
+        connection,
+        jdbc,
+        "getIndexInfo(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)Ljava/sql/ResultSet;",
+        &index_arguments,
+    )
+    .await?;
+    let index_name_col = rows.schema().index_of_ignore_ascii_case("INDEX_NAME");
+    let ord_col = rows.schema().index_of_ignore_ascii_case("ORDINAL_POSITION");
+    let non_unique_col = rows.schema().index_of_ignore_ascii_case("NON_UNIQUE");
+    let col_name_col = rows.schema().index_of_ignore_ascii_case("COLUMN_NAME");
+
+    let mut groups: BTreeMap<String, Vec<(i32, bool, Option<String>)>> = BTreeMap::new();
+    while let Some(row) = rows.next().await? {
+        if let Some(name) = row_optional(row, index_name_col)? {
+            groups.entry(name).or_default().push((
+                row_ordinal(row, ord_col)?,
+                row_is_unique(row, non_unique_col)?,
+                row_optional(row, col_name_col)?,
+            ));
         }
     }
-    for (name, mut rows) in groups {
-        rows.sort_by_key(|row| ordinal(row, "ORDINAL_POSITION"));
-        let unique = rows.first().is_some_and(is_unique);
-        table.add_index(Index::new(
-            name,
-            rows.iter()
-                .filter_map(|row| optional(row, "COLUMN_NAME"))
-                .collect(),
-            unique,
+    for (name, mut entries) in groups {
+        entries.sort_by_key(|(ordinal, _, _)| *ordinal);
+        let unique = entries.first().is_some_and(|(_, unique, _)| *unique);
+        let columns = entries.into_iter().filter_map(|(_, _, col)| col).collect();
+        table.add_index(Index::new(name, columns, unique));
+    }
+    Ok(())
+}
+
+async fn read_foreign_keys(
+    connection: &Connection,
+    jdbc: &JavaValue,
+    arguments: &[JavaValue],
+    table: &mut Table,
+) -> Result<()> {
+    let mut rows = open_metadata_result(
+        connection,
+        jdbc,
+        "getImportedKeys(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;",
+        arguments,
+    )
+    .await?;
+    let fk_name_col = rows.schema().index_of_ignore_ascii_case("FK_NAME");
+    let seq_col = rows.schema().index_of_ignore_ascii_case("KEY_SEQ");
+    let fk_col = rows.schema().index_of_ignore_ascii_case("FKCOLUMN_NAME");
+    let pk_table_col = rows.schema().index_of_ignore_ascii_case("PKTABLE_NAME");
+    let pk_col = rows.schema().index_of_ignore_ascii_case("PKCOLUMN_NAME");
+
+    let mut groups: BTreeMap<String, Vec<(i32, String, String, String)>> = BTreeMap::new();
+    while let Some(row) = rows.next().await? {
+        let name = row_string(row, fk_name_col)?;
+        groups.entry(name).or_default().push((
+            row_ordinal(row, seq_col)?,
+            row_string(row, fk_col)?,
+            row_string(row, pk_table_col)?,
+            row_string(row, pk_col)?,
         ));
     }
-    let foreign = records(vm, jdbc, "getImportedKeys(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;", arguments).await?;
-    let mut groups: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-    for row in foreign {
-        groups.entry(string(&row, "FK_NAME")).or_default().push(row);
-    }
-    for (name, mut rows) in groups {
-        rows.sort_by_key(|row| ordinal(row, "KEY_SEQ"));
-        if let Some(first) = rows.first() {
+    for (name, mut entries) in groups {
+        entries.sort_by_key(|(seq, _, _, _)| *seq);
+        if let Some((_, _, pk_table, _)) = entries.first() {
+            let referenced_table = pk_table.clone();
+            let mut local_cols = Vec::with_capacity(entries.len());
+            let mut ref_cols = Vec::with_capacity(entries.len());
+            for (_, fk_col_name, _, pk_col_name) in entries {
+                local_cols.push(fk_col_name);
+                ref_cols.push(pk_col_name);
+            }
             table.add_foreign_key(ForeignKey::new(
                 name,
-                rows.iter()
-                    .map(|row| string(row, "FKCOLUMN_NAME"))
-                    .collect(),
-                string(first, "PKTABLE_NAME"),
-                rows.iter()
-                    .map(|row| string(row, "PKCOLUMN_NAME"))
-                    .collect(),
+                local_cols,
+                referenced_table,
+                ref_cols,
                 false,
             ));
         }
@@ -268,6 +499,7 @@ async fn keys(vm: &VM, jdbc: &JavaValue, arguments: &[JavaValue], table: &mut Ta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsql_driver::{OwnedRow, ResultSchema, Value};
 
     #[test]
     fn table_kind_classification() {
@@ -310,7 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn is_unique_supports_booleans_and_integers() {
+    fn is_unique_supports_booleans_and_integers() -> Result<()> {
+        let schema = ResultSchema::from_names(["NON_UNIQUE"]);
         for value in [
             Value::Bool(false),
             Value::I8(0),
@@ -318,32 +551,43 @@ mod tests {
             Value::I32(0),
             Value::I64(0),
         ] {
-            let record = Record::from([("NON_UNIQUE".into(), value)]);
-            assert!(is_unique(&record));
+            let row = OwnedRow::new(Arc::clone(&schema), vec![value]);
+            assert!(row_is_unique(&row, Some(0))?);
         }
         for value in [Value::Bool(true), Value::I32(1), Value::Null] {
-            let record = Record::from([("NON_UNIQUE".into(), value)]);
-            assert!(!is_unique(&record));
+            let row = OwnedRow::new(Arc::clone(&schema), vec![value]);
+            assert!(!row_is_unique(&row, Some(0))?);
         }
-        assert!(!is_unique(&Record::new()));
+        let empty_row = OwnedRow::new(ResultSchema::empty(), Vec::new());
+        assert!(!row_is_unique(&empty_row, None)?);
+        Ok(())
     }
 
     #[test]
-    fn record_helpers() {
-        let record = Record::from([
-            ("str".into(), Value::String("abc".into())),
-            ("null".into(), Value::Null),
-            ("ord".into(), Value::I32(3)),
-            ("bad_ord".into(), Value::String("nan".into())),
-        ]);
-        assert_eq!(string(&record, "str"), "abc");
-        assert_eq!(string(&record, "null"), "");
-        assert_eq!(string(&record, "missing"), "");
-        assert_eq!(optional(&record, "str").as_deref(), Some("abc"));
-        assert_eq!(optional(&record, "null"), None);
-        assert_eq!(optional(&record, "missing"), None);
-        assert_eq!(ordinal(&record, "ord"), 3);
-        assert_eq!(ordinal(&record, "bad_ord"), 0);
-        assert_eq!(ordinal(&record, "missing"), 0);
+    fn row_helpers() -> Result<()> {
+        let schema = ResultSchema::from_names(["str", "null", "ord", "bad_ord", "nullable"]);
+        let row = OwnedRow::new(
+            schema,
+            vec![
+                Value::String("abc".into()),
+                Value::Null,
+                Value::I32(3),
+                Value::String("nan".into()),
+                Value::String("NO".into()),
+            ],
+        );
+        assert_eq!(row_string(&row, Some(0))?, "abc");
+        assert_eq!(row_string(&row, Some(1))?, "");
+        assert_eq!(row_string(&row, None)?, "");
+        assert_eq!(row_optional(&row, Some(0))?.as_deref(), Some("abc"));
+        assert_eq!(row_optional(&row, Some(1))?, None);
+        assert_eq!(row_optional(&row, None)?, None);
+        assert_eq!(row_ordinal(&row, Some(2))?, 3);
+        assert_eq!(row_ordinal(&row, Some(3))?, 0);
+        assert_eq!(row_ordinal(&row, None)?, 0);
+        assert!(row_is_not_null_flag(&row, Some(4))?);
+        assert!(!row_is_not_null_flag(&row, Some(0))?);
+        assert!(!row_is_not_null_flag(&row, None)?);
+        Ok(())
     }
 }

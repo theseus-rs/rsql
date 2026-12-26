@@ -14,9 +14,8 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 file_type = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
 url = { workspace = true }
 
 [dev-dependencies]

@@ -1,29 +1,84 @@
 use crate::error::Result;
 use crate::writers::Output;
 use async_trait::async_trait;
-use rsql_drivers::QueryResult;
+use rsql_drivers::{BoxQueryResult, ValueFormatter};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::Duration;
 
+#[cfg(any(
+    feature = "ascii",
+    feature = "expanded",
+    feature = "markdown",
+    feature = "plain",
+    feature = "psql",
+    feature = "unicode"
+))]
+thread_local! {
+    static VALUE_FORMATTER_CACHE: RefCell<Option<(String, ValueFormatter)>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    static INTEGER_FORMATTER_CACHE: RefCell<Option<(String, ValueFormatter)>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with a thread-local cached [`ValueFormatter`] for `locale` without holding a
+/// `!Send` formatter across `.await` points.
+#[cfg(any(
+    feature = "ascii",
+    feature = "expanded",
+    feature = "markdown",
+    feature = "plain",
+    feature = "psql",
+    feature = "unicode"
+))]
+pub(crate) fn with_value_formatter<R>(
+    locale: &str,
+    f: impl FnOnce(&ValueFormatter) -> R,
+) -> Result<R> {
+    VALUE_FORMATTER_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let needs_init = guard
+            .as_ref()
+            .is_none_or(|(cached_locale, _)| cached_locale != locale);
+        if needs_init {
+            let formatter = ValueFormatter::new(locale)?;
+            *guard = Some((locale.to_string(), formatter));
+        }
+        let Some((_, formatter)) = guard.as_ref() else {
+            return Err(crate::Error::IoError(anyhow::anyhow!(
+                "value formatter cache not initialized"
+            )));
+        };
+        Ok(f(formatter))
+    })
+}
+
+/// Runs `f` with a thread-local cached integer-only [`ValueFormatter`] for `locale`.
+pub(crate) fn with_integer_formatter<R>(
+    locale: &str,
+    f: impl FnOnce(&ValueFormatter) -> R,
+) -> Result<R> {
+    INTEGER_FORMATTER_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        let needs_init = guard
+            .as_ref()
+            .is_none_or(|(cached_locale, _)| cached_locale != locale);
+        if needs_init {
+            let formatter = ValueFormatter::integer_only(locale)?;
+            *guard = Some((locale.to_string(), formatter));
+        }
+        let Some((_, formatter)) = guard.as_ref() else {
+            return Err(crate::Error::IoError(anyhow::anyhow!(
+                "integer formatter cache not initialized"
+            )));
+        };
+        Ok(f(formatter))
+    })
+}
+
 /// Options for formatters.
-///
-/// # Examples
-///
-/// ```
-/// use rsql_formatters::FormatterOptions;
-///
-/// let options = FormatterOptions {
-///     color: false,
-///     header: true,
-///     footer: false,
-///     ..Default::default()
-/// };
-///
-/// assert!(!options.color);
-/// assert!(options.header);
-/// assert!(!options.footer);
-/// ```
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -69,16 +124,16 @@ impl Default for FormatterOptions {
     }
 }
 
-/// Results from a query or execute.
+/// Results from a query or execute, borrowing the connection lifetime `'a` for streaming results.
 #[derive(Debug)]
-pub enum Results {
-    /// Rows returned by a query statement.
-    Query(Box<dyn QueryResult>),
+pub enum Results<'a> {
+    /// Streaming rows returned by a query statement.
+    Query(BoxQueryResult<'a>),
     /// Number of rows affected by a non-query statement.
     Execute(u64),
 }
 
-impl Results {
+impl Results<'_> {
     /// Returns `true` if this result is a [`Results::Query`] variant.
     #[must_use]
     pub const fn is_query(&self) -> bool {
@@ -112,10 +167,10 @@ pub trait Formatter: Debug + Send + Sync {
     /// # Errors
     ///
     /// Returns an error if reading results or writing formatted output fails.
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()>;
 }
@@ -195,7 +250,7 @@ mod tests {
 
     #[test]
     fn test_results_is_query() {
-        let query_results = Box::<MemoryQueryResult>::default();
+        let query_results = Box::pin(MemoryQueryResult::default());
         assert!(Results::Query(query_results).is_query());
     }
 

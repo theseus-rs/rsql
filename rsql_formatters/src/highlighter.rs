@@ -2,6 +2,7 @@ use crate::{Error, FormatterOptions, Result};
 use ansi_colours::ansi256_from_rgb;
 use std::borrow::Cow;
 use std::fmt::Write;
+use std::sync::LazyLock;
 use supports_color::Stream;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Style, Theme, ThemeSet};
@@ -10,39 +11,52 @@ use syntect::util::as_24_bit_terminal_escaped;
 
 const RESET: &str = "\x1b[0m";
 
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(Theme::default);
+
 /// Syntax highlighter that emits ANSI escape sequences for terminal output.
+///
+/// Syntect's `SyntaxSet` and `ThemeSet` are loaded once per process via `LazyLock` and skipped
+/// completely when `options.color` is `false`.
 #[derive(Debug)]
 pub struct Highlighter {
     color: bool,
-    syntax_set: SyntaxSet,
-    syntax: SyntaxReference,
-    theme: Theme,
+    syntax: Option<&'static SyntaxReference>,
+    theme: Option<&'static Theme>,
 }
 
 impl Highlighter {
     /// Create a new highlighter.
     #[must_use]
     pub fn new(options: &FormatterOptions, syntax_name: &str) -> Self {
-        let color = options.color;
-        let syntax_set = SyntaxSet::load_defaults_newlines();
-        let syntax = syntax_set
+        if !options.color {
+            return Self {
+                color: false,
+                syntax: None,
+                theme: None,
+            };
+        }
+
+        let syntax = SYNTAX_SET
             .find_syntax_by_extension(syntax_name)
-            .unwrap_or_else(|| syntax_set.find_syntax_plain_text())
-            .to_owned();
-        let theme_set = ThemeSet::load_defaults();
-        let theme_name = &options.theme;
-        let theme = theme_set
+            .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+        let theme = THEME_SET
             .themes
-            .get(theme_name.as_str())
-            .cloned()
-            .unwrap_or_default();
+            .get(options.theme.as_str())
+            .unwrap_or(&DEFAULT_THEME);
 
         Self {
-            color,
-            syntax_set,
-            syntax,
-            theme,
+            color: true,
+            syntax: Some(syntax),
+            theme: Some(theme),
         }
+    }
+
+    /// Returns `true` if highlighting may emit ANSI sequences.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.color && supports_color::on(Stream::Stdout).is_some()
     }
 
     /// Highlight the content.
@@ -55,13 +69,17 @@ impl Highlighter {
             return Ok(content.into());
         }
 
+        let (Some(syntax), Some(theme)) = (self.syntax, self.theme) else {
+            return Ok(content.into());
+        };
+
         let Some(color_level) = supports_color::on(Stream::Stdout) else {
             return Ok(content.into());
         };
 
-        let mut highlighter = HighlightLines::new(&self.syntax, &self.theme);
+        let mut highlighter = HighlightLines::new(syntax, theme);
         let ranges: Vec<(Style, &str)> = highlighter
-            .highlight_line(content, &self.syntax_set)
+            .highlight_line(content, &SYNTAX_SET)
             .map_err(|error| Error::IoError(error.into()))?;
 
         if color_level.has_16m {
@@ -69,14 +87,9 @@ impl Highlighter {
             escaped.push_str(RESET);
             return Ok(escaped.into());
         } else if color_level.has_256 || color_level.has_basic {
-            // Mac terminal.app - reports as 256 color support; works with 256 color
-            // iTerm2 - reports as 256 color support; works with 24-bit color
-            // Ubuntu Terminal - reports as has_basic; works with 24-bit color
-            // Windows Terminal - reports as has_basic; works with 24-bit color
             return Self::as_256_color_terminal_escaped(&ranges);
         }
 
-        // No color support
         Ok(content.into())
     }
 

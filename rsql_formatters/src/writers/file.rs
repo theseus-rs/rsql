@@ -1,27 +1,31 @@
 use crate::writers::writer::Writer;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{Result, Write};
+use std::io::{BufWriter, Result, Write};
 use std::path::Path;
 use std::str::FromStr;
 
-/// A [`Writer`] that writes formatted output to a [`File`].
+const FILE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// A buffered [`Writer`] that writes formatted output to a [`File`].
 #[derive(Debug)]
 pub struct FileWriter {
-    file: File,
+    writer: BufWriter<File>,
 }
 
 impl FileWriter {
-    /// Creates a new [`FileWriter`] wrapping an open [`File`].
+    /// Creates a new [`FileWriter`] wrapping an open [`File`] with a 64 KiB write buffer.
     #[must_use]
-    pub const fn new(file: File) -> Self {
-        Self { file }
+    pub fn new(file: File) -> Self {
+        Self {
+            writer: BufWriter::with_capacity(FILE_BUFFER_BYTES, file),
+        }
     }
 
     /// Returns a reference to the underlying [`File`].
     #[must_use]
-    pub const fn file(&self) -> &File {
-        &self.file
+    pub fn file(&self) -> &File {
+        self.writer.get_ref()
     }
 
     /// Create a new `FileWriter` from a path.
@@ -30,15 +34,13 @@ impl FileWriter {
     ///
     /// Returns an error if the file cannot be created.
     pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Ok(Self {
-            file: File::create(path)?,
-        })
+        Ok(Self::new(File::create(path)?))
     }
 }
 
 impl Display for FileWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.file, f)
+        std::fmt::Debug::fmt(self.writer.get_ref(), f)
     }
 }
 
@@ -46,19 +48,17 @@ impl FromStr for FileWriter {
     type Err = std::io::Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        Ok(Self {
-            file: File::create(s)?,
-        })
+        Ok(Self::new(File::create(s)?))
     }
 }
 
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.file.write(buf)
+        self.writer.write(buf)
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.file.flush()
+        self.writer.flush()
     }
 }
 

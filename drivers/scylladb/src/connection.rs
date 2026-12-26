@@ -1,10 +1,12 @@
 use crate::config::{Config, SslMode};
-use crate::convert::{cql_to_value, values_to_cql};
-use async_trait::async_trait;
+use crate::convert::{cql_type_to_data_type, type_name, value_refs_to_cql};
+use crate::results::ScyllaQueryResult;
 use file_type::FileType;
-use futures_util::TryStreamExt;
 use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{MemoryQueryResult, Metadata, QueryResult, Result, StatementMetadata, ToSql};
+use rsql_driver::{
+    ColumnInfo, Metadata, Result, ResultSchema, StatementMetadata, TypedConnection, TypedDriver,
+    ValueRef,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -16,6 +18,7 @@ use scylla::client::session_builder::{ClientRoutesSessionBuilder, SessionBuilder
 use scylla::statement::prepared::PreparedStatement;
 use scylla::statement::unprepared::Statement;
 use scylla::value::Row;
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,20 +27,23 @@ const PREPARED_CACHE_CAPACITY: usize = 128;
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "scylladb"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        Ok(Box::new(Box::pin(Connection::new(url)).await?))
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
+        Box::pin(Connection::new(url)).await
     }
 
     fn supports_file_type(&self, _file_type: &FileType) -> bool {
         false
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
 
 pub struct Connection {
     url: String,
@@ -59,67 +65,70 @@ impl Connection {
         })
     }
 
-    async fn prepare(
+    async fn prepare_refs(
         &self,
         sql: &str,
-        params: &[&dyn ToSql],
+        params: &[ValueRef<'_>],
     ) -> Result<(PreparedStatement, Vec<Option<scylla::value::CqlValue>>)> {
-        let statement = Statement::new(self.keyspace_cache_key(sql));
+        let cache_key = self.keyspace_cache_key(sql);
+        let statement = Statement::new(cache_key.as_ref());
         let prepared = self
             .session
             .add_prepared_statement(&statement)
             .await
             .map_err(|error| IoError(error.to_string()))?;
-        let values = rsql_driver::to_values(params);
         let specs = prepared.get_variable_col_specs();
         let column_types = specs
             .iter()
             .map(scylla::frame::response::result::ColumnSpec::typ)
             .collect::<Vec<_>>();
-        let values = values_to_cql(&values, &column_types)?;
+        let values = value_refs_to_cql(params, &column_types)?;
         Ok((prepared, values))
     }
 
-    fn keyspace_cache_key(&self, sql: &str) -> String {
-        self.session.get_session().get_keyspace().map_or_else(
-            || sql.to_string(),
-            |keyspace| format!("/* rsql:keyspace={keyspace} */ {sql}"),
-        )
+    fn keyspace_cache_key<'a>(&self, sql: &'a str) -> Cow<'a, str> {
+        match self.session.get_session().get_keyspace() {
+            Some(keyspace) => Cow::Owned(format!("/* rsql:keyspace={keyspace} */ {sql}")),
+            None => Cow::Borrowed(sql),
+        }
     }
 
-    async fn collect_query(pager: QueryPager) -> Result<MemoryQueryResult> {
-        let columns = pager
+    fn pager_to_result(pager: QueryPager) -> Result<ScyllaQueryResult> {
+        let columns: Vec<ColumnInfo> = pager
             .column_specs()
             .iter()
-            .map(|column| column.name().to_string())
+            .map(|col| {
+                ColumnInfo::with_type(
+                    col.name(),
+                    cql_type_to_data_type(col.typ()),
+                    type_name(col.typ()),
+                    None,
+                )
+            })
             .collect();
-        let mut stream = pager
+        let schema = ResultSchema::new(columns);
+        let stream = pager
             .rows_stream::<Row>()
             .map_err(|error| IoError(error.to_string()))?;
-        let mut rows = Vec::new();
-        while let Some(row) = stream
-            .try_next()
-            .await
-            .map_err(|error| IoError(error.to_string()))?
-        {
-            rows.push(
-                row.columns
-                    .into_iter()
-                    .map(|value| value.map_or(rsql_driver::Value::Null, cql_to_value))
-                    .collect(),
-            );
-        }
-        Ok(MemoryQueryResult::new(columns, rows))
+        Ok(ScyllaQueryResult::new(schema, stream))
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = ScyllaQueryResult;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
         if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
             if !params.is_empty() {
                 return Err(IoError("USE does not accept bound parameters".to_string()));
@@ -139,7 +148,7 @@ impl rsql_driver::Connection for Connection {
                 .await
                 .map_err(|error| IoError(error.to_string()))?;
         } else {
-            let (prepared, values) = self.prepare(sql, params).await?;
+            let (prepared, values) = self.prepare_refs(sql, params).await?;
             self.session
                 .get_session()
                 .execute_unpaged(&prepared, &values)
@@ -149,7 +158,14 @@ impl rsql_driver::Connection for Connection {
         Ok(0)
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
         let pager = if params.is_empty() {
             self.session
                 .get_session()
@@ -157,18 +173,19 @@ impl rsql_driver::Connection for Connection {
                 .await
                 .map_err(|error| IoError(error.to_string()))?
         } else {
-            let (prepared, values) = self.prepare(sql, params).await?;
+            let (prepared, values) = self.prepare_refs(sql, params).await?;
             self.session
                 .get_session()
                 .execute_iter(prepared, &values)
                 .await
                 .map_err(|error| IoError(error.to_string()))?
         };
-        Ok(Box::new(Self::collect_query(pager).await?))
+        Self::pager_to_result(pager)
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        crate::metadata::get_metadata(self).await
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = crate::metadata::get_metadata(self).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn parse_sql(&self, sql: &str) -> StatementMetadata {
@@ -432,6 +449,138 @@ mod tests {
             .append_pair("ssl_key", &key_file.to_string_lossy());
         let config = Config::from_url(url.as_str())?;
         let _tls = build_tls_config(&config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_driver_cql_classification_and_use_edge_cases() {
+        use rsql_driver::Driver as DynDriverTrait;
+
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "scylladb");
+        assert_eq!(DynDriverTrait::identifier(&driver), "scylladb");
+        assert_eq!(format!("{driver:?}"), "Driver");
+        let ft = FileType::from_bytes(b"hello");
+        assert!(!TypedDriver::supports_file_type(&driver, ft));
+        assert!(!DynDriverTrait::supports_file_type(&driver, ft));
+
+        for (sql, expected) in [
+            ("-- line comment\nSELECT 1", StatementMetadata::Query),
+            (
+                "// slash comment\nINSERT INTO t VALUES (1)",
+                StatementMetadata::DML,
+            ),
+            ("UPDATE t SET a = 1", StatementMetadata::DML),
+            ("DELETE FROM t", StatementMetadata::DML),
+            ("CREATE TABLE t (a int)", StatementMetadata::DDL),
+            ("ALTER TABLE t ADD b int", StatementMetadata::DDL),
+            ("DROP TABLE t", StatementMetadata::DDL),
+            ("/* unclosed comment", StatementMetadata::Unknown),
+            ("-- only comment", StatementMetadata::Unknown),
+            ("   ", StatementMetadata::Unknown),
+        ] {
+            assert_eq!(classify_cql(sql), expected, "sql: {sql}");
+        }
+
+        assert_eq!(parse_use_keyspace("USE"), None);
+        assert_eq!(parse_use_keyspace("USE ;"), None);
+        assert_eq!(parse_use_keyspace("SELECT 1"), None);
+        assert_eq!(parse_use_keyspace("/* unclosed"), None);
+        assert_eq!(
+            parse_use_keyspace("USE \"My\"\"Ks\";"),
+            Some(("My\"Ks".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn test_tls_config_edge_cases() -> anyhow::Result<()> {
+        // Native certs (no ssl_ca specified) + no client auth
+        let native_cfg = Config::from_url("scylladb://localhost?sslmode=verify-full")?;
+        drop(build_tls_config(&native_cfg));
+
+        let dir = tempfile::tempdir()?;
+        let empty_pem = dir.path().join("empty.pem");
+        std::fs::write(&empty_pem, "")?;
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let valid_cert = dir.path().join("cert.pem");
+        let valid_key = dir.path().join("key.pem");
+        std::fs::write(&valid_cert, cert.pem())?;
+        std::fs::write(&valid_key, signing_key.serialize_pem())?;
+
+        // Valid CA without client auth
+        let mut url = url::Url::parse("scylladb://localhost")?;
+        url.query_pairs_mut()
+            .append_pair("sslmode", "verify-full")
+            .append_pair("ssl_ca", &valid_cert.to_string_lossy());
+        assert!(build_tls_config(&Config::from_url(url.as_str())?).is_ok());
+
+        // Empty CA file -> no valid root certificates
+        let mut url = url::Url::parse("scylladb://localhost")?;
+        url.query_pairs_mut()
+            .append_pair("sslmode", "verify-full")
+            .append_pair("ssl_ca", &empty_pem.to_string_lossy());
+        assert!(build_tls_config(&Config::from_url(url.as_str())?).is_err());
+
+        // Empty client cert file
+        let mut url = url::Url::parse("scylladb://localhost")?;
+        url.query_pairs_mut()
+            .append_pair("sslmode", "verify-full")
+            .append_pair("ssl_ca", &valid_cert.to_string_lossy())
+            .append_pair("ssl_cert", &empty_pem.to_string_lossy())
+            .append_pair("ssl_key", &valid_key.to_string_lossy());
+        assert!(build_tls_config(&Config::from_url(url.as_str())?).is_err());
+
+        // Invalid client key file
+        let mut url = url::Url::parse("scylladb://localhost")?;
+        url.query_pairs_mut()
+            .append_pair("sslmode", "verify-full")
+            .append_pair("ssl_ca", &valid_cert.to_string_lossy())
+            .append_pair("ssl_cert", &valid_cert.to_string_lossy())
+            .append_pair("ssl_key", &empty_pem.to_string_lossy());
+        assert!(build_tls_config(&Config::from_url(url.as_str())?).is_err());
+
+        // Mismatched key for cert
+        let other = rcgen::generate_simple_self_signed(vec!["other".to_string()])?;
+        let other_key = dir.path().join("other.key");
+        std::fs::write(&other_key, other.signing_key.serialize_pem())?;
+        let mut url = url::Url::parse("scylladb://localhost")?;
+        url.query_pairs_mut()
+            .append_pair("sslmode", "verify-full")
+            .append_pair("ssl_ca", &valid_cert.to_string_lossy())
+            .append_pair("ssl_cert", &valid_cert.to_string_lossy())
+            .append_pair("ssl_key", &other_key.to_string_lossy());
+        assert!(build_tls_config(&Config::from_url(url.as_str())?).is_err());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_build_session_and_driver_connect_offline_errors() -> anyhow::Result<()> {
+        use rsql_driver::Driver as DynDriverTrait;
+
+        let driver = Driver;
+        assert!(TypedDriver::connect(&driver, "not a url").await.is_err());
+        assert!(DynDriverTrait::connect(&driver, "not a url").await.is_err());
+
+        // Standard builder with user, password, datacenter, keyspace, and TLS hitting refused port
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let dir = tempfile::tempdir()?;
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, cert.pem())?;
+        let mut url = url::Url::parse("scylladb://user:pass@127.0.0.1:1/ks")?;
+        url.query_pairs_mut()
+            .append_pair("datacenter", "dc1")
+            .append_pair("sslmode", "verify-full")
+            .append_pair("ssl_ca", &ca.to_string_lossy());
+        assert!(Connection::new(url.as_str()).await.is_err());
+
+        // Client routes builder with user, password, datacenter, keyspace hitting refused port
+        let route_url =
+            "scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1&client_route=127.0.0.1:1";
+        assert!(Connection::new(route_url).await.is_err());
         Ok(())
     }
 }

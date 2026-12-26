@@ -69,6 +69,16 @@ impl DriverManager {
         rsql_driver::DriverManager::connect(url).await
     }
 
+    /// Connect to a data source and wrap the connection in an opt-in
+    /// [`rsql_driver::CachedMetadataConnection`].
+    ///
+    /// # Errors
+    /// Same as [`DriverManager::connect`].
+    #[instrument(name = "connect_with_metadata_cache", level = "info", skip(url))]
+    pub async fn connect_with_metadata_cache<S: AsRef<str>>(url: S) -> Result<Box<dyn Connection>> {
+        rsql_driver::DriverManager::connect_with_metadata_cache(url).await
+    }
+
     /// Initialize known drivers based on enabled features.
     ///
     /// # Errors

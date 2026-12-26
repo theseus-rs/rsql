@@ -1,21 +1,19 @@
 use crate::Results::{Execute, Query};
 use crate::error::Result;
 use crate::formatter::FormatterOptions;
-use crate::truncate::truncate_value;
+use crate::truncate::TruncatedValueRef;
 use crate::writers::Output;
 use crate::{Highlighter, Results};
 use async_trait::async_trait;
-use rsql_drivers::Value;
-use serde_json::{Map, Value as JsonValue, json};
+use rsql_drivers::{QueryResultExt, Row};
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use std::io::Write;
 
 /// A compact, token-efficient columnar JSON formatter without plain-text footers.
 ///
-/// Query results are emitted as a single JSON object:
-/// `{"columns":[...],"rows":[[...],...],"row_count":N,"truncated":false}`.
-///
-/// Non-query statements are emitted as:
-/// `{"rows_affected":N}`.
+/// Streams rows directly into JSON without intermediate `Vec<Vec<Value>>` or `serde_json::Value`
+/// DOM allocations.
 #[derive(Debug, Default)]
 pub struct Formatter;
 
@@ -25,56 +23,103 @@ impl crate::Formatter for Formatter {
         "columnar"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         format_columnar(options, results, output).await
     }
 }
 
+struct StreamingRowArray<'a> {
+    row: &'a dyn Row,
+    num_cols: usize,
+    max_cell_bytes: usize,
+}
+
+impl Serialize for StreamingRowArray<'_> {
+    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.num_cols))?;
+        for idx in 0..self.num_cols {
+            let val = self.row.get_ref(idx).map_err(serde::ser::Error::custom)?;
+            seq.serialize_element(&TruncatedValueRef::new(val, self.max_cell_bytes))?;
+        }
+        seq.end()
+    }
+}
+
 pub(crate) async fn format_columnar(
     options: &FormatterOptions,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
     let highlighter = Highlighter::new(options, "json");
-    let mut envelope = Map::new();
+    let highlight = highlighter.is_active();
 
+    if highlight {
+        let mut buf = Vec::with_capacity(4096);
+        write_columnar_json(&mut buf, options, results).await?;
+        let text = String::from_utf8(buf)?;
+        writeln!(output, "{}", highlighter.highlight(text.as_str())?)?;
+    } else {
+        write_columnar_json(output, options, results).await?;
+        writeln!(output)?;
+    }
+
+    output.flush()?;
+    Ok(())
+}
+
+async fn write_columnar_json<W: Write>(
+    writer: &mut W,
+    options: &FormatterOptions,
+    results: &mut Results<'_>,
+) -> Result<()> {
     match results {
         Query(query_result) => {
-            let columns = query_result.columns().to_vec();
-            let mut rows: Vec<Vec<Value>> = Vec::new();
-            while let Some(row) = query_result.next().await {
-                let truncated_row: Vec<Value> = row
-                    .iter()
-                    .map(|value| truncate_value(value, options.max_cell_bytes))
-                    .collect();
-                rows.push(truncated_row);
-            }
-            let row_count = rows.len();
-            let truncated = query_result.truncated();
+            let schema = std::sync::Arc::clone(query_result.schema());
+            let num_cols = schema.len();
 
-            envelope.insert("columns".to_string(), json!(columns));
-            envelope.insert("rows".to_string(), json!(rows));
-            envelope.insert("row_count".to_string(), json!(row_count));
-            envelope.insert("truncated".to_string(), json!(truncated));
+            writer.write_all(b"{\"columns\":")?;
+            let col_names: Vec<&str> = schema.column_names().collect();
+            serde_json::to_writer(&mut *writer, &col_names)?;
+            writer.write_all(b",\"rows\":[")?;
+
+            let mut row_count: u64 = 0;
+            while let Some(row) = query_result.next().await? {
+                if row_count > 0 {
+                    writer.write_all(b",")?;
+                }
+                let arr = StreamingRowArray {
+                    row,
+                    num_cols,
+                    max_cell_bytes: options.max_cell_bytes,
+                };
+                serde_json::to_writer(&mut *writer, &arr)?;
+                row_count += 1;
+            }
+
+            let truncated = query_result.truncated();
+            write!(
+                writer,
+                "],\"row_count\":{row_count},\"truncated\":{truncated}"
+            )?;
         }
         Execute(rows_affected) => {
-            envelope.insert("rows_affected".to_string(), json!(rows_affected));
+            write!(writer, "{{\"rows_affected\":{rows_affected}")?;
         }
     }
 
     if options.timer {
         let elapsed_ms = u64::try_from(options.elapsed.as_millis()).unwrap_or(u64::MAX);
-        envelope.insert("elapsed_ms".to_string(), json!(elapsed_ms));
+        write!(writer, ",\"elapsed_ms\":{elapsed_ms}")?;
     }
-
-    let json_text = JsonValue::Object(envelope).to_string();
-    writeln!(output, "{}", highlighter.highlight(json_text.as_str())?)?;
-    output.flush()?;
+    writer.write_all(b"}")?;
     Ok(())
 }
 
@@ -86,6 +131,7 @@ mod test {
     use crate::formatter::FormatterOptions;
     use crate::writers::Output;
     use rsql_drivers::{LimitQueryResult, MemoryQueryResult, Value};
+    use serde_json::{Value as JsonValue, json};
     use std::time::Duration;
 
     #[tokio::test]
@@ -122,8 +168,8 @@ mod test {
                 vec![Value::I64(3), Value::String("extra".to_string())],
             ],
         );
-        let limited = LimitQueryResult::new(Box::new(inner), 2);
-        let mut results = Query(Box::new(limited));
+        let limited = LimitQueryResult::new(inner, 2);
+        let mut results = Query(Box::pin(limited));
         let output = &mut Output::default();
 
         let formatter = Formatter;

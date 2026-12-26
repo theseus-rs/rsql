@@ -1,19 +1,19 @@
-use async_trait::async_trait;
 use file_type::FileType;
-use rsql_driver::Result;
+use rsql_driver::{BoxFuture, Connection, Result};
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
 impl rsql_driver::Driver for Driver {
     fn identifier(&self) -> &'static str {
         "http"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let driver = rsql_driver_https::Driver;
-        driver.connect(url).await
+    fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Connection>>> {
+        Box::pin(async move {
+            let driver = rsql_driver_https::Driver;
+            driver.connect(url).await
+        })
     }
 
     fn supports_file_type(&self, file_type: &FileType) -> bool {

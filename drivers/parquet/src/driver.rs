@@ -1,10 +1,9 @@
-use async_trait::async_trait;
 use file_type::FileType;
-use polars::io::SerReader;
-use polars::prelude::{IntoLazy, ParquetReader};
+use polars::io::HiveOptions;
+use polars::prelude::{LazyFrame, PlRefPath, ScanArgsParquet};
 use polars_sql::SQLContext;
 use rsql_driver::Error::IoError;
-use rsql_driver::{Result, UrlExtension};
+use rsql_driver::{Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::fs::File;
 use url::Url;
@@ -12,28 +11,36 @@ use url::Url;
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "parquet"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url)?;
         let file_name = parsed_url.to_file()?.to_string_lossy().to_string();
-        let file = File::open(&file_name)?;
 
-        let data_frame = ParquetReader::new(file)
-            .set_rechunk(true)
-            .finish()
+        // Verify file exists and is readable eagerly in connect().
+        let _file = File::open(&file_name)?;
+
+        let args = ScanArgsParquet {
+            cache: false,
+            glob: false,
+            hive_options: HiveOptions::new_disabled(),
+            low_memory: true,
+            rechunk: false,
+            ..ScanArgsParquet::default()
+        };
+        let lazy_frame = LazyFrame::scan_parquet(PlRefPath::new(file_name.as_str()), args)
             .map_err(|error| IoError(error.to_string()))?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();
-        context.register(table_name.as_str(), data_frame.lazy());
+        context.register(table_name.as_str(), lazy_frame);
 
-        let connection = Connection::new(url, context).await?;
-        Ok(Box::new(connection))
+        Connection::new(url, context).await
     }
 
     fn supports_file_type(&self, file_type: &FileType) -> bool {
@@ -42,3 +49,5 @@ impl rsql_driver::Driver for Driver {
             .contains(&"application/vnd.apache.parquet")
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);

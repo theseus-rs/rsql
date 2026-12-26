@@ -1,12 +1,15 @@
 use crate::Options;
 use crate::jdbc_type::JdbcType;
-use crate::results::read_result;
-use async_trait::async_trait;
+use crate::results::JdbcQueryResult;
 use ristretto_vm::{ClassPath, ConfigurationBuilder, Reference, VM, Value as JavaValue};
-use rsql_driver::{Error, QueryResult, Result, StatementMetadata, ToSql, Value};
+use rsql_driver::{
+    Error, Metadata, Result, StatementMetadata, TypedConnection, ValueRef, default_match_statement,
+};
 use sqlparser::ast::Statement;
+use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn jdbc_error(error: impl Display) -> Error {
     Error::IoError(format!("JDBC: {error}"))
@@ -23,6 +26,49 @@ pub(crate) fn vm_error(error: ristretto_vm::Error) -> Error {
     jdbc_error(error)
 }
 
+type MethodTable = HashMap<Box<str>, HashMap<&'static str, Arc<str>>>;
+
+/// Per-connection cache mapping `(concrete_class_name, method_sig)` to the declaring class name.
+///
+/// Eliminates repeated signature parsing and class-hierarchy walks on hot JDBC call paths.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MethodCache {
+    entries: Arc<Mutex<MethodTable>>,
+}
+
+impl MethodCache {
+    /// Resolves and caches the declaring class name for `method` on `object`'s concrete class.
+    pub(crate) fn resolve(&self, object: &JavaValue, method: &'static str) -> Result<Arc<str>> {
+        let concrete_name = {
+            let object_ref = object.as_object_ref().map_err(jdbc_error)?;
+            let concrete_name = object_ref.class().name();
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(declaring) = guard
+                .get(concrete_name)
+                .and_then(|methods| methods.get(method))
+            {
+                return Ok(Arc::clone(declaring));
+            }
+            drop(guard);
+            Box::<str>::from(concrete_name)
+        };
+        let declaring = resolve_declaring_class(object, method)?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(concrete_name)
+            .or_default()
+            .insert(method, Arc::clone(&declaring));
+        drop(guard);
+        Ok(declaring)
+    }
+}
+
 /// A JDBC connection and its embedded JVM.
 #[derive(Debug)]
 pub struct Connection {
@@ -30,6 +76,8 @@ pub struct Connection {
     is_h2: bool,
     pub(crate) vm: Arc<VM>,
     pub(crate) inner: JavaValue,
+    pub(crate) method_cache: MethodCache,
+    pub(crate) pending_close: Arc<Mutex<Vec<JavaValue>>>,
 }
 
 impl Connection {
@@ -47,10 +95,16 @@ impl Connection {
     /// Returns an error if the JVM cannot determine the connection state.
     pub async fn is_closed(&self) -> Result<bool> {
         local_future(async {
-            invoke(&self.vm, &self.inner, "isClosed()Z", &[])
-                .await?
-                .as_bool()
-                .map_err(jdbc_error)
+            invoke_cached(
+                &self.vm,
+                &self.method_cache,
+                &self.inner,
+                "isClosed()Z",
+                &[],
+            )
+            .await?
+            .as_bool()
+            .map_err(jdbc_error)
         })
         .await
     }
@@ -84,6 +138,7 @@ impl Connection {
         let vm = VM::new(configuration.build().map_err(jdbc_error)?)
             .await
             .map_err(vm_error)?;
+        let method_cache = MethodCache::default();
         let jdbc_url = java_string(&vm, &options.url).await?;
         let properties = vm
             .object("java.util.Properties", "", &[] as &[JavaValue])
@@ -94,8 +149,9 @@ impl Connection {
                 .object(driver, "", &[] as &[JavaValue])
                 .await
                 .map_err(vm_error)?;
-            invoke(
+            invoke_cached(
                 &vm,
+                &method_cache,
                 &driver,
                 "connect(Ljava/lang/String;Ljava/util/Properties;)Ljava/sql/Connection;",
                 &[jdbc_url, properties],
@@ -118,44 +174,79 @@ impl Connection {
             is_h2: options.url.starts_with("jdbc:h2:"),
             vm,
             inner: connection,
+            method_cache,
+            pending_close: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
-    async fn prepare(&self, sql: &str, params: &[&dyn ToSql]) -> Result<JavaValue> {
+    async fn drain_pending_close(&self) {
+        let to_close = {
+            let mut pending = self
+                .pending_close
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        for handle in to_close {
+            drop(invoke_cached(&self.vm, &self.method_cache, &handle, "close()V", &[]).await);
+        }
+    }
+
+    async fn prepare_statement(&self, sql: &str, params: &[ValueRef<'_>]) -> Result<JavaValue> {
         if self.is_closed().await? {
             return Err(jdbc_error("Connection is closed"));
         }
         let sql = java_string(&self.vm, sql).await?;
-        let statement = invoke(
+        let statement = invoke_cached(
             &self.vm,
+            &self.method_cache,
             &self.inner,
             "prepareStatement(Ljava/lang/String;)Ljava/sql/PreparedStatement;",
             &[sql],
         )
         .await?;
-        for (index, value) in rsql_driver::to_values(params).iter().enumerate() {
+        for (index, value) in params.iter().enumerate() {
             if let Err(error) = self
-                .bind(&statement, i32::try_from(index + 1)?, value)
+                .bind_ref(&statement, i32::try_from(index + 1)?, value)
                 .await
             {
-                drop(invoke(&self.vm, &statement, "close()V", &[]).await);
+                drop(
+                    invoke_cached(&self.vm, &self.method_cache, &statement, "close()V", &[]).await,
+                );
                 return Err(error);
             }
         }
         Ok(statement)
     }
 
-    async fn bind(&self, statement: &JavaValue, index: i32, value: &Value) -> Result<()> {
-        if let Value::Array(values) = value
+    async fn bind_ref(
+        &self,
+        statement: &JavaValue,
+        index: i32,
+        value: &ValueRef<'_>,
+    ) -> Result<()> {
+        if let ValueRef::Array(values) = value
             && !self.is_h2
         {
-            return crate::values::bind_array(&self.vm, &self.inner, statement, index, values)
-                .await;
-        }
-        if matches!(value, Value::Uuid(_)) || (!self.is_h2 && matches!(value, Value::Map(_))) {
-            let object = crate::values::boxed_value(&self.vm, value).await?;
-            invoke(
+            return crate::values::bind_array(
                 &self.vm,
+                &self.method_cache,
+                &self.inner,
+                statement,
+                index,
+                values.as_slice(),
+            )
+            .await;
+        }
+        if matches!(value, ValueRef::Uuid(_)) || (!self.is_h2 && matches!(value, ValueRef::Map(_)))
+        {
+            let object = crate::values::boxed_value_ref(&self.vm, value).await?;
+            invoke_cached(
+                &self.vm,
+                &self.method_cache,
                 statement,
                 "setObject(ILjava/lang/Object;I)V",
                 &[
@@ -167,24 +258,41 @@ impl Connection {
             .await?;
             return Ok(());
         }
-        let (method, value) = match value {
-            Value::Null => ("setNull(II)V", JavaValue::Int(JdbcType::Null as i32)),
-            Value::Bool(value) => ("setBoolean(IZ)V", JavaValue::Int(i32::from(*value))),
-            Value::I8(value) => ("setByte(IB)V", JavaValue::Int(i32::from(*value))),
-            Value::I16(value) => ("setShort(IS)V", JavaValue::Int(i32::from(*value))),
-            Value::I32(value) => ("setInt(II)V", JavaValue::Int(*value)),
-            Value::I64(value) => ("setLong(IJ)V", JavaValue::Long(*value)),
-            Value::U8(value) => ("setShort(IS)V", JavaValue::Int(i32::from(*value))),
-            Value::U16(value) => ("setInt(II)V", JavaValue::Int(i32::from(*value))),
-            Value::U32(value) => ("setLong(IJ)V", JavaValue::Long(i64::from(*value))),
-            Value::F32(value) => ("setFloat(IF)V", JavaValue::Float(*value)),
-            Value::F64(value) => ("setDouble(ID)V", JavaValue::Double(*value)),
-            Value::Bytes(value) => (
+        let (method, java_value) = self.setter_and_value(value).await?;
+        invoke_cached(
+            &self.vm,
+            &self.method_cache,
+            statement,
+            method,
+            &[JavaValue::Int(index), java_value],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn setter_and_value(&self, value: &ValueRef<'_>) -> Result<(&'static str, JavaValue)> {
+        let pair = match value {
+            ValueRef::Null => ("setNull(II)V", JavaValue::Int(JdbcType::Null as i32)),
+            ValueRef::Bool(v) => ("setBoolean(IZ)V", JavaValue::Int(i32::from(*v))),
+            ValueRef::I8(v) => ("setByte(IB)V", JavaValue::Int(i32::from(*v))),
+            ValueRef::I16(v) => ("setShort(IS)V", JavaValue::Int(i32::from(*v))),
+            ValueRef::I32(v) => ("setInt(II)V", JavaValue::Int(*v)),
+            ValueRef::I64(v) => ("setLong(IJ)V", JavaValue::Long(*v)),
+            ValueRef::U8(v) => ("setShort(IS)V", JavaValue::Int(i32::from(*v))),
+            ValueRef::U16(v) => ("setInt(II)V", JavaValue::Int(i32::from(*v))),
+            ValueRef::U32(v) => ("setLong(IJ)V", JavaValue::Long(i64::from(*v))),
+            ValueRef::F32(v) => ("setFloat(IF)V", JavaValue::Float(*v)),
+            ValueRef::F64(v) => ("setDouble(ID)V", JavaValue::Double(*v)),
+            ValueRef::Str(text) => (
+                "setString(ILjava/lang/String;)V",
+                java_string(&self.vm, text).await?,
+            ),
+            ValueRef::Bytes(bytes) => (
                 "setBytes(I[B)V",
-                JavaValue::new_object(self.vm.garbage_collector(), Reference::from(value.clone())),
+                JavaValue::new_object(self.vm.garbage_collector(), Reference::from(bytes.to_vec())),
             ),
             // H2 interprets UTF-8 bytes as a JSON document, but strings as JSON strings.
-            Value::Map(_) => (
+            ValueRef::Map(_) => (
                 "setBytes(I[B)V",
                 JavaValue::new_object(
                     self.vm.garbage_collector(),
@@ -192,11 +300,11 @@ impl Connection {
                 ),
             ),
             // H2's setArray calls getArray, which converts LocalTime to lossy java.sql.Time.
-            Value::Array(_) => (
+            ValueRef::Array(_) => (
                 "setObject(ILjava/lang/Object;)V",
-                crate::values::boxed_value(&self.vm, value).await?,
+                crate::values::boxed_value_ref(&self.vm, value).await?,
             ),
-            Value::Decimal(_) | Value::I128(_) | Value::U64(_) | Value::U128(_) => {
+            ValueRef::Decimal(_) | ValueRef::I128(_) | ValueRef::U64(_) | ValueRef::U128(_) => {
                 let decimal = self
                     .vm
                     .object(
@@ -208,98 +316,150 @@ impl Connection {
                     .map_err(jdbc_error)?;
                 ("setBigDecimal(ILjava/math/BigDecimal;)V", decimal)
             }
-            Value::Date(_) | Value::Time(_) | Value::DateTime(_) => {
+            ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) => {
                 let setter = match value {
-                    Value::Date(_) => "setDate(ILjava/sql/Date;)V",
-                    Value::Time(_) => "setObject(ILjava/lang/Object;)V",
+                    ValueRef::Date(_) => "setDate(ILjava/sql/Date;)V",
+                    ValueRef::Time(_) => "setObject(ILjava/lang/Object;)V",
                     _ => "setTimestamp(ILjava/sql/Timestamp;)V",
                 };
-                (setter, crate::values::boxed_value(&self.vm, value).await?)
+                (
+                    setter,
+                    crate::values::boxed_value_ref(&self.vm, value).await?,
+                )
             }
-            _ => (
+            ValueRef::Uuid(_) => (
                 "setString(ILjava/lang/String;)V",
                 java_string(&self.vm, &value.to_string()).await?,
             ),
         };
-        invoke(&self.vm, statement, method, &[JavaValue::Int(index), value]).await?;
-        Ok(())
+        Ok(pair)
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = JdbcQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
+    }
+
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        'c: 'p,
+    {
+        local_future(async move {
+            self.drain_pending_close().await;
+            let statement = self.prepare_statement(sql, params).await?;
+            let result: Result<u64> = async {
+                let count = invoke_cached(
+                    &self.vm,
+                    &self.method_cache,
+                    &statement,
+                    "executeUpdate()I",
+                    &[],
+                )
+                .await?
+                .as_i32()
+                .map_err(jdbc_error)?;
+                Ok(u64::try_from(count)?)
+            }
+            .await;
+            let close_result =
+                invoke_cached(&self.vm, &self.method_cache, &statement, "close()V", &[]).await;
+            let count = result?;
+            close_result?;
+            Ok(count)
+        })
+    }
+
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+    where
+        'c: 'p,
+    {
+        local_future(async move {
+            self.drain_pending_close().await;
+            let statement = self.prepare_statement(sql, params).await?;
+            let result_set = match invoke_cached(
+                &self.vm,
+                &self.method_cache,
+                &statement,
+                "executeQuery()Ljava/sql/ResultSet;",
+                &[],
+            )
+            .await
+            {
+                Ok(result_set) => result_set,
+                Err(error) => {
+                    drop(
+                        invoke_cached(&self.vm, &self.method_cache, &statement, "close()V", &[])
+                            .await,
+                    );
+                    return Err(error);
+                }
+            };
+            match JdbcQueryResult::open(
+                Arc::clone(&self.vm),
+                self.method_cache.clone(),
+                result_set,
+                statement.clone(),
+                Some(Arc::clone(&self.pending_close)),
+            )
+            .await
+            {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    drop(
+                        invoke_cached(&self.vm, &self.method_cache, &statement, "close()V", &[])
+                            .await,
+                    );
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
+        local_future(async move {
+            self.drain_pending_close().await;
+            if !self.is_closed().await? {
+                invoke_cached(&self.vm, &self.method_cache, &self.inner, "close()V", &[]).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn is_healthy(&mut self) -> impl Future<Output = bool> + Send {
+        local_future(async move {
+            self.drain_pending_close().await;
+            !self.is_closed().await.unwrap_or(true)
+        })
+    }
+
+    fn metadata(&mut self) -> impl Future<Output = Result<Arc<Metadata>>> + Send {
+        local_future(async move {
+            self.drain_pending_close().await;
+            if self.is_closed().await? {
+                return Err(jdbc_error("Connection is closed"));
+            }
+            let metadata = crate::metadata::metadata(self).await?;
+            Ok(Arc::new(metadata))
+        })
     }
 
     fn match_statement(&self, statement: &Statement) -> StatementMetadata {
         if self.is_h2 && is_h2_query_statement(statement) {
             StatementMetadata::Query
         } else {
-            self.default_match_statement(statement)
+            default_match_statement(statement)
         }
-    }
-
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        local_future(async {
-            let statement = self.prepare(sql, params).await?;
-            let result: Result<u64> = async {
-                let count = invoke(&self.vm, &statement, "executeUpdate()I", &[])
-                    .await?
-                    .as_i32()
-                    .map_err(jdbc_error)?;
-                Ok(u64::try_from(count)?)
-            }
-            .await;
-            let close_result = invoke(&self.vm, &statement, "close()V", &[]).await;
-            let count = result?;
-            close_result?;
-            Ok(count)
-        })
-        .await
-    }
-
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        local_future(async {
-            let statement = self.prepare(sql, params).await?;
-            let result = async {
-                let result_set = invoke(
-                    &self.vm,
-                    &statement,
-                    "executeQuery()Ljava/sql/ResultSet;",
-                    &[],
-                )
-                .await?;
-                read_result(&self.vm, &result_set).await
-            }
-            .await;
-            // Closing a statement also closes its result set, including on conversion errors.
-            let close_result = invoke(&self.vm, &statement, "close()V", &[]).await;
-            let result = result?;
-            close_result?;
-            Ok(Box::new(result) as Box<dyn QueryResult>)
-        })
-        .await
-    }
-
-    async fn close(&mut self) -> Result<()> {
-        local_future(async {
-            if !self.is_closed().await? {
-                invoke(&self.vm, &self.inner, "close()V", &[]).await?;
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    async fn metadata(&mut self) -> Result<rsql_driver::Metadata> {
-        local_future(async {
-            if self.is_closed().await? {
-                return Err(jdbc_error("Connection is closed"));
-            }
-            crate::metadata::metadata(self).await
-        })
-        .await
     }
 }
 
@@ -313,43 +473,117 @@ pub(crate) async fn java_string(vm: &VM, text: &str) -> Result<JavaValue> {
     .map_err(vm_error)
 }
 
-/// Resolve instance methods against the concrete class (including inherited methods).
-pub(crate) async fn invoke(
-    vm: &VM,
-    object: &JavaValue,
-    method: &str,
-    arguments: &[JavaValue],
-) -> Result<JavaValue> {
-    let mut class = Arc::clone(object.as_object_ref().map_err(jdbc_error)?.class());
-    let (name, descriptor) = method
-        .split_once('(')
+fn resolve_declaring_class(object: &JavaValue, method: &str) -> Result<Arc<str>> {
+    let paren_idx = method
+        .find('(')
         .ok_or_else(|| jdbc_error("Invalid method signature"))?;
-    let descriptor = format!("({descriptor}");
-    while class.method(name, &descriptor).is_none() {
+    let (name, descriptor) = method
+        .split_at_checked(paren_idx)
+        .ok_or_else(|| jdbc_error("Invalid method signature"))?;
+    let object_ref = object.as_object_ref().map_err(jdbc_error)?;
+    let concrete = object_ref.class();
+    if concrete.method(name, descriptor).is_some() {
+        return Ok(Arc::from(concrete.name()));
+    }
+    let mut class = concrete
+        .parent()
+        .map_err(jdbc_error)?
+        .ok_or_else(|| jdbc_error(format!("Method {method} not found")))?;
+    drop(object_ref);
+    while class.method(name, descriptor).is_none() {
         class = class
             .parent()
             .map_err(jdbc_error)?
             .ok_or_else(|| jdbc_error(format!("Method {method} not found")))?;
     }
-    let mut parameters = Vec::with_capacity(arguments.len() + 1);
-    parameters.push(object.clone());
-    parameters.extend_from_slice(arguments);
+    Ok(Arc::from(class.name()))
+}
+
+pub(crate) async fn invoke_resolved0(
+    vm: &VM,
+    class: &str,
+    method: &str,
+    object: &JavaValue,
+) -> Result<JavaValue> {
+    let parameters = [object.clone()];
     Ok(vm
-        .invoke(class.name(), method, &parameters)
+        .invoke(class, method, &parameters)
         .await
         .map_err(vm_error)?
         .unwrap_or(JavaValue::Object(None)))
 }
 
-// Ristretto uses non-Send futures on WASM. Keep rsql’s Send interface while enforcing
+pub(crate) async fn invoke_resolved1(
+    vm: &VM,
+    class: &str,
+    method: &str,
+    object: &JavaValue,
+    arg0: JavaValue,
+) -> Result<JavaValue> {
+    let parameters = [object.clone(), arg0];
+    Ok(vm
+        .invoke(class, method, &parameters)
+        .await
+        .map_err(vm_error)?
+        .unwrap_or(JavaValue::Object(None)))
+}
+
+pub(crate) async fn invoke_resolved(
+    vm: &VM,
+    class: &str,
+    method: &str,
+    object: &JavaValue,
+    arguments: &[JavaValue],
+) -> Result<JavaValue> {
+    let mut stack = [
+        JavaValue::Object(None),
+        JavaValue::Object(None),
+        JavaValue::Object(None),
+        JavaValue::Object(None),
+        JavaValue::Object(None),
+        JavaValue::Object(None),
+    ];
+    let mut heap = Vec::new();
+    let parameters: &[JavaValue] = if let Some(dest) = stack.get_mut(..=arguments.len()) {
+        if let Some((first, rest)) = dest.split_first_mut() {
+            *first = object.clone();
+            rest.clone_from_slice(arguments);
+        }
+        dest
+    } else {
+        heap.reserve(arguments.len() + 1);
+        heap.push(object.clone());
+        heap.extend_from_slice(arguments);
+        &heap
+    };
+    Ok(vm
+        .invoke(class, method, parameters)
+        .await
+        .map_err(vm_error)?
+        .unwrap_or(JavaValue::Object(None)))
+}
+
+/// Resolve and invoke instance methods using the connection's [`MethodCache`].
+pub(crate) async fn invoke_cached(
+    vm: &VM,
+    cache: &MethodCache,
+    object: &JavaValue,
+    method: &'static str,
+    arguments: &[JavaValue],
+) -> Result<JavaValue> {
+    let class = cache.resolve(object, method)?;
+    invoke_resolved(vm, &class, method, object, arguments).await
+}
+
+// Ristretto uses non-Send futures on WASM. Keep rsql's Send interface while enforcing
 // that these futures are polled and dropped on the thread that created them.
 #[cfg(target_family = "wasm")]
-fn local_future<F: Future>(future: F) -> send_wrapper::SendWrapper<F> {
+pub(crate) fn local_future<F: Future>(future: F) -> send_wrapper::SendWrapper<F> {
     send_wrapper::SendWrapper::new(future)
 }
 
 #[cfg(not(target_family = "wasm"))]
-const fn local_future<F: Future>(future: F) -> F {
+pub(crate) const fn local_future<F: Future>(future: F) -> F {
     future
 }
 
@@ -367,8 +601,15 @@ const fn is_h2_query_statement(statement: &Statement) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsql_driver::QueryResult;
     use sqlparser::dialect::GenericDialect;
     use sqlparser::parser::Parser;
+
+    #[test]
+    fn query_result_is_send_unpin_debug() {
+        fn assert_traits<T: QueryResult + Unpin + Send + std::fmt::Debug>() {}
+        assert_traits::<JdbcQueryResult<'_>>();
+    }
 
     #[test]
     fn h2_query_statement_classification() {
@@ -413,7 +654,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn empty_classpath_and_invoke_errors() -> Result<()> {
+    async fn empty_classpath_and_method_cache_resolution() -> Result<()> {
         let options = Options {
             url: "jdbc:missing:db".into(),
             driver: None,
@@ -429,16 +670,30 @@ mod tests {
             .object("java.lang.Object", "", &[] as &[JavaValue])
             .await
             .map_err(vm_error)?;
+        let cache = MethodCache::default();
 
-        let invalid_sig = invoke(&vm, &object, "no_parens", &[])
+        let invalid_sig = invoke_cached(&vm, &cache, &object, "no_parens", &[])
             .await
             .expect_err("invalid signature should fail");
         assert!(invalid_sig.to_string().contains("Invalid method signature"));
 
-        let missing_method = invoke(&vm, &object, "nonExistentMethod()V", &[])
+        let missing_method = invoke_cached(&vm, &cache, &object, "nonExistentMethod()V", &[])
             .await
             .expect_err("missing method should fail");
         assert!(missing_method.to_string().contains("not found"));
+
+        // Inherited method lookup on String (resolved on java/lang/Object or java/lang/String)
+        // populates the cache and serves subsequent calls from cache.
+        let text = java_string(&vm, "hello").await?;
+        let first_class = cache.resolve(&text, "hashCode()I")?;
+        let second_class = cache.resolve(&text, "hashCode()I")?;
+        assert!(Arc::ptr_eq(&first_class, &second_class));
+
+        let length = invoke_cached(&vm, &cache, &text, "length()I", &[])
+            .await?
+            .as_i32()
+            .map_err(jdbc_error)?;
+        assert_eq!(length, 5);
 
         Ok(())
     }

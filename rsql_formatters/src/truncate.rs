@@ -1,8 +1,39 @@
 //! Cell value truncation helpers for protecting output and context budgets.
 
-use indexmap::IndexMap;
+#[cfg(test)]
 use rsql_drivers::Value;
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml"
+))]
+use rsql_drivers::ValueRef;
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml",
+    test
+))]
+use rsql_drivers::write_base64;
 use std::borrow::Cow;
+use std::fmt::Write as _;
+
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml"
+))]
+use serde::ser::{SerializeMap, SerializeSeq};
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml"
+))]
+use serde::{Serialize, Serializer};
 
 /// Truncates `value` to at most `max_bytes` UTF-8 bytes (aligned on a character boundary) and
 /// appends a `... [truncated N bytes]` marker when truncation occurs.
@@ -24,16 +55,102 @@ pub(crate) fn truncate_str(value: &str, max_bytes: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{prefix}... [truncated {omitted} bytes]"))
 }
 
-/// Returns a [`Value`] with string, byte, array, and map cell contents bounded by `max_bytes`.
-///
-/// Binary values (`Value::Bytes`) are encoded as strings (matching JSON/YAML rendering) before
-/// applying byte-length truncation. A `max_bytes` value of `0` disables truncation.
+/// Truncates an owned `String` in place without cloning when it already fits within `max_bytes`.
+#[must_use]
+pub(crate) fn truncate_string_owned(mut value: String, max_bytes: usize) -> String {
+    if max_bytes == 0 || value.len() <= max_bytes {
+        return value;
+    }
+
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = value.len() - end;
+    value.truncate(end);
+    write!(&mut value, "... [truncated {omitted} bytes]").unwrap_or_default();
+    value
+}
+
+/// Zero-copy serializable view over a [`ValueRef`] that applies `max_cell_bytes` truncation and
+/// base64-encodes binary values on the fly without allocating intermediate `Value` or DOM copies.
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml"
+))]
+pub(crate) struct TruncatedValueRef<'a> {
+    value: ValueRef<'a>,
+    max_bytes: usize,
+}
+
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml"
+))]
+impl<'a> TruncatedValueRef<'a> {
+    #[must_use]
+    pub(crate) const fn new(value: ValueRef<'a>, max_bytes: usize) -> Self {
+        Self { value, max_bytes }
+    }
+}
+
+#[cfg(any(
+    feature = "json",
+    feature = "jsonl",
+    feature = "columnar",
+    feature = "yaml"
+))]
+impl Serialize for TruncatedValueRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match &self.value {
+            ValueRef::Bytes(bytes) => {
+                let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+                write_base64(bytes, &mut encoded).unwrap_or_default();
+                let truncated = truncate_str(&encoded, self.max_bytes);
+                serializer.serialize_str(truncated.as_ref())
+            }
+            ValueRef::Str(text) => {
+                let truncated = truncate_str(text, self.max_bytes);
+                serializer.serialize_str(truncated.as_ref())
+            }
+            ValueRef::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items.iter() {
+                    seq.serialize_element(&TruncatedValueRef::new(item.as_ref(), self.max_bytes))?;
+                }
+                seq.end()
+            }
+            ValueRef::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (key, val) in entries.iter() {
+                    map.serialize_entry(
+                        &TruncatedValueRef::new(key.as_ref(), self.max_bytes),
+                        &TruncatedValueRef::new(val.as_ref(), self.max_bytes),
+                    )?;
+                }
+                map.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+/// Owned value truncation helper preserved for unit tests and YAML fallback.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn truncate_value(value: &Value, max_bytes: usize) -> Value {
     match value {
-        Value::Bytes(_) => {
-            let encoded = value.to_string();
-            Value::String(truncate_str(&encoded, max_bytes).into_owned())
+        Value::Bytes(bytes) => {
+            let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            write_base64(bytes, &mut encoded).unwrap_or_default();
+            Value::String(truncate_string_owned(encoded, max_bytes))
         }
         Value::String(text) if max_bytes > 0 && text.len() > max_bytes => {
             Value::String(truncate_str(text, max_bytes).into_owned())
@@ -45,11 +162,11 @@ pub(crate) fn truncate_value(value: &Value, max_bytes: usize) -> Value {
                 .collect(),
         ),
         Value::Map(entries) if max_bytes > 0 => {
-            let truncated: IndexMap<Value, Value> = entries
+            let truncated = entries
                 .iter()
                 .map(|(k, v)| (truncate_value(k, max_bytes), truncate_value(v, max_bytes)))
                 .collect();
-            Value::Map(truncated)
+            Value::map(truncated)
         }
         _ => value.clone(),
     }
@@ -69,9 +186,22 @@ mod tests {
     #[test]
     fn test_truncate_str_ascii_and_multibyte() {
         assert_eq!(truncate_str("abcdefghij", 4), "abcd... [truncated 6 bytes]");
-        // 'é' is 2 bytes; max_bytes=2 keeps 'é', max_bytes=1 backs up to 0
         assert_eq!(truncate_str("éé", 2), "é... [truncated 2 bytes]");
         assert_eq!(truncate_str("éé", 1), "... [truncated 4 bytes]");
+    }
+
+    #[test]
+    fn test_truncate_string_owned() {
+        assert_eq!(truncate_string_owned("hello".to_string(), 0), "hello");
+        assert_eq!(truncate_string_owned("hello".to_string(), 5), "hello");
+        assert_eq!(
+            truncate_string_owned("abcdefghij".to_string(), 4),
+            "abcd... [truncated 6 bytes]"
+        );
+        assert_eq!(
+            truncate_string_owned("éé".to_string(), 1),
+            "... [truncated 4 bytes]"
+        );
     }
 
     #[test]
@@ -88,7 +218,46 @@ mod tests {
             Value::String("YWJj... [truncated 12 bytes]".to_string())
         );
 
+        let arr = Value::Array(vec![long, Value::I64(7)]);
+        assert_eq!(
+            truncate_value(&arr, 4),
+            Value::Array(vec![
+                Value::String("0123... [truncated 6 bytes]".to_string()),
+                Value::I64(7)
+            ])
+        );
+
         let num = Value::I64(42);
         assert_eq!(truncate_value(&num, 2), Value::I64(42));
+    }
+
+    #[cfg(feature = "json")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions intentionally panic on mismatch"
+    )]
+    #[test]
+    fn test_truncated_value_ref_serialize() -> anyhow::Result<()> {
+        let bytes_json =
+            serde_json::to_string(&TruncatedValueRef::new(ValueRef::Bytes(b"abcdefghij"), 4))?;
+        assert_eq!(bytes_json, "\"YWJj... [truncated 12 bytes]\"");
+
+        let str_json =
+            serde_json::to_string(&TruncatedValueRef::new(ValueRef::Str("0123456789"), 4))?;
+        assert_eq!(str_json, "\"0123... [truncated 6 bytes]\"");
+
+        let arr = Value::Array(vec![Value::String("0123456789".to_string()), Value::I64(9)]);
+        let arr_json = serde_json::to_string(&TruncatedValueRef::new(arr.as_ref(), 4))?;
+        assert_eq!(arr_json, "[\"0123... [truncated 6 bytes]\",9]");
+
+        let map = Value::from(serde_json::json!({"k": "0123456789"}));
+        let truncated_map = truncate_value(&map, 4);
+        assert!(matches!(truncated_map, Value::Map(_)));
+        let map_json = serde_json::to_string(&TruncatedValueRef::new(map.as_ref(), 4))?;
+        assert_eq!(map_json, "{\"k\":\"0123... [truncated 6 bytes]\"}");
+
+        let num_json = serde_json::to_string(&TruncatedValueRef::new(ValueRef::I64(42), 2))?;
+        assert_eq!(num_json, "42");
+        Ok(())
     }
 }

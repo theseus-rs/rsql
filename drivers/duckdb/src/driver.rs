@@ -1,25 +1,89 @@
 use crate::metadata;
-use async_trait::async_trait;
+use crate::results::{
+    DuckDbArrowBatch, DuckDbQueryResult, build_arrow_result_schema, is_arrow_schema_supported,
+    push_duckdb_row,
+};
 use file_type::FileType;
 use rsql_driver::Error::IoError;
-use rsql_driver::{Metadata, QueryResult, Result, StatementMetadata, ToSql, UrlExtension, Value};
-use sqlparser::ast::Statement;
+use rsql_driver::{
+    ColumnChunk, DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement,
+    StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
+    default_match_statement,
+};
+use smallvec::SmallVec;
+use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, DuckDbDialect};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc as std_mpsc;
+use std::thread::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
+
+const FIRST_CHUNK_ROWS: usize = 128;
+const FIRST_CHUNK_INITIAL_CAP: usize = 16;
+const STREAM_CHUNK_ROWS: usize = 1024;
+const STREAM_CHANNEL_BOUND: usize = 4;
+
+type ParamVec = SmallVec<[duckdb::types::Value; 8]>;
+
+enum QueryInit {
+    Single(ColumnChunk),
+    Stream {
+        schema: Arc<ResultSchema>,
+        initial: ColumnChunk,
+        rx: mpsc::Receiver<Result<ColumnChunk>>,
+    },
+    ArrowSingle {
+        schema: Arc<ResultSchema>,
+        batch: Option<DuckDbArrowBatch>,
+    },
+    ArrowStream {
+        schema: Arc<ResultSchema>,
+        initial: DuckDbArrowBatch,
+        rx: mpsc::Receiver<Result<DuckDbArrowBatch>>,
+    },
+}
+
+enum WorkerCommand {
+    Execute {
+        sql: String,
+        params: ParamVec,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    ExecuteBatch {
+        sql: String,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    Prepare {
+        sql: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Query {
+        sql: String,
+        params: ParamVec,
+        reply: oneshot::Sender<Result<QueryInit>>,
+    },
+    IsHealthy {
+        reply: oneshot::Sender<bool>,
+    },
+    Close {
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "duckdb"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let connection = Connection::new(url)?;
-        Ok(Box::new(connection))
+    fn connect(&self, url: &str) -> impl Future<Output = Result<Self::Connection>> + Send {
+        std::future::ready(Connection::new(url))
     }
 
     fn supports_file_type(&self, file_type: &FileType) -> bool {
@@ -27,106 +91,236 @@ impl rsql_driver::Driver for Driver {
     }
 }
 
-#[derive(Debug)]
+rsql_driver::impl_dyn_driver!(Driver);
+
 pub struct Connection {
     url: String,
-    connection: Arc<Mutex<duckdb::Connection>>,
+    cmd_tx: Option<std_mpsc::Sender<WorkerCommand>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &self.url)
+            .field("open", &self.cmd_tx.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        drop(self.cmd_tx.take());
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+    }
 }
 
 impl Connection {
     pub(crate) fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
-        let connection = if let Ok(file_name) = parsed_url.to_file() {
-            duckdb::Connection::open(file_name).map_err(|error| IoError(error.to_string()))?
-        } else {
-            duckdb::Connection::open_in_memory().map_err(|error| IoError(error.to_string()))?
-        };
+        let file_path = parsed_url.to_file().ok();
 
-        Ok(Self {
-            url: url.to_string(),
-            connection: Arc::new(Mutex::new(connection)),
-        })
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+
+        let worker = std::thread::Builder::new()
+            .name("rsql-duckdb".to_string())
+            .spawn(move || run_worker(file_path, &init_tx, &cmd_rx))
+            .map_err(|error| Error::connection(error.to_string()))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                url: url.to_string(),
+                cmd_tx: Some(cmd_tx),
+                worker: Some(worker),
+            }),
+            Ok(Err(err)) => {
+                drop(worker.join());
+                Err(err)
+            }
+            Err(_) => {
+                drop(worker.join());
+                Err(Error::connection(
+                    "DuckDB worker thread terminated during startup",
+                ))
+            }
+        }
+    }
+
+    fn send_cmd(&self, cmd: WorkerCommand) -> Result<()> {
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| Error::connection("DuckDB connection is closed"))?;
+        tx.send(cmd)
+            .map_err(|_err| Error::connection("DuckDB worker thread terminated"))
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = DuckDbQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values = rsql_driver::to_values(params);
-        let duckdb_params = to_duckdb_params(&values);
-        let rows = self
-            .connection
-            .lock()
-            .map_err(|error| IoError(format!("Error: {error:?}")))?
-            .execute(sql, duckdb::params_from_iter(duckdb_params.iter()))
-            .map_err(|error| IoError(error.to_string()))?;
-        Ok(rows as u64)
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Execute {
+            sql: sql.to_string(),
+            params: to_duckdb_params(params),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("DuckDB worker dropped execute response"))?
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "prepared statement borrows the locked DuckDB connection guard for the entire query"
-    )]
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values = rsql_driver::to_values(params);
-        let duckdb_params = to_duckdb_params(&values);
-        let (columns, rows) = {
-            let connection = self
-                .connection
-                .lock()
-                .map_err(|error| IoError(format!("Error: {error:?}")))?;
-
-            let mut statement = connection
-                .prepare(sql)
-                .map_err(|error| IoError(error.to_string()))?;
-            let mut query_rows = statement
-                .query(duckdb::params_from_iter(duckdb_params.iter()))
-                .map_err(|error| IoError(error.to_string()))?;
-            let columns = query_rows
-                .as_ref()
-                .map(duckdb::Statement::column_names)
-                .ok_or_else(|| IoError("DuckDB query did not return row metadata".to_string()))?;
-            let mut rows = Vec::new();
-            while let Some(query_row) = query_rows
-                .next()
-                .map_err(|error| IoError(error.to_string()))?
-            {
-                let mut row = Vec::new();
-                for (index, column_name) in columns.iter().enumerate() {
-                    let value = crate::results::convert_to_value(query_row, column_name, index)?;
-                    row.push(value);
-                }
-                rows.push(row);
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Query {
+            sql: sql.to_string(),
+            params: to_duckdb_params(params),
+            reply: reply_tx,
+        })?;
+        let init = reply_rx
+            .await
+            .map_err(|_err| Error::connection("DuckDB worker dropped query response"))??;
+        Ok(match init {
+            QueryInit::Single(chunk) => DuckDbQueryResult::single(chunk),
+            QueryInit::Stream {
+                schema,
+                initial,
+                rx,
+            } => DuckDbQueryResult::streaming(schema, initial, rx),
+            QueryInit::ArrowSingle { schema, batch } => {
+                DuckDbQueryResult::arrow_single(schema, batch)
             }
-            (columns, rows)
-        };
-
-        let query_result = crate::results::DuckDbQueryResult::new(columns, rows);
-        Ok(Box::new(query_result))
+            QueryInit::ArrowStream {
+                schema,
+                initial,
+                rx,
+            } => DuckDbQueryResult::arrow_stream(schema, initial, rx),
+        })
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        metadata::get_metadata(self).await
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Prepare {
+            sql: sql.to_string(),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("DuckDB worker dropped prepare response"))??;
+        // DuckDB only populates column metadata after statement execution.
+        Ok(Statement::new(sql, ResultSchema::empty()))
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.execute_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.query_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::ExecuteBatch {
+            sql: sql.to_string(),
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("DuckDB worker dropped batch response"))?
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        if let Some(tx) = self.cmd_tx.take() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send(WorkerCommand::Close { reply: reply_tx }).is_ok() {
+                let res = reply_rx
+                    .await
+                    .map_err(|_err| Error::connection("DuckDB worker dropped close response"))?;
+                if let Some(handle) = self.worker.take() {
+                    drop(handle.join());
+                }
+                return res;
+            }
+        }
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+        Ok(())
+    }
+
+    async fn is_healthy(&mut self) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .send_cmd(WorkerCommand::IsHealthy { reply: reply_tx })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
+    }
+
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = metadata::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(DuckDbDialect {})
     }
 
-    fn match_statement(&self, statement: &Statement) -> StatementMetadata {
-        let default = self.default_match_statement(statement);
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        let default = default_match_statement(statement);
         match default {
             StatementMetadata::Unknown => match statement {
-                Statement::Install { .. }
-                | Statement::AttachDuckDBDatabase { .. }
-                | Statement::CreateMacro { .. }
-                | Statement::CreateSecret { .. }
-                | Statement::DetachDuckDBDatabase { .. }
-                | Statement::Load { .. } => StatementMetadata::DDL,
+                SqlStatement::Install { .. }
+                | SqlStatement::AttachDuckDBDatabase { .. }
+                | SqlStatement::CreateMacro { .. }
+                | SqlStatement::CreateSecret { .. }
+                | SqlStatement::DetachDuckDBDatabase { .. }
+                | SqlStatement::Load { .. } => StatementMetadata::DDL,
                 _ => StatementMetadata::Unknown,
             },
             other => other,
@@ -134,36 +328,309 @@ impl rsql_driver::Connection for Connection {
     }
 }
 
-fn to_duckdb_params(values: &[Value]) -> Vec<duckdb::types::Value> {
-    values
-        .iter()
-        .map(|value| match value {
-            Value::Null => duckdb::types::Value::Null,
-            Value::Bool(v) => duckdb::types::Value::Boolean(*v),
-            Value::I8(v) => duckdb::types::Value::TinyInt(*v),
-            Value::I16(v) => duckdb::types::Value::SmallInt(*v),
-            Value::I32(v) => duckdb::types::Value::Int(*v),
-            Value::I64(v) => duckdb::types::Value::BigInt(*v),
-            Value::I128(v) => duckdb::types::Value::HugeInt(*v),
-            Value::U8(v) => duckdb::types::Value::UTinyInt(*v),
-            Value::U16(v) => duckdb::types::Value::USmallInt(*v),
-            Value::U32(v) => duckdb::types::Value::UInt(*v),
-            Value::U64(v) => duckdb::types::Value::UBigInt(*v),
-            Value::F32(v) => duckdb::types::Value::Float(*v),
-            Value::F64(v) => duckdb::types::Value::Double(*v),
-            Value::String(v) => duckdb::types::Value::Text(v.clone()),
-            Value::Bytes(v) => duckdb::types::Value::Blob(v.clone()),
-            _ => duckdb::types::Value::Text(value.to_string()),
-        })
-        .collect()
+fn run_worker(
+    file_path: Option<PathBuf>,
+    init_tx: &std_mpsc::SyncSender<Result<()>>,
+    cmd_rx: &std_mpsc::Receiver<WorkerCommand>,
+) {
+    let conn = match file_path {
+        Some(path) => duckdb::Connection::open(path),
+        None => duckdb::Connection::open_in_memory(),
+    };
+    let conn = match conn {
+        Ok(conn) => {
+            if init_tx.send(Ok(())).is_err() {
+                return;
+            }
+            conn
+        }
+        Err(err) => {
+            drop(init_tx.send(Err(Error::connection(err.to_string()))));
+            return;
+        }
+    };
+
+    let mut scratch = String::new();
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCommand::Execute { sql, params, reply } => {
+                let res = conn
+                    .execute(&sql, duckdb::params_from_iter(params.iter()))
+                    .map(|rows| rows as u64)
+                    .map_err(map_duckdb_error);
+                drop(reply.send(res));
+            }
+            WorkerCommand::ExecuteBatch { sql, reply } => {
+                let res = conn
+                    .execute_batch(&sql)
+                    .map(|()| 0)
+                    .map_err(map_duckdb_error);
+                drop(reply.send(res));
+            }
+            WorkerCommand::Prepare { sql, reply } => {
+                let res = conn.prepare(&sql).map(|_stmt| ()).map_err(map_duckdb_error);
+                drop(reply.send(res));
+            }
+            WorkerCommand::Query { sql, params, reply } => {
+                handle_query(&conn, &sql, &params, &mut scratch, reply);
+            }
+            WorkerCommand::IsHealthy { reply } => {
+                let ok = conn.query_row("SELECT 1", [], |_| Ok(())).is_ok();
+                if reply.send(ok).is_err() {}
+            }
+            WorkerCommand::Close { reply } => {
+                let res = conn.close().map_err(|(_conn, err)| map_duckdb_error(err));
+                drop(reply.send(res));
+                return;
+            }
+        }
+    }
+}
+
+fn handle_query(
+    conn: &duckdb::Connection,
+    sql: &str,
+    params: &ParamVec,
+    scratch: &mut String,
+    reply: oneshot::Sender<Result<QueryInit>>,
+) {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            drop(reply.send(Err(map_duckdb_error(err))));
+            return;
+        }
+    };
+
+    // Fast path: true C++ streaming via DuckDB `stream_arrow` (never materializes the full result
+    // set in DuckDB RAM, yields zero-copy 2048-row Arrow batches, and cancels immediately on drop).
+    if let Ok(mut stream) = stmt.stream_arrow(duckdb::params_from_iter(params.iter())) {
+        let arrow_schema = stream.get_schema();
+        if is_arrow_schema_supported(&arrow_schema) {
+            let schema = build_arrow_result_schema(&arrow_schema);
+            let first = match stream.next() {
+                None => {
+                    drop(reply.send(Ok(QueryInit::ArrowSingle {
+                        schema,
+                        batch: None,
+                    })));
+                    return;
+                }
+                Some(Err(err)) => {
+                    drop(reply.send(Err(map_duckdb_error(err))));
+                    return;
+                }
+                Some(Ok(rb)) => match DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &rb)
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        drop(reply.send(Err(err)));
+                        return;
+                    }
+                },
+            };
+
+            let second = match stream.next() {
+                None => {
+                    drop(reply.send(Ok(QueryInit::ArrowSingle {
+                        schema,
+                        batch: Some(first),
+                    })));
+                    return;
+                }
+                Some(Err(err)) => {
+                    drop(reply.send(Err(map_duckdb_error(err))));
+                    return;
+                }
+                Some(Ok(rb)) => match DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &rb)
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        drop(reply.send(Err(err)));
+                        return;
+                    }
+                },
+            };
+
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
+            if reply
+                .send(Ok(QueryInit::ArrowStream {
+                    schema: Arc::clone(&schema),
+                    initial: first,
+                    rx,
+                }))
+                .is_err()
+            {
+                return;
+            }
+            if tx.blocking_send(Ok(second)).is_err() {
+                return;
+            }
+            for next in stream {
+                let item = match next {
+                    Ok(rb) => DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &rb),
+                    Err(err) => Err(map_duckdb_error(err)),
+                };
+                if tx.blocking_send(item).is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+    }
+
+    handle_query_rows_fallback(&mut stmt, params, scratch, reply);
+}
+
+fn handle_query_rows_fallback(
+    stmt: &mut duckdb::Statement<'_>,
+    params: &ParamVec,
+    scratch: &mut String,
+    reply: oneshot::Sender<Result<QueryInit>>,
+) {
+    let mut rows = match stmt.query(duckdb::params_from_iter(params.iter())) {
+        Ok(rows) => rows,
+        Err(err) => {
+            drop(reply.send(Err(map_duckdb_error(err))));
+            return;
+        }
+    };
+    let Some(columns) = rows.as_ref().map(duckdb::Statement::column_names) else {
+        drop(reply.send(Err(IoError(
+            "DuckDB query did not return row metadata".to_string(),
+        ))));
+        return;
+    };
+    let schema = ResultSchema::from_names(columns);
+
+    let mut first_chunk = ColumnChunk::with_capacity(Arc::clone(&schema), FIRST_CHUNK_INITIAL_CAP);
+    let mut overflow_chunk: Option<ColumnChunk> = None;
+
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if first_chunk.row_count() < FIRST_CHUNK_ROWS {
+                    if let Err(err) = push_duckdb_row(row, &schema, &mut first_chunk, scratch) {
+                        drop(reply.send(Err(err)));
+                        return;
+                    }
+                } else {
+                    let mut next_chunk =
+                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
+                    if let Err(err) = push_duckdb_row(row, &schema, &mut next_chunk, scratch) {
+                        drop(reply.send(Err(err)));
+                        return;
+                    }
+                    overflow_chunk = Some(next_chunk);
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                drop(reply.send(Err(map_duckdb_error(err))));
+                return;
+            }
+        }
+    }
+
+    let Some(mut chunk) = overflow_chunk else {
+        drop(reply.send(Ok(QueryInit::Single(first_chunk))));
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
+    if reply
+        .send(Ok(QueryInit::Stream {
+            schema: Arc::clone(&schema),
+            initial: first_chunk,
+            rx,
+        }))
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if let Err(err) = push_duckdb_row(row, &schema, &mut chunk, scratch) {
+                    drop(tx.blocking_send(Err(err)));
+                    return;
+                }
+                if chunk.row_count() >= STREAM_CHUNK_ROWS {
+                    let full = std::mem::replace(
+                        &mut chunk,
+                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS),
+                    );
+                    if tx.blocking_send(Ok(full)).is_err() {
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                if chunk.row_count() > 0 {
+                    drop(tx.blocking_send(Ok(chunk)));
+                }
+                return;
+            }
+            Err(err) => {
+                drop(tx.blocking_send(Err(map_duckdb_error(err))));
+                return;
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used ergonomically as map_err(map_duckdb_error)"
+)]
+pub(crate) fn map_duckdb_error(error: duckdb::Error) -> Error {
+    match &error {
+        duckdb::Error::DuckDBFailure(_, _) => Error::query(error.to_string()),
+        _ => IoError(error.to_string()),
+    }
+}
+
+fn to_duckdb_params(params: &[ValueRef<'_>]) -> ParamVec {
+    let mut out = ParamVec::with_capacity(params.len());
+    for value in params {
+        let converted = match value {
+            ValueRef::Null => duckdb::types::Value::Null,
+            ValueRef::Bool(v) => duckdb::types::Value::Boolean(*v),
+            ValueRef::I8(v) => duckdb::types::Value::TinyInt(*v),
+            ValueRef::I16(v) => duckdb::types::Value::SmallInt(*v),
+            ValueRef::I32(v) => duckdb::types::Value::Int(*v),
+            ValueRef::I64(v) => duckdb::types::Value::BigInt(*v),
+            ValueRef::I128(v) => duckdb::types::Value::HugeInt(*v),
+            ValueRef::U8(v) => duckdb::types::Value::UTinyInt(*v),
+            ValueRef::U16(v) => duckdb::types::Value::USmallInt(*v),
+            ValueRef::U32(v) => duckdb::types::Value::UInt(*v),
+            ValueRef::U64(v) => duckdb::types::Value::UBigInt(*v),
+            ValueRef::F32(v) => duckdb::types::Value::Float(*v),
+            ValueRef::F64(v) => duckdb::types::Value::Double(*v),
+            ValueRef::Str(v) => duckdb::types::Value::Text((*v).to_string()),
+            ValueRef::Bytes(v) => duckdb::types::Value::Blob((*v).to_vec()),
+            other => duckdb::types::Value::Text(other.to_string()),
+        };
+        out.push(converted);
+    }
+    out
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use super::{
+        DuckDbQueryResult, FileType, IoError, ParamVec, QueryInit, ValueRef,
+        handle_query_rows_fallback, map_duckdb_error, oneshot, to_duckdb_params,
+    };
+    use crate::Driver;
     use indoc::indoc;
     use jiff::civil::DateTime;
-    use rsql_driver::Driver;
+    use rsql_driver::{
+        ConnectionExt, Driver as _, LimitQueryResult, QueryResult, QueryResultExt, Result, RowExt,
+        StatementMetadata, TypedConnection, TypedConnectionExt, Value,
+    };
     use rsql_driver_test_utils::dataset_url;
 
     const DATABASE_URL: &str = "duckdb://";
@@ -173,6 +640,7 @@ mod test {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
         assert_eq!(DATABASE_URL, connection.url());
+        assert!(connection.is_healthy().await);
         connection.close().await?;
         Ok(())
     }
@@ -187,16 +655,22 @@ mod test {
             .query("SELECT id, name FROM users ORDER BY id", &[])
             .await?;
 
-        assert_eq!(query_result.columns(), vec!["id", "name"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(1), Value::String("John Doe".to_string())])
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name"]
         );
+        let row = query_result.next().await?.expect("row 1");
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(2), Value::String("Jane Smith".to_string())])
+            row.to_owned_values()?,
+            vec![Value::I64(1), Value::String("John Doe".to_string())]
         );
-        assert!(query_result.next().await.is_none());
+        let row = query_result.next().await?.expect("row 2");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I64(2), Value::String("Jane Smith".to_string())]
+        );
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
@@ -258,43 +732,37 @@ mod test {
         "};
         let mut query_result = connection.query(sql, &[]).await?;
 
-        if let Some(row) = query_result.next().await {
+        if let Some(row) = query_result.next().await? {
+            assert_eq!(row.get_ref(0)?.into_owned(), Value::String("a".to_string()));
+            assert_eq!(row.get_ref(1)?.into_owned(), Value::Bytes(b"foo".to_vec()));
+            assert_eq!(row.get_ref(2)?.into_owned(), Value::Bool(true));
+            assert_eq!(row.get_ref(3)?.into_owned(), Value::Bytes(vec![2, 234]));
+            assert_eq!(row.get_ref(4)?.into_owned(), Value::I8(127));
+            assert_eq!(row.get_ref(5)?.into_owned(), Value::I16(32_767));
+            assert_eq!(row.get_ref(6)?.into_owned(), Value::I32(2_147_483_647));
             assert_eq!(
-                row.first().cloned().expect("no value"),
-                Value::String("a".to_string())
+                row.get_ref(7)?.into_owned(),
+                Value::I64(9_223_372_036_854_775_807)
             );
+            assert_eq!(row.get_ref(8)?.into_owned(), Value::U8(255));
+            assert_eq!(row.get_ref(9)?.into_owned(), Value::U16(65_535));
+            assert_eq!(row.get_ref(10)?.into_owned(), Value::U32(4_294_967_295));
             assert_eq!(
-                row.get(1).cloned().expect("no value"),
-                Value::Bytes(b"foo".to_vec())
+                row.get_ref(11)?.into_owned(),
+                Value::U64(18_446_744_073_709_551_615)
             );
-            assert_eq!(row.get(2).cloned(), Some(Value::Bool(true)));
-            assert_eq!(row.get(3).cloned(), Some(Value::Bytes(vec![2, 234])));
-            assert_eq!(row.get(4).cloned(), Some(Value::I8(127)));
-            assert_eq!(row.get(5).cloned(), Some(Value::I16(32_767)));
-            assert_eq!(row.get(6).cloned(), Some(Value::I32(2_147_483_647)));
+            assert_eq!(row.get_ref(12)?.into_owned(), Value::F32(123.45));
+            assert_eq!(row.get_ref(13)?.into_owned(), Value::F64(123.0));
             assert_eq!(
-                row.get(7).cloned(),
-                Some(Value::I64(9_223_372_036_854_775_807))
-            );
-            assert_eq!(row.get(8).cloned(), Some(Value::U8(255)));
-            assert_eq!(row.get(9).cloned(), Some(Value::U16(65_535)));
-            assert_eq!(row.get(10).cloned(), Some(Value::U32(4_294_967_295)));
-            assert_eq!(
-                row.get(11).cloned(),
-                Some(Value::U64(18_446_744_073_709_551_615))
-            );
-            assert_eq!(row.get(12).cloned(), Some(Value::F32(123.45)));
-            assert_eq!(row.get(13).cloned(), Some(Value::F64(123.0)));
-            assert_eq!(
-                row.get(14).cloned(),
-                Some(Value::String("123.00".to_string()))
+                row.get_ref(14)?.into_owned(),
+                Value::String("123.00".to_string())
             );
             let date = jiff::civil::date(2022, 1, 1);
-            assert_eq!(row.get(15).cloned(), Some(Value::Date(date)));
+            assert_eq!(row.get_ref(15)?.into_owned(), Value::Date(date));
             let time = jiff::civil::time(14, 30, 0, 0);
-            assert_eq!(row.get(16).cloned(), Some(Value::Time(time)));
+            assert_eq!(row.get_ref(16)?.into_owned(), Value::Time(time));
             let date_time = DateTime::from_parts(date, time);
-            assert_eq!(row.get(17).cloned(), Some(Value::DateTime(date_time)));
+            assert_eq!(row.get_ref(17)?.into_owned(), Value::DateTime(date_time));
         }
 
         Ok(())
@@ -313,6 +781,7 @@ mod test {
 
         Ok(())
     }
+
     #[tokio::test]
     async fn test_parse_sql() -> Result<()> {
         let driver = Driver;
@@ -361,17 +830,409 @@ mod test {
             )
             .await?;
 
+        let row = query_result.next().await?.expect("row");
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![
+            row.to_owned_values()?,
+            vec![
                 Value::I32(1),
                 Value::String("Alice".to_string()),
                 Value::F64(95.5),
-            ])
+            ]
         );
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_streaming_and_early_limit_cancellation() -> Result<()> {
+        let driver = Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+
+        let sql = "SELECT range AS id, 'label_' || range AS label FROM range(1, 3001)";
+        let mut result = connection.query(sql, &[]).await?;
+        let mut count = 0usize;
+        let mut last_id = 0i64;
+        while let Some(row) = result.next().await? {
+            last_id = row.get::<i64>(0)?;
+            let label = row.get::<&str>(1)?;
+            assert!(label.starts_with("label_"));
+            count += 1;
+        }
+        assert_eq!(count, 3000);
+        assert_eq!(last_id, 3000);
+        drop(result);
+
+        let result = connection.query(sql, &[]).await?;
+        let mut limited = LimitQueryResult::new(result, 50);
+        let mut limited_count = 0usize;
+        while limited.next().await?.is_some() {
+            limited_count += 1;
+        }
+        assert_eq!(limited_count, 50);
+        assert!(limited.truncated());
+        drop(limited);
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_driver_metadata_debug_errors_and_lifecycle() -> Result<()> {
+        let driver = Driver;
+        let plain_text = FileType::from_bytes(b"hello world");
+        assert_eq!(rsql_driver::TypedDriver::identifier(&driver), "duckdb");
+        assert_eq!(rsql_driver::Driver::identifier(&driver), "duckdb");
+        assert!(!rsql_driver::TypedDriver::supports_file_type(
+            &driver, plain_text
+        ));
+        assert!(!rsql_driver::Driver::supports_file_type(
+            &driver, plain_text
+        ));
+
+        // Invalid URL & invalid path (triggers worker startup Err)
+        assert!(driver.connect("not a url").await.is_err());
+        assert!(
+            driver
+                .connect("duckdb:///nonexistent_dir_xyz_99999/test.duckdb")
+                .await
+                .is_err()
+        );
+
+        let mut connection = rsql_driver::TypedDriver::connect(&driver, DATABASE_URL).await?;
+        assert!(format!("{connection:?}").contains("duckdb://"));
+        assert!(connection.is_healthy().await);
+
+        // Prepare, execute_prepared_refs, query_prepared_refs, execute_batch
+        let batch_rows = connection
+            .execute_batch(
+                "CREATE TABLE items (id INTEGER, label VARCHAR); \
+                 INSERT INTO items VALUES (1, 'one'), (2, 'two');",
+            )
+            .await?;
+        assert_eq!(batch_rows, 0);
+        assert!(connection.execute_batch("INVALID SQL;").await.is_err());
+
+        let ins_stmt = connection
+            .prepare("INSERT INTO items VALUES (?, ?)")
+            .await?;
+        let inserted = connection
+            .execute_prepared_refs(&ins_stmt, &[ValueRef::I32(3), ValueRef::Str("three")])
+            .await?;
+        assert_eq!(inserted, 1);
+
+        let sel_stmt = connection
+            .prepare("SELECT label FROM items WHERE id = ?")
+            .await?;
+        let mut res = connection
+            .query_prepared_refs(&sel_stmt, &[ValueRef::I32(3)])
+            .await?;
+        let row = res.next().await?.expect("row");
+        assert_eq!(row.get::<&str>(0)?, "three");
+        drop(res);
+
+        // Error paths: invalid prepare, execute, query, runtime cast error
+        assert!(connection.prepare("SELECT FROM").await.is_err());
+        assert!(connection.execute("SELECT FROM", &[]).await.is_err());
+        assert!(connection.query("SELECT FROM", &[]).await.is_err());
+        assert!(
+            connection
+                .query("SELECT CAST('not_a_number' AS INTEGER)", &[])
+                .await
+                .is_err()
+        );
+
+        // Empty result (ArrowSingle { batch: None })
+        let mut empty = connection.query("SELECT 1 WHERE false", &[]).await?;
+        assert!(empty.next().await?.is_none());
+        assert!(empty.next_batch().await?.is_none());
+        drop(empty);
+
+        // Match statement non-Unknown and Unknown fallback
+        assert!(matches!(
+            connection.parse_sql("SELECT 1"),
+            StatementMetadata::Query
+        ));
+        assert!(matches!(
+            connection.parse_sql("EXPLAIN SELECT 1"),
+            StatementMetadata::Unknown
+        ));
+
+        // Close, double-close, and operations after close
+        connection.close().await?;
+        assert!(!connection.is_healthy().await);
+        assert!(connection.execute("SELECT 1", &[]).await.is_err());
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+        assert!(connection.prepare("SELECT 1").await.is_err());
+        assert!(connection.execute_batch("SELECT 1").await.is_err());
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_arrow_batch_streaming_and_all_param_types() -> Result<()> {
+        let driver = Driver;
+        let mut connection = rsql_driver::TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        // Multi-batch ArrowStream via next_batch()
+        let mut res = connection
+            .query("SELECT range AS id FROM range(0, 5000)", &[])
+            .await?;
+        let mut batches = 0usize;
+        let mut rows = 0usize;
+        while let Some(batch) = res.next_batch().await? {
+            batches += 1;
+            rows += batch.num_rows();
+        }
+        assert!(batches >= 2);
+        assert_eq!(rows, 5000);
+        drop(res);
+
+        // Early drop during ArrowStream
+        let mut early = connection
+            .query("SELECT range AS id FROM range(0, 50000)", &[])
+            .await?;
+        assert!(early.next_batch().await?.is_some());
+        drop(early);
+
+        // Runtime errors on 2nd Arrow batch and 3rd+ Arrow batch (single-threaded for deterministic order)
+        let _ = connection.execute("SET threads = 1", &[]).await?;
+        assert!(
+            connection
+                .query(
+                    "SELECT CAST(CASE WHEN range = 2500 THEN 'x' ELSE CAST(range AS VARCHAR) END AS INTEGER) \
+                     FROM range(0, 3000)",
+                    &[]
+                )
+                .await
+                .is_err()
+        );
+        if let Ok(mut late_err_res) = connection
+            .query(
+                "SELECT CAST(CASE WHEN range = 50000 THEN 'x' ELSE CAST(range AS VARCHAR) END AS INTEGER) \
+                 FROM range(0, 60000)",
+                &[],
+            )
+            .await
+        {
+            let mut saw_late_err = false;
+            loop {
+                match late_err_res.next_batch().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        saw_late_err = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_late_err);
+        }
+
+        // Natural fallback for unsupported Arrow types (LIST / STRUCT / MAP)
+        assert!(connection.query("SELECT [1, 2, 3]", &[]).await.is_err());
+        assert!(connection.query("SELECT {'a': 1}", &[]).await.is_err());
+        assert!(
+            connection
+                .query("SELECT MAP {'k': 'v'}", &[])
+                .await
+                .is_err()
+        );
+
+        // Exercise to_duckdb_params for every ValueRef variant
+        let date = jiff::civil::date(2024, 5, 6);
+        let time = jiff::civil::time(10, 20, 30, 0);
+        let dt = DateTime::from_parts(date, time);
+        let params_in = [
+            ValueRef::Null,
+            ValueRef::Bool(true),
+            ValueRef::I8(-1),
+            ValueRef::I16(-2),
+            ValueRef::I32(-3),
+            ValueRef::I64(-4),
+            ValueRef::I128(-5),
+            ValueRef::U8(6),
+            ValueRef::U16(7),
+            ValueRef::U32(8),
+            ValueRef::U64(9),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("hi"),
+            ValueRef::Bytes(b"bin"),
+            ValueRef::Date(date),
+            ValueRef::Time(time),
+            ValueRef::DateTime(dt),
+        ];
+        let converted = to_duckdb_params(&params_in);
+        assert_eq!(converted.len(), params_in.len());
+
+        // map_duckdb_error both branches
+        let non_failure = map_duckdb_error(duckdb::Error::QueryReturnedNoRows);
+        assert!(matches!(non_failure, IoError(_)));
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handle_query_rows_fallback_single_and_stream() {
+        let conn = duckdb::Connection::open_in_memory().expect("open");
+        let mut scratch = String::new();
+        let empty_params = ParamVec::new();
+
+        // Single chunk fallback (< FIRST_CHUNK_ROWS)
+        let mut stmt = conn
+            .prepare("SELECT range AS id, 'row_' || range AS lbl FROM range(0, 5)")
+            .expect("prep");
+        let (tx, rx) = oneshot::channel();
+        handle_query_rows_fallback(&mut stmt, &empty_params, &mut scratch, tx);
+        let init = rx.await.expect("recv").expect("init");
+        let QueryInit::Single(chunk) = init else {
+            panic!("expected Single");
+        };
+        let mut single_res = DuckDbQueryResult::single(chunk);
+        let mut count = 0usize;
+        while single_res.next().await.expect("next").is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 5);
+
+        // Streaming fallback (> FIRST_CHUNK_ROWS + STREAM_CHUNK_ROWS)
+        let (tx2, rx2) = oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            let p = ParamVec::new();
+            let c = duckdb::Connection::open_in_memory().expect("open2");
+            let mut st = c
+                .prepare("SELECT range AS id FROM range(0, 1500)")
+                .expect("prep2");
+            handle_query_rows_fallback(&mut st, &p, &mut s, tx2);
+        });
+        let init2 = rx2.await.expect("recv2").expect("init2");
+        let QueryInit::Stream {
+            schema,
+            initial,
+            rx: chunk_rx,
+        } = init2
+        else {
+            panic!("expected Stream");
+        };
+        let mut stream_res = DuckDbQueryResult::streaming(schema, initial, chunk_rx);
+        let mut total = 0usize;
+        while let Some(batch) = stream_res.next_batch().await.expect("batch") {
+            total += batch.num_rows();
+        }
+        assert_eq!(total, 1500);
+        handle.join().expect("join");
+
+        // Early receiver drop during streaming fallback
+        let (tx3, rx3) = oneshot::channel();
+        let handle3 = std::thread::spawn(move || {
+            let mut s = String::new();
+            let p = ParamVec::new();
+            let c = duckdb::Connection::open_in_memory().expect("open3");
+            let mut st = c
+                .prepare("SELECT range AS id FROM range(0, 5000)")
+                .expect("prep3");
+            handle_query_rows_fallback(&mut st, &p, &mut s, tx3);
+        });
+        let init3 = rx3.await.expect("recv3").expect("init3");
+        drop(init3);
+        handle3.join().expect("join3");
+    }
+
+    #[tokio::test]
+    async fn test_handle_query_rows_fallback_errors() {
+        let conn = duckdb::Connection::open_in_memory().expect("open");
+        let mut scratch = String::new();
+        let empty_params = ParamVec::new();
+
+        // Error in stmt.query (missing param)
+        let mut param_stmt = conn.prepare("SELECT ?").expect("prep param");
+        let (tx4, rx4) = oneshot::channel();
+        handle_query_rows_fallback(&mut param_stmt, &empty_params, &mut scratch, tx4);
+        assert!(rx4.await.expect("recv4").is_err());
+
+        // Error in first chunk push_duckdb_row (unsupported LIST)
+        let mut bad_stmt = conn.prepare("SELECT [1, 2]").expect("prep bad");
+        let (tx5, rx5) = oneshot::channel();
+        handle_query_rows_fallback(&mut bad_stmt, &empty_params, &mut scratch, tx5);
+        assert!(rx5.await.expect("recv5").is_err());
+
+        // Error on overflow row (row index 128)
+        let mut ov_stmt = conn
+            .prepare("SELECT CASE WHEN range >= 128 THEN [1] ELSE NULL END FROM range(0, 130)")
+            .expect("prep ov");
+        let (tx6, rx6) = oneshot::channel();
+        handle_query_rows_fallback(&mut ov_stmt, &empty_params, &mut scratch, tx6);
+        assert!(rx6.await.expect("recv6").is_err());
+
+        // Error during subsequent stream chunk
+        let (tx7, rx7) = oneshot::channel();
+        let handle7 = std::thread::spawn(move || {
+            let mut s = String::new();
+            let p = ParamVec::new();
+            let c = duckdb::Connection::open_in_memory().expect("open7");
+            let mut st = c
+                .prepare("SELECT CASE WHEN range = 135 THEN [1] ELSE NULL END FROM range(0, 140)")
+                .expect("prep7");
+            handle_query_rows_fallback(&mut st, &p, &mut s, tx7);
+        });
+        let init7 = rx7.await.expect("recv7").expect("init7");
+        let QueryInit::Stream {
+            schema,
+            initial,
+            rx: rx_err,
+        } = init7
+        else {
+            panic!("expected Stream");
+        };
+        let mut err_stream = DuckDbQueryResult::streaming(schema, initial, rx_err);
+        let mut saw_err = false;
+        loop {
+            match err_stream.next_batch().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err);
+        handle7.join().expect("join7");
+    }
+
+    #[tokio::test]
+    async fn test_handle_query_rows_fallback_runtime_errors() {
+        let conn = duckdb::Connection::open_in_memory().expect("open");
+        let mut scratch = String::new();
+        let empty_params = ParamVec::new();
+
+        // Runtime rows.next() error in first chunk and in subsequent stream chunk
+        let mut err_first = conn
+            .prepare("SELECT CAST('bad' AS INTEGER)")
+            .expect("prep err first");
+        let (tx8, rx8) = oneshot::channel();
+        handle_query_rows_fallback(&mut err_first, &empty_params, &mut scratch, tx8);
+        assert!(rx8.await.expect("recv8").is_err());
+
+        let (tx9, rx9) = oneshot::channel();
+        let handle9 = std::thread::spawn(move || {
+            let mut s = String::new();
+            let p = ParamVec::new();
+            let c = duckdb::Connection::open_in_memory().expect("open9");
+            let mut st = c
+                .prepare(
+                    "SELECT CAST(CASE WHEN range = 200 THEN 'bad' ELSE CAST(range AS VARCHAR) END AS INTEGER) \
+                     FROM range(0, 300)",
+                )
+                .expect("prep9");
+            handle_query_rows_fallback(&mut st, &p, &mut s, tx9);
+        });
+        assert!(rx9.await.expect("recv9").is_err());
+        handle9.join().expect("join9");
     }
 }

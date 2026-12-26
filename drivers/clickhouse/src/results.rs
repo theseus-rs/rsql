@@ -1,272 +1,2352 @@
-use async_trait::async_trait;
+#![expect(
+    clippy::little_endian_bytes,
+    reason = "ClickHouse RowBinary wire format is explicitly little-endian on all platforms"
+)]
+
+use clickhouse::query::BytesCursor;
+use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime};
-use rsql_driver::Error::IoError;
-use rsql_driver::{QueryResult, Result, Value};
-use serde_json::Value as JsonValue;
+use jiff::tz::Offset;
+use jiff::{Span, Timestamp};
+use rsql_driver::Error::{Decode, IoError};
+use rsql_driver::{
+    ArrayRef, ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType, MapRef,
+    QueryResult, Result, ResultSchema, Row, Value, ValueRef,
+};
+use rust_decimal::Decimal;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use uuid::Uuid;
 
-/// Query result that converts `ClickHouse` JSON rows to values on demand.
-#[derive(Debug)]
-pub(crate) struct ClickHouseQueryResult {
-    columns: Vec<String>,
-    column_types: Vec<(Option<String>, String)>,
-    data_rows: Vec<JsonValue>,
-    row_index: usize,
-    row_buffer: rsql_driver::Row,
+const CHUNK_ROWS: usize = 1024;
+const COMPACT_THRESHOLD: usize = 64 * 1024;
+const EPOCH_DATE: Date = Date::constant(1970, 1, 1);
+
+/// Pre-compiled `ClickHouse` column wire type for zero-allocation `RowBinaryWithNamesAndTypes`
+/// decoding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ChType {
+    Nothing,
+    Bool,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    Int128,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    UInt128,
+    Float32,
+    Float64,
+    String,
+    FixedString(usize),
+    Date,
+    Date32,
+    DateTime,
+    DateTime64(u32),
+    Uuid,
+    Decimal32(u32),
+    Decimal64(u32),
+    Decimal128(u32),
+    Decimal256(u32),
+    Enum8(Vec<(i8, String)>),
+    Enum16(Vec<(i16, String)>),
+    Ipv4,
+    Ipv6,
+    Nullable(Box<Self>),
+    Array(Box<Self>),
+    Tuple(Vec<Self>),
+    Map(Box<Self>, Box<Self>),
 }
 
-impl ClickHouseQueryResult {
-    pub(crate) const fn new(
-        columns: Vec<String>,
-        column_types: Vec<(Option<String>, String)>,
-        data_rows: Vec<JsonValue>,
-    ) -> Self {
-        Self {
-            columns,
-            column_types,
-            data_rows,
-            row_index: 0,
-            row_buffer: Vec::new(),
+impl ChType {
+    const fn is_nullable(&self) -> bool {
+        matches!(self, Self::Nullable(_))
+    }
+
+    fn data_type(&self) -> DataType {
+        match self {
+            Self::Nothing => DataType::Null,
+            Self::Bool => DataType::Bool,
+            Self::Int8 => DataType::I8,
+            Self::Int16 => DataType::I16,
+            Self::Int32 => DataType::I32,
+            Self::Int64 => DataType::I64,
+            Self::Int128 => DataType::I128,
+            Self::UInt8 => DataType::U8,
+            Self::UInt16 => DataType::U16,
+            Self::UInt32 => DataType::U32,
+            Self::UInt64 => DataType::U64,
+            Self::UInt128 => DataType::U128,
+            Self::Float32 => DataType::F32,
+            Self::Float64 => DataType::F64,
+            Self::String
+            | Self::FixedString(_)
+            | Self::Decimal256(_)
+            | Self::Enum8(_)
+            | Self::Enum16(_)
+            | Self::Ipv4
+            | Self::Ipv6 => DataType::Str,
+            Self::Date | Self::Date32 => DataType::Date,
+            Self::DateTime | Self::DateTime64(_) => DataType::DateTime,
+            Self::Uuid => DataType::Uuid,
+            Self::Decimal32(_) | Self::Decimal64(_) | Self::Decimal128(_) => DataType::Decimal,
+            Self::Nullable(inner) => inner.data_type(),
+            Self::Array(_) | Self::Tuple(_) => DataType::Array,
+            Self::Map(_, _) => DataType::Map,
         }
     }
 }
 
-#[async_trait]
-impl QueryResult for ClickHouseQueryResult {
-    fn columns(&self) -> &[String] {
-        &self.columns
-    }
-
-    async fn next(&mut self) -> Option<&rsql_driver::Row> {
-        if self.row_index >= self.data_rows.len() {
-            return None;
-        }
-        let row_json = &self.data_rows[self.row_index];
-        self.row_index += 1;
-        let row_data = row_json.as_object()?;
-        self.row_buffer.clear();
-        for (column_name, column_type) in self.columns.iter().zip(self.column_types.iter()) {
-            let Some(value) = row_data.get(column_name) else {
-                self.row_buffer.push(Value::Null);
-                continue;
-            };
-            let borrowed_type = (column_type.0.as_deref(), column_type.1.as_str());
-            let converted_value = convert_json_to_value(&borrowed_type, value).ok()?;
-            self.row_buffer.push(converted_value);
-        }
-        Some(&self.row_buffer)
-    }
-}
-
+/// Splits a parameterized `ClickHouse` type like `Array(Int8)` or `Nullable(String)` into
+/// `(Some("Array"), "Int8")`, or `(None, "Int32")` for bare scalar types.
 pub(crate) fn parse_column_type(column_type: &str) -> (Option<&str>, &str) {
-    if let Some(start) = column_type.find('(')
-        && let Some(end) = column_type.rfind(')')
+    let trimmed = column_type.trim();
+    if let Some(start) = trimmed.find('(')
+        && let Some(end) = trimmed.rfind(')')
+        && end > start
     {
-        let container = column_type.get(..start).unwrap_or_default();
-        let inner = column_type.get(start + 1..end).unwrap_or_default();
+        let container = trimmed.get(..start).unwrap_or_default().trim();
+        let inner = trimmed.get(start + 1..end).unwrap_or_default().trim();
         return (Some(container), inner);
     }
-    (None, column_type)
+    (None, trimmed)
+}
+
+pub(crate) fn parse_ch_type(type_str: &str) -> Result<ChType> {
+    let (container, inner) = parse_column_type(type_str);
+    match (container, inner) {
+        (Some("LowCardinality"), inner) => parse_ch_type(inner),
+        (Some("Nullable"), inner) => Ok(ChType::Nullable(Box::new(parse_ch_type(inner)?))),
+        (Some("Array"), inner) => Ok(ChType::Array(Box::new(parse_ch_type(inner)?))),
+        (Some("FixedString"), len_str) => {
+            let len: usize = len_str.parse().map_err(|error| {
+                Decode(format!("invalid FixedString length '{len_str}': {error}"))
+            })?;
+            Ok(ChType::FixedString(len))
+        }
+        (Some("DateTime"), _) => Ok(ChType::DateTime),
+        (Some("DateTime64"), args) => parse_datetime64_type(args),
+        (Some("Decimal32"), scale_str) => {
+            Ok(ChType::Decimal32(parse_u32_arg(scale_str, "Decimal32")?))
+        }
+        (Some("Decimal64"), scale_str) => {
+            Ok(ChType::Decimal64(parse_u32_arg(scale_str, "Decimal64")?))
+        }
+        (Some("Decimal128"), scale_str) => {
+            Ok(ChType::Decimal128(parse_u32_arg(scale_str, "Decimal128")?))
+        }
+        (Some("Decimal256"), scale_str) => {
+            Ok(ChType::Decimal256(parse_u32_arg(scale_str, "Decimal256")?))
+        }
+        (Some("Decimal"), args) => parse_decimal_type(args),
+        (Some("Map"), args) => {
+            let parts = split_top_level_args(args);
+            if parts.len() != 2 {
+                return Err(Decode(format!("invalid ClickHouse Map type: {type_str}")));
+            }
+            let key_type = parse_ch_type(parts.first().copied().unwrap_or_default())?;
+            let val_type = parse_ch_type(parts.get(1).copied().unwrap_or_default())?;
+            Ok(ChType::Map(Box::new(key_type), Box::new(val_type)))
+        }
+        (Some("Tuple"), args) => {
+            let parts = split_top_level_args(args);
+            let mut types = Vec::with_capacity(parts.len());
+            for part in parts {
+                types.push(parse_ch_type(strip_named_tuple_field(part))?);
+            }
+            Ok(ChType::Tuple(types))
+        }
+        (Some("Enum8"), args) => Ok(ChType::Enum8(parse_enum8_entries(args)?)),
+        (Some("Enum16"), args) => Ok(ChType::Enum16(parse_enum16_entries(args)?)),
+        (Some("SimpleAggregateFunction"), args) => {
+            let parts = split_top_level_args(args);
+            let inner = parts
+                .get(1)
+                .copied()
+                .ok_or_else(|| Decode(format!("invalid SimpleAggregateFunction: {type_str}")))?;
+            parse_ch_type(inner)
+        }
+        (None, name) => parse_scalar_ch_type(name, type_str),
+        _ => Err(Decode(format!("unsupported ClickHouse type: {type_str}"))),
+    }
+}
+
+fn parse_datetime64_type(args: &str) -> Result<ChType> {
+    let precision_str = split_top_level_args(args)
+        .first()
+        .copied()
+        .unwrap_or("3")
+        .trim();
+    let precision: u32 = precision_str.parse().map_err(|error| {
+        Decode(format!(
+            "invalid DateTime64 precision '{precision_str}': {error}"
+        ))
+    })?;
+    if precision > 9 {
+        return Err(Decode(format!(
+            "unsupported DateTime64 precision: {precision}"
+        )));
+    }
+    Ok(ChType::DateTime64(precision))
+}
+
+fn parse_decimal_type(args: &str) -> Result<ChType> {
+    let parts = split_top_level_args(args);
+    let precision = parse_u32_arg(parts.first().copied().unwrap_or_default(), "Decimal")?;
+    let scale = parse_u32_arg(parts.get(1).copied().unwrap_or_default(), "Decimal")?;
+    match precision {
+        1..=9 => Ok(ChType::Decimal32(scale)),
+        10..=18 => Ok(ChType::Decimal64(scale)),
+        19..=38 => Ok(ChType::Decimal128(scale)),
+        39..=76 => Ok(ChType::Decimal256(scale)),
+        _ => Err(Decode(format!(
+            "invalid ClickHouse Decimal precision: {precision}"
+        ))),
+    }
+}
+
+fn parse_scalar_ch_type(name: &str, type_str: &str) -> Result<ChType> {
+    match name {
+        "Nothing" => Ok(ChType::Nothing),
+        "Bool" => Ok(ChType::Bool),
+        "Int8" => Ok(ChType::Int8),
+        "Int16" => Ok(ChType::Int16),
+        "Int32" => Ok(ChType::Int32),
+        "Int64" => Ok(ChType::Int64),
+        "Int128" => Ok(ChType::Int128),
+        "UInt8" => Ok(ChType::UInt8),
+        "UInt16" => Ok(ChType::UInt16),
+        "UInt32" => Ok(ChType::UInt32),
+        "UInt64" => Ok(ChType::UInt64),
+        "UInt128" => Ok(ChType::UInt128),
+        "Float32" => Ok(ChType::Float32),
+        "Float64" => Ok(ChType::Float64),
+        "String" => Ok(ChType::String),
+        "Date" => Ok(ChType::Date),
+        "Date32" => Ok(ChType::Date32),
+        "DateTime" => Ok(ChType::DateTime),
+        "UUID" => Ok(ChType::Uuid),
+        "IPv4" => Ok(ChType::Ipv4),
+        "IPv6" => Ok(ChType::Ipv6),
+        _ => Err(Decode(format!("unsupported ClickHouse type: {type_str}"))),
+    }
+}
+
+fn parse_u32_arg(raw: &str, name: &str) -> Result<u32> {
+    raw.trim()
+        .parse()
+        .map_err(|error| Decode(format!("invalid {name} argument '{raw}': {error}")))
+}
+
+fn strip_named_tuple_field(part: &str) -> &str {
+    let trimmed = part.trim();
+    // Named tuple elements look like `field_name Type` or `` `field` Type ``; if the first token
+    // contains '(' it's already a parameterized type.
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace)
+        && !first.contains('(')
+        && !rest.trim().is_empty()
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+fn split_top_level_args(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_single_quote = false;
+    let mut escape = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in input.char_indices() {
+        if in_single_quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '\'' {
+                in_single_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single_quote = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if let Some(slice) = input.get(start..idx) {
+                    parts.push(slice.trim());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = input.get(start..) {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts
+}
+
+fn parse_enum8_entries(args: &str) -> Result<Vec<(i8, String)>> {
+    let mut entries = Vec::new();
+    for part in split_top_level_args(args) {
+        let (label, value_str) = split_enum_entry(part)?;
+        let value: i8 = value_str
+            .parse()
+            .map_err(|error| Decode(format!("invalid Enum8 value '{value_str}': {error}")))?;
+        entries.push((value, label));
+    }
+    Ok(entries)
+}
+
+fn parse_enum16_entries(args: &str) -> Result<Vec<(i16, String)>> {
+    let mut entries = Vec::new();
+    for part in split_top_level_args(args) {
+        let (label, value_str) = split_enum_entry(part)?;
+        let value: i16 = value_str
+            .parse()
+            .map_err(|error| Decode(format!("invalid Enum16 value '{value_str}': {error}")))?;
+        entries.push((value, label));
+    }
+    Ok(entries)
+}
+
+fn split_enum_entry(entry: &str) -> Result<(String, &str)> {
+    let (raw_label, raw_val) = entry
+        .rsplit_once('=')
+        .ok_or_else(|| Decode(format!("invalid ClickHouse Enum entry: {entry}")))?;
+    let trimmed = raw_label.trim();
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(trimmed)
+        .replace("\\'", "'")
+        .replace("\\\\", "\\");
+    Ok((unquoted, raw_val.trim()))
+}
+
+#[derive(Debug)]
+enum ReadErr {
+    NeedMore,
+    Malformed(String),
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> std::result::Result<u64, ReadErr> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *buf.get(*pos).ok_or(ReadErr::NeedMore)?;
+        *pos += 1;
+        if shift >= 64 || (shift == 63 && byte > 1) {
+            return Err(ReadErr::Malformed("LEB128 varint overflow".to_string()));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+}
+
+fn read_len(buf: &[u8], pos: &mut usize) -> std::result::Result<usize, ReadErr> {
+    let raw = read_varint(buf, pos)?;
+    usize::try_from(raw)
+        .map_err(|error| ReadErr::Malformed(format!("length {raw} overflows usize: {error}")))
+}
+
+fn read_bytes<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+) -> std::result::Result<&'a [u8], ReadErr> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| ReadErr::Malformed("byte slice length overflow".to_string()))?;
+    let slice = buf.get(*pos..end).ok_or(ReadErr::NeedMore)?;
+    *pos = end;
+    Ok(slice)
+}
+
+fn read_exact<const N: usize>(
+    buf: &[u8],
+    pos: &mut usize,
+) -> std::result::Result<[u8; N], ReadErr> {
+    let slice = read_bytes(buf, pos, N)?;
+    slice
+        .try_into()
+        .map_err(|error| ReadErr::Malformed(format!("fixed-width read mismatch: {error}")))
+}
+
+fn read_str<'a>(buf: &'a [u8], pos: &mut usize) -> std::result::Result<&'a str, ReadErr> {
+    let len = read_len(buf, pos)?;
+    let bytes = read_bytes(buf, pos, len)?;
+    std::str::from_utf8(bytes)
+        .map_err(|error| ReadErr::Malformed(format!("invalid UTF-8 string: {error}")))
+}
+
+fn parse_header(
+    buf: &[u8],
+) -> std::result::Result<(Arc<ResultSchema>, Vec<ChType>, usize), ReadErr> {
+    let mut pos = 0usize;
+    let num_cols = read_len(buf, &mut pos)?;
+
+    let mut names = Vec::with_capacity(num_cols);
+    for _ in 0..num_cols {
+        names.push(read_str(buf, &mut pos)?.to_string());
+    }
+
+    let mut col_infos = Vec::with_capacity(num_cols);
+    let mut col_types = Vec::with_capacity(num_cols);
+    for name in names {
+        let type_str = read_str(buf, &mut pos)?;
+        let ch_type =
+            parse_ch_type(type_str).map_err(|error| ReadErr::Malformed(error.to_string()))?;
+        col_infos.push(ColumnInfo::with_type(
+            name,
+            ch_type.data_type(),
+            type_str,
+            Some(ch_type.is_nullable()),
+        ));
+        col_types.push(ch_type);
+    }
+
+    Ok((ResultSchema::new(col_infos), col_types, pos))
+}
+
+fn skip_row(buf: &[u8], pos: &mut usize, col_types: &[ChType]) -> std::result::Result<(), ReadErr> {
+    for ch_type in col_types {
+        skip_value(buf, pos, ch_type)?;
+    }
+    Ok(())
+}
+
+fn skip_value(buf: &[u8], pos: &mut usize, ch_type: &ChType) -> std::result::Result<(), ReadErr> {
+    match ch_type {
+        ChType::Nothing | ChType::Bool | ChType::Int8 | ChType::UInt8 | ChType::Enum8(_) => {
+            let _ = read_bytes(buf, pos, 1)?;
+        }
+        ChType::Int16 | ChType::UInt16 | ChType::Date | ChType::Enum16(_) => {
+            let _ = read_bytes(buf, pos, 2)?;
+        }
+        ChType::Int32
+        | ChType::UInt32
+        | ChType::Float32
+        | ChType::Date32
+        | ChType::DateTime
+        | ChType::Decimal32(_)
+        | ChType::Ipv4 => {
+            let _ = read_bytes(buf, pos, 4)?;
+        }
+        ChType::Int64
+        | ChType::UInt64
+        | ChType::Float64
+        | ChType::DateTime64(_)
+        | ChType::Decimal64(_) => {
+            let _ = read_bytes(buf, pos, 8)?;
+        }
+        ChType::Int128 | ChType::UInt128 | ChType::Uuid | ChType::Decimal128(_) | ChType::Ipv6 => {
+            let _ = read_bytes(buf, pos, 16)?;
+        }
+        ChType::Decimal256(_) => {
+            let _ = read_bytes(buf, pos, 32)?;
+        }
+        ChType::String => {
+            let len = read_len(buf, pos)?;
+            let _ = read_bytes(buf, pos, len)?;
+        }
+        ChType::FixedString(len) => {
+            let _ = read_bytes(buf, pos, *len)?;
+        }
+        ChType::Nullable(inner) => {
+            let flag = *buf.get(*pos).ok_or(ReadErr::NeedMore)?;
+            *pos += 1;
+            match flag {
+                0 => skip_value(buf, pos, inner)?,
+                1 => {}
+                other => {
+                    return Err(ReadErr::Malformed(format!(
+                        "invalid ClickHouse Nullable marker byte: {other}"
+                    )));
+                }
+            }
+        }
+        ChType::Array(inner) => {
+            let count = read_len(buf, pos)?;
+            for _ in 0..count {
+                skip_value(buf, pos, inner)?;
+            }
+        }
+        ChType::Tuple(elements) => {
+            for elem in elements {
+                skip_value(buf, pos, elem)?;
+            }
+        }
+        ChType::Map(key_type, val_type) => {
+            let count = read_len(buf, pos)?;
+            for _ in 0..count {
+                skip_value(buf, pos, key_type)?;
+                skip_value(buf, pos, val_type)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the match intentionally enumerates every supported ClickHouse type"
+    reason = "decodes every ClickHouse RowBinary type directly into a ColumnBuffer without intermediate allocations"
 )]
-fn convert_json_to_value(
-    column_type: &(Option<&str>, &str),
-    json_value: &JsonValue,
-) -> Result<Value> {
-    let value = match column_type {
-        (Some("Array"), column_type) => {
-            if let Some(array) = json_value.as_array() {
-                let values = array
-                    .iter()
-                    .map(|item| {
-                        let column_type = parse_column_type(column_type);
-                        convert_json_to_value(&column_type, item)
-                    })
-                    .collect::<Result<Vec<Value>>>()?;
-                Value::Array(values)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Nothing") => Value::Null,
-        (_, "Bool") => {
-            if let Some(b) = json_value.as_bool() {
-                Value::Bool(b)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Int8") => {
-            if let Some(i) = json_value.as_i64() {
-                Value::I8(i8::try_from(i)?)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Int16") => {
-            if let Some(i) = json_value.as_i64() {
-                Value::I16(i16::try_from(i)?)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Int32") => {
-            if let Some(i) = json_value.as_i64() {
-                Value::I32(i32::try_from(i)?)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Int64") => {
-            if let Some(s) = json_value.as_str() {
-                let value = s
-                    .parse::<i64>()
-                    .map_err(|error| IoError(error.to_string()))?;
-                Value::I64(value)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Int128") => {
-            if let Some(s) = json_value.as_str() {
-                let value = s
-                    .parse::<i128>()
-                    .map_err(|error| IoError(error.to_string()))?;
-                Value::I128(value)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "UInt8") => {
-            if let Some(i) = json_value.as_u64() {
-                Value::U8(u8::try_from(i)?)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "UInt16") => {
-            if let Some(i) = json_value.as_u64() {
-                Value::U16(u16::try_from(i)?)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "UInt32") => {
-            if let Some(i) = json_value.as_u64() {
-                Value::U32(u32::try_from(i)?)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "UInt64") => {
-            if let Some(s) = json_value.as_str() {
-                let value = s
-                    .parse::<u64>()
-                    .map_err(|error| IoError(error.to_string()))?;
-                Value::U64(value)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "UInt128") => {
-            if let Some(s) = json_value.as_str() {
-                let value = s
-                    .parse::<u128>()
-                    .map_err(|error| IoError(error.to_string()))?;
-                Value::U128(value)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Float32") => {
-            if let Some(f) = json_value.as_f64() {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "ClickHouse Float32 values are represented as f64 in JSON"
-                )]
-                let value = f as f32;
-                Value::F32(value)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Float64") => {
-            if let Some(f) = json_value.as_f64() {
-                Value::F64(f)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "String" | "FixedString") => {
-            if let Some(s) = json_value.as_str() {
-                Value::String(s.to_string())
-            } else {
-                Value::Null
-            }
-        }
-        (_, "Date") => {
-            if let Some(s) = json_value.as_str() {
-                let date =
-                    Date::strptime("%Y-%m-%d", s).map_err(|error| IoError(error.to_string()))?;
-                Value::Date(date)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "DateTime") => {
-            if let Some(s) = json_value.as_str() {
-                let date_time = DateTime::strptime("%Y-%m-%d %H:%M:%S", s)
-                    .map_err(|error| IoError(error.to_string()))?;
-                Value::DateTime(date_time)
-            } else {
-                Value::Null
-            }
-        }
-        (_, "UUID") => {
-            if let Some(s) = json_value.as_str() {
-                let uuid = Uuid::parse_str(s).map_err(|error| IoError(error.to_string()))?;
-                Value::Uuid(uuid)
-            } else {
-                Value::Null
-            }
-        }
-        _ => {
-            return Err(IoError(format!("Unsupported data type: {column_type:?}")));
-        }
+fn decode_into_column(
+    buf: &[u8],
+    pos: &mut usize,
+    ch_type: &ChType,
+    col: &mut ColumnBuffer,
+) -> Result<()> {
+    let map_err = |err: ReadErr| match err {
+        ReadErr::NeedMore => Decode("unexpected EOF while decoding ClickHouse row".to_string()),
+        ReadErr::Malformed(msg) => Decode(msg),
     };
-    Ok(value)
+
+    match ch_type {
+        ChType::Nullable(inner) => {
+            let flag = *buf
+                .get(*pos)
+                .ok_or_else(|| Decode("unexpected EOF in Nullable".to_string()))?;
+            *pos += 1;
+            if flag == 1 {
+                col.push_null();
+                return Ok(());
+            }
+            if flag != 0 {
+                return Err(Decode(format!(
+                    "invalid ClickHouse Nullable marker byte: {flag}"
+                )));
+            }
+            decode_into_column(buf, pos, inner, col)
+        }
+        ChType::Nothing => {
+            let _ = read_bytes(buf, pos, 1).map_err(map_err)?;
+            col.push_null();
+            Ok(())
+        }
+        ChType::Bool => {
+            let [b] = read_exact::<1>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::Bool(b != 0));
+            Ok(())
+        }
+        ChType::Int8 => {
+            let bytes = read_exact::<1>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::I8(i8::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::Int16 => {
+            let bytes = read_exact::<2>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::I16(i16::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::Int32 => {
+            let bytes = read_exact::<4>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::I32(i32::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::Int64 => {
+            let bytes = read_exact::<8>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::I64(i64::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::Int128 => {
+            let bytes = read_exact::<16>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::I128(i128::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::UInt8 => {
+            let [b] = read_exact::<1>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::U8(b));
+            Ok(())
+        }
+        ChType::UInt16 => {
+            let bytes = read_exact::<2>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::U16(u16::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::UInt32 => {
+            let bytes = read_exact::<4>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::U32(u32::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::UInt64 => {
+            let bytes = read_exact::<8>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::U64(u64::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::UInt128 => {
+            let bytes = read_exact::<16>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::U128(u128::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::Float32 => {
+            let bytes = read_exact::<4>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::F32(f32::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::Float64 => {
+            let bytes = read_exact::<8>(buf, pos).map_err(map_err)?;
+            col.push_value_ref(ValueRef::F64(f64::from_le_bytes(bytes)));
+            Ok(())
+        }
+        ChType::String => {
+            let len = read_len(buf, pos).map_err(map_err)?;
+            let slice = read_bytes(buf, pos, len).map_err(map_err)?;
+            match std::str::from_utf8(slice) {
+                Ok(s) => col.push_value_ref(ValueRef::Str(s)),
+                Err(_) => col.push_value_ref(ValueRef::Bytes(slice)),
+            }
+            Ok(())
+        }
+        ChType::FixedString(len) => {
+            let slice = read_bytes(buf, pos, *len).map_err(map_err)?;
+            match std::str::from_utf8(slice) {
+                Ok(s) => col.push_value_ref(ValueRef::Str(s)),
+                Err(_) => col.push_value_ref(ValueRef::Bytes(slice)),
+            }
+            Ok(())
+        }
+        ChType::Date => {
+            let bytes = read_exact::<2>(buf, pos).map_err(map_err)?;
+            let days = i64::from(u16::from_le_bytes(bytes));
+            let span = Span::new()
+                .try_days(days)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
+            let date = EPOCH_DATE
+                .checked_add(span)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
+            col.push_value_ref(ValueRef::Date(date));
+            Ok(())
+        }
+        ChType::Date32 => {
+            let bytes = read_exact::<4>(buf, pos).map_err(map_err)?;
+            let days = i64::from(i32::from_le_bytes(bytes));
+            let span = Span::new()
+                .try_days(days)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
+            let date = EPOCH_DATE
+                .checked_add(span)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
+            col.push_value_ref(ValueRef::Date(date));
+            Ok(())
+        }
+        ChType::DateTime => {
+            let bytes = read_exact::<4>(buf, pos).map_err(map_err)?;
+            let secs = i64::from(u32::from_le_bytes(bytes));
+            let dt = unix_secs_nanos_to_datetime(secs, 0)?;
+            col.push_value_ref(ValueRef::DateTime(dt));
+            Ok(())
+        }
+        ChType::DateTime64(precision) => {
+            let bytes = read_exact::<8>(buf, pos).map_err(map_err)?;
+            let ticks = i64::from_le_bytes(bytes);
+            let dt = datetime64_to_datetime(ticks, *precision)?;
+            col.push_value_ref(ValueRef::DateTime(dt));
+            Ok(())
+        }
+        ChType::Uuid => {
+            let hi = u64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            let lo = u64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            col.push_value_ref(ValueRef::Uuid(Uuid::from_u64_pair(hi, lo)));
+            Ok(())
+        }
+        ChType::Decimal32(scale) => {
+            let raw = i32::from_le_bytes(read_exact::<4>(buf, pos).map_err(map_err)?);
+            push_decimal(col, i128::from(raw), *scale);
+            Ok(())
+        }
+        ChType::Decimal64(scale) => {
+            let raw = i64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            push_decimal(col, i128::from(raw), *scale);
+            Ok(())
+        }
+        ChType::Decimal128(scale) => {
+            let raw = i128::from_le_bytes(read_exact::<16>(buf, pos).map_err(map_err)?);
+            push_decimal(col, raw, *scale);
+            Ok(())
+        }
+        ChType::Decimal256(scale) => {
+            let bytes = read_exact::<32>(buf, pos).map_err(map_err)?;
+            let formatted = format_decimal256(&bytes, *scale);
+            col.push_value_ref(ValueRef::Str(&formatted));
+            Ok(())
+        }
+        ChType::Enum8(entries) => {
+            let raw = i8::from_le_bytes(read_exact::<1>(buf, pos).map_err(map_err)?);
+            if let Some((_, label)) = entries.iter().find(|(v, _)| *v == raw) {
+                col.push_value_ref(ValueRef::Str(label.as_str()));
+            } else {
+                let fallback = raw.to_string();
+                col.push_value_ref(ValueRef::Str(&fallback));
+            }
+            Ok(())
+        }
+        ChType::Enum16(entries) => {
+            let raw = i16::from_le_bytes(read_exact::<2>(buf, pos).map_err(map_err)?);
+            if let Some((_, label)) = entries.iter().find(|(v, _)| *v == raw) {
+                col.push_value_ref(ValueRef::Str(label.as_str()));
+            } else {
+                let fallback = raw.to_string();
+                col.push_value_ref(ValueRef::Str(&fallback));
+            }
+            Ok(())
+        }
+        ChType::Ipv4 => {
+            let addr = Ipv4Addr::from(u32::from_le_bytes(
+                read_exact::<4>(buf, pos).map_err(map_err)?,
+            ));
+            let s = addr.to_string();
+            col.push_value_ref(ValueRef::Str(&s));
+            Ok(())
+        }
+        ChType::Ipv6 => {
+            let addr = Ipv6Addr::from(read_exact::<16>(buf, pos).map_err(map_err)?);
+            let s = addr.to_string();
+            col.push_value_ref(ValueRef::Str(&s));
+            Ok(())
+        }
+        ChType::Array(inner) => {
+            let count = read_len(buf, pos).map_err(map_err)?;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(decode_owned_value(buf, pos, inner)?);
+            }
+            col.push_value_ref(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())));
+            Ok(())
+        }
+        ChType::Tuple(elements) => {
+            let mut items = Vec::with_capacity(elements.len());
+            for elem in elements {
+                items.push(decode_owned_value(buf, pos, elem)?);
+            }
+            col.push_value_ref(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())));
+            Ok(())
+        }
+        ChType::Map(key_type, val_type) => {
+            let count = read_len(buf, pos).map_err(map_err)?;
+            let mut map = IndexMap::with_capacity(count);
+            for _ in 0..count {
+                let key = decode_owned_value(buf, pos, key_type)?;
+                let val = decode_owned_value(buf, pos, val_type)?;
+                map.insert(key, val);
+            }
+            col.push_value_ref(ValueRef::Map(MapRef::Owned(Box::new(map))));
+            Ok(())
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "decodes nested ClickHouse Array/Tuple/Map elements into owned Values"
+)]
+fn decode_owned_value(buf: &[u8], pos: &mut usize, ch_type: &ChType) -> Result<Value> {
+    let map_err = |err: ReadErr| match err {
+        ReadErr::NeedMore => Decode("unexpected EOF while decoding nested value".to_string()),
+        ReadErr::Malformed(msg) => Decode(msg),
+    };
+
+    match ch_type {
+        ChType::Nullable(inner) => {
+            let flag = *buf
+                .get(*pos)
+                .ok_or_else(|| Decode("unexpected EOF in Nullable".to_string()))?;
+            *pos += 1;
+            if flag == 1 {
+                Ok(Value::Null)
+            } else if flag == 0 {
+                decode_owned_value(buf, pos, inner)
+            } else {
+                Err(Decode(format!(
+                    "invalid ClickHouse Nullable marker byte: {flag}"
+                )))
+            }
+        }
+        ChType::Nothing => {
+            let _ = read_bytes(buf, pos, 1).map_err(map_err)?;
+            Ok(Value::Null)
+        }
+        ChType::Bool => Ok(Value::Bool(
+            read_exact::<1>(buf, pos).map_err(map_err)?[0] != 0,
+        )),
+        ChType::Int8 => Ok(Value::I8(i8::from_le_bytes(
+            read_exact::<1>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::Int16 => Ok(Value::I16(i16::from_le_bytes(
+            read_exact::<2>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::Int32 => Ok(Value::I32(i32::from_le_bytes(
+            read_exact::<4>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::Int64 => Ok(Value::I64(i64::from_le_bytes(
+            read_exact::<8>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::Int128 => Ok(Value::I128(i128::from_le_bytes(
+            read_exact::<16>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::UInt8 => Ok(Value::U8(read_exact::<1>(buf, pos).map_err(map_err)?[0])),
+        ChType::UInt16 => Ok(Value::U16(u16::from_le_bytes(
+            read_exact::<2>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::UInt32 => Ok(Value::U32(u32::from_le_bytes(
+            read_exact::<4>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::UInt64 => Ok(Value::U64(u64::from_le_bytes(
+            read_exact::<8>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::UInt128 => Ok(Value::U128(u128::from_le_bytes(
+            read_exact::<16>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::Float32 => Ok(Value::F32(f32::from_le_bytes(
+            read_exact::<4>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::Float64 => Ok(Value::F64(f64::from_le_bytes(
+            read_exact::<8>(buf, pos).map_err(map_err)?,
+        ))),
+        ChType::String => {
+            let len = read_len(buf, pos).map_err(map_err)?;
+            let slice = read_bytes(buf, pos, len).map_err(map_err)?;
+            Ok(match std::str::from_utf8(slice) {
+                Ok(s) => Value::String(s.to_string()),
+                Err(_) => Value::Bytes(slice.to_vec()),
+            })
+        }
+        ChType::FixedString(len) => {
+            let slice = read_bytes(buf, pos, *len).map_err(map_err)?;
+            Ok(match std::str::from_utf8(slice) {
+                Ok(s) => Value::String(s.to_string()),
+                Err(_) => Value::Bytes(slice.to_vec()),
+            })
+        }
+        ChType::Date => {
+            let days = i64::from(u16::from_le_bytes(
+                read_exact::<2>(buf, pos).map_err(map_err)?,
+            ));
+            let span = Span::new()
+                .try_days(days)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
+            let date = EPOCH_DATE
+                .checked_add(span)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
+            Ok(Value::Date(date))
+        }
+        ChType::Date32 => {
+            let days = i64::from(i32::from_le_bytes(
+                read_exact::<4>(buf, pos).map_err(map_err)?,
+            ));
+            let span = Span::new()
+                .try_days(days)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
+            let date = EPOCH_DATE
+                .checked_add(span)
+                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
+            Ok(Value::Date(date))
+        }
+        ChType::DateTime => {
+            let secs = i64::from(u32::from_le_bytes(
+                read_exact::<4>(buf, pos).map_err(map_err)?,
+            ));
+            Ok(Value::DateTime(unix_secs_nanos_to_datetime(secs, 0)?))
+        }
+        ChType::DateTime64(precision) => {
+            let ticks = i64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            Ok(Value::DateTime(datetime64_to_datetime(ticks, *precision)?))
+        }
+        ChType::Uuid => {
+            let hi = u64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            let lo = u64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            Ok(Value::Uuid(Uuid::from_u64_pair(hi, lo)))
+        }
+        ChType::Decimal32(scale) => {
+            let raw = i32::from_le_bytes(read_exact::<4>(buf, pos).map_err(map_err)?);
+            Ok(decimal_value(i128::from(raw), *scale))
+        }
+        ChType::Decimal64(scale) => {
+            let raw = i64::from_le_bytes(read_exact::<8>(buf, pos).map_err(map_err)?);
+            Ok(decimal_value(i128::from(raw), *scale))
+        }
+        ChType::Decimal128(scale) => {
+            let raw = i128::from_le_bytes(read_exact::<16>(buf, pos).map_err(map_err)?);
+            Ok(decimal_value(raw, *scale))
+        }
+        ChType::Decimal256(scale) => {
+            let bytes = read_exact::<32>(buf, pos).map_err(map_err)?;
+            Ok(Value::String(format_decimal256(&bytes, *scale)))
+        }
+        ChType::Enum8(entries) => {
+            let raw = i8::from_le_bytes(read_exact::<1>(buf, pos).map_err(map_err)?);
+            Ok(Value::String(
+                entries
+                    .iter()
+                    .find(|(v, _)| *v == raw)
+                    .map_or_else(|| raw.to_string(), |(_, label)| label.clone()),
+            ))
+        }
+        ChType::Enum16(entries) => {
+            let raw = i16::from_le_bytes(read_exact::<2>(buf, pos).map_err(map_err)?);
+            Ok(Value::String(
+                entries
+                    .iter()
+                    .find(|(v, _)| *v == raw)
+                    .map_or_else(|| raw.to_string(), |(_, label)| label.clone()),
+            ))
+        }
+        ChType::Ipv4 => {
+            let addr = Ipv4Addr::from(u32::from_le_bytes(
+                read_exact::<4>(buf, pos).map_err(map_err)?,
+            ));
+            Ok(Value::String(addr.to_string()))
+        }
+        ChType::Ipv6 => {
+            let addr = Ipv6Addr::from(read_exact::<16>(buf, pos).map_err(map_err)?);
+            Ok(Value::String(addr.to_string()))
+        }
+        ChType::Array(inner) => {
+            let count = read_len(buf, pos).map_err(map_err)?;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(decode_owned_value(buf, pos, inner)?);
+            }
+            Ok(Value::Array(items))
+        }
+        ChType::Tuple(elements) => {
+            let mut items = Vec::with_capacity(elements.len());
+            for elem in elements {
+                items.push(decode_owned_value(buf, pos, elem)?);
+            }
+            Ok(Value::Array(items))
+        }
+        ChType::Map(key_type, val_type) => {
+            let count = read_len(buf, pos).map_err(map_err)?;
+            let mut map = IndexMap::with_capacity(count);
+            for _ in 0..count {
+                let key = decode_owned_value(buf, pos, key_type)?;
+                let val = decode_owned_value(buf, pos, val_type)?;
+                map.insert(key, val);
+            }
+            Ok(Value::map(map))
+        }
+    }
+}
+
+fn push_decimal(col: &mut ColumnBuffer, raw: i128, scale: u32) {
+    if scale <= 28
+        && let Ok(dec) = Decimal::try_from_i128_with_scale(raw, scale)
+    {
+        col.push_value_ref(ValueRef::Decimal(dec));
+    } else {
+        let formatted = format_i128_decimal(raw, scale);
+        col.push_value_ref(ValueRef::Str(&formatted));
+    }
+}
+
+fn decimal_value(raw: i128, scale: u32) -> Value {
+    if scale <= 28
+        && let Ok(dec) = Decimal::try_from_i128_with_scale(raw, scale)
+    {
+        Value::Decimal(dec)
+    } else {
+        Value::String(format_i128_decimal(raw, scale))
+    }
+}
+
+fn format_i128_decimal(raw: i128, scale: u32) -> String {
+    let negative = raw < 0;
+    let abs_digits = raw.unsigned_abs().to_string();
+    format_scaled_digits(negative, &abs_digits, scale as usize)
+}
+
+fn format_decimal256(bytes: &[u8; 32], scale: u32) -> String {
+    // 256-bit signed two's complement little-endian integer.
+    let negative = (bytes[31] & 0x80) != 0;
+    let mut mag = *bytes;
+    if negative {
+        let mut carry = 1u16;
+        for byte in &mut mag {
+            let inverted = u16::from(!*byte) + carry;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "low 8 bits of byte-wise two's complement negation"
+            )]
+            let low_byte = inverted as u8;
+            *byte = low_byte;
+            carry = inverted >> 8;
+        }
+    }
+
+    // Convert little-endian 256-bit unsigned integer to base-10 digits.
+    let mut limbs = [0u32; 8];
+    for (slot, chunk) in limbs.iter_mut().zip(mag.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+    let mut digits = Vec::new();
+    while limbs.iter().any(|&limb| limb != 0) {
+        let mut rem = 0u64;
+        for limb in limbs.iter_mut().rev() {
+            let cur = (rem << 32) | u64::from(*limb);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "quotient of 64-bit value with upper 32 bits < 10 divided by 10 fits in u32"
+            )]
+            let quotient = (cur / 10) as u32;
+            *limb = quotient;
+            rem = cur % 10;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "rem is always in 0..10")]
+        digits.push(b'0' + (rem as u8));
+    }
+    if digits.is_empty() {
+        digits.push(b'0');
+    } else {
+        digits.reverse();
+    }
+    let abs_digits = String::from_utf8(digits).unwrap_or_else(|_| "0".to_string());
+    format_scaled_digits(negative, &abs_digits, scale as usize)
+}
+
+fn format_scaled_digits(negative: bool, digits: &str, scale: usize) -> String {
+    let mut out = String::with_capacity(digits.len() + scale + 3);
+    if negative {
+        out.push('-');
+    }
+    if scale == 0 {
+        out.push_str(digits);
+    } else if digits.len() <= scale {
+        out.push_str("0.");
+        for _ in 0..(scale - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else {
+        let split = digits.len() - scale;
+        if let Some(int_part) = digits.get(..split) {
+            out.push_str(int_part);
+        }
+        out.push('.');
+        if let Some(frac_part) = digits.get(split..) {
+            out.push_str(frac_part);
+        }
+    }
+    out
+}
+
+fn unix_secs_nanos_to_datetime(secs: i64, nanos: i32) -> Result<DateTime> {
+    let ts = Timestamp::new(secs, nanos).map_err(|error| {
+        Decode(format!(
+            "invalid ClickHouse DateTime ({secs}.{nanos}): {error}"
+        ))
+    })?;
+    Ok(Offset::UTC.to_datetime(ts))
+}
+
+fn datetime64_to_datetime(ticks: i64, precision: u32) -> Result<DateTime> {
+    let scale = 10i64.pow(precision);
+    let secs = ticks.div_euclid(scale);
+    let subsec = ticks.rem_euclid(scale);
+    let nanos_multiplier = 10i64.pow(9 - precision);
+    let nanos = i32::try_from(subsec * nanos_multiplier)?;
+    unix_secs_nanos_to_datetime(secs, nanos)
+}
+
+/// Incremental `RowBinaryWithNamesAndTypes` buffer state shared between the live HTTP stream and
+/// unit tests.
+#[derive(Debug)]
+struct RowBinaryDecoder {
+    schema: Arc<ResultSchema>,
+    col_types: Vec<ChType>,
+    buf: Vec<u8>,
+    pos: usize,
+    in_progress: Option<ColumnChunk>,
+}
+
+impl RowBinaryDecoder {
+    const fn new(
+        schema: Arc<ResultSchema>,
+        col_types: Vec<ChType>,
+        buf: Vec<u8>,
+        pos: usize,
+    ) -> Self {
+        Self {
+            schema,
+            col_types,
+            buf,
+            pos,
+            in_progress: None,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.pos > 0 {
+            self.compact();
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            let remaining = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(remaining);
+        }
+        self.pos = 0;
+    }
+
+    /// Decodes complete rows from `self.buf` into `self.in_progress` up to `CHUNK_ROWS`.
+    /// Returns `Ok(Some(chunk))` once a full `CHUNK_ROWS` chunk is ready, or `Ok(None)` when more
+    /// input bytes are needed.
+    fn decode_step(&mut self) -> Result<Option<ColumnChunk>> {
+        if self.col_types.is_empty() {
+            return Ok(None);
+        }
+
+        while self.pos < self.buf.len() {
+            let mut probe = self.pos;
+            match skip_row(&self.buf, &mut probe, &self.col_types) {
+                Ok(()) => {}
+                Err(ReadErr::NeedMore) => break,
+                Err(ReadErr::Malformed(msg)) => return Err(Decode(msg)),
+            }
+
+            let chunk = self.in_progress.get_or_insert_with(|| {
+                ColumnChunk::with_capacity(Arc::clone(&self.schema), CHUNK_ROWS)
+            });
+            let mut cursor = self.pos;
+            for (col_idx, ch_type) in self.col_types.iter().enumerate() {
+                let col_buf = chunk
+                    .column_mut(col_idx)
+                    .ok_or_else(|| Decode(format!("column index {col_idx} out of bounds")))?;
+                decode_into_column(&self.buf, &mut cursor, ch_type, col_buf)?;
+            }
+            chunk.finish_row();
+            self.pos = cursor;
+
+            if self.pos >= COMPACT_THRESHOLD {
+                self.compact();
+            }
+
+            if self
+                .in_progress
+                .as_ref()
+                .is_some_and(|c| c.row_count() >= CHUNK_ROWS)
+            {
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Ok(self.in_progress.take());
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Flushes any remaining rows at EOF, failing if truncated trailing bytes remain.
+    fn finish_eof(&mut self) -> Result<Option<ColumnChunk>> {
+        if let Some(full) = self.decode_step()? {
+            return Ok(Some(full));
+        }
+        if self.pos < self.buf.len() {
+            return Err(Decode(format!(
+                "unexpected EOF in ClickHouse RowBinary stream with {} trailing bytes",
+                self.buf.len() - self.pos
+            )));
+        }
+        Ok(self.in_progress.take().filter(|c| c.row_count() > 0))
+    }
+}
+
+/// Streaming `ClickHouse` query result decoding `RowBinaryWithNamesAndTypes` incrementally into
+/// bounded 1024-row [`ColumnChunk`]s.
+pub struct ClickHouseQueryResult {
+    decoder: RowBinaryDecoder,
+    cursor: BytesCursor,
+    eof: bool,
+    active: Option<ChunkCursor>,
+    started_row_in_chunk: bool,
+}
+
+impl std::fmt::Debug for ClickHouseQueryResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClickHouseQueryResult")
+            .field("schema", &self.decoder.schema)
+            .field("eof", &self.eof)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClickHouseQueryResult {
+    /// Reads only the `RowBinaryWithNamesAndTypes` header from `cursor` and returns a streaming
+    /// [`ClickHouseQueryResult`] whose body will be decoded incrementally in bounded chunks.
+    pub(crate) async fn from_cursor(mut cursor: BytesCursor) -> Result<Self> {
+        let mut buf = Vec::new();
+        let mut eof = false;
+
+        let (schema, col_types, header_end) = loop {
+            if !buf.is_empty() {
+                match parse_header(&buf) {
+                    Ok(parsed) => break parsed,
+                    Err(ReadErr::NeedMore) => {}
+                    Err(ReadErr::Malformed(msg)) => return Err(Decode(msg)),
+                }
+            }
+
+            if eof {
+                if buf.is_empty() {
+                    break (ResultSchema::empty(), Vec::new(), 0);
+                }
+                return Err(Decode(
+                    "unexpected EOF while reading ClickHouse RowBinary header".to_string(),
+                ));
+            }
+
+            match cursor
+                .next()
+                .await
+                .map_err(|error| IoError(error.to_string()))?
+            {
+                Some(chunk) => buf.extend_from_slice(&chunk),
+                None => eof = true,
+            }
+        };
+
+        let mut decoder = RowBinaryDecoder::new(schema, col_types, buf, header_end);
+        decoder.compact();
+
+        Ok(Self {
+            decoder,
+            cursor,
+            eof,
+            active: None,
+            started_row_in_chunk: false,
+        })
+    }
+
+    fn poll_next_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<ColumnChunk>>> {
+        loop {
+            if let Some(chunk) = self.decoder.decode_step()? {
+                return Poll::Ready(Ok(Some(chunk)));
+            }
+
+            if self.eof {
+                return Poll::Ready(self.decoder.finish_eof());
+            }
+
+            match self.cursor.poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    self.eof = true;
+                    return Poll::Ready(Err(IoError(error.to_string())));
+                }
+                Poll::Ready(Ok(None)) => {
+                    self.eof = true;
+                }
+                Poll::Ready(Ok(Some(bytes))) => {
+                    self.decoder.push_bytes(&bytes);
+                }
+            }
+        }
+    }
+}
+
+impl QueryResult for ClickHouseQueryResult {
+    fn schema(&self) -> &Arc<ResultSchema> {
+        &self.decoder.schema
+    }
+
+    fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(cursor) = &mut this.active {
+                if this.started_row_in_chunk {
+                    let next = cursor.row_index() + 1;
+                    if next < cursor.chunk().row_count() {
+                        cursor.set_row(next);
+                        return Poll::Ready(Ok(true));
+                    }
+                } else if cursor.chunk().row_count() > 0 {
+                    cursor.set_row(0);
+                    this.started_row_in_chunk = true;
+                    return Poll::Ready(Ok(true));
+                }
+                this.active = None;
+                this.started_row_in_chunk = false;
+            }
+
+            match this.poll_next_chunk(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
+                Poll::Ready(Ok(Some(chunk))) => {
+                    if chunk.row_count() > 0 {
+                        this.active = Some(ChunkCursor::new(chunk));
+                        this.started_row_in_chunk = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn current_row(&self) -> Option<&dyn Row> {
+        if !self.started_row_in_chunk {
+            return None;
+        }
+        self.active.as_ref().map(|cursor| cursor as &dyn Row)
+    }
+
+    fn poll_advance_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
+        let this = self.get_mut();
+        this.active = None;
+        this.started_row_in_chunk = false;
+
+        loop {
+            match this.poll_next_chunk(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
+                Poll::Ready(Ok(Some(chunk))) => {
+                    if chunk.row_count() > 0 {
+                        this.active = Some(ChunkCursor::new(chunk));
+                        this.started_row_in_chunk = true;
+                        return Poll::Ready(Ok(true));
+                    }
+                }
+            }
+        }
+    }
+
+    fn current_batch(&self) -> Option<&dyn ColumnBatch> {
+        if !self.started_row_in_chunk {
+            return None;
+        }
+        self.active
+            .as_ref()
+            .map(|cursor| cursor.chunk() as &dyn ColumnBatch)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    pub(crate) fn write_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn write_str(out: &mut Vec<u8>, s: &str) {
+        write_varint(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    pub(crate) fn write_bytes_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+        write_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn write_nullable_str(out: &mut Vec<u8>, s: Option<&str>) {
+        if let Some(val) = s {
+            out.push(0);
+            write_str(out, val);
+        } else {
+            out.push(1);
+        }
+    }
+
+    pub(crate) fn write_header(out: &mut Vec<u8>, cols: &[(&str, &str)]) {
+        write_varint(out, cols.len() as u64);
+        for (name, _) in cols {
+            write_str(out, name);
+        }
+        for (_, typ) in cols {
+            write_str(out, typ);
+        }
+    }
+
+    pub(crate) async fn read_http_request(socket: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        let mut is_chunked = false;
+
+        loop {
+            let n = socket.read(&mut tmp).await.expect("read http request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                for line in headers.lines() {
+                    if let Some(val) = line.strip_prefix("content-length:") {
+                        content_length = val.trim().parse().unwrap_or(0);
+                    }
+                    if line.contains("transfer-encoding:") && line.contains("chunked") {
+                        is_chunked = true;
+                    }
+                }
+            }
+
+            if let Some(end) = header_end {
+                if is_chunked {
+                    if buf[end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                } else if buf.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    pub(crate) async fn write_http_response(socket: &mut TcpStream, status: &str, body: &[u8]) {
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket
+            .write_all(header.as_bytes())
+            .await
+            .expect("write response header");
+        if !body.is_empty() {
+            socket.write_all(body).await.expect("write response body");
+        }
+        socket.shutdown().await.expect("shutdown socket");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_helpers::{
+        read_http_request, write_bytes_len_prefixed, write_header, write_http_response, write_str,
+        write_varint,
+    };
     use super::*;
-    use serde_json::json;
+    use crate::Driver;
+    use rsql_driver::{QueryResultExt, RowExt, TypedConnectionExt, TypedDriver};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions intentionally panic when verification fails"
-    )]
-    fn test_numeric_conversions() -> Result<()> {
+    fn test_parse_column_type() {
         assert_eq!(parse_column_type("Array(Int8)"), (Some("Array"), "Int8"));
+        assert_eq!(
+            parse_column_type("Nullable(String)"),
+            (Some("Nullable"), "String")
+        );
+        assert_eq!(parse_column_type("Int64"), (None, "Int64"));
+        assert_eq!(
+            parse_column_type("LowCardinality(Nullable(String))"),
+            (Some("LowCardinality"), "Nullable(String)")
+        );
+    }
 
-        let cases = [
-            ((None, "Int8"), json!(i8::MAX), Value::I8(i8::MAX)),
-            ((None, "Int16"), json!(i16::MAX), Value::I16(i16::MAX)),
-            ((None, "Int32"), json!(i32::MAX), Value::I32(i32::MAX)),
-            ((None, "UInt8"), json!(u8::MAX), Value::U8(u8::MAX)),
-            ((None, "UInt16"), json!(u16::MAX), Value::U16(u16::MAX)),
-            ((None, "UInt32"), json!(u32::MAX), Value::U32(u32::MAX)),
-            ((None, "Float32"), json!(1.25), Value::F32(1.25)),
+    #[test]
+    fn test_parse_ch_type_variants() -> Result<()> {
+        assert_eq!(parse_ch_type("LowCardinality(String)")?, ChType::String);
+        assert_eq!(
+            parse_ch_type("Nullable(Int32)")?,
+            ChType::Nullable(Box::new(ChType::Int32))
+        );
+        assert_eq!(parse_ch_type("FixedString(8)")?, ChType::FixedString(8));
+        assert_eq!(parse_ch_type("Decimal(10, 2)")?, ChType::Decimal64(2));
+        assert_eq!(parse_ch_type("Decimal(5, 2)")?, ChType::Decimal32(2));
+        assert_eq!(parse_ch_type("Decimal(30, 4)")?, ChType::Decimal128(4));
+        assert_eq!(
+            parse_ch_type("DateTime64(3, 'UTC')")?,
+            ChType::DateTime64(3)
+        );
+        assert_eq!(
+            parse_ch_type("Map(String, Array(Int32))")?,
+            ChType::Map(
+                Box::new(ChType::String),
+                Box::new(ChType::Array(Box::new(ChType::Int32)))
+            )
+        );
+        Ok(())
+    }
+
+    fn build_all_types_wire(uuid: Uuid) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let (uuid_hi, uuid_lo) = uuid.as_u64_pair();
+
+        write_header(
+            &mut wire,
+            &[
+                ("b", "Bool"),
+                ("i8", "Int8"),
+                ("i16", "Int16"),
+                ("i32", "Int32"),
+                ("i64", "Int64"),
+                ("i128", "Int128"),
+                ("u8", "UInt8"),
+                ("u16", "UInt16"),
+                ("u32", "UInt32"),
+                ("u64", "UInt64"),
+                ("u128", "UInt128"),
+                ("f32", "Float32"),
+                ("f64", "Float64"),
+                ("s", "LowCardinality(String)"),
+                ("fs", "FixedString(3)"),
+                ("opt", "Nullable(String)"),
+                ("arr", "Array(Nullable(Int32))"),
+                ("d", "Date"),
+                ("d32", "Date32"),
+                ("dt", "DateTime"),
+                ("dt64", "DateTime64(3, 'UTC')"),
+                ("uid", "UUID"),
+                ("dec", "Decimal(10, 2)"),
+                ("nothing", "Nullable(Nothing)"),
+            ],
+        );
+
+        // Row 1
+        wire.push(1);
+        wire.extend_from_slice(&(-8i8).to_le_bytes());
+        wire.extend_from_slice(&(-16i16).to_le_bytes());
+        wire.extend_from_slice(&(-32i32).to_le_bytes());
+        wire.extend_from_slice(&(-64i64).to_le_bytes());
+        wire.extend_from_slice(&(-128i128).to_le_bytes());
+        wire.extend_from_slice(&8u8.to_le_bytes());
+        wire.extend_from_slice(&16u16.to_le_bytes());
+        wire.extend_from_slice(&32u32.to_le_bytes());
+        wire.extend_from_slice(&64u64.to_le_bytes());
+        wire.extend_from_slice(&128u128.to_le_bytes());
+        wire.extend_from_slice(&1.5f32.to_le_bytes());
+        wire.extend_from_slice(&2.25f64.to_le_bytes());
+        write_str(&mut wire, "hello world");
+        wire.extend_from_slice(b"abc");
+        wire.push(0);
+        write_str(&mut wire, "present");
+        write_varint(&mut wire, 3);
+        wire.push(0);
+        wire.extend_from_slice(&10i32.to_le_bytes());
+        wire.push(1);
+        wire.push(0);
+        wire.extend_from_slice(&20i32.to_le_bytes());
+        wire.extend_from_slice(&19_716u16.to_le_bytes());
+        wire.extend_from_slice(&(-1i32).to_le_bytes());
+        wire.extend_from_slice(&1_703_518_200u32.to_le_bytes());
+        wire.extend_from_slice(&1_703_518_200_123i64.to_le_bytes());
+        wire.extend_from_slice(&uuid_hi.to_le_bytes());
+        wire.extend_from_slice(&uuid_lo.to_le_bytes());
+        wire.extend_from_slice(&12_345i64.to_le_bytes());
+        wire.push(1);
+
+        // Row 2
+        wire.push(0);
+        wire.extend_from_slice(&1i8.to_le_bytes());
+        wire.extend_from_slice(&2i16.to_le_bytes());
+        wire.extend_from_slice(&3i32.to_le_bytes());
+        wire.extend_from_slice(&4i64.to_le_bytes());
+        wire.extend_from_slice(&5i128.to_le_bytes());
+        wire.extend_from_slice(&6u8.to_le_bytes());
+        wire.extend_from_slice(&7u16.to_le_bytes());
+        wire.extend_from_slice(&8u32.to_le_bytes());
+        wire.extend_from_slice(&9u64.to_le_bytes());
+        wire.extend_from_slice(&10u128.to_le_bytes());
+        wire.extend_from_slice(&0.5f32.to_le_bytes());
+        wire.extend_from_slice(&0.25f64.to_le_bytes());
+        write_str(&mut wire, "");
+        wire.extend_from_slice(b"xyz");
+        wire.push(1);
+        write_varint(&mut wire, 0);
+        wire.extend_from_slice(&0u16.to_le_bytes());
+        wire.extend_from_slice(&0i32.to_le_bytes());
+        wire.extend_from_slice(&0u32.to_le_bytes());
+        wire.extend_from_slice(&0i64.to_le_bytes());
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.extend_from_slice(&0i64.to_le_bytes());
+        wire.push(1);
+        wire
+    }
+
+    fn assert_row0_scalars(r0: &dyn Row) -> Result<()> {
+        assert!(r0.get::<bool>(0)?);
+        assert_eq!(r0.get::<i8>(1)?, -8);
+        assert_eq!(r0.get::<i16>(2)?, -16);
+        assert_eq!(r0.get::<i32>(3)?, -32);
+        assert_eq!(r0.get::<i64>(4)?, -64);
+        assert_eq!(r0.get::<i128>(5)?, -128);
+        assert_eq!(r0.get::<u8>(6)?, 8);
+        assert_eq!(r0.get::<u16>(7)?, 16);
+        assert_eq!(r0.get::<u32>(8)?, 32);
+        assert_eq!(r0.get::<u64>(9)?, 64);
+        assert_eq!(r0.get::<u128>(10)?, 128);
+        assert!((r0.get::<f32>(11)? - 1.5).abs() < f32::EPSILON);
+        assert!((r0.get::<f64>(12)? - 2.25).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    fn assert_row0_complex(r0: &dyn Row, uuid: Uuid) -> Result<()> {
+        assert_eq!(r0.get::<&str>(13)?, "hello world");
+        assert_eq!(r0.get::<&str>(14)?, "abc");
+        assert_eq!(r0.get::<Option<&str>>(15)?, Some("present"));
+        assert_eq!(
+            r0.get::<Value>(16)?,
+            Value::Array(vec![Value::I32(10), Value::Null, Value::I32(20)])
+        );
+        assert_eq!(r0.get::<Date>(17)?, Date::constant(2023, 12, 25));
+        assert_eq!(r0.get::<Date>(18)?, Date::constant(1969, 12, 31));
+        assert_eq!(
+            r0.get::<DateTime>(19)?,
+            DateTime::constant(2023, 12, 25, 15, 30, 0, 0)
+        );
+        assert_eq!(
+            r0.get::<DateTime>(20)?,
+            DateTime::constant(2023, 12, 25, 15, 30, 0, 123_000_000)
+        );
+        assert_eq!(r0.get::<Uuid>(21)?, uuid);
+        assert_eq!(r0.get::<Decimal>(22)?, Decimal::new(12_345, 2));
+        assert_eq!(r0.get_ref(23)?, ValueRef::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_binary_all_types_and_chunk_splits() -> Result<()> {
+        let uuid = Uuid::from_u128(0x417d_dc5d_e556_4d27_95dd_a34d_84e4_6a50);
+        let wire = build_all_types_wire(uuid);
+
+        // Feed 1 byte at a time to test EVERY possible chunk boundary (mid-header, mid-varint,
+        // mid-string, mid-int, mid-array).
+        let mut header_buf = Vec::new();
+        let mut parsed = None;
+        let mut fed = 0usize;
+        for &byte in &wire {
+            header_buf.push(byte);
+            fed += 1;
+            if let Ok((schema, col_types, end)) = parse_header(&header_buf) {
+                parsed = Some((schema, col_types, end));
+                break;
+            }
+        }
+        let (schema, col_types, header_end) =
+            parsed.ok_or_else(|| Decode("header not parsed".to_string()))?;
+        assert_eq!(header_end, fed);
+        assert_eq!(schema.len(), 24);
+
+        let mut decoder = RowBinaryDecoder::new(schema, col_types, Vec::new(), 0);
+        for &byte in &wire[fed..] {
+            decoder.push_bytes(&[byte]);
+            let _ = decoder.decode_step()?;
+        }
+        let chunk = decoder
+            .finish_eof()?
+            .ok_or_else(|| Decode("expected decoded chunk".to_string()))?;
+        assert_eq!(chunk.row_count(), 2);
+
+        let r0 = chunk
+            .row_view(0)
+            .ok_or_else(|| Decode("expected row 0".to_string()))?;
+        assert_row0_scalars(&r0)?;
+        assert_row0_complex(&r0, uuid)?;
+
+        let r1 = chunk
+            .row_view(1)
+            .ok_or_else(|| Decode("expected row 1".to_string()))?;
+        assert!(!r1.get::<bool>(0)?);
+        assert_eq!(r1.get::<Option<&str>>(15)?, None);
+        assert_eq!(r1.get::<Value>(16)?, Value::Array(Vec::new()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_http_streaming_row_binary() -> Result<()> {
+        let mut payload = Vec::new();
+        write_header(&mut payload, &[("id", "Int64"), ("name", "String")]);
+        let total_rows = 2_500i64;
+        for i in 0..total_rows {
+            payload.extend_from_slice(&i.to_le_bytes());
+            write_str(&mut payload, &format!("user_{i}"));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await.expect("read request");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket
+                .write_all(header.as_bytes())
+                .await
+                .expect("write header");
+            // Stream in small uneven chunks to verify incremental HTTP chunk reassembly.
+            for chunk in payload.chunks(37) {
+                socket.write_all(chunk).await.expect("write chunk");
+            }
+            socket.shutdown().await.expect("shutdown");
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
+        let mut conn = Driver.connect(&url).await?;
+        let mut res = conn.query("SELECT id, name FROM users", &[]).await?;
+        assert_eq!(res.schema().len(), 2);
+        assert_eq!(res.schema().column(0).map(ColumnInfo::name), Some("id"));
+
+        let mut count = 0i64;
+        while let Some(row) = res.next().await? {
+            assert_eq!(row.get::<i64>(0)?, count);
+            assert_eq!(row.get::<&str>(1)?, format!("user_{count}"));
+            count += 1;
+        }
+        assert_eq!(count, total_rows);
+        server.await.map_err(|error| IoError(error.to_string()))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_http_streaming_batches() -> Result<()> {
+        let mut payload = Vec::new();
+        write_header(&mut payload, &[("n", "Int64")]);
+        for i in 0..2_050i64 {
+            payload.extend_from_slice(&i.to_le_bytes());
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await.expect("read request");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket
+                .write_all(header.as_bytes())
+                .await
+                .expect("write header");
+            socket.write_all(&payload).await.expect("write body");
+            socket.shutdown().await.expect("shutdown");
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
+        let mut conn = Driver.connect(&url).await?;
+        let mut res = conn.query("SELECT n FROM numbers(2050)", &[]).await?;
+
+        let mut batch_sizes = Vec::new();
+        while let Some(batch) = res.next_batch().await? {
+            batch_sizes.push(batch.num_rows());
+        }
+        assert_eq!(batch_sizes, vec![1024, 1024, 2]);
+        server.await.map_err(|error| IoError(error.to_string()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_ch_type_all_variants_and_data_types() -> Result<()> {
+        let cases: &[(&str, ChType, DataType)] = &[
+            ("Nothing", ChType::Nothing, DataType::Null),
+            ("Bool", ChType::Bool, DataType::Bool),
+            ("Int8", ChType::Int8, DataType::I8),
+            ("Int16", ChType::Int16, DataType::I16),
+            ("Int32", ChType::Int32, DataType::I32),
+            ("Int64", ChType::Int64, DataType::I64),
+            ("Int128", ChType::Int128, DataType::I128),
+            ("UInt8", ChType::UInt8, DataType::U8),
+            ("UInt16", ChType::UInt16, DataType::U16),
+            ("UInt32", ChType::UInt32, DataType::U32),
+            ("UInt64", ChType::UInt64, DataType::U64),
+            ("UInt128", ChType::UInt128, DataType::U128),
+            ("Float32", ChType::Float32, DataType::F32),
+            ("Float64", ChType::Float64, DataType::F64),
+            ("String", ChType::String, DataType::Str),
+            ("FixedString(4)", ChType::FixedString(4), DataType::Str),
+            ("Date", ChType::Date, DataType::Date),
+            ("Date32", ChType::Date32, DataType::Date),
+            ("DateTime", ChType::DateTime, DataType::DateTime),
+            ("DateTime('UTC')", ChType::DateTime, DataType::DateTime),
+            ("DateTime64(0)", ChType::DateTime64(0), DataType::DateTime),
+            ("DateTime64(6)", ChType::DateTime64(6), DataType::DateTime),
+            ("DateTime64(9)", ChType::DateTime64(9), DataType::DateTime),
+            ("UUID", ChType::Uuid, DataType::Uuid),
+            ("Decimal32(2)", ChType::Decimal32(2), DataType::Decimal),
+            ("Decimal64(4)", ChType::Decimal64(4), DataType::Decimal),
+            ("Decimal128(6)", ChType::Decimal128(6), DataType::Decimal),
+            ("Decimal256(8)", ChType::Decimal256(8), DataType::Str),
+            ("Decimal(50, 10)", ChType::Decimal256(10), DataType::Str),
+            ("IPv4", ChType::Ipv4, DataType::Str),
+            ("IPv6", ChType::Ipv6, DataType::Str),
+            (
+                "Enum8('a' = 1, 'b\\'c,d' = -2, 'e\\\\f' = 3)",
+                ChType::Enum8(vec![
+                    (1, "a".to_string()),
+                    (-2, "b'c,d".to_string()),
+                    (3, "e\\f".to_string()),
+                ]),
+                DataType::Str,
+            ),
+            (
+                "Enum16('x' = 1000, 'y' = -1000)",
+                ChType::Enum16(vec![(1000, "x".to_string()), (-1000, "y".to_string())]),
+                DataType::Str,
+            ),
+            (
+                "Tuple(id Int32, name Nullable(String), Array(Int8))",
+                ChType::Tuple(vec![
+                    ChType::Int32,
+                    ChType::Nullable(Box::new(ChType::String)),
+                    ChType::Array(Box::new(ChType::Int8)),
+                ]),
+                DataType::Array,
+            ),
+            (
+                "Map(String, Int64)",
+                ChType::Map(Box::new(ChType::String), Box::new(ChType::Int64)),
+                DataType::Map,
+            ),
+            (
+                "SimpleAggregateFunction(anyLast, Nullable(String))",
+                ChType::Nullable(Box::new(ChType::String)),
+                DataType::Str,
+            ),
         ];
 
-        for (column_type, json_value, expected) in cases {
-            assert_eq!(convert_json_to_value(&column_type, &json_value)?, expected);
+        for (raw, expected, expected_dt) in cases {
+            let parsed = parse_ch_type(raw)?;
+            assert_eq!(&parsed, expected, "mismatch for {raw}");
+            assert_eq!(parsed.data_type(), *expected_dt, "data_type for {raw}");
         }
+        assert!(parse_ch_type("Nullable(Int32)")?.is_nullable());
+        assert!(!parse_ch_type("Int32")?.is_nullable());
+        assert_eq!(parse_column_type("Bad)(Type"), (None, "Bad)(Type"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_ch_type_errors() {
+        let invalid = [
+            "UnknownType",
+            "Nested(a Int32)",
+            "FixedString(not_a_num)",
+            "DateTime64(10)",
+            "DateTime64(bad)",
+            "Decimal32(bad)",
+            "Decimal64(bad)",
+            "Decimal128(bad)",
+            "Decimal256(bad)",
+            "Decimal(0, 0)",
+            "Decimal(77, 0)",
+            "Decimal(bad, 2)",
+            "Decimal(10, bad)",
+            "Map(String)",
+            "Map(String, Int32, Int64)",
+            "Enum8('a' = 999)",
+            "Enum8('missing_equals')",
+            "Enum16('a' = 99999)",
+            "Enum16('missing_equals')",
+            "SimpleAggregateFunction(only_one)",
+        ];
+        for bad in invalid {
+            assert!(parse_ch_type(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn test_low_level_readers_and_varint_errors() {
+        // Multi-byte varint round-trip
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 16_384);
+        let mut pos = 0;
+        assert_eq!(read_varint(&buf, &mut pos).ok(), Some(16_384));
+
+        // Empty buffer -> NeedMore
+        pos = 0;
+        assert!(matches!(read_varint(&[], &mut pos), Err(ReadErr::NeedMore)));
+
+        // Overflow at shift == 63 with byte > 1
+        let overflow = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        pos = 0;
+        assert!(matches!(
+            read_varint(&overflow, &mut pos),
+            Err(ReadErr::Malformed(_))
+        ));
+
+        // Overflow past shift >= 64
+        let overflow_long = [0x80u8; 11];
+        pos = 0;
+        assert!(matches!(
+            read_varint(&overflow_long, &mut pos),
+            Err(ReadErr::Malformed(_))
+        ));
+
+        // read_bytes overflow
+        let mut max_pos = usize::MAX;
+        assert!(matches!(
+            read_bytes(&[1, 2, 3], &mut max_pos, 1),
+            Err(ReadErr::Malformed(_))
+        ));
+
+        // read_str invalid UTF-8
+        let mut invalid_utf8 = Vec::new();
+        write_bytes_len_prefixed(&mut invalid_utf8, &[0xff, 0xfe]);
+        pos = 0;
+        assert!(matches!(
+            read_str(&invalid_utf8, &mut pos),
+            Err(ReadErr::Malformed(_))
+        ));
+
+        // parse_header with unsupported type
+        let mut bad_hdr = Vec::new();
+        write_header(&mut bad_hdr, &[("x", "UnsupportedType")]);
+        assert!(matches!(parse_header(&bad_hdr), Err(ReadErr::Malformed(_))));
+    }
+
+    fn build_extended_top_level_wire() -> Vec<u8> {
+        let mut wire = Vec::new();
+        write_header(
+            &mut wire,
+            &[
+                ("nothing", "Nothing"),
+                ("raw_str", "String"),
+                ("raw_fs", "FixedString(4)"),
+                ("dt0", "DateTime64(0)"),
+                ("dt6", "DateTime64(6)"),
+                ("dt9", "DateTime64(9)"),
+                ("dt3_neg", "DateTime64(3)"),
+                ("dec32", "Decimal32(2)"),
+                ("dec128", "Decimal128(6)"),
+                ("dec128_big_scale", "Decimal128(30)"),
+                ("dec256_zero", "Decimal256(0)"),
+                ("dec256_neg", "Decimal256(4)"),
+                ("dec256_small", "Decimal256(4)"),
+                ("e8", "Enum8('alpha' = 1, 'beta' = -2)"),
+                ("e8_unk", "Enum8('alpha' = 1)"),
+                ("e16", "Enum16('hi' = 500)"),
+                ("e16_unk", "Enum16('hi' = 500)"),
+                ("v4", "IPv4"),
+                ("v6", "IPv6"),
+                ("tup", "Tuple(Int32, String, Nullable(Bool))"),
+                ("mp", "Map(String, Int64)"),
+            ],
+        );
+
+        // Nothing
+        wire.push(0);
+        // Invalid UTF-8 String & FixedString
+        write_bytes_len_prefixed(&mut wire, &[0xff, 0xfe]);
+        wire.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+        // DateTime64(0/6/9) and negative DateTime64(3)
+        wire.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        wire.extend_from_slice(&1_700_000_000_123_456i64.to_le_bytes());
+        wire.extend_from_slice(&1_700_000_000_123_456_789i64.to_le_bytes());
+        wire.extend_from_slice(&(-1_500i64).to_le_bytes());
+        // Decimal32(2) = -12.34, Decimal128(6) = 1.000005, Decimal128(30) = -0.000...123
+        wire.extend_from_slice(&(-1_234i32).to_le_bytes());
+        wire.extend_from_slice(&1_000_005i128.to_le_bytes());
+        wire.extend_from_slice(&(-123i128).to_le_bytes());
+        // Decimal256(0) = 0
+        wire.extend_from_slice(&[0u8; 32]);
+        // Decimal256(4) = -123456 => -12.3456 (two's complement)
+        let mut neg_dec256 = [0xffu8; 32];
+        neg_dec256[..16].copy_from_slice(&(-123_456i128).to_le_bytes());
+        wire.extend_from_slice(&neg_dec256);
+        // Decimal256(4) = 42 => 0.0042
+        let mut small_dec256 = [0u8; 32];
+        small_dec256[..8].copy_from_slice(&42u64.to_le_bytes());
+        wire.extend_from_slice(&small_dec256);
+        // Enum8 known & unknown
+        wire.extend_from_slice(&(-2i8).to_le_bytes());
+        wire.extend_from_slice(&99i8.to_le_bytes());
+        // Enum16 known & unknown
+        wire.extend_from_slice(&500i16.to_le_bytes());
+        wire.extend_from_slice(&(-7i16).to_le_bytes());
+        // IPv4 & IPv6
+        wire.extend_from_slice(&u32::from(Ipv4Addr::new(192, 168, 1, 42)).to_le_bytes());
+        wire.extend_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        // Tuple(Int32, String, Nullable(Bool))
+        wire.extend_from_slice(&7i32.to_le_bytes());
+        write_str(&mut wire, "tup");
+        wire.push(0);
+        wire.push(1);
+        // Map(String, Int64)
+        write_varint(&mut wire, 2);
+        write_str(&mut wire, "a");
+        wire.extend_from_slice(&10i64.to_le_bytes());
+        write_str(&mut wire, "b");
+        wire.extend_from_slice(&20i64.to_le_bytes());
+        wire
+    }
+
+    #[test]
+    fn test_row_binary_extended_top_level_types() -> Result<()> {
+        let wire = build_extended_top_level_wire();
+        let (schema, col_types, header_end) =
+            parse_header(&wire).map_err(|e| Decode(format!("{e:?}")))?;
+        let mut decoder = RowBinaryDecoder::new(schema, col_types, wire, header_end);
+        let chunk = decoder
+            .finish_eof()?
+            .ok_or_else(|| Decode("expected chunk".to_string()))?;
+        let r = chunk
+            .row_view(0)
+            .ok_or_else(|| Decode("expected row 0".to_string()))?;
+
+        assert_eq!(r.get_ref(0)?, ValueRef::Null);
+        assert_eq!(r.get::<&[u8]>(1)?, &[0xff, 0xfe]);
+        assert_eq!(r.get::<&[u8]>(2)?, &[0xff, 0xfe, 0xfd, 0xfc]);
+        assert_eq!(
+            r.get::<DateTime>(3)?,
+            DateTime::constant(2023, 11, 14, 22, 13, 20, 0)
+        );
+        assert_eq!(
+            r.get::<DateTime>(4)?,
+            DateTime::constant(2023, 11, 14, 22, 13, 20, 123_456_000)
+        );
+        assert_eq!(
+            r.get::<DateTime>(5)?,
+            DateTime::constant(2023, 11, 14, 22, 13, 20, 123_456_789)
+        );
+        assert_eq!(
+            r.get::<DateTime>(6)?,
+            DateTime::constant(1969, 12, 31, 23, 59, 58, 500_000_000)
+        );
+        assert_eq!(r.get::<Decimal>(7)?, Decimal::new(-1_234, 2));
+        assert_eq!(r.get::<Decimal>(8)?, Decimal::new(1_000_005, 6));
+        assert_eq!(r.get::<&str>(9)?, "-0.000000000000000000000000000123");
+        assert_eq!(r.get::<&str>(10)?, "0");
+        assert_eq!(r.get::<&str>(11)?, "-12.3456");
+        assert_eq!(r.get::<&str>(12)?, "0.0042");
+        assert_eq!(r.get::<&str>(13)?, "beta");
+        assert_eq!(r.get::<&str>(14)?, "99");
+        assert_eq!(r.get::<&str>(15)?, "hi");
+        assert_eq!(r.get::<&str>(16)?, "-7");
+        assert_eq!(r.get::<&str>(17)?, "192.168.1.42");
+        assert_eq!(r.get::<&str>(18)?, "2001:db8::1");
+        assert_eq!(
+            r.get::<Value>(19)?,
+            Value::Array(vec![
+                Value::I32(7),
+                Value::String("tup".to_string()),
+                Value::Bool(true),
+            ])
+        );
+        let mut expected_map = IndexMap::new();
+        expected_map.insert(Value::String("a".to_string()), Value::I64(10));
+        expected_map.insert(Value::String("b".to_string()), Value::I64(20));
+        assert_eq!(r.get::<Value>(20)?, Value::map(expected_map));
+        Ok(())
+    }
+
+    fn build_nested_all_types_tuple_spec() -> &'static str {
+        "Tuple(\
+            Nothing, Nullable(Int32), Nullable(Int32), Bool, \
+            Int8, Int16, Int32, Int64, Int128, \
+            UInt8, UInt16, UInt32, UInt64, UInt128, \
+            Float32, Float64, String, String, FixedString(3), FixedString(3), \
+            Date, Date32, DateTime, DateTime64(3), UUID, \
+            Decimal32(2), Decimal64(2), Decimal128(2), Decimal128(30), Decimal256(2), \
+            Enum8('a' = 1), Enum8('a' = 1), Enum16('b' = 2), Enum16('b' = 2), \
+            IPv4, IPv6, Array(Int8), Tuple(Bool, Int16), Map(String, UInt8)\
+        )"
+    }
+
+    fn append_nested_all_types_row(wire: &mut Vec<u8>, uuid: Uuid) {
+        let (hi, lo) = uuid.as_u64_pair();
+        wire.push(0); // Nothing
+        wire.push(0);
+        wire.extend_from_slice(&42i32.to_le_bytes()); // Nullable(Int32) Some
+        wire.push(1); // Nullable(Int32) Null
+        wire.push(1); // Bool
+        wire.extend_from_slice(&(-1i8).to_le_bytes());
+        wire.extend_from_slice(&(-2i16).to_le_bytes());
+        wire.extend_from_slice(&(-3i32).to_le_bytes());
+        wire.extend_from_slice(&(-4i64).to_le_bytes());
+        wire.extend_from_slice(&(-5i128).to_le_bytes());
+        wire.extend_from_slice(&1u8.to_le_bytes());
+        wire.extend_from_slice(&2u16.to_le_bytes());
+        wire.extend_from_slice(&3u32.to_le_bytes());
+        wire.extend_from_slice(&4u64.to_le_bytes());
+        wire.extend_from_slice(&5u128.to_le_bytes());
+        wire.extend_from_slice(&1.5f32.to_le_bytes());
+        wire.extend_from_slice(&2.5f64.to_le_bytes());
+        write_str(wire, "utf8");
+        write_bytes_len_prefixed(wire, &[0xff, 0x00]);
+        wire.extend_from_slice(b"abc");
+        wire.extend_from_slice(&[0xff, 0xfe, 0xfd]);
+        wire.extend_from_slice(&1u16.to_le_bytes());
+        wire.extend_from_slice(&(-1i32).to_le_bytes());
+        wire.extend_from_slice(&60u32.to_le_bytes());
+        wire.extend_from_slice(&1_000i64.to_le_bytes());
+        wire.extend_from_slice(&hi.to_le_bytes());
+        wire.extend_from_slice(&lo.to_le_bytes());
+        wire.extend_from_slice(&123i32.to_le_bytes());
+        wire.extend_from_slice(&456i64.to_le_bytes());
+        wire.extend_from_slice(&789i128.to_le_bytes());
+        wire.extend_from_slice(&12i128.to_le_bytes());
+        let mut d256 = [0u8; 32];
+        d256[..8].copy_from_slice(&345u64.to_le_bytes());
+        wire.extend_from_slice(&d256);
+        wire.extend_from_slice(&1i8.to_le_bytes());
+        wire.extend_from_slice(&9i8.to_le_bytes());
+        wire.extend_from_slice(&2i16.to_le_bytes());
+        wire.extend_from_slice(&9i16.to_le_bytes());
+        wire.extend_from_slice(&u32::from(Ipv4Addr::LOCALHOST).to_le_bytes());
+        wire.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        write_varint(wire, 2);
+        wire.extend_from_slice(&10i8.to_le_bytes());
+        wire.extend_from_slice(&20i8.to_le_bytes());
+        wire.push(0);
+        wire.extend_from_slice(&30i16.to_le_bytes());
+        write_varint(wire, 1);
+        write_str(wire, "k");
+        wire.push(7);
+    }
+
+    #[test]
+    fn test_decode_owned_value_all_nested_types() -> Result<()> {
+        let uuid = Uuid::from_u128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        let mut wire = Vec::new();
+        write_header(&mut wire, &[("t", build_nested_all_types_tuple_spec())]);
+        append_nested_all_types_row(&mut wire, uuid);
+
+        let (schema, col_types, header_end) =
+            parse_header(&wire).map_err(|e| Decode(format!("{e:?}")))?;
+        let mut decoder = RowBinaryDecoder::new(schema, col_types, wire, header_end);
+        let chunk = decoder
+            .finish_eof()?
+            .ok_or_else(|| Decode("expected chunk".to_string()))?;
+        let val = chunk
+            .row_view(0)
+            .ok_or_else(|| Decode("expected row".to_string()))?
+            .get::<Value>(0)?;
+
+        let Value::Array(items) = val else {
+            return Err(Decode("expected array for Tuple".to_string()));
+        };
+        assert_eq!(items.len(), 39);
+        assert_eq!(items[0], Value::Null);
+        assert_eq!(items[1], Value::I32(42));
+        assert_eq!(items[2], Value::Null);
+        assert_eq!(items[3], Value::Bool(true));
+        assert_eq!(items[16], Value::String("utf8".to_string()));
+        assert_eq!(items[17], Value::Bytes(vec![0xff, 0x00]));
+        assert_eq!(items[18], Value::String("abc".to_string()));
+        assert_eq!(items[19], Value::Bytes(vec![0xff, 0xfe, 0xfd]));
+        assert_eq!(items[24], Value::Uuid(uuid));
+        assert_eq!(items[25], Value::Decimal(Decimal::new(123, 2)));
+        assert_eq!(items[26], Value::Decimal(Decimal::new(456, 2)));
+        assert_eq!(items[27], Value::Decimal(Decimal::new(789, 2)));
+        assert_eq!(
+            items[28],
+            Value::String("0.000000000000000000000000000012".to_string())
+        );
+        assert_eq!(items[29], Value::String("3.45".to_string()));
+        assert_eq!(items[30], Value::String("a".to_string()));
+        assert_eq!(items[31], Value::String("9".to_string()));
+        assert_eq!(items[32], Value::String("b".to_string()));
+        assert_eq!(items[33], Value::String("9".to_string()));
+        assert_eq!(items[34], Value::String("127.0.0.1".to_string()));
+        assert_eq!(items[35], Value::String("::1".to_string()));
+        assert_eq!(items[36], Value::Array(vec![Value::I8(10), Value::I8(20)]));
+        assert_eq!(
+            items[37],
+            Value::Array(vec![Value::Bool(false), Value::I16(30)])
+        );
+        let mut expected_map = IndexMap::new();
+        expected_map.insert(Value::String("k".to_string()), Value::U8(7));
+        assert_eq!(items[38], Value::map(expected_map));
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_and_decoder_error_paths() -> Result<()> {
+        let nullable_i32 = ChType::Nullable(Box::new(ChType::Int32));
+        let mut col_buf = ColumnBuffer::with_type_and_capacity(DataType::I32, 4);
+
+        // Invalid nullable marker & EOF in decode_into_column
+        let mut pos = 0;
+        assert!(decode_into_column(&[2], &mut pos, &nullable_i32, &mut col_buf).is_err());
+        pos = 0;
+        assert!(decode_into_column(&[], &mut pos, &nullable_i32, &mut col_buf).is_err());
+        pos = 0;
+        assert!(decode_into_column(&[1, 2], &mut pos, &ChType::Int32, &mut col_buf).is_err());
+
+        // Invalid nullable marker & EOF in decode_owned_value
+        pos = 0;
+        assert!(decode_owned_value(&[2], &mut pos, &nullable_i32).is_err());
+        pos = 0;
+        assert!(decode_owned_value(&[], &mut pos, &nullable_i32).is_err());
+        pos = 0;
+        assert!(decode_owned_value(&[1, 2], &mut pos, &ChType::Int32).is_err());
+
+        // Out-of-range Date32
+        let mut date_buf = ColumnBuffer::with_type_and_capacity(DataType::Date, 2);
+        pos = 0;
+        assert!(
+            decode_into_column(
+                &i32::MAX.to_le_bytes(),
+                &mut pos,
+                &ChType::Date32,
+                &mut date_buf
+            )
+            .is_err()
+        );
+        pos = 0;
+        assert!(decode_owned_value(&i32::MAX.to_le_bytes(), &mut pos, &ChType::Date32).is_err());
+
+        // Out-of-range timestamp
+        assert!(unix_secs_nanos_to_datetime(i64::MAX, 0).is_err());
+
+        // RowBinaryDecoder edge cases: empty col_types, push_bytes(&[]), compact branches,
+        // malformed nullable in skip_row, trailing truncated bytes, large compaction threshold.
+        let mut empty_dec = RowBinaryDecoder::new(ResultSchema::empty(), Vec::new(), Vec::new(), 0);
+        empty_dec.push_bytes(&[]);
+        empty_dec.compact();
+        assert!(empty_dec.decode_step()?.is_none());
+        assert!(empty_dec.finish_eof()?.is_none());
+
+        let schema = ResultSchema::from_names(["x"]);
+        let mut bad_dec = RowBinaryDecoder::new(
+            Arc::clone(&schema),
+            vec![nullable_i32],
+            vec![2u8, 0, 0, 0, 0],
+            0,
+        );
+        assert!(bad_dec.decode_step().is_err());
+
+        let mut trunc_dec =
+            RowBinaryDecoder::new(Arc::clone(&schema), vec![ChType::Int32], vec![1, 2], 0);
+        assert!(trunc_dec.finish_eof().is_err());
+
+        // Large payload exceeding COMPACT_THRESHOLD (64 KiB) to cover mid-stream compact()
+        let big_str = "x".repeat(400);
+        let mut big_buf = Vec::new();
+        for _ in 0..200 {
+            write_str(&mut big_buf, &big_str);
+        }
+        let mut big_dec = RowBinaryDecoder::new(schema, vec![ChType::String], big_buf, 0);
+        let chunk = big_dec
+            .finish_eof()?
+            .ok_or_else(|| Decode("expected chunk".to_string()))?;
+        assert_eq!(chunk.row_count(), 200);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_live_http_edge_cases_empty_errors_and_early_stop() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let mut truncated_body = Vec::new();
+        write_header(&mut truncated_body, &[("id", "Int64")]);
+        truncated_body.extend_from_slice(&[1, 2, 3]); // truncated 8-byte i64
+
+        let mut bad_header = Vec::new();
+        write_header(&mut bad_header, &[("x", "NoSuchType")]);
+
+        let mut multi_row = Vec::new();
+        write_header(&mut multi_row, &[("id", "Int64")]);
+        for i in 0..5i64 {
+            multi_row.extend_from_slice(&i.to_le_bytes());
+        }
+
+        let server = tokio::spawn(async move {
+            // 1: empty 200 OK body
+            let (mut s, _) = listener.accept().await.expect("accept 1");
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, "200 OK", &[]).await;
+
+            // 2: truncated header
+            let (mut s, _) = listener.accept().await.expect("accept 2");
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, "200 OK", &[1, 5, b'a']).await;
+
+            // 3: malformed header type
+            let (mut s, _) = listener.accept().await.expect("accept 3");
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, "200 OK", &bad_header).await;
+
+            // 4: truncated row body
+            let (mut s, _) = listener.accept().await.expect("accept 4");
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, "200 OK", &truncated_body).await;
+
+            // 5: early stop + debug + pre-advance current_row/current_batch
+            let (mut s, _) = listener.accept().await.expect("accept 5");
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, "200 OK", &multi_row).await;
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
+        let mut conn = Driver.connect(&url).await?;
+
+        // 1: empty body
+        let mut empty_res = conn.query("SELECT 1", &[]).await?;
+        assert!(empty_res.schema().is_empty());
+        assert!(empty_res.current_row().is_none());
+        assert!(empty_res.current_batch().is_none());
+        assert!(format!("{empty_res:?}").contains("ClickHouseQueryResult"));
+        assert!(empty_res.next().await?.is_none());
+        assert!(empty_res.next_batch().await?.is_none());
+        drop(empty_res);
+
+        // 2: truncated header
+        assert!(conn.query("SELECT 2", &[]).await.is_err());
+
+        // 3: malformed header
+        assert!(conn.query("SELECT 3", &[]).await.is_err());
+
+        // 4: truncated row body
+        let mut trunc_res = conn.query("SELECT 4", &[]).await?;
+        assert!(trunc_res.next().await.is_err());
+        drop(trunc_res);
+
+        // 5: early stop after 1 row
+        let mut res = conn.query("SELECT 5", &[]).await?;
+        assert!(res.current_row().is_none());
+        assert!(res.current_batch().is_none());
+        let first = res
+            .next()
+            .await?
+            .ok_or_else(|| Decode("expected first row".to_string()))?;
+        assert_eq!(first.get::<i64>(0)?, 0);
+        drop(res);
+
+        server.await.map_err(|error| IoError(error.to_string()))?;
         Ok(())
     }
 }

@@ -20,3 +20,4 @@ mod values;
 pub use connection::Connection;
 pub use driver::Driver;
 pub use options::Options;
+pub use results::JdbcQueryResult;

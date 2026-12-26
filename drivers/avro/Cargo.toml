@@ -14,13 +14,15 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 file_type = { workspace = true }
 polars = { workspace = true, features = ["avro", "lazy"] }
 polars-sql = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
 rsql_driver_polars = { path = "../polars", version = "0.21.0" }
 url = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 rsql_driver_test_utils = { path = "../test_utils", version = "0.21.0" }

@@ -2,7 +2,10 @@ use crate::commands::Error::{InvalidOption, MissingArguments};
 use crate::commands::schema::{DialectStyle, is_json_format};
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
-use rsql_drivers::{Column, Connection, MemoryQueryResult, Value};
+use rsql_drivers::{
+    BoxQueryResult, Column, Connection, ConnectionExt, MemoryQueryResult, QueryResultExt, Row,
+    Value,
+};
 use rsql_formatters::{Highlighter, Results};
 use rust_i18n::t;
 use serde::Serialize;
@@ -88,9 +91,9 @@ impl ShellCommand for Command {
                 });
             };
             let cols: Vec<&Column> = if let Some(table) = schema.get(object_name) {
-                table.columns()
+                table.columns().collect()
             } else if let Some(view) = schema.get_view(object_name) {
-                view.columns()
+                view.columns().collect()
             } else {
                 return Err(InvalidOption {
                     command_name: self.name(locale),
@@ -164,7 +167,7 @@ impl ShellCommand for Command {
     }
 }
 
-fn build_profile_table_results(table_profile: &TableProfile) -> Results {
+fn build_profile_table_results(table_profile: &TableProfile) -> Results<'static> {
     let headers = vec![
         "Column".to_string(),
         "Type".to_string(),
@@ -204,7 +207,7 @@ fn build_profile_table_results(table_profile: &TableProfile) -> Results {
         })
         .collect();
 
-    Results::Query(Box::new(MemoryQueryResult::new(headers, rows)))
+    Results::Query(Box::pin(MemoryQueryResult::new(headers, rows)))
 }
 
 #[expect(
@@ -310,11 +313,11 @@ async fn profile_column(
     })
 }
 
-async fn run_query(
-    connection: &mut dyn Connection,
+async fn run_query<'c>(
+    connection: &'c mut dyn Connection,
     sql: &str,
     timeout: Option<Duration>,
-) -> Result<Box<dyn rsql_drivers::QueryResult>> {
+) -> Result<BoxQueryResult<'c>> {
     match timeout {
         Some(duration) if !duration.is_zero() => {
             let result = tokio::time::timeout(duration, connection.query(sql, &[]))
@@ -336,7 +339,11 @@ async fn query_first_row(
     timeout: Option<Duration>,
 ) -> Result<Option<Vec<Value>>> {
     let mut query_result = run_query(connection, sql, timeout).await?;
-    Ok(query_result.next().await.cloned())
+    Ok(query_result
+        .next()
+        .await?
+        .map(Row::to_owned_values)
+        .transpose()?)
 }
 
 async fn query_all_rows(
@@ -346,8 +353,8 @@ async fn query_all_rows(
 ) -> Result<Vec<Vec<Value>>> {
     let mut query_result = run_query(connection, sql, timeout).await?;
     let mut rows = Vec::new();
-    while let Some(row) = query_result.next().await {
-        rows.push(row.clone());
+    while let Some(row) = query_result.next().await? {
+        rows.push(row.to_owned_values()?);
     }
     Ok(rows)
 }
@@ -434,12 +441,12 @@ mod tests {
             .returning(move || Ok(metadata_for_json.clone()));
         connection.expect_query().returning(|sql, _| {
             if sql == r#"SELECT COUNT(*) FROM "orders""# {
-                Ok(Box::new(MemoryQueryResult::new(
+                Ok(Box::pin(MemoryQueryResult::new(
                     vec!["cnt".to_string()],
                     vec![vec![Value::I64(10)]],
                 )))
             } else if sql.starts_with(r#"SELECT COUNT("status"), COUNT(DISTINCT "status")"#) {
-                Ok(Box::new(MemoryQueryResult::new(
+                Ok(Box::pin(MemoryQueryResult::new(
                     vec![
                         "c".to_string(),
                         "d".to_string(),
@@ -454,7 +461,7 @@ mod tests {
                     ]],
                 )))
             } else {
-                Ok(Box::new(MemoryQueryResult::new(
+                Ok(Box::pin(MemoryQueryResult::new(
                     vec!["status".to_string(), "cnt".to_string()],
                     vec![
                         vec![Value::String("open".to_string()), Value::I64(5)],

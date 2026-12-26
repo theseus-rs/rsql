@@ -1,6 +1,6 @@
 #[cfg(feature = "driver-xml")]
 use indoc::indoc;
-use rsql_driver::{Driver, Result, Value};
+use rsql_driver::{ConnectionExt, Driver, QueryResultExt, Result, Row, Value};
 #[cfg(any(
     feature = "driver-arrow",
     feature = "driver-avro",
@@ -92,16 +92,28 @@ async fn test_file_driver(database_url: &str, sql: Option<&str>) -> Result<()> {
 
     let mut query_result = connection.query(sql, &[]).await?;
 
-    assert_eq!(query_result.columns(), vec!["id", "name"]);
     assert_eq!(
-        query_result.next().await.cloned(),
+        query_result.schema().column_names().collect::<Vec<_>>(),
+        vec!["id", "name"]
+    );
+    assert_eq!(
+        query_result
+            .next()
+            .await?
+            .map(Row::to_owned_values)
+            .transpose()?,
         Some(vec![Value::I64(1), Value::String("John Doe".to_string())])
     );
     assert_eq!(
-        query_result.next().await.cloned(),
+        query_result
+            .next()
+            .await?
+            .map(Row::to_owned_values)
+            .transpose()?,
         Some(vec![Value::I64(2), Value::String("Jane Smith".to_string())])
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     connection.close().await?;
     Ok(())

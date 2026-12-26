@@ -1,29 +1,44 @@
 use crate::metadata;
-use crate::results::SqliteQueryResult;
-use async_trait::async_trait;
+use crate::results::{SqliteDeclaredKind, SqliteQueryResult, build_schema_and_declared};
 use file_type::FileType;
+use futures_util::TryStreamExt;
 use rsql_driver::Error::IoError;
-use rsql_driver::{Metadata, QueryResult, Result, StatementMetadata, ToSql, UrlExtension, Value};
-use sqlparser::ast::Statement;
+use rsql_driver::{
+    DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
+    StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
+    default_match_statement,
+};
+use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, SQLiteDialect};
 use sqlx::sqlite::{SqliteArguments, SqliteAutoVacuum, SqliteConnectOptions};
-use sqlx::{AssertSqlSafe, Column, Row, Sqlite, SqlitePool};
+use sqlx::{
+    Arguments, AssertSqlSafe, Connection as SqlxConnection, Executor, Row as SqlxRow, SqlSafeStr,
+    SqlStr, SqliteConnection,
+};
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 use url::{Url, form_urlencoded};
+
+#[derive(Clone, Debug)]
+struct CachedSqliteStatement {
+    sql: SqlStr,
+    schema: Arc<ResultSchema>,
+    declared: Arc<[SqliteDeclaredKind]>,
+}
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "sqlite"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
-        let connection = Connection::new(url).await?;
-        Ok(Box::new(connection))
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
+        Connection::new(url).await
     }
 
     fn supports_file_type(&self, file_type: &FileType) -> bool {
@@ -33,10 +48,13 @@ impl rsql_driver::Driver for Driver {
     }
 }
 
+rsql_driver::impl_dyn_driver!(Driver);
+
 #[derive(Debug)]
 pub struct Connection {
     url: String,
-    pool: SqlitePool,
+    inner: Option<SqliteConnection>,
+    statement_cache: StatementCache<String, CachedSqliteStatement>,
 }
 
 impl Connection {
@@ -48,87 +66,220 @@ impl Connection {
             let query: String = form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(params.iter())
                 .finish();
-            format!("sqlite://{file_name}?{query}").to_string()
+            format!("sqlite://{file_name}?{query}")
         } else {
             "sqlite::memory:".to_string()
         };
 
         let options = SqliteConnectOptions::from_str(database_url.as_str())
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::connection(error.to_string()))?
             .auto_vacuum(SqliteAutoVacuum::None)
-            .create_if_missing(true);
-        let pool = SqlitePool::connect_with(options)
+            .create_if_missing(true)
+            .row_buffer_size(1024);
+        let connection = SqliteConnection::connect_with(&options)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
-        let connection = Self {
-            url: url.to_string(),
-            pool,
-        };
+            .map_err(|error| Error::connection(error.to_string()))?;
 
-        Ok(connection)
+        Ok(Self {
+            url: url.to_string(),
+            inner: Some(connection),
+            statement_cache: StatementCache::default(),
+        })
+    }
+
+    fn conn_mut(&mut self) -> Result<&mut SqliteConnection> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("SQLite connection is closed"))
+    }
+
+    async fn query_internal<'c>(
+        &'c mut self,
+        sql: SqlStr,
+        params: &[ValueRef<'_>],
+        cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
+    ) -> Result<SqliteQueryResult<'c>> {
+        let args = bind_sqlite_params(params)?;
+        let conn = self.conn_mut()?;
+        let mut stream = sqlx::query_with(sql, args).fetch(conn);
+        let first_row = stream
+            .try_next()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+
+        if let Some(row) = first_row {
+            let (schema, declared) = if let Some(cached) = cached
+                && !cached.1.is_empty()
+            {
+                cached
+            } else {
+                build_schema_and_declared(row.columns(), None)
+            };
+            Ok(SqliteQueryResult::new(
+                schema,
+                declared,
+                Some(row),
+                Some(stream),
+            ))
+        } else {
+            let (schema, declared) =
+                cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+            Ok(SqliteQueryResult::new(schema, declared, None, None))
+        }
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = SqliteQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values = rsql_driver::to_values(params);
-        let mut query = sqlx::query(AssertSqlSafe(sql));
-        for value in &values {
-            query = bind_sqlite_value(query, value);
-        }
-        let rows = query
-            .execute(&self.pool)
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let sql_str = self.statement_cache.get(sql).map_or_else(
+            || AssertSqlSafe(sql).into_sql_str(),
+            |cached| cached.sql.clone(),
+        );
+        let args = bind_sqlite_params(params)?;
+        let conn = self.conn_mut()?;
+        let rows = sqlx::query_with(sql_str, args)
+            .execute(conn)
             .await
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| map_sqlx_error(&error))?
             .rows_affected();
         Ok(rows)
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values = rsql_driver::to_values(params);
-        let mut query = sqlx::query(AssertSqlSafe(sql));
-        for value in &values {
-            query = bind_sqlite_value(query, value);
-        }
-        let query_rows = query
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| IoError(error.to_string()))?;
-        let columns: Vec<String> = query_rows.first().map_or_default(|row| {
-            row.columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect()
-        });
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let cached = self.statement_cache.get(sql).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
+            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        };
+        self.query_internal(sql_str, params, meta).await
+    }
 
-        let query_result = SqliteQueryResult::new(columns, query_rows);
-        Ok(Box::new(query_result))
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        if let Some(cached) = self.statement_cache.get(sql) {
+            return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
+        }
+
+        let sql_str = AssertSqlSafe(sql).into_sql_str();
+        let conn = self.conn_mut()?;
+        let desc = conn
+            .describe(sql_str.clone())
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        let (schema, declared) = build_schema_and_declared(desc.columns(), Some(&desc.nullable));
+
+        self.statement_cache.insert(
+            sql.to_string(),
+            CachedSqliteStatement {
+                sql: sql_str,
+                schema: Arc::clone(&schema),
+                declared,
+            },
+        );
+
+        Ok(Statement::new(sql, schema))
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.execute_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let effective = stmt.effective_sql();
+        let cached = self.statement_cache.get(effective).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
+            None => (
+                AssertSqlSafe(effective).into_sql_str(),
+                if stmt.schema().is_empty() {
+                    None
+                } else {
+                    Some((Arc::clone(stmt.schema()), Arc::from([])))
+                },
+            ),
+        };
+        self.query_internal(sql_str, params, meta).await
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let conn = self.conn_mut()?;
+        let res = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(conn)
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        Ok(res.rows_affected())
     }
 
     async fn close(&mut self) -> Result<()> {
-        self.pool.close().await;
+        if let Some(conn) = self.inner.take() {
+            conn.close()
+                .await
+                .map_err(|error| IoError(error.to_string()))?;
+        }
         Ok(())
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        metadata::get_metadata(self).await
+    async fn is_healthy(&mut self) -> bool {
+        match &mut self.inner {
+            Some(conn) => conn.ping().await.is_ok(),
+            None => false,
+        }
+    }
+
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = metadata::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(SQLiteDialect {})
     }
 
-    fn match_statement(&self, statement: &Statement) -> StatementMetadata {
-        let default = self.default_match_statement(statement);
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        let default = default_match_statement(statement);
         match default {
             StatementMetadata::Unknown => match statement {
                 // missing: DETACH DATABASE
-                Statement::CreateVirtualTable { .. } | Statement::AttachDatabase { .. } => {
+                SqlStatement::CreateVirtualTable { .. } | SqlStatement::AttachDatabase { .. } => {
                     StatementMetadata::DDL
                 }
                 _ => StatementMetadata::Unknown,
@@ -138,33 +289,49 @@ impl rsql_driver::Connection for Connection {
     }
 }
 
-fn bind_sqlite_value<'q>(
-    query: sqlx::query::Query<'q, Sqlite, SqliteArguments>,
-    value: &'q Value,
-) -> sqlx::query::Query<'q, Sqlite, SqliteArguments> {
-    match value {
-        Value::Null => query.bind(None::<String>),
-        Value::Bool(v) => query.bind(*v),
-        Value::I8(v) => query.bind(i32::from(*v)),
-        Value::I16(v) => query.bind(i32::from(*v)),
-        Value::I32(v) => query.bind(*v),
-        Value::I64(v) => query.bind(*v),
-        Value::U8(v) => query.bind(i32::from(*v)),
-        Value::U16(v) => query.bind(i32::from(*v)),
-        Value::U32(v) => query.bind(i64::from(*v)),
-        Value::U64(v) => query.bind((*v).cast_signed()),
-        Value::F32(v) => query.bind(f64::from(*v)),
-        Value::F64(v) => query.bind(*v),
-        Value::String(v) => query.bind(v.as_str()),
-        Value::Bytes(v) => query.bind(v.as_slice()),
-        _ => query.bind(value.to_string()),
+pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
+    match error {
+        sqlx::Error::Database(db_err) => {
+            let code = db_err.code().map(std::borrow::Cow::into_owned);
+            let retryable = matches!(code.as_deref(), Some("5" | "6"));
+            Error::query_with_state(db_err.message().to_string(), code, retryable)
+        }
+        sqlx::Error::Io(_) | sqlx::Error::Protocol(_) => Error::connection(error.to_string()),
+        _ => IoError(error.to_string()),
     }
+}
+
+fn bind_sqlite_params(params: &[ValueRef<'_>]) -> Result<SqliteArguments> {
+    let mut args = SqliteArguments::default();
+    for value in params {
+        let bind_res = match value {
+            ValueRef::Null => args.add(None::<String>),
+            ValueRef::Bool(v) => args.add(*v),
+            ValueRef::I8(v) => args.add(i32::from(*v)),
+            ValueRef::I16(v) => args.add(i32::from(*v)),
+            ValueRef::I32(v) => args.add(*v),
+            ValueRef::I64(v) => args.add(*v),
+            ValueRef::U8(v) => args.add(i32::from(*v)),
+            ValueRef::U16(v) => args.add(i32::from(*v)),
+            ValueRef::U32(v) => args.add(i64::from(*v)),
+            ValueRef::U64(v) => args.add((*v).cast_signed()),
+            ValueRef::F32(v) => args.add(f64::from(*v)),
+            ValueRef::F64(v) => args.add(*v),
+            ValueRef::Str(v) => args.add(*v),
+            ValueRef::Bytes(v) => args.add(*v),
+            other => args.add(other.to_string()),
+        };
+        bind_res.map_err(|error| IoError(error.to_string()))?;
+    }
+    Ok(args)
 }
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use rsql_driver::Driver;
+    use crate::Driver;
+    use rsql_driver::{
+        ConnectionExt, Driver as _, QueryResult, QueryResultExt, Result, ToSql, Value,
+    };
     use rsql_driver_test_utils::dataset_url;
 
     const DATABASE_URL: &str = "sqlite://";
@@ -174,6 +341,7 @@ mod test {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
         assert_eq!(DATABASE_URL, connection.url());
+        assert!(connection.is_healthy().await);
         connection.close().await?;
         Ok(())
     }
@@ -188,16 +356,22 @@ mod test {
             .query("SELECT id, name FROM users ORDER BY id", &[])
             .await?;
 
-        assert_eq!(query_result.columns(), vec!["id", "name"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(1), Value::String("John Doe".to_string())])
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name"]
         );
+        let row = query_result.next().await?.expect("row 1");
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(2), Value::String("Jane Smith".to_string())])
+            row.to_owned_values()?,
+            vec![Value::I64(1), Value::String("John Doe".to_string())]
         );
-        assert!(query_result.next().await.is_none());
+        let row = query_result.next().await?.expect("row 2");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I64(2), Value::String("Jane Smith".to_string())]
+        );
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
@@ -227,18 +401,23 @@ mod test {
         let mut query_result = connection
             .query("SELECT t, nu, i, r, no FROM t1", &[])
             .await?;
-        assert_eq!(query_result.columns(), vec!["t", "nu", "i", "r", "no"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["t", "nu", "i", "r", "no"]
+        );
+        let row = query_result.next().await?.expect("row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![
                 Value::String("foo".to_string()),
                 Value::I8(123),
                 Value::I64(456),
                 Value::F64(789.123),
                 Value::Bytes(vec![42])
-            ])
+            ]
         );
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
         connection.close().await?;
         Ok(())
     }
@@ -249,15 +428,15 @@ mod test {
         let mut query_result = connection.query(sql, &[]).await?;
         let mut value: Option<Value> = None;
 
-        assert_eq!(query_result.columns().len(), 1);
+        assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await {
+        if let Some(row) = query_result.next().await? {
             assert_eq!(row.len(), 1);
-
-            value = row.first().cloned();
+            value = Some(row.get_ref(0)?.into_owned());
         }
 
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(value)
@@ -326,10 +505,11 @@ mod test {
             )
             .await?;
 
+        let blob = vec![1u8, 2, 3];
         let rows = connection
             .execute(
                 "INSERT INTO test_params (id, name, score, data) VALUES (?, ?, ?, ?)",
-                &[&1i64, &"Alice", &95.5f64, &vec![1u8, 2, 3] as &dyn ToSql],
+                &[&1i64, &"Alice", &95.5f64, &blob as &dyn ToSql],
             )
             .await?;
         assert_eq!(rows, 1);
@@ -341,17 +521,22 @@ mod test {
             )
             .await?;
 
-        assert_eq!(query_result.columns(), vec!["id", "name", "score", "data"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name", "score", "data"]
+        );
+        let row = query_result.next().await?.expect("row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![
                 Value::I64(1),
                 Value::String("Alice".to_string()),
                 Value::F64(95.5),
                 Value::Bytes(vec![1, 2, 3]),
-            ])
+            ]
         );
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
@@ -383,13 +568,335 @@ mod test {
             .query("SELECT id, name FROM test_str WHERE name = ?", &[&"Alice"])
             .await?;
 
+        let row = query_result.next().await?.expect("row");
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I64(2), Value::String("Alice".to_string())])
+            row.to_owned_values()?,
+            vec![Value::I64(2), Value::String("Alice".to_string())]
         );
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prepare_and_execute_batch() -> Result<()> {
+        let driver = Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+
+        let _ = connection
+            .execute_batch(
+                "CREATE TABLE items (id INTEGER, label TEXT); INSERT INTO items VALUES (1, 'one'), (2, 'two');",
+            )
+            .await?;
+
+        let stmt = connection
+            .prepare("SELECT id, label FROM items WHERE id = ?")
+            .await?;
+        assert_eq!(
+            stmt.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+
+        let mut res = connection.query_prepared(&stmt, &[&2i64]).await?;
+        let row = res.next().await?.expect("row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I64(2), Value::String("two".to_string())]
+        );
+        assert!(res.next().await?.is_none());
+        drop(res);
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_driver_prepared_and_row_types() -> Result<()> {
+        use super::*;
+        use rsql_driver::Driver as DynDriverTrait;
+
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "sqlite");
+        assert_eq!(DynDriverTrait::identifier(&driver), "sqlite");
+        assert_eq!(format!("{driver:?}"), "Driver");
+
+        let sqlite_types = FileType::from_media_type("application/vnd.sqlite3");
+        assert!(
+            sqlite_types
+                .iter()
+                .any(|ft| TypedDriver::supports_file_type(&driver, ft))
+        );
+        let x_sqlite_types = FileType::from_media_type("application/x-sqlite3");
+        for ft in x_sqlite_types {
+            assert!(DynDriverTrait::supports_file_type(&driver, ft));
+        }
+        let text_ft = FileType::from_bytes(b"hello world");
+        assert!(!TypedDriver::supports_file_type(&driver, text_ft));
+
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        assert!(format!("{conn:?}").contains("Connection"));
+        assert!(conn.is_healthy().await);
+
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE typed (id INTEGER, f REAL, b BOOLEAN, t TEXT, raw BLOB, dyn NUMERIC);
+                 INSERT INTO typed VALUES (1, 1.5, 1, 'a', x'0102', 5000000000),
+                                          (2, NULL, NULL, NULL, NULL, NULL);",
+            )
+            .await?;
+
+        let ins = conn
+            .prepare("INSERT INTO typed (id, t) VALUES (?, ?)")
+            .await?;
+        let ins_cached = conn
+            .prepare("INSERT INTO typed (id, t) VALUES (?, ?)")
+            .await?;
+        assert_eq!(ins.effective_sql(), ins_cached.effective_sql());
+        let affected = conn
+            .execute_prepared_refs(&ins, &[ValueRef::I64(3), ValueRef::Str("c")])
+            .await?;
+        assert_eq!(affected, 1);
+
+        let mut empty_qr = conn
+            .query_refs("SELECT id FROM typed WHERE id = 999", &[])
+            .await?;
+        assert!(format!("{empty_qr:?}").contains("SqliteQueryResult"));
+        assert!(empty_qr.current_row().is_none());
+        assert!(empty_qr.next().await?.is_none());
+        drop(empty_qr);
+
+        let sel_stmt = conn
+            .prepare("SELECT id, f, b, t, raw, dyn FROM typed WHERE id = ?")
+            .await?;
+        let mut empty_cached = conn
+            .query_prepared_refs(&sel_stmt, &[ValueRef::I64(999)])
+            .await?;
+        assert_eq!(empty_cached.schema().len(), 6);
+        assert!(empty_cached.next().await?.is_none());
+        drop(empty_cached);
+
+        let mut cached_qr = conn
+            .query_refs(
+                "SELECT id, f, b, t, raw, dyn FROM typed WHERE id = ?",
+                &[ValueRef::I64(1)],
+            )
+            .await?;
+        if let Some(row) = cached_qr.next().await? {
+            assert_eq!(row.schema().len(), 6);
+            assert_eq!(row.len(), 6);
+            assert_eq!(row.get_ref(0)?, ValueRef::I64(1));
+            assert!(matches!(row.get_ref(1)?, ValueRef::F64(v) if (v - 1.5).abs() < f64::EPSILON));
+            assert!(matches!(
+                row.get_ref(2)?,
+                ValueRef::Bool(true) | ValueRef::I8(1)
+            ));
+            assert_eq!(row.get_ref(3)?, ValueRef::Str("a"));
+            assert_eq!(row.get_ref(4)?, ValueRef::Bytes(&[1u8, 2]));
+            assert_eq!(row.get_ref(5)?, ValueRef::I64(5_000_000_000));
+            assert!(row.get_ref(99).is_err());
+        }
+        drop(cached_qr);
+
+        let uncached_empty = Statement::new("SELECT 1e100, NULL", ResultSchema::empty());
+        let mut qr = conn.query_prepared_refs(&uncached_empty, &[]).await?;
+        if let Some(row) = qr.next().await? {
+            assert!(matches!(row.get_ref(0)?, ValueRef::F64(_)));
+            assert_eq!(row.get_ref(1)?, ValueRef::Null);
+        }
+        drop(qr);
+
+        let uncached_non_empty = Statement::new(
+            "SELECT id, t FROM typed ORDER BY id",
+            ResultSchema::from_names(["id", "t"]),
+        );
+        let mut qr = conn.query_prepared_refs(&uncached_non_empty, &[]).await?;
+        let mut rows_seen = 0usize;
+        while let Some(row) = qr.next().await? {
+            let _ = row.get_ref(0)?;
+            let _ = row.get_ref(1)?;
+            rows_seen += 1;
+        }
+        assert_eq!(rows_seen, 3);
+        drop(qr);
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_driver_errors_dialect_params_and_close() -> Result<()> {
+        use super::*;
+        use rsql_driver::ArrayRef;
+        use sqlparser::parser::Parser;
+
+        let driver = Driver;
+        assert!(TypedDriver::connect(&driver, "not a url").await.is_err());
+        assert!(
+            TypedDriver::connect(
+                &driver,
+                "sqlite:///nonexistent_rsql_dir_xyz/test.db?mode=ro"
+            )
+            .await
+            .is_err()
+        );
+
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        let err_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT CASE WHEN x = 3 THEN json('bad') ELSE x END FROM cnt";
+        let mut err_qr = conn.query_refs(err_sql, &[]).await?;
+        let mut saw_err = false;
+        loop {
+            match err_qr.next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err);
+        drop(err_qr);
+
+        assert!(conn.execute_batch("INVALID SQL").await.is_err());
+        assert!(conn.prepare("INVALID SQL").await.is_err());
+        assert!(conn.query_refs("SELECT json('bad')", &[]).await.is_err());
+        assert!(conn.execute_refs("INVALID SQL", &[]).await.is_err());
+
+        let dialect = conn.dialect();
+        for (sql, expected) in [
+            ("SELECT 1", StatementMetadata::Query),
+            ("INSERT INTO t (id) VALUES (4)", StatementMetadata::DML),
+            ("CREATE TABLE t2 (id INT)", StatementMetadata::DDL),
+            (
+                "CREATE VIRTUAL TABLE vt USING fts5(content)",
+                StatementMetadata::DDL,
+            ),
+            ("ATTACH DATABASE ':memory:' AS aux", StatementMetadata::DDL),
+            ("PRAGMA table_list", StatementMetadata::Unknown),
+        ] {
+            let stmts = Parser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|e| Error::ConversionError(e.to_string()))?;
+            if let Some(stmt) = stmts.first() {
+                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
+            }
+        }
+
+        let bytes = [1u8, 2];
+        let arr = [Value::I32(1)];
+        let _args = bind_sqlite_params(&[
+            ValueRef::Null,
+            ValueRef::Bool(true),
+            ValueRef::I8(-1),
+            ValueRef::I16(-2),
+            ValueRef::I32(-3),
+            ValueRef::I64(-4),
+            ValueRef::I128(-5),
+            ValueRef::U8(1),
+            ValueRef::U16(2),
+            ValueRef::U32(3),
+            ValueRef::U64(4),
+            ValueRef::U128(5),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("hi"),
+            ValueRef::Bytes(&bytes),
+            ValueRef::Array(ArrayRef::Borrowed(&arr)),
+        ])?;
+
+        conn.close().await?;
+        conn.close().await?;
+        assert!(!conn.is_healthy().await);
+        assert!(conn.execute_refs("SELECT 1", &[]).await.is_err());
+        assert!(conn.query_refs("SELECT 1", &[]).await.is_err());
+        assert!(conn.prepare("SELECT 1").await.is_err());
+        assert!(conn.execute_batch("SELECT 1").await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_sqlx_error_variants() {
+        use sqlx::error::{DatabaseError, ErrorKind};
+        use std::borrow::Cow;
+        use std::error::Error as StdError;
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct MockDbError {
+            message: String,
+            code: Option<String>,
+        }
+
+        impl fmt::Display for MockDbError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.message)
+            }
+        }
+        impl StdError for MockDbError {}
+        impl DatabaseError for MockDbError {
+            fn message(&self) -> &str {
+                &self.message
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                self.code.as_deref().map(Cow::Borrowed)
+            }
+            fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> ErrorKind {
+                ErrorKind::Other
+            }
+        }
+
+        let mut sample = MockDbError {
+            message: "msg".to_string(),
+            code: None,
+        };
+        assert_eq!(format!("{sample}"), "msg");
+        assert_eq!(sample.kind(), ErrorKind::Other);
+        assert_eq!(sample.as_error().to_string(), "msg");
+        assert_eq!(sample.as_error_mut().to_string(), "msg");
+        assert_eq!(Box::new(sample).into_error().to_string(), "msg");
+
+        let busy = sqlx::Error::Database(Box::new(MockDbError {
+            message: "database is locked".to_string(),
+            code: Some("5".to_string()),
+        }));
+        assert!(super::map_sqlx_error(&busy).is_retryable());
+
+        let locked = sqlx::Error::Database(Box::new(MockDbError {
+            message: "table is locked".to_string(),
+            code: Some("6".to_string()),
+        }));
+        assert!(super::map_sqlx_error(&locked).is_retryable());
+
+        let syntax = sqlx::Error::Database(Box::new(MockDbError {
+            message: "syntax error".to_string(),
+            code: Some("1".to_string()),
+        }));
+        assert!(!super::map_sqlx_error(&syntax).is_retryable());
+
+        let io = sqlx::Error::Io(std::io::Error::other("io"));
+        assert!(matches!(
+            super::map_sqlx_error(&io),
+            super::Error::Connection(_)
+        ));
+
+        let proto = sqlx::Error::Protocol("proto".to_string());
+        assert!(matches!(
+            super::map_sqlx_error(&proto),
+            super::Error::Connection(_)
+        ));
+
+        let other = sqlx::Error::RowNotFound;
+        assert!(matches!(super::map_sqlx_error(&other), super::IoError(_)));
     }
 }

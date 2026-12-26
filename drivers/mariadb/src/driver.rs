@@ -1,21 +1,18 @@
-use async_trait::async_trait;
-use file_type::FileType;
-use rsql_driver::Result;
+use rsql_driver::{Result, TypedDriver};
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = rsql_driver_mysql::Connection;
+
     fn identifier(&self) -> &'static str {
         "mariadb"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         rsql_driver_mysql::Driver.connect(url).await
     }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
-    }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);

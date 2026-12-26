@@ -14,18 +14,18 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 chrono = { workspace = true }
 file_type = { workspace = true }
 futures-util = { workspace = true }
 indoc = { workspace = true }
 jiff = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 rust_decimal = { workspace = true }
 sqlparser = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["compat"] }
 url = { workspace = true }
+uuid = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies.tiberius]
 default-features = false

@@ -8,6 +8,8 @@ use crate::{Highlighter, Results};
 use async_trait::async_trait;
 use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use rsql_drivers::{QueryResultExt, ValueRef};
+use std::io::Write;
 
 /// A formatter for HTML.
 #[derive(Debug, Default)]
@@ -19,10 +21,10 @@ impl crate::Formatter for Formatter {
         "html"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         format_html(options, results, output).await
@@ -31,23 +33,44 @@ impl crate::Formatter for Formatter {
 
 pub(crate) async fn format_html(
     options: &FormatterOptions,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
     let query_result = match results {
         Query(query_result) => query_result,
-        Execute(_) => return write_footer(options, results, 0, output).await,
+        Execute(_) => return write_footer(options, results, 0, output),
     };
 
-    let mut raw_output = Output::default();
-    let mut writer = Writer::new_with_indent(&mut raw_output, ' ', 2);
+    let highlighter = Highlighter::new(options, "html");
+    let rows = if highlighter.is_active() {
+        let mut raw_output = Output::default();
+        let rows = write_html_body(&mut raw_output, options, query_result).await?;
+        let html_output = raw_output.to_string();
+        writeln!(output, "{}", highlighter.highlight(html_output.as_str())?)?;
+        rows
+    } else {
+        let rows = write_html_body(output, options, query_result).await?;
+        writeln!(output)?;
+        rows
+    };
+
+    write_footer(options, results, rows, output)
+}
+
+async fn write_html_body<W: Write>(
+    sink: &mut W,
+    options: &FormatterOptions,
+    query_result: &mut rsql_drivers::BoxQueryResult<'_>,
+) -> Result<u64> {
+    let schema = std::sync::Arc::clone(query_result.schema());
+    let mut writer = Writer::new_with_indent(sink, ' ', 2);
 
     writer.write_event(Event::Start(BytesStart::new("table")))?;
     writer.write_event(Event::Start(BytesStart::new("thead")))?;
     writer.write_event(Event::Start(BytesStart::new("tr")))?;
-    for column in query_result.columns() {
+    for column in schema.column_names() {
         writer.write_event(Event::Start(BytesStart::new("th")))?;
-        writer.write_event(Event::Text(BytesText::new(column.as_str())))?;
+        writer.write_event(Event::Text(BytesText::new(column)))?;
         writer.write_event(Event::End(BytesEnd::new("th")))?;
     }
     writer.write_event(Event::End(BytesEnd::new("tr")))?;
@@ -56,18 +79,30 @@ pub(crate) async fn format_html(
     writer.write_event(Event::Start(BytesStart::new("tbody")))?;
 
     let mut rows: u64 = 0;
-    while let Some(row) = query_result.next().await {
+    let mut scratch = String::with_capacity(128);
+    let num_cols = schema.len();
+    while let Some(row) = query_result.next().await? {
         writer.write_event(Event::Start(BytesStart::new("tr")))?;
 
-        for data in row {
-            if data.is_null() {
-                writer.write_event(Event::Empty(BytesStart::new("td")))?;
-            } else {
-                let rendered = data.to_string();
-                let string_value = truncate_str(&rendered, options.max_cell_bytes);
-                writer.write_event(Event::Start(BytesStart::new("td")))?;
-                writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;
-                writer.write_event(Event::End(BytesEnd::new("td")))?;
+        for idx in 0..num_cols {
+            match row.get_ref(idx)? {
+                ValueRef::Null => {
+                    writer.write_event(Event::Empty(BytesStart::new("td")))?;
+                }
+                ValueRef::Str(text) => {
+                    let string_value = truncate_str(text, options.max_cell_bytes);
+                    writer.write_event(Event::Start(BytesStart::new("td")))?;
+                    writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;
+                    writer.write_event(Event::End(BytesEnd::new("td")))?;
+                }
+                other => {
+                    scratch.clear();
+                    other.write_display(&mut scratch).unwrap_or_default();
+                    let string_value = truncate_str(&scratch, options.max_cell_bytes);
+                    writer.write_event(Event::Start(BytesStart::new("td")))?;
+                    writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;
+                    writer.write_event(Event::End(BytesEnd::new("td")))?;
+                }
             }
         }
 
@@ -77,12 +112,7 @@ pub(crate) async fn format_html(
 
     writer.write_event(Event::End(BytesEnd::new("tbody")))?;
     writer.write_event(Event::End(BytesEnd::new("table")))?;
-
-    let html_output = raw_output.to_string();
-    let highlighter = Highlighter::new(options, "html");
-    writeln!(output, "{}", highlighter.highlight(html_output.as_str())?)?;
-
-    write_footer(options, results, rows, output).await
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -121,7 +151,7 @@ mod test {
             elapsed: Duration::from_nanos(9),
             ..Default::default()
         };
-        let mut query_result = Query(Box::new(MemoryQueryResult::new(
+        let mut query_result = Query(Box::pin(MemoryQueryResult::new(
             vec!["id".to_string(), "data".to_string()],
             vec![
                 vec![Value::I64(1), Value::Bytes(b"bytes".to_vec())],

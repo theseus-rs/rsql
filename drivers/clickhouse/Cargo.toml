@@ -14,18 +14,18 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 clickhouse = { workspace = true }
 file_type = { workspace = true }
-jiff = { workspace = true, features = ["serde"] }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
-serde = { workspace = true }
-serde_json = { workspace = true }
-uuid = { workspace = true }
+indexmap = { workspace = true }
+jiff = { workspace = true }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rust_decimal = { workspace = true }
+sqlparser = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["clickhouse"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }

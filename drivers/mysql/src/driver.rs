@@ -1,107 +1,266 @@
 use crate::metadata;
-use crate::results::MySqlQueryResult;
-use async_trait::async_trait;
-use file_type::FileType;
-use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{Metadata, QueryResult, Result, ToSql, Value};
+use crate::results::{MySqlColKind, MySqlQueryResult, build_schema_and_decoders};
+use futures_util::TryStreamExt;
+use rsql_driver::Error::{ConversionError, InvalidUrl, IoError};
+use rsql_driver::{
+    DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
+    TypedConnection, TypedDriver, ValueRef,
+};
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlx::mysql::{MySqlArguments, MySqlConnectOptions};
-use sqlx::{AssertSqlSafe, Column, MySql, MySqlPool, Row};
+use sqlx::{
+    Arguments, AssertSqlSafe, Connection as SqlxConnection, Executor, MySqlConnection,
+    Row as SqlxRow, SqlSafeStr, SqlStr,
+};
 use std::str::FromStr;
-use std::string::ToString;
+use std::sync::Arc;
 use url::Url;
+
+#[derive(Clone, Debug)]
+struct CachedMySqlStatement {
+    sql: SqlStr,
+    schema: Arc<ResultSchema>,
+    decoders: Arc<[MySqlColKind]>,
+    has_extras: bool,
+}
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "mysql"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
         let password = parsed_url.password().map(ToString::to_string);
-        let connection = Connection::new(url, password).await?;
-        Ok(Box::new(connection))
-    }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
+        Connection::new(url, password).await
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
 
 #[derive(Debug)]
 pub struct Connection {
     url: String,
-    pool: MySqlPool,
+    inner: Option<MySqlConnection>,
+    statement_cache: StatementCache<String, CachedMySqlStatement>,
 }
 
 impl Connection {
-    pub(crate) async fn new(url: &str, _password: Option<String>) -> Result<Self> {
-        let options =
-            MySqlConnectOptions::from_str(url).map_err(|error| IoError(error.to_string()))?;
-        let pool = MySqlPool::connect_with(options)
+    /// Creates a new connection to the `MySQL` database.
+    ///
+    /// # Errors
+    /// Returns an error if the connection to the database fails.
+    pub async fn new(url: &str, _password: Option<String>) -> Result<Self> {
+        let options = MySqlConnectOptions::from_str(url)
+            .map_err(|error| Error::connection(error.to_string()))?;
+        let connection = MySqlConnection::connect_with(&options)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
-        let connection = Self {
-            url: url.to_string(),
-            pool,
-        };
+            .map_err(|error| Error::connection(error.to_string()))?;
 
-        Ok(connection)
+        Ok(Self {
+            url: url.to_string(),
+            inner: Some(connection),
+            statement_cache: StatementCache::default(),
+        })
+    }
+
+    fn conn_mut(&mut self) -> Result<&mut MySqlConnection> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("MySQL connection is closed"))
+    }
+
+    async fn query_internal<'c>(
+        &'c mut self,
+        sql: SqlStr,
+        params: &[ValueRef<'_>],
+        cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>, bool)>,
+    ) -> Result<MySqlQueryResult<'c>> {
+        let args = bind_mysql_params(params)?;
+        let conn = self.conn_mut()?;
+        let mut stream = sqlx::query_with(sql, args).fetch(conn);
+        let first_row = stream
+            .try_next()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+
+        if let Some(row) = first_row {
+            let (schema, decoders, has_extras) = if let Some(cached) = cached
+                && !cached.1.is_empty()
+            {
+                cached
+            } else {
+                build_schema_and_decoders(row.columns(), None)
+            };
+            Ok(MySqlQueryResult::new(
+                schema,
+                decoders,
+                has_extras,
+                Some(row),
+                Some(stream),
+            ))
+        } else {
+            let (schema, decoders, has_extras) =
+                cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([]), false));
+            Ok(MySqlQueryResult::new(
+                schema, decoders, has_extras, None, None,
+            ))
+        }
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = MySqlQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values = rsql_driver::to_values(params);
-        let mut query = sqlx::query(AssertSqlSafe(sql));
-        for value in &values {
-            query = bind_mysql_value(query, value);
-        }
-        let rows = query
-            .execute(&self.pool)
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let sql_str = self.statement_cache.get(sql).map_or_else(
+            || AssertSqlSafe(sql).into_sql_str(),
+            |cached| cached.sql.clone(),
+        );
+        let args = bind_mysql_params(params)?;
+        let conn = self.conn_mut()?;
+        let rows = sqlx::query_with(sql_str, args)
+            .execute(conn)
             .await
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| map_sqlx_error(&error))?
             .rows_affected();
         Ok(rows)
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values = rsql_driver::to_values(params);
-        let mut query = sqlx::query(AssertSqlSafe(sql));
-        for value in &values {
-            query = bind_mysql_value(query, value);
-        }
-        let query_rows = query
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| IoError(error.to_string()))?;
-        let columns: Vec<String> = query_rows.first().map_or_default(|row| {
-            row.columns()
-                .iter()
-                .map(|column| column.name().to_string())
-                .collect()
-        });
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let cached = self.statement_cache.get(sql).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (
+                entry.sql,
+                Some((entry.schema, entry.decoders, entry.has_extras)),
+            ),
+            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        };
+        self.query_internal(sql_str, params, meta).await
+    }
 
-        let query_result = MySqlQueryResult::new(columns, query_rows);
-        Ok(Box::new(query_result))
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        if let Some(cached) = self.statement_cache.get(sql) {
+            return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
+        }
+
+        let sql_str = AssertSqlSafe(sql).into_sql_str();
+        let conn = self.conn_mut()?;
+        let desc = conn
+            .describe(sql_str.clone())
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        let (schema, decoders, has_extras) =
+            build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
+
+        self.statement_cache.insert(
+            sql.to_string(),
+            CachedMySqlStatement {
+                sql: sql_str,
+                schema: Arc::clone(&schema),
+                decoders,
+                has_extras,
+            },
+        );
+
+        Ok(Statement::new(sql, schema))
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.execute_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let effective = stmt.effective_sql();
+        let cached = self.statement_cache.get(effective).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (
+                entry.sql,
+                Some((entry.schema, entry.decoders, entry.has_extras)),
+            ),
+            None => (
+                AssertSqlSafe(effective).into_sql_str(),
+                if stmt.schema().is_empty() {
+                    None
+                } else {
+                    Some((Arc::clone(stmt.schema()), Arc::from([]), false))
+                },
+            ),
+        };
+        self.query_internal(sql_str, params, meta).await
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let conn = self.conn_mut()?;
+        let res = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(conn)
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        Ok(res.rows_affected())
     }
 
     async fn close(&mut self) -> Result<()> {
-        self.pool.close().await;
+        if let Some(conn) = self.inner.take() {
+            conn.close()
+                .await
+                .map_err(|error| IoError(error.to_string()))?;
+        }
         Ok(())
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        metadata::get_metadata(self).await
+    async fn is_healthy(&mut self) -> bool {
+        match &mut self.inner {
+            Some(conn) => conn.ping().await.is_ok(),
+            None => false,
+        }
+    }
+
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = metadata::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
@@ -109,25 +268,327 @@ impl rsql_driver::Connection for Connection {
     }
 }
 
-fn bind_mysql_value<'q>(
-    query: sqlx::query::Query<'q, MySql, MySqlArguments>,
-    value: &'q Value,
-) -> sqlx::query::Query<'q, MySql, MySqlArguments> {
-    match value {
-        Value::Null => query.bind(None::<String>),
-        Value::Bool(v) => query.bind(*v),
-        Value::I8(v) => query.bind(i16::from(*v)),
-        Value::I16(v) => query.bind(*v),
-        Value::I32(v) => query.bind(*v),
-        Value::I64(v) => query.bind(*v),
-        Value::U8(v) => query.bind(i16::from(*v)),
-        Value::U16(v) => query.bind(i32::from(*v)),
-        Value::U32(v) => query.bind(i64::from(*v)),
-        Value::U64(v) => query.bind(*v),
-        Value::F32(v) => query.bind(*v),
-        Value::F64(v) => query.bind(*v),
-        Value::String(v) => query.bind(v.as_str()),
-        Value::Bytes(v) => query.bind(v.as_slice()),
-        _ => query.bind(value.to_string()),
+pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
+    match error {
+        sqlx::Error::Database(db_err) => {
+            let sqlstate = db_err.code().map(std::borrow::Cow::into_owned);
+            let retryable = matches!(sqlstate.as_deref(), Some("40001" | "HY000"));
+            Error::query_with_state(db_err.message().to_string(), sqlstate, retryable)
+        }
+        sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Tls(_) => {
+            Error::connection(error.to_string())
+        }
+        _ => IoError(error.to_string()),
+    }
+}
+
+fn bind_mysql_params(params: &[ValueRef<'_>]) -> Result<MySqlArguments> {
+    let mut args = MySqlArguments::default();
+    for value in params {
+        let bind_res = match value {
+            ValueRef::Null => args.add(None::<String>),
+            ValueRef::Bool(v) => args.add(*v),
+            ValueRef::I8(v) => args.add(*v),
+            ValueRef::I16(v) => args.add(*v),
+            ValueRef::I32(v) => args.add(*v),
+            ValueRef::I64(v) => args.add(*v),
+            ValueRef::U8(v) => args.add(*v),
+            ValueRef::U16(v) => args.add(*v),
+            ValueRef::U32(v) => args.add(*v),
+            ValueRef::U64(v) => args.add(*v),
+            ValueRef::F32(v) => args.add(*v),
+            ValueRef::F64(v) => args.add(*v),
+            ValueRef::Str(v) => args.add(*v),
+            ValueRef::Bytes(v) => args.add(*v),
+            ValueRef::Decimal(v) => args.add(*v),
+            ValueRef::Date(v) => {
+                let d = chrono::NaiveDate::from_ymd_opt(
+                    i32::from(v.year()),
+                    u32::try_from(v.month())?,
+                    u32::try_from(v.day())?,
+                )
+                .ok_or_else(|| ConversionError(format!("invalid date: {v}")))?;
+                args.add(d)
+            }
+            ValueRef::Time(v) => {
+                let t = chrono::NaiveTime::from_hms_nano_opt(
+                    u32::try_from(v.hour())?,
+                    u32::try_from(v.minute())?,
+                    u32::try_from(v.second())?,
+                    u32::try_from(v.subsec_nanosecond())?,
+                )
+                .ok_or_else(|| ConversionError(format!("invalid time: {v}")))?;
+                args.add(t)
+            }
+            ValueRef::DateTime(v) => {
+                let d = chrono::NaiveDate::from_ymd_opt(
+                    i32::from(v.year()),
+                    u32::try_from(v.month())?,
+                    u32::try_from(v.day())?,
+                )
+                .ok_or_else(|| ConversionError(format!("invalid date: {v}")))?;
+                let t = chrono::NaiveTime::from_hms_nano_opt(
+                    u32::try_from(v.hour())?,
+                    u32::try_from(v.minute())?,
+                    u32::try_from(v.second())?,
+                    u32::try_from(v.subsec_nanosecond())?,
+                )
+                .ok_or_else(|| ConversionError(format!("invalid time: {v}")))?;
+                args.add(chrono::NaiveDateTime::new(d, t))
+            }
+            other => args.add(other.to_string()),
+        };
+        bind_res.map_err(|error| IoError(error.to_string()))?;
+    }
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::{ArrayRef, Driver as DynDriverTrait, Value};
+    use sqlx::error::{DatabaseError, ErrorKind};
+    use std::borrow::Cow;
+    use std::error::Error as StdError;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct MockDbError {
+        message: String,
+        code: Option<String>,
+    }
+
+    impl fmt::Display for MockDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl StdError for MockDbError {}
+
+    impl DatabaseError for MockDbError {
+        fn message(&self) -> &str {
+            &self.message
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            self.code.as_deref().map(Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn StdError + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn StdError + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn closed_connection() -> Connection {
+        Connection {
+            url: "mysql://user:pass@localhost:3306/testdb".to_string(),
+            inner: None,
+            statement_cache: StatementCache::default(),
+        }
+    }
+
+    #[test]
+    fn test_driver_identifier_and_debug() {
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "mysql");
+        assert_eq!(DynDriverTrait::identifier(&driver), "mysql");
+        assert_eq!(format!("{driver:?}"), "Driver");
+    }
+
+    #[tokio::test]
+    async fn test_connect_invalid_and_unreachable_urls() {
+        let driver = Driver;
+        assert!(matches!(
+            TypedDriver::connect(&driver, "not a valid url").await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            DynDriverTrait::connect(&driver, "not a valid url").await,
+            Err(InvalidUrl(_))
+        ));
+        // Valid URL syntax but invalid scheme for MySqlConnectOptions::from_str
+        assert!(matches!(
+            Connection::new("http://localhost:3306/db", None).await,
+            Err(Error::Connection(_))
+        ));
+        // Valid MySQL URL connecting to closed local port triggers connect_with error
+        assert!(matches!(
+            TypedDriver::connect(&driver, "mysql://root:pw@127.0.0.1:1/db").await,
+            Err(Error::Connection(_))
+        ));
+    }
+
+    #[test]
+    fn test_map_sqlx_error_variants() {
+        let mut sample = MockDbError {
+            message: "msg".to_string(),
+            code: None,
+        };
+        assert_eq!(format!("{sample}"), "msg");
+        assert_eq!(sample.kind(), ErrorKind::Other);
+        assert_eq!(sample.as_error().to_string(), "msg");
+        assert_eq!(sample.as_error_mut().to_string(), "msg");
+        assert_eq!(Box::new(sample).into_error().to_string(), "msg");
+
+        let retryable_40001 = sqlx::Error::Database(Box::new(MockDbError {
+            message: "deadlock".to_string(),
+            code: Some("40001".to_string()),
+        }));
+        let mapped = map_sqlx_error(&retryable_40001);
+        assert!(mapped.is_retryable());
+        assert_eq!(mapped.sqlstate(), Some("40001"));
+        assert_eq!(mapped.to_string(), "deadlock");
+
+        let retryable_hy000 = sqlx::Error::Database(Box::new(MockDbError {
+            message: "lock wait timeout".to_string(),
+            code: Some("HY000".to_string()),
+        }));
+        assert!(map_sqlx_error(&retryable_hy000).is_retryable());
+
+        let non_retryable = sqlx::Error::Database(Box::new(MockDbError {
+            message: "table not found".to_string(),
+            code: Some("42S02".to_string()),
+        }));
+        let mapped = map_sqlx_error(&non_retryable);
+        assert!(!mapped.is_retryable());
+        assert_eq!(mapped.sqlstate(), Some("42S02"));
+
+        let no_code = sqlx::Error::Database(Box::new(MockDbError {
+            message: "unknown".to_string(),
+            code: None,
+        }));
+        let mapped = map_sqlx_error(&no_code);
+        assert!(!mapped.is_retryable());
+        assert_eq!(mapped.sqlstate(), None);
+
+        let io_err = sqlx::Error::Io(std::io::Error::other("broken pipe"));
+        assert!(matches!(map_sqlx_error(&io_err), Error::Connection(_)));
+
+        let proto_err = sqlx::Error::Protocol("bad packet".to_string());
+        assert!(matches!(map_sqlx_error(&proto_err), Error::Connection(_)));
+
+        let tls_err = sqlx::Error::Tls(Box::new(std::io::Error::other("tls failure")));
+        assert!(matches!(map_sqlx_error(&tls_err), Error::Connection(_)));
+
+        let other_err = sqlx::Error::RowNotFound;
+        assert!(matches!(map_sqlx_error(&other_err), IoError(_)));
+    }
+
+    #[test]
+    fn test_bind_mysql_params_all_variants() -> Result<()> {
+        let bytes = [1u8, 2, 3];
+        let array_items = [Value::I32(1), Value::I32(2)];
+        let json_map = Value::from(serde_json::json!({"k": 1}));
+        let params = [
+            ValueRef::Null,
+            ValueRef::Bool(true),
+            ValueRef::I8(-8),
+            ValueRef::I16(-16),
+            ValueRef::I32(-32),
+            ValueRef::I64(-64),
+            ValueRef::I128(-128),
+            ValueRef::U8(8),
+            ValueRef::U16(16),
+            ValueRef::U32(32),
+            ValueRef::U64(64),
+            ValueRef::U128(128),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("hello"),
+            ValueRef::Bytes(&bytes),
+            ValueRef::Decimal(rust_decimal::Decimal::new(1234, 2)),
+            ValueRef::Date(jiff::civil::date(2024, 6, 15)),
+            ValueRef::Time(jiff::civil::time(12, 34, 56, 789_000_000)),
+            ValueRef::DateTime(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000)),
+            ValueRef::Uuid(sqlx::types::Uuid::nil()),
+            ValueRef::Array(ArrayRef::Borrowed(&array_items)),
+            json_map.as_ref(),
+        ];
+        let _args = bind_mysql_params(&params)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_closed_connection_and_cache_paths() -> Result<()> {
+        let mut conn = closed_connection();
+        assert_eq!(conn.url(), "mysql://user:pass@localhost:3306/testdb");
+        assert!(format!("{conn:?}").contains("Connection"));
+        assert!(conn.dialect().is_delimited_identifier_start('`'));
+        assert!(!conn.is_healthy().await);
+        conn.close().await?;
+
+        assert!(matches!(
+            conn.execute_refs("SELECT 1", &[]).await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_refs("SELECT 1", &[]).await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(
+            conn.prepare("SELECT 1").await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(
+            conn.execute_batch("SELECT 1").await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(conn.metadata().await, Err(Error::Connection(_))));
+
+        let empty_stmt = Statement::new("SELECT 1", ResultSchema::empty());
+        assert!(matches!(
+            conn.execute_prepared_refs(&empty_stmt, &[]).await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_prepared_refs(&empty_stmt, &[]).await,
+            Err(Error::Connection(_))
+        ));
+
+        let non_empty_stmt = Statement::new("SELECT 2", ResultSchema::from_names(["x"]));
+        assert!(matches!(
+            conn.query_prepared_refs(&non_empty_stmt, &[]).await,
+            Err(Error::Connection(_))
+        ));
+
+        let cached_schema = ResultSchema::from_names(["id"]);
+        conn.statement_cache.insert(
+            "SELECT id FROM t".to_string(),
+            CachedMySqlStatement {
+                sql: AssertSqlSafe("SELECT id FROM t").into_sql_str(),
+                schema: Arc::clone(&cached_schema),
+                decoders: Arc::from([MySqlColKind::I32]),
+                has_extras: false,
+            },
+        );
+
+        let prepared = conn.prepare("SELECT id FROM t").await?;
+        assert_eq!(prepared.schema().len(), 1);
+        assert!(matches!(
+            conn.execute_refs("SELECT id FROM t", &[]).await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_refs("SELECT id FROM t", &[]).await,
+            Err(Error::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_prepared_refs(&prepared, &[]).await,
+            Err(Error::Connection(_))
+        ));
+        Ok(())
     }
 }

@@ -1,11 +1,12 @@
 use crate::metadata;
-use crate::results::{ClickHouseQueryResult, parse_column_type};
-use async_trait::async_trait;
+use crate::results::ClickHouseQueryResult;
 use clickhouse::Client;
 use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{Metadata, QueryResult, Result, ToSql, Value};
-use serde_json::Value as JsonValue;
+use rsql_driver::{DynConnectionRef, Metadata, Result, TypedConnection, ValueRef};
+use sqlparser::dialect::{ClickHouseDialect, Dialect};
 use std::collections::HashMap;
+use std::future::{Future, ready};
+use std::sync::Arc;
 use url::Url;
 
 const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
@@ -64,16 +65,23 @@ impl Connection {
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = ClickHouseQueryResult;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let values = rsql_driver::to_values(params);
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
         let mut query = self.client.query(sql);
-        for value in &values {
+        for value in params {
             query = bind_clickhouse_value(query, value);
         }
         query
@@ -83,82 +91,59 @@ impl rsql_driver::Connection for Connection {
         Ok(0)
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let values = rsql_driver::to_values(params);
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
         let mut query = self.client.query(sql);
-        for value in &values {
+        for value in params {
             query = bind_clickhouse_value(query, value);
         }
-        let mut response = query
-            .fetch_bytes("JSON")
+        let cursor = query
+            .fetch_bytes("RowBinaryWithNamesAndTypes")
             .map_err(|error| IoError(error.to_string()))?;
-
-        let bytes = response
-            .collect()
-            .await
-            .map_err(|error| IoError(format!("Failed to read response: {error:?}")))?;
-        let json_str = String::from_utf8(bytes.to_vec())
-            .map_err(|error| IoError(format!("Failed to convert response to string: {error:?}")))?;
-        let json_response: JsonValue = serde_json::from_str(&json_str)
-            .map_err(|error| IoError(format!("Failed to parse JSON response: {error:?}")))?;
-
-        let (columns, column_types): (Vec<String>, Vec<(Option<String>, String)>) = json_response
-            .get("meta")
-            .and_then(|value| value.as_array())
-            .map_or_default(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let column_name = item.get("name")?.as_str()?.to_string();
-                        let column_type = item.get("type")?.as_str()?;
-                        let (nullable, base_type) = parse_column_type(column_type);
-                        Some((
-                            column_name,
-                            (nullable.map(ToString::to_string), base_type.to_string()),
-                        ))
-                    })
-                    .unzip()
-            });
-
-        let data_rows: Vec<JsonValue> = json_response
-            .get("data")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let query_result = ClickHouseQueryResult::new(columns, column_types, data_rows);
-        Ok(Box::new(query_result))
+        ClickHouseQueryResult::from_cursor(cursor).await
     }
 
-    async fn close(&mut self) -> Result<()> {
-        Ok(())
+    fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
+        ready(Ok(()))
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        metadata::get_metadata(self).await
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = metadata::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
+    }
+
+    fn dialect(&self) -> Box<dyn Dialect> {
+        Box::new(ClickHouseDialect {})
     }
 }
 
 fn bind_clickhouse_value(
     query: clickhouse::query::Query,
-    value: &Value,
+    value: &ValueRef<'_>,
 ) -> clickhouse::query::Query {
     match value {
-        Value::Null => query.bind(Option::<String>::None),
-        Value::Bool(v) => query.bind(*v),
-        Value::I8(v) => query.bind(*v),
-        Value::I16(v) => query.bind(*v),
-        Value::I32(v) => query.bind(*v),
-        Value::I64(v) => query.bind(*v),
-        Value::I128(v) => query.bind(v.to_string()),
-        Value::U8(v) => query.bind(*v),
-        Value::U16(v) => query.bind(*v),
-        Value::U32(v) => query.bind(*v),
-        Value::U64(v) => query.bind(*v),
-        Value::U128(v) => query.bind(v.to_string()),
-        Value::F32(v) => query.bind(*v),
-        Value::F64(v) => query.bind(*v),
-        Value::String(v) => query.bind(v.clone()),
-        Value::Bytes(v) => query.bind(v.clone()),
+        ValueRef::Null => query.bind(Option::<&str>::None),
+        ValueRef::Bool(v) => query.bind(*v),
+        ValueRef::I8(v) => query.bind(*v),
+        ValueRef::I16(v) => query.bind(*v),
+        ValueRef::I32(v) => query.bind(*v),
+        ValueRef::I64(v) => query.bind(*v),
+        ValueRef::I128(v) => query.bind(v.to_string()),
+        ValueRef::U8(v) => query.bind(*v),
+        ValueRef::U16(v) => query.bind(*v),
+        ValueRef::U32(v) => query.bind(*v),
+        ValueRef::U64(v) => query.bind(*v),
+        ValueRef::U128(v) => query.bind(v.to_string()),
+        ValueRef::F32(v) => query.bind(*v),
+        ValueRef::F64(v) => query.bind(*v),
+        ValueRef::Str(v) => query.bind(*v),
+        ValueRef::Bytes(v) => query.bind(*v),
         _ => query.bind(value.to_string()),
     }
 }
@@ -175,17 +160,141 @@ impl std::fmt::Debug for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsql_driver::Connection as _;
+    use crate::results::test_helpers::{
+        read_http_request, write_header, write_http_response, write_str,
+    };
+    use jiff::civil::{Date, DateTime, Time};
+    use rsql_driver::{QueryResultExt, RowExt, TypedConnection, TypedConnectionExt};
+    use rust_decimal::Decimal;
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions intentionally panic when verification fails"
-    )]
-    fn test_connection_new() -> Result<()> {
+    fn test_connection_new_variants() -> Result<()> {
         let url = "clickhouse://user:password@localhost:8123/database?scheme=http";
         let connection = Connection::new(url)?;
         assert_eq!(connection.url(), url);
+        let debug = format!("{connection:?}");
+        assert!(debug.contains("Connection"));
+        assert!(debug.contains("<ClickHouse Client>"));
+        assert!(connection.dialect().is::<ClickHouseDialect>());
+
+        let jwt_conn = Connection::new("clickhouse://localhost:8123/database?access_token=jwt")?;
+        assert_eq!(
+            jwt_conn.url(),
+            "clickhouse://localhost:8123/database?access_token=jwt"
+        );
+
+        let minimal = Connection::new("clickhouse://localhost")?;
+        assert_eq!(minimal.url(), "clickhouse://localhost");
+
+        let no_host = Connection::new("clickhouse:///mydb")?;
+        assert_eq!(no_host.url(), "clickhouse:///mydb");
+
+        assert!(Connection::new("://invalid-url").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connection_close() -> Result<()> {
+        let mut connection = Connection::new("clickhouse://localhost:8123?scheme=http")?;
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_execute_refs_all_value_types_and_error() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let server = tokio::spawn(async move {
+            // Request 1: 200 OK
+            let (mut socket, _) = listener.accept().await.expect("accept 1");
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(&mut socket, "200 OK", &[]).await;
+
+            // Request 2: 500 error
+            let (mut socket, _) = listener.accept().await.expect("accept 2");
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(&mut socket, "500 Internal Server Error", b"boom").await;
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
+        let mut connection = Connection::new(&url)?;
+
+        let bytes = [1u8, 2, 3];
+        let params = [
+            ValueRef::Null,
+            ValueRef::Bool(true),
+            ValueRef::I8(-1),
+            ValueRef::I16(-2),
+            ValueRef::I32(-3),
+            ValueRef::I64(-4),
+            ValueRef::I128(-5),
+            ValueRef::U8(1),
+            ValueRef::U16(2),
+            ValueRef::U32(3),
+            ValueRef::U64(4),
+            ValueRef::U128(5),
+            ValueRef::F32(1.5),
+            ValueRef::F64(2.5),
+            ValueRef::Str("hello"),
+            ValueRef::Bytes(&bytes),
+            ValueRef::Decimal(Decimal::new(123, 2)),
+            ValueRef::Date(Date::constant(2024, 1, 2)),
+            ValueRef::Time(Time::constant(10, 20, 30, 0)),
+            ValueRef::DateTime(DateTime::constant(2024, 1, 2, 10, 20, 30, 0)),
+            ValueRef::Uuid(Uuid::nil()),
+        ];
+        let sql = "INSERT INTO t VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+        let affected = connection.execute_refs(sql, &params).await?;
+        assert_eq!(affected, 0);
+
+        let err = connection.execute("SELECT 1", &[]).await;
+        assert!(err.is_err());
+
+        server.await.map_err(|error| IoError(error.to_string()))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_query_refs_with_params_and_error() -> Result<()> {
+        let mut payload = Vec::new();
+        write_header(&mut payload, &[("k", "Int32"), ("v", "String")]);
+        payload.extend_from_slice(&[42, 0, 0, 0]);
+        write_str(&mut payload, "ok");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept 1");
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(&mut socket, "200 OK", &payload).await;
+
+            let (mut socket, _) = listener.accept().await.expect("accept 2");
+            let _req = read_http_request(&mut socket).await;
+            write_http_response(&mut socket, "500 Internal Server Error", b"query failed").await;
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
+        let mut connection = Connection::new(&url)?;
+
+        let params = [ValueRef::I32(42), ValueRef::Str("ok")];
+        let mut result = connection.query_refs("SELECT ?, ?", &params).await?;
+        let row = result
+            .next()
+            .await?
+            .ok_or_else(|| IoError("expected row".to_string()))?;
+        assert_eq!(row.get::<i32>(0)?, 42);
+        assert_eq!(row.get::<&str>(1)?, "ok");
+        assert!(result.next().await?.is_none());
+        drop(result);
+
+        let err = connection.query("SELECT 1", &[]).await;
+        assert!(err.is_err());
+
+        server.await.map_err(|error| IoError(error.to_string()))?;
         Ok(())
     }
 }

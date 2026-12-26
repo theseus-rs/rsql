@@ -3,7 +3,7 @@
     reason = "test assertions intentionally panic when verification fails"
 )]
 
-use rsql_driver::{Driver, Result, Value};
+use rsql_driver::{ConnectionExt, Driver, QueryResultExt, Result, RowExt};
 use std::path;
 use std::path::PathBuf;
 
@@ -51,23 +51,22 @@ async fn test_json_metadata() -> Result<()> {
         )
         .await?;
 
-    assert_eq!(query_result.columns(), vec!["type"]);
-    let row = query_result.next().await.expect("expected a row");
+    let columns: Vec<&str> = query_result.schema().column_names().collect();
+    assert_eq!(columns, vec!["type"]);
+    let row = query_result.next().await?.expect("expected a row");
     assert_eq!(row.len(), 1);
-    let type_value = match &row[0] {
-        Value::String(s) => s.trim_matches('"').to_string(),
-        other => panic!("expected String, got {other:?}"),
-    };
+    let type_value = row.get::<&str>(0)?.trim_matches('"').to_string();
     assert_eq!(type_value, "Feature");
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     let metadata = connection.metadata().await?;
     assert_eq!(metadata.catalogs().len(), 1);
     let catalog = metadata.current_catalog().expect("catalog");
     assert_eq!(catalog.schemas().len(), 1);
-    let tables = catalog.current_schema().expect("schema").tables();
+    let mut tables = catalog.current_schema().expect("schema").tables();
     assert_eq!(tables.len(), 1);
-    let cheyenne_table = tables[0];
+    let cheyenne_table = tables.next().expect("cheyenne table");
     assert_eq!(cheyenne_table.name(), "cheyenne");
     assert_eq!(cheyenne_table.columns().len(), 6);
 

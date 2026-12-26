@@ -14,13 +14,14 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 bigdecimal = { workspace = true }
 chrono = { workspace = true }
 file_type = { workspace = true }
 futures-util = { workspace = true }
+indexmap = { workspace = true }
+jiff = { workspace = true }
 percent-encoding = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 rust_decimal = { workspace = true }
 rustls = { workspace = true, features = ["std", "tls12"] }
 rustls-native-certs = { workspace = true }

@@ -7,7 +7,7 @@
 )]
 
 #[cfg(target_os = "linux")]
-use rsql_driver::{Connection, Driver, Value};
+use rsql_driver::{Connection, ConnectionExt, Driver, QueryResultExt, Row, Value};
 #[cfg(target_os = "linux")]
 use testcontainers::runners::AsyncRunner;
 
@@ -23,7 +23,7 @@ async fn test_driver() -> anyhow::Result<()> {
     let mut connection = rsql_driver_flightsql::Driver
         .connect(database_url.as_str())
         .await?;
-    assert_eq!(database_url, connection.url().as_str());
+    assert_eq!(database_url, connection.url());
 
     test_connection_interface(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
@@ -45,12 +45,19 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
     assert_eq!(rows, 1);
 
     let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
-    assert_eq!(query_result.columns(), vec!["id", "name"]);
+    let columns: Vec<&str> = query_result.schema().column_names().collect();
+    assert_eq!(columns, vec!["id", "name"]);
+    let row = query_result
+        .next()
+        .await?
+        .map(Row::to_owned_values)
+        .transpose()?;
     assert_eq!(
-        query_result.next().await.cloned(),
+        row,
         Some(vec![Value::I32(1), Value::String("foo".to_string())])
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
     let metadata = connection.metadata().await?;
     assert_eq!(metadata.catalogs().len(), 3);
@@ -58,9 +65,6 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
         .current_catalog()
         .ok_or_else(|| anyhow::anyhow!("catalog"))?;
     assert_eq!(catalog.schemas().len(), 3);
-    // TODO: Check the current schema to see if it contains the "person" table
-    //let schema = catalog.current_schema().expect("schema");
-    //assert!(schema.tables().iter().any(|table| table.name() == "person"));
 
     Ok(())
 }
@@ -87,7 +91,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
         )
         .await?;
 
-    let columns = query_result.columns();
+    let columns: Vec<&str> = query_result.schema().column_names().collect();
     assert_eq!(
         columns,
         vec![
@@ -107,11 +111,11 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
         ]
     );
 
-    let row = query_result
+    let values = query_result
         .next()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("no row"))?;
-    let values = row.clone();
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no row"))?
+        .to_owned_values()?;
     assert_eq!(
         values,
         vec![
@@ -130,6 +134,6 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
             Value::DateTime(jiff::civil::DateTime::constant(2001, 12, 31, 12, 34, 56, 0)),
         ]
     );
-    assert!(query_result.next().await.is_none());
+    assert!(query_result.next().await?.is_none());
     Ok(())
 }

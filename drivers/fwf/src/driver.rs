@@ -1,26 +1,27 @@
-use async_trait::async_trait;
 use file_type::FileType;
 use polars::datatypes::PlSmallStr;
 use polars::frame::DataFrame;
-use polars::prelude::{Column, IntoLazy, NamedFrom};
-use polars::series::Series;
+use polars::prelude::{Column, IntoLazy, IntoSeries, StringChunkedBuilder};
 use polars_sql::SQLContext;
 use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, UrlExtension};
+use rsql_driver::{Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use url::Url;
 
 #[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "fwf"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url)?;
         let query_parameters: HashMap<String, String> =
             parsed_url.query_pairs().into_owned().collect();
@@ -49,60 +50,78 @@ impl rsql_driver::Driver for Driver {
             ));
         }
 
-        #[cfg(target_family = "wasm")]
-        let fwf_content = std::fs::read_to_string(&file_name)?;
+        let table_name = rsql_driver_polars::get_table_name(&file_name)?;
+
         #[cfg(not(target_family = "wasm"))]
-        let fwf_content = tokio::fs::read_to_string(&file_name).await?;
-        let lines = fwf_content.lines();
-        let mut columns = vec![Vec::<String>::new(); widths.len()];
-
-        for line in lines {
-            let mut start = 0;
-            let mut data = Vec::with_capacity(widths.len());
-            for &width in &widths {
-                let end = start + usize::from(width);
-                let value = line.get(start..end).ok_or_else(|| {
-                    IoError(format!(
-                        "Fixed-width row is shorter than the configured widths: {line}"
-                    ))
-                })?;
-                data.push(value.trim().to_string());
-                start = end;
-            }
-
-            data.reverse();
-            for column in &mut columns {
-                let column_data = data
-                    .pop()
-                    .ok_or_else(|| IoError("Fixed-width row is missing column data".to_string()))?;
-                column.push(column_data);
-            }
-        }
-
-        let columns = columns
-            .into_iter()
-            .zip(headers)
-            .map(|(column, header)| {
-                let series = Series::new(PlSmallStr::from(header), column);
-                Column::from(series)
-            })
-            .collect::<Vec<Column>>();
-
         let data_frame =
-            DataFrame::new_infer_height(columns).map_err(|error| IoError(error.to_string()))?;
+            tokio::task::spawn_blocking(move || read_fwf(&file_name, &widths, headers))
+                .await
+                .map_err(|error| IoError(error.to_string()))??;
+        #[cfg(target_family = "wasm")]
+        let data_frame = read_fwf(&file_name, &widths, headers)?;
 
-        let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();
         context.register(table_name.as_str(), data_frame.lazy());
 
-        let connection = Connection::new(url, context).await?;
-        Ok(Box::new(connection))
+        Connection::new(url, context).await
     }
 
     fn supports_file_type(&self, file_type: &FileType) -> bool {
         let extensions = file_type.extensions();
         extensions.contains(&"fwf")
     }
+}
+
+rsql_driver::impl_dyn_driver!(Driver);
+
+fn read_fwf(file_name: &str, widths: &[u16], headers: Vec<String>) -> Result<DataFrame> {
+    let file = File::open(file_name)?;
+    let row_width: usize = widths.iter().map(|&w| usize::from(w)).sum();
+    let estimated_rows = file
+        .metadata()
+        .ok()
+        .and_then(|meta| {
+            let stride = u64::try_from(row_width.saturating_add(1)).ok()?;
+            usize::try_from(meta.len() / stride.max(1)).ok()
+        })
+        .unwrap_or(0);
+
+    let mut builders: Vec<StringChunkedBuilder> = headers
+        .into_iter()
+        .map(|header| StringChunkedBuilder::new(PlSmallStr::from(header), estimated_rows))
+        .collect();
+
+    let mut reader = BufReader::new(file);
+    let mut line = String::with_capacity(row_width + 2);
+
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed_eol = line.strip_suffix('\n').unwrap_or(&line);
+        let trimmed_eol = trimmed_eol.strip_suffix('\r').unwrap_or(trimmed_eol);
+
+        let mut start = 0;
+        for (builder, &width) in builders.iter_mut().zip(widths) {
+            let end = start + usize::from(width);
+            let value = trimmed_eol.get(start..end).ok_or_else(|| {
+                IoError(format!(
+                    "Fixed-width row is shorter than the configured widths: {trimmed_eol}"
+                ))
+            })?;
+            builder.append_value(value.trim());
+            start = end;
+        }
+    }
+
+    let columns: Vec<Column> = builders
+        .into_iter()
+        .map(|builder| Column::from(builder.finish().into_series()))
+        .collect();
+
+    DataFrame::new_infer_height(columns).map_err(|error| IoError(error.to_string()))
 }
 
 #[expect(

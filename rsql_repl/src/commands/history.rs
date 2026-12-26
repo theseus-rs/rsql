@@ -32,7 +32,7 @@ impl ShellCommand for Command {
 
         if options.input.len() <= 1 {
             let history = if options.configuration.history {
-                let value_formatter = ValueFormatter::new(locale)?;
+                let value_formatter = ValueFormatter::integer_only(locale)?;
                 for (i, entry) in options.history.iter().enumerate() {
                     let index = value_formatter.format_integer(i + 1);
                     let mut entry = entry.clone();

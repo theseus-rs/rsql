@@ -7,7 +7,7 @@
 )]
 
 #[cfg(target_os = "linux")]
-use rsql_driver::Driver;
+use rsql_driver::{ConnectionExt, Driver};
 #[cfg(target_os = "linux")]
 use testcontainers::runners::AsyncRunner;
 
@@ -23,7 +23,7 @@ async fn test_mariadb_driver() -> anyhow::Result<()> {
     let mut connection = rsql_driver_mariadb::Driver
         .connect(database_url.as_str())
         .await?;
-    assert_eq!(database_url, connection.url().as_str());
+    assert_eq!(database_url, connection.url());
 
     test_schema(&mut *connection).await?;
 
@@ -56,8 +56,7 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Re
         .ok_or_else(|| anyhow::anyhow!("schema"))?;
     let tables = schema
         .tables()
-        .iter()
-        .map(|table| table.name())
+        .map(rsql_driver::Table::name)
         .collect::<Vec<_>>();
     assert!(tables.contains(&"contacts"));
     assert!(tables.contains(&"users"));
@@ -67,8 +66,7 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Re
         .ok_or_else(|| anyhow::anyhow!("contacts table"))?;
     let contacts_indexes = contacts_table
         .indexes()
-        .iter()
-        .map(|index| index.name())
+        .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert_eq!(contacts_indexes, vec!["PRIMARY"]);
 
@@ -77,8 +75,7 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Re
         .ok_or_else(|| anyhow::anyhow!("users table"))?;
     let user_indexes = user_table
         .indexes()
-        .iter()
-        .map(|index| index.name())
+        .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert_eq!(user_indexes, vec!["PRIMARY"]);
 

@@ -124,18 +124,10 @@ impl<'a> From<&'a Table> for TableExport<'a> {
     fn from(table: &'a Table) -> Self {
         Self {
             name: table.name(),
-            columns: table
-                .columns()
-                .into_iter()
-                .map(ColumnExport::from)
-                .collect(),
+            columns: table.columns().map(ColumnExport::from).collect(),
             primary_key: table.primary_key().map(PrimaryKeyExport::from),
-            foreign_keys: table
-                .foreign_keys()
-                .into_iter()
-                .map(ForeignKeyExport::from)
-                .collect(),
-            indexes: table.indexes().into_iter().map(IndexExport::from).collect(),
+            foreign_keys: table.foreign_keys().map(ForeignKeyExport::from).collect(),
+            indexes: table.indexes().map(IndexExport::from).collect(),
         }
     }
 }
@@ -144,7 +136,7 @@ impl<'a> From<&'a View> for ViewExport<'a> {
     fn from(view: &'a View) -> Self {
         Self {
             name: view.name(),
-            columns: view.columns().into_iter().map(ColumnExport::from).collect(),
+            columns: view.columns().map(ColumnExport::from).collect(),
         }
     }
 }
@@ -285,7 +277,6 @@ pub(crate) fn render_ddl(dialect: &dyn Dialect, tables: &[&Table], views: &[&Vie
     for view in views {
         let cols = view
             .columns()
-            .into_iter()
             .map(|col| {
                 if col.not_null() {
                     format!("{} {} NOT NULL", col.name(), col.data_type())
@@ -375,8 +366,8 @@ impl ShellCommand for Command {
             )
         } else {
             (
-                schema.map_or_else(Vec::new, |s| s.tables()),
-                schema.map_or_else(Vec::new, |s| s.views()),
+                schema.map_or_else(Vec::new, |s| s.tables().collect()),
+                schema.map_or_else(Vec::new, |s| s.views().collect()),
             )
         };
 

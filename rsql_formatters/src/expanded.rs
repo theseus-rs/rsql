@@ -2,11 +2,11 @@ use crate::Results;
 use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
-use crate::formatter::FormatterOptions;
-use crate::truncate::truncate_str;
+use crate::formatter::{FormatterOptions, with_integer_formatter, with_value_formatter};
+use crate::truncate::{truncate_str, truncate_string_owned};
 use crate::writers::Output;
 use async_trait::async_trait;
-use rsql_drivers::{QueryResult, Value, ValueFormatter};
+use rsql_drivers::{BoxQueryResult, QueryResultExt, ValueRef};
 use tabled::tables::ExtendedTable;
 
 /// A formatter for expanded tables.
@@ -19,62 +19,63 @@ impl crate::Formatter for Formatter {
         "expanded"
     }
 
-    async fn format(
+    async fn format<'a>(
         &self,
         options: &FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
         let mut rows: u64 = 0;
 
         if let Query(query_result) = results {
-            if query_result.columns().is_empty() {
-                write_footer(options, results, 0, output).await?;
+            let schema = std::sync::Arc::clone(query_result.schema());
+            if schema.is_empty() {
+                write_footer(options, results, 0, output)?;
                 return Ok(());
             }
             let mut data: Vec<Vec<String>> = Vec::new();
-            data.push(query_result.columns().to_vec());
-            rows = process_data(options, query_result, &mut data).await?;
+            data.push(schema.column_names().map(ToString::to_string).collect());
+            rows = process_data(options, query_result, schema.len(), &mut data).await?;
             let locale = options.locale.clone();
-            let value_formatter = ValueFormatter::new(&locale)?;
             let table = ExtendedTable::from(data).template(move |index| {
-                let record = value_formatter.format_integer(index + 1);
+                let record = with_integer_formatter(&locale, |vf| vf.format_integer(index + 1))
+                    .unwrap_or_else(|_| (index + 1).to_string());
                 t!("expanded_record", locale = &locale, record = record).to_string()
             });
 
             writeln!(output, "{table}")?;
         }
 
-        write_footer(options, results, rows, output).await?;
+        write_footer(options, results, rows, output)?;
         Ok(())
     }
 }
 
 async fn process_data(
     options: &FormatterOptions,
-    query_result: &mut Box<dyn QueryResult>,
+    query_result: &mut BoxQueryResult<'_>,
+    num_cols: usize,
     data: &mut Vec<Vec<String>>,
 ) -> Result<u64> {
-    let mut raw_rows: Vec<Vec<Value>> = Vec::new();
-    while let Some(row) = query_result.next().await {
-        raw_rows.push(row.clone());
-    }
-
-    let value_formatter = ValueFormatter::new(options.locale.as_str())?;
     let mut rows: u64 = 0;
-    for row in raw_rows {
-        let mut row_data = Vec::new();
+    while let Some(row) = query_result.next().await? {
+        let row_data = with_value_formatter(options.locale.as_str(), |value_formatter| {
+            let mut row_data = Vec::with_capacity(num_cols);
 
-        for data in row {
-            let data = if data.is_null() {
-                "NULL".to_string()
-            } else {
-                let formatted = data.to_formatted_string(&value_formatter);
-                truncate_str(&formatted, options.max_cell_bytes).into_owned()
-            };
+            for column in 0..num_cols {
+                let cell = match row.get_ref(column)? {
+                    ValueRef::Null => "NULL".to_string(),
+                    ValueRef::Str(text) => truncate_str(text, options.max_cell_bytes).into_owned(),
+                    other => {
+                        let formatted = value_formatter.format_value_ref(&other);
+                        truncate_string_owned(formatted, options.max_cell_bytes)
+                    }
+                };
+                row_data.push(cell);
+            }
 
-            row_data.push(data);
-        }
+            Ok::<_, crate::Error>(row_data)
+        })??;
 
         rows += 1;
         data.push(row_data);
@@ -92,7 +93,7 @@ mod tests {
     use rsql_drivers::{MemoryQueryResult, Value};
     use std::time::Duration;
 
-    fn query_result() -> Results {
+    fn query_result() -> Results<'static> {
         let query_result = MemoryQueryResult::new(
             vec!["id".to_string(), "value".to_string()],
             vec![
@@ -101,7 +102,7 @@ mod tests {
             ],
         );
 
-        Query(Box::new(query_result))
+        Query(Box::pin(query_result))
     }
 
     #[tokio::test]

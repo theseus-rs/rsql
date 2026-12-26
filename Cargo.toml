@@ -4,6 +4,7 @@ default-members = [
     "rsql_cli",
     "rsql_core",
     "rsql_driver",
+    "rsql_driver_macros",
     "rsql_drivers",
     "rsql_formatters",
     "rsql_repl",
@@ -14,6 +15,7 @@ members = [
     "rsql_cli",
     "rsql_core",
     "rsql_driver",
+    "rsql_driver_macros",
     "rsql_drivers",
     "rsql_formatters",
     "rsql_repl",
@@ -75,20 +77,23 @@ indexmap = "2.15.0"
 indicatif = "0.18.6"
 indoc = "2.0.9"
 inquire = "0.9.5"
+itoa = "1.0.19"
 jiff = "1.1.1"
 jiff-icu = "1.0.1"
 jwt-simple = { version = "0.15.6", default-features = false }
 keyring = "4.2.0"
 liblzma = { version = "0.4.9", features = ["static"] }
 lz4 = "1.28.1"
-mockall = "0.15.0"
 orc-rust = { version = "0.9.0", default-features = false }
 os_info = "3.15.0"
 polars = { version = "0.55.2", default-features = false, features = ["dtype-categorical"] }
 polars-sql = "0.55.2"
 percent-encoding = "2.3.2"
+pin-project-lite = "0.2.19"
 postgresql_embedded = { version = "0.22.0", default-features = false, features = ["theseus"] }
+proc-macro2 = "1.0.107"
 quick-xml = "0.43.0"
+quote = "1.0.47"
 rcgen = "0.14.12"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false }
@@ -101,16 +106,19 @@ rust-i18n = "4.2.4"
 rustls = { version = "0.23.49", default-features = false }
 rustls-native-certs = "0.8.5"
 rustyline = "19.0.0"
+ryu = "1.0.23"
 send_wrapper = "0.6.0"
 serde = "1.0.230"
 serde_json = "1.0.157"
 serde-saphyr = "3.1.0"
 scylla = { version = "1.10.0", default-features = false, features = ["bigdecimal-04", "chrono-04", "num-bigint-04", "rustls-023", "unstable-client-routes"] }
 sha2 = "0.11.3"
+smallvec = "1.16.7"
 sqlx = "0.9.1"
 sqlparser = "0.64.0"
 static_vcruntime = "3.0.0"
 supports-color = "3.0.2"
+syn = { version = "2.0.119", features = ["full"] }
 sys-locale = "0.3.2"
 syntect = "5.3.0"
 tabled = { version = "0.22.0", default-features = false, features = ["std"] }

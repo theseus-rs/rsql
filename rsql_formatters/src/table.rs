@@ -2,37 +2,40 @@ use crate::Results;
 use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
-use crate::formatter::FormatterOptions;
-use crate::truncate::truncate_str;
+use crate::formatter::{FormatterOptions, with_value_formatter};
+use crate::truncate::{truncate_str, truncate_string_owned};
 use crate::writers::Output;
-use rsql_drivers::{QueryResult, Value, ValueFormatter};
+use rsql_drivers::{BoxQueryResult, QueryResultExt, ValueRef};
 use tabled::builder::Builder;
 use tabled::settings::object::{Cell, Rows};
 use tabled::settings::{Alignment, Theme};
 
 /// Format the results of a query into a table and write to the output.
+///
+/// Streams rows directly into the table builder without cloning intermediate `Vec<Vec<Value>>`.
 pub async fn format(
     theme: Theme,
     options: &FormatterOptions,
-    results: &mut Results,
+    results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
     let mut rows: u64 = 0;
 
     if let Query(query_result) = results {
-        if query_result.columns().is_empty() {
-            write_footer(options, results, 0, output).await?;
+        let schema = std::sync::Arc::clone(query_result.schema());
+        if schema.is_empty() {
+            write_footer(options, results, 0, output)?;
             return Ok(());
         }
 
         let mut builder = Builder::default();
 
         if options.header {
-            builder.push_record(query_result.columns());
+            builder.push_record(schema.column_names());
         }
 
         let cells;
-        (rows, cells) = process_data(options, query_result, &mut builder).await?;
+        (rows, cells) = process_data(options, query_result, schema.len(), &mut builder).await?;
 
         let mut table = builder.build();
         table.with(theme);
@@ -41,7 +44,6 @@ pub async fn format(
             table.modify(Rows::first(), Alignment::center());
         }
 
-        // Align numeric columns to the right
         for cell in cells {
             table.modify(cell, Alignment::right());
         }
@@ -49,41 +51,42 @@ pub async fn format(
         writeln!(output, "{table}")?;
     }
 
-    write_footer(options, results, rows, output).await?;
+    write_footer(options, results, rows, output)?;
     Ok(())
 }
 
 async fn process_data(
     options: &FormatterOptions,
-    query_result: &mut Box<dyn QueryResult>,
+    query_result: &mut BoxQueryResult<'_>,
+    num_cols: usize,
     builder: &mut Builder,
 ) -> Result<(u64, Vec<Cell>)> {
     let mut rows: u64 = 0;
     let mut cells = Vec::new();
-    let mut raw_rows: Vec<Vec<Value>> = Vec::new();
-    while let Some(row) = query_result.next().await {
-        raw_rows.push(row.clone());
-    }
 
-    let value_formatter = ValueFormatter::new(options.locale.as_str())?;
-    for row in &raw_rows {
-        let mut row_data = Vec::new();
+    while let Some(row) = query_result.next().await? {
+        let row_data = with_value_formatter(options.locale.as_str(), |value_formatter| {
+            let mut row_data = Vec::with_capacity(num_cols);
 
-        for (column, data) in row.iter().enumerate() {
-            let data = if *data == Value::Null {
-                "NULL".to_string()
-            } else {
-                if data.is_numeric() {
-                    let row = if options.header { rows + 1 } else { rows };
-                    let cell = Cell::new(usize::try_from(row)?, column);
-                    cells.push(cell);
-                }
-                let formatted = data.to_formatted_string(&value_formatter);
-                truncate_str(&formatted, options.max_cell_bytes).into_owned()
-            };
+            for column in 0..num_cols {
+                let val = row.get_ref(column)?;
+                let cell_text = match val {
+                    ValueRef::Null => "NULL".to_string(),
+                    ValueRef::Str(text) => truncate_str(text, options.max_cell_bytes).into_owned(),
+                    other => {
+                        if other.is_numeric() {
+                            let row_idx = if options.header { rows + 1 } else { rows };
+                            cells.push(Cell::new(usize::try_from(row_idx)?, column));
+                        }
+                        let formatted = value_formatter.format_value_ref(&other);
+                        truncate_string_owned(formatted, options.max_cell_bytes)
+                    }
+                };
+                row_data.push(cell_text);
+            }
 
-            row_data.push(data);
-        }
+            Ok::<_, crate::Error>(row_data)
+        })??;
 
         rows += 1;
         builder.push_record(row_data);
@@ -104,33 +107,33 @@ mod tests {
 
     const COLUMN_HEADER: &str = "id";
 
-    fn query_result_no_columns() -> Results {
+    fn query_result_no_columns() -> Results<'static> {
         let query_result = MemoryQueryResult::new(vec![], vec![]);
-        Query(Box::new(query_result))
+        Query(Box::pin(query_result))
     }
 
-    fn query_result_no_rows() -> Results {
+    fn query_result_no_rows() -> Results<'static> {
         let query_result = MemoryQueryResult::new(vec![COLUMN_HEADER.to_string()], vec![]);
-        Query(Box::new(query_result))
+        Query(Box::pin(query_result))
     }
 
-    fn query_result_one_row() -> Results {
+    fn query_result_one_row() -> Results<'static> {
         let query_result = MemoryQueryResult::new(
             vec![COLUMN_HEADER.to_string()],
             vec![vec![Value::I64(12345)]],
         );
-        Query(Box::new(query_result))
+        Query(Box::pin(query_result))
     }
 
-    fn query_result_two_rows() -> Results {
+    fn query_result_two_rows() -> Results<'static> {
         let query_result = MemoryQueryResult::new(
             vec![COLUMN_HEADER.to_string()],
             vec![vec![Value::Null], vec![Value::I64(12345)]],
         );
-        Query(Box::new(query_result))
+        Query(Box::pin(query_result))
     }
 
-    fn query_result_number_and_string() -> Results {
+    fn query_result_number_and_string() -> Results<'static> {
         let query_result = MemoryQueryResult::new(
             vec![
                 "number".to_string(),
@@ -143,12 +146,12 @@ mod tests {
                 Value::String("Lorem ipsum dolor sit amet".to_string()),
             ]],
         );
-        Query(Box::new(query_result))
+        Query(Box::pin(query_result))
     }
 
     async fn test_format(
         options: &mut FormatterOptions,
-        results: &mut Results,
+        results: &mut Results<'_>,
     ) -> anyhow::Result<String> {
         let theme = Theme::from_style(Style::ascii());
         let output = &mut Output::default();

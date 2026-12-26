@@ -1,19 +1,21 @@
-use crate::results::PostgresQueryResult;
-use async_trait::async_trait;
-use file_type::FileType;
+use crate::results::{PgColKind, PostgresQueryResult, build_schema_and_decoders};
 use postgresql_embedded::{PostgreSQL, Settings, Status, VersionReq};
 use rsql_driver::Error::{InvalidUrl, IoError};
 use rsql_driver::{
-    Metadata, QueryResult, Result, StatementMetadata, ToSql, Value,
-    convert_to_numbered_placeholders,
+    DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
+    StatementMetadata, TypedConnection, TypedDriver, ValueRef, convert_to_numbered_placeholders,
+    default_match_statement,
 };
-use sqlparser::ast::Statement;
+use smallvec::SmallVec;
+use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::string::ToString;
-use tokio_postgres::{Client, NoTls};
+use std::sync::Arc;
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{IsNull, ToSql as PgToSql, Type};
+use tokio_postgres::{Client, NoTls, Statement as PgStatement};
 use tracing::debug;
 use url::Url;
 
@@ -21,31 +23,85 @@ const POSTGRESQL_EMBEDDED_VERSION: &str = "=18.6.1";
 static POSTGRESQL_SETUP_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug)]
+struct CachedPgStatement {
+    statement: PgStatement,
+    schema: Arc<ResultSchema>,
+    decoders: Arc<[PgColKind]>,
+    has_extras: bool,
+}
+
+/// Zero-copy adapter binding a borrowed [`ValueRef`] directly into `tokio-postgres`.
+#[derive(Debug)]
+struct PgParam<'a>(ValueRef<'a>);
+
+impl PgToSql for PgParam<'_> {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> core::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match &self.0 {
+            ValueRef::Null => Ok(IsNull::Yes),
+            ValueRef::Bool(v) => v.to_sql_checked(ty, out),
+            ValueRef::I8(v) => i16::from(*v).to_sql_checked(ty, out),
+            ValueRef::I16(v) => v.to_sql_checked(ty, out),
+            ValueRef::I32(v) => v.to_sql_checked(ty, out),
+            ValueRef::I64(v) => v.to_sql_checked(ty, out),
+            ValueRef::U8(v) => i16::from(*v).to_sql_checked(ty, out),
+            ValueRef::U16(v) => i32::from(*v).to_sql_checked(ty, out),
+            ValueRef::U32(v) => v.to_sql_checked(ty, out),
+            ValueRef::U64(v) => (*v).cast_signed().to_sql_checked(ty, out),
+            ValueRef::F32(v) => v.to_sql_checked(ty, out),
+            ValueRef::F64(v) => v.to_sql_checked(ty, out),
+            ValueRef::Str(v) => v.to_sql_checked(ty, out),
+            ValueRef::Bytes(v) => v.to_sql_checked(ty, out),
+            ValueRef::Decimal(v) => v.to_sql_checked(ty, out),
+            ValueRef::Date(v) => v.to_sql_checked(ty, out),
+            ValueRef::Time(v) => v.to_sql_checked(ty, out),
+            ValueRef::DateTime(v) => v.to_sql_checked(ty, out),
+            ValueRef::Uuid(v) => v.to_sql_checked(ty, out),
+            other => other.to_string().to_sql_checked(ty, out),
+        }
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    fn to_sql_checked(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> core::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.to_sql(ty, out)
+    }
+}
+
+#[derive(Debug)]
 pub struct Driver;
 
-#[async_trait]
-impl rsql_driver::Driver for Driver {
+impl TypedDriver for Driver {
+    type Connection = Connection;
+
     fn identifier(&self) -> &'static str {
         "postgres"
     }
 
-    async fn connect(&self, url: &str) -> Result<Box<dyn rsql_driver::Connection>> {
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
         let password = parsed_url.password().map(ToString::to_string);
-        let connection = Connection::new(url, password).await?;
-        Ok(Box::new(connection))
-    }
-
-    fn supports_file_type(&self, _file_type: &FileType) -> bool {
-        false
+        Connection::new(url, password).await
     }
 }
+
+rsql_driver::impl_dyn_driver!(Driver);
 
 #[derive(Debug)]
 pub struct Connection {
     url: String,
     postgresql: Option<PostgreSQL>,
     client: Client,
+    statement_cache: StatementCache<String, Arc<CachedPgStatement>>,
 }
 
 impl Connection {
@@ -75,13 +131,12 @@ impl Connection {
             }
 
             let mut postgresql = PostgreSQL::new(settings);
-            {
-                let _setup_guard = POSTGRESQL_SETUP_MUTEX.lock().await;
-                postgresql
-                    .setup()
-                    .await
-                    .map_err(|error| IoError(error.to_string()))?;
-            };
+            let setup_guard = POSTGRESQL_SETUP_MUTEX.lock().await;
+            postgresql
+                .setup()
+                .await
+                .map_err(|error| IoError(error.to_string()))?;
+            drop(setup_guard);
             let version = postgresql.settings().version.clone();
             debug!("Starting embedded PostgreSQL {version} server");
             postgresql
@@ -103,71 +158,148 @@ impl Connection {
 
         let (client, connection) = tokio_postgres::connect(database_url.as_str(), NoTls)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::connection(error.to_string()))?;
         tokio::spawn(async move {
             if let Err(e) = connection.await {
                 tracing::error!("connection error: {e}");
             }
         });
-        let connection = Self {
+
+        Ok(Self {
             url: url.to_string(),
             postgresql,
             client,
-        };
+            statement_cache: StatementCache::default(),
+        })
+    }
 
-        Ok(connection)
+    async fn prepare_cached(&mut self, sql: &str) -> Result<Arc<CachedPgStatement>> {
+        if let Some(cached) = self.statement_cache.get(sql) {
+            return Ok(Arc::clone(cached));
+        }
+
+        let statement = self
+            .client
+            .prepare(sql)
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
+        let cached = Arc::new(CachedPgStatement {
+            statement,
+            schema,
+            decoders,
+            has_extras,
+        });
+        self.statement_cache
+            .insert(sql.to_string(), Arc::clone(&cached));
+        Ok(cached)
+    }
+
+    async fn execute_sql(&mut self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
+        let cached = self.prepare_cached(sql).await?;
+        let pg_params: SmallVec<[PgParam<'_>; 8]> = params.iter().cloned().map(PgParam).collect();
+        self.client
+            .execute_raw(&cached.statement, pg_params.iter())
+            .await
+            .map_err(|error| map_pg_error(&error))
+    }
+
+    async fn query_sql<'c>(
+        &'c mut self,
+        sql: &str,
+        params: &[ValueRef<'_>],
+    ) -> Result<PostgresQueryResult<'c>> {
+        let cached = self.prepare_cached(sql).await?;
+        let pg_params: SmallVec<[PgParam<'_>; 8]> = params.iter().cloned().map(PgParam).collect();
+        let row_stream = self
+            .client
+            .query_raw(&cached.statement, pg_params.iter())
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        Ok(PostgresQueryResult::new(
+            Arc::clone(&cached.schema),
+            Arc::clone(&cached.decoders),
+            cached.has_extras,
+            row_stream,
+        ))
     }
 }
 
-#[async_trait]
-impl rsql_driver::Connection for Connection {
-    fn url(&self) -> &String {
+impl TypedConnection for Connection {
+    type QueryResult<'c> = PostgresQueryResult<'c>;
+
+    fn url(&self) -> &str {
         &self.url
     }
 
-    async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let sql = convert_to_numbered_placeholders(sql);
-        let values = rsql_driver::to_values(params);
-        let pg_params = values_to_pg_params(&values);
-        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = pg_params
-            .iter()
-            .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
-            .collect();
-        let rows = self
-            .client
-            .execute(&sql, &param_refs)
-            .await
-            .map_err(|error| IoError(error.to_string()))?;
-        Ok(rows)
+    async fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let rewritten = convert_to_numbered_placeholders(sql);
+        self.execute_sql(rewritten.as_ref(), params).await
     }
 
-    async fn query(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<Box<dyn QueryResult>> {
-        let sql = convert_to_numbered_placeholders(sql);
-        let values = rsql_driver::to_values(params);
-        let pg_params = values_to_pg_params(&values);
-        let param_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = pg_params
-            .iter()
-            .map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
-            .collect();
-        let statement = self
-            .client
-            .prepare(&sql)
-            .await
-            .map_err(|error| IoError(error.to_string()))?;
-        let columns: Vec<String> = statement
-            .columns()
-            .iter()
-            .map(|column| column.name().to_string())
-            .collect();
+    async fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        let rewritten = convert_to_numbered_placeholders(sql);
+        self.query_sql(rewritten.as_ref(), params).await
+    }
 
-        let query_rows = self
-            .client
-            .query(&sql, &param_refs)
-            .await
-            .map_err(|error| IoError(error.to_string()))?;
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        let rewritten = convert_to_numbered_placeholders(sql);
+        let cached = self.prepare_cached(rewritten.as_ref()).await?;
+        Ok(Statement::with_rewritten_sql(
+            sql,
+            rewritten.as_ref(),
+            Arc::clone(&cached.schema),
+        ))
+    }
 
-        let query_result = PostgresQueryResult::new(columns, query_rows);
-        Ok(Box::new(query_result))
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.execute_sql(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.query_sql(stmt.effective_sql(), params).await
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.client
+            .batch_execute(sql)
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        Ok(0)
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -181,19 +313,24 @@ impl rsql_driver::Connection for Connection {
         Ok(())
     }
 
-    async fn metadata(&mut self) -> Result<Metadata> {
-        rsql_driver_postgresql::get_metadata(self).await
+    async fn is_healthy(&mut self) -> bool {
+        self.client.check_connection().await.is_ok()
+    }
+
+    async fn metadata(&mut self) -> Result<Arc<Metadata>> {
+        let metadata = rsql_driver_postgresql::get_metadata(&mut DynConnectionRef(self)).await?;
+        Ok(Arc::new(metadata))
     }
 
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(PostgreSqlDialect {})
     }
 
-    fn match_statement(&self, statement: &Statement) -> StatementMetadata {
-        let default = self.default_match_statement(statement);
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        let default = default_match_statement(statement);
         match default {
             StatementMetadata::Unknown => match statement {
-                Statement::CreateExtension { .. } | Statement::CreateFunction { .. } => {
+                SqlStatement::CreateExtension { .. } | SqlStatement::CreateFunction { .. } => {
                     StatementMetadata::DDL
                 }
                 _ => StatementMetadata::Unknown,
@@ -203,48 +340,27 @@ impl rsql_driver::Connection for Connection {
     }
 }
 
-fn values_to_pg_params(
-    values: &[Value],
-) -> Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> {
-    values
-        .iter()
-        .map(
-            |value| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
-                match value {
-                    Value::Null => Box::new(None::<String>),
-                    Value::Bool(v) => Box::new(*v),
-                    Value::I8(v) => Box::new(i16::from(*v)),
-                    Value::I16(v) => Box::new(*v),
-                    Value::I32(v) => Box::new(*v),
-                    Value::I64(v) => Box::new(*v),
-                    Value::U8(v) => Box::new(i16::from(*v)),
-                    Value::U16(v) => Box::new(i32::from(*v)),
-                    Value::U32(v) => Box::new(*v),
-                    Value::U64(v) => Box::new((*v).cast_signed()),
-                    Value::F32(v) => Box::new(*v),
-                    Value::F64(v) => Box::new(*v),
-                    Value::String(v) => Box::new(v.clone()),
-                    Value::Bytes(v) => Box::new(v.clone()),
-                    Value::Decimal(v) => Box::new(*v),
-                    Value::Date(v) => Box::new(*v),
-                    Value::Time(v) => Box::new(*v),
-                    Value::DateTime(v) => Box::new(*v),
-                    Value::Uuid(v) => Box::new(*v),
-                    _ => Box::new(value.to_string()),
-                }
-            },
-        )
-        .collect()
+pub(crate) fn map_pg_error(error: &tokio_postgres::Error) -> Error {
+    if let Some(db_err) = error.as_db_error() {
+        let code = db_err.code().code().to_string();
+        let retryable = matches!(code.as_str(), "40001" | "40P01" | "55P03");
+        Error::query_with_state(db_err.message().to_string(), Some(code), retryable)
+    } else if error.is_closed() {
+        Error::connection(error.to_string())
+    } else {
+        IoError(error.to_string())
+    }
 }
 
 // postgresql_embedded does not publish a PostgreSQL asset for Windows ARM.
 #[cfg(all(test, not(all(target_os = "windows", target_arch = "aarch64"))))]
 mod test {
-    use super::*;
+    use crate::Driver;
     use jiff::Timestamp;
     use jiff::civil::{Date, DateTime, Time};
-    use rsql_driver::{Driver, Value};
+    use rsql_driver::{ConnectionExt, Driver as _, QueryResult, QueryResultExt, Result, Value};
     use serde_json::json;
+    use std::str::FromStr;
 
     const DATABASE_URL: &str = "postgres://?embedded=true";
 
@@ -272,17 +388,22 @@ mod test {
         assert_eq!(rows, 1);
 
         let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
-        assert_eq!(query_result.columns(), vec!["id", "name"]);
         assert_eq!(
-            query_result.next().await.cloned(),
-            Some(vec![Value::I32(1), Value::String("foo".to_string())])
+            query_result.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name"]
         );
-        assert!(query_result.next().await.is_none());
+        let row = query_result.next().await?.expect("row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(1), Value::String("foo".to_string())]
+        );
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         let metadata = connection.metadata().await?;
         let catalog = metadata.current_catalog().expect("catalog");
         let schema = catalog.current_schema().expect("schema");
-        assert!(schema.tables().iter().any(|table| table.name() == "person"));
+        assert!(schema.tables().any(|table| table.name() == "person"));
 
         connection.close().await?;
         Ok(())
@@ -295,14 +416,14 @@ mod test {
         let mut query_result = connection.query(sql, &[]).await?;
         let mut value: Option<Value> = None;
 
-        assert_eq!(query_result.columns().len(), 1);
+        assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await {
+        if let Some(row) = query_result.next().await? {
             assert_eq!(row.len(), 1);
-
-            value = row.first().cloned();
+            value = Some(row.get_ref(0)?.into_owned());
         }
-        assert!(query_result.next().await.is_none());
+        assert!(query_result.next().await?.is_none());
+        drop(query_result);
 
         connection.close().await?;
         Ok(value)
@@ -334,8 +455,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::String("foo".to_string()));
-            assert_eq!(value[1], Value::String("bar".to_string()));
+            assert_eq!(value.first(), Some(&Value::String("foo".to_string())));
+            assert_eq!(value.get(1), Some(&Value::String("bar".to_string())));
         }
 
         let result = test_data_type("SELECT CAST(B'101' as bit(3))").await?;
@@ -347,8 +468,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::String("10".to_string()));
-            assert_eq!(value[1], Value::String("101".to_string()));
+            assert_eq!(value.first(), Some(&Value::String("10".to_string())));
+            assert_eq!(value.get(1), Some(&Value::String("101".to_string())));
         }
 
         let result = test_data_type("SELECT CAST(B'10101' as bit varying(5))").await?;
@@ -362,8 +483,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::String("10".to_string()));
-            assert_eq!(value[1], Value::String("101".to_string()));
+            assert_eq!(value.first(), Some(&Value::String("10".to_string())));
+            assert_eq!(value.get(1), Some(&Value::String("101".to_string())));
         }
         Ok(())
     }
@@ -378,8 +499,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::I16(0));
-            assert_eq!(value[1], Value::I16(32_767));
+            assert_eq!(value.first(), Some(&Value::I16(0)));
+            assert_eq!(value.get(1), Some(&Value::I16(32_767)));
         }
         Ok(())
     }
@@ -394,8 +515,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::I32(0));
-            assert_eq!(value[1], Value::I32(2_147_483_647));
+            assert_eq!(value.first(), Some(&Value::I32(0)));
+            assert_eq!(value.get(1), Some(&Value::I32(2_147_483_647)));
         }
         Ok(())
     }
@@ -410,8 +531,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::I64(0));
-            assert_eq!(value[1], Value::I64(2_147_483_647));
+            assert_eq!(value.first(), Some(&Value::I64(0)));
+            assert_eq!(value.get(1), Some(&Value::I64(2_147_483_647)));
         }
         Ok(())
     }
@@ -426,8 +547,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::Bool(false));
-            assert_eq!(value[1], Value::Bool(true));
+            assert_eq!(value.first(), Some(&Value::Bool(false)));
+            assert_eq!(value.get(1), Some(&Value::Bool(true)));
         }
         Ok(())
     }
@@ -442,8 +563,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::F32(0.0));
-            assert_eq!(value[1], Value::F32(1.234));
+            assert_eq!(value.first(), Some(&Value::F32(0.0)));
+            assert_eq!(value.get(1), Some(&Value::F32(1.234)));
         }
         Ok(())
     }
@@ -458,8 +579,8 @@ mod test {
         assert!(result.is_some());
         if let Some(Value::Array(value)) = result {
             assert_eq!(value.len(), 2);
-            assert_eq!(value[0], Value::F64(0.0));
-            assert_eq!(value[1], Value::F64(1.234));
+            assert_eq!(value.first(), Some(&Value::F64(0.0)));
+            assert_eq!(value.get(1), Some(&Value::F64(1.234)));
         }
         Ok(())
     }
@@ -471,6 +592,15 @@ mod test {
         assert_eq!(
             value,
             Value::Decimal(rust_decimal::Decimal::from_str("1.23").expect("invalid decimal"))
+        );
+
+        let result = test_data_type("SELECT ARRAY[1.23, 4.56]::DECIMAL(10,2)[]").await?;
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::Decimal(rust_decimal::Decimal::from_str("1.23").expect("invalid decimal")),
+                Value::Decimal(rust_decimal::Decimal::from_str("4.56").expect("invalid decimal")),
+            ]))
         );
         Ok(())
     }
@@ -531,6 +661,310 @@ mod test {
     async fn test_data_type_not_supported() -> Result<()> {
         let result = test_data_type("SELECT CAST('<a>b</a> as xml)").await;
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prepare_params_batch_and_streaming() -> Result<()> {
+        use rsql_driver::{LimitQueryResult, RowExt, ToSql};
+
+        let driver = Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+        assert!(connection.is_healthy().await);
+
+        let _ = connection
+            .execute_batch(
+                "CREATE TABLE items (id INTEGER, name TEXT, payload BYTEA, amount NUMERIC(10, 2));
+                 INSERT INTO items VALUES (1, 'seed', '\\x0102'::bytea, 10.50);",
+            )
+            .await?;
+
+        let blob = vec![3u8, 4, 5];
+        let dec = rust_decimal::Decimal::from_str("42.75").expect("decimal");
+        let inserted = connection
+            .execute(
+                "INSERT INTO items (id, name, payload, amount) VALUES (?, ?, ?, ?)",
+                &[&2i32, &"hello", &blob as &dyn ToSql, &dec],
+            )
+            .await?;
+        assert_eq!(inserted, 1);
+
+        let stmt = connection
+            .prepare("SELECT id, name, payload, amount FROM items WHERE id = ?")
+            .await?;
+        assert_eq!(
+            stmt.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "name", "payload", "amount"]
+        );
+
+        let mut res = connection.query_prepared(&stmt, &[&2i32]).await?;
+        let row = res.next().await?.expect("row");
+        assert_eq!(row.get::<i32>(0)?, 2);
+        assert_eq!(row.get::<&str>(1)?, "hello");
+        assert_eq!(row.get::<&[u8]>(2)?, &[3u8, 4, 5]);
+        assert_eq!(row.get::<rust_decimal::Decimal>(3)?, dec);
+        assert!(res.next().await?.is_none());
+        drop(res);
+
+        // Stream 2000 rows + early drop via LimitQueryResult + verify connection remains usable
+        let stream = connection
+            .query(
+                "SELECT g::INT4 AS id, 'v_' || g AS label FROM generate_series(1, 2000) g",
+                &[],
+            )
+            .await?;
+        let mut limited = LimitQueryResult::new(stream, 50);
+        let mut count = 0usize;
+        while let Some(row) = limited.next().await? {
+            assert!(row.get::<&str>(1)?.starts_with("v_"));
+            count += 1;
+        }
+        assert_eq!(count, 50);
+        assert!(limited.truncated());
+        drop(limited);
+
+        let mut check = connection.query("SELECT 99::INT4", &[]).await?;
+        assert_eq!(check.next().await?.expect("row").get::<i32>(0)?, 99);
+        drop(check);
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_driver_identifier_and_pg_param_all_variants() -> Result<()> {
+        use super::*;
+        use rsql_driver::{ArrayRef, Driver as DynDriverTrait};
+
+        let driver = Driver;
+        assert_eq!(TypedDriver::identifier(&driver), "postgres");
+        assert_eq!(DynDriverTrait::identifier(&driver), "postgres");
+        assert_eq!(format!("{driver:?}"), "Driver");
+        assert!(PgParam::accepts(&Type::INT4));
+
+        let bytes = [1u8, 2, 3];
+        let arr = [Value::I32(1)];
+        let json_map = Value::from(json!({"k": 1}));
+        let cases: &[(ValueRef<'_>, Type)] = &[
+            (ValueRef::Null, Type::TEXT),
+            (ValueRef::Bool(true), Type::BOOL),
+            (ValueRef::I8(-8), Type::INT2),
+            (ValueRef::I16(-16), Type::INT2),
+            (ValueRef::I32(-32), Type::INT4),
+            (ValueRef::I64(-64), Type::INT8),
+            (ValueRef::I128(-128), Type::TEXT),
+            (ValueRef::U8(8), Type::INT2),
+            (ValueRef::U16(16), Type::INT4),
+            (ValueRef::U32(32), Type::OID),
+            (ValueRef::U64(64), Type::INT8),
+            (ValueRef::U128(128), Type::TEXT),
+            (ValueRef::F32(1.5), Type::FLOAT4),
+            (ValueRef::F64(2.5), Type::FLOAT8),
+            (ValueRef::Str("hello"), Type::TEXT),
+            (ValueRef::Bytes(&bytes), Type::BYTEA),
+            (
+                ValueRef::Decimal(rust_decimal::Decimal::new(1234, 2)),
+                Type::NUMERIC,
+            ),
+            (ValueRef::Date(Date::constant(2024, 6, 15)), Type::DATE),
+            (ValueRef::Time(Time::constant(12, 34, 56, 0)), Type::TIME),
+            (
+                ValueRef::DateTime(DateTime::constant(2024, 6, 15, 12, 34, 56, 0)),
+                Type::TIMESTAMP,
+            ),
+            (ValueRef::Uuid(uuid::Uuid::nil()), Type::UUID),
+            (ValueRef::Array(ArrayRef::Borrowed(&arr)), Type::TEXT),
+            (json_map.as_ref(), Type::TEXT),
+        ];
+
+        for (val, ty) in cases {
+            let mut buf = BytesMut::new();
+            let res = PgParam(val.clone())
+                .to_sql_checked(ty, &mut buf)
+                .map_err(|e| Error::ConversionError(e.to_string()))?;
+            if val.is_null() {
+                assert!(matches!(res, IsNull::Yes));
+            } else {
+                assert!(matches!(res, IsNull::No));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connect_errors() {
+        use super::*;
+        use rsql_driver::Driver as DynDriverTrait;
+
+        let driver = Driver;
+        assert!(matches!(
+            TypedDriver::connect(&driver, "not a url").await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            DynDriverTrait::connect(&driver, "not a url").await,
+            Err(InvalidUrl(_))
+        ));
+        assert!(matches!(
+            Connection::new("postgres://postgres@127.0.0.1:1/db", None).await,
+            Err(Error::Connection(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_prepared_dialect_and_errors() -> Result<()> {
+        use super::*;
+        use sqlparser::parser::Parser;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        assert!(format!("{conn:?}").contains("Connection"));
+        assert!(conn.is_healthy().await);
+
+        let _ = conn
+            .execute_batch("CREATE TABLE p_test (id INT4 PRIMARY KEY, label TEXT);")
+            .await?;
+
+        let ins = conn
+            .prepare("INSERT INTO p_test (id, label) VALUES (?, ?)")
+            .await?;
+        let ins2 = conn
+            .prepare("INSERT INTO p_test (id, label) VALUES (?, ?)")
+            .await?;
+        assert_eq!(ins.effective_sql(), ins2.effective_sql());
+        let affected = conn
+            .execute_prepared_refs(&ins, &[ValueRef::I32(1), ValueRef::Str("one")])
+            .await?;
+        assert_eq!(affected, 1);
+
+        let dialect = conn.dialect();
+        for (sql, expected) in [
+            ("SELECT 1", StatementMetadata::Query),
+            (
+                "INSERT INTO p_test VALUES (2, 'two')",
+                StatementMetadata::DML,
+            ),
+            ("CREATE TABLE t2 (id INT)", StatementMetadata::DDL),
+            (
+                "CREATE EXTENSION IF NOT EXISTS pgcrypto",
+                StatementMetadata::DDL,
+            ),
+            (
+                "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
+                StatementMetadata::DDL,
+            ),
+            ("SHOW ALL", StatementMetadata::Unknown),
+        ] {
+            let stmts = Parser::parse_sql(dialect.as_ref(), sql)
+                .map_err(|e| Error::ConversionError(e.to_string()))?;
+            if let Some(stmt) = stmts.first() {
+                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
+            }
+        }
+
+        let mut div_qr = conn
+            .query_refs("SELECT 1 / (g - 2) FROM generate_series(1, 5) g", &[])
+            .await?;
+        let mut saw_div_err = false;
+        loop {
+            match div_qr.next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(err) => {
+                    assert_eq!(err.sqlstate(), Some("22012"));
+                    saw_div_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_div_err);
+        drop(div_qr);
+
+        assert!(conn.prepare("SELECT FROM").await.is_err());
+        assert!(conn.execute_batch("INVALID SQL").await.is_err());
+
+        conn.close().await?;
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_extended_types_nulls_extras_and_unsupported() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        let sql = r#"
+            SELECT
+                '67e5501c-a4aa-4262-8fb4-62e25b247b4f'::uuid,
+                ARRAY['67e5501c-a4aa-4262-8fb4-62e25b247b4f'::uuid],
+                42::oid,
+                ARRAY[1::oid, 2::oid],
+                'A'::"char",
+                '{"a":1}'::jsonb,
+                ARRAY['{"a":1}'::json, '{"b":2}'::json],
+                ARRAY['{"a":1}'::jsonb],
+                ARRAY['\x0102'::bytea],
+                ARRAY['2024-01-01'::date],
+                ARRAY['01:02:03'::time],
+                ARRAY['2024-01-01 01:02:03'::timestamp],
+                ARRAY[now()],
+                NULL::bit(3),
+                NULL::json,
+                NULL::"char",
+                NULL::timestamptz,
+                NULL::timestamptz[],
+                NULL::int4[]
+        "#;
+        let mut qr = conn.query_refs(sql, &[]).await?;
+        assert!(format!("{qr:?}").contains("PostgresQueryResult"));
+        assert!(qr.current_row().is_none());
+        if let Some(row) = qr.next().await? {
+            assert_eq!(row.schema().len(), 19);
+            assert_eq!(row.len(), 19);
+            for idx in 0..13 {
+                assert!(!row.get_ref(idx)?.is_null(), "col {idx} should not be null");
+            }
+            for idx in 13..19 {
+                assert_eq!(
+                    row.get_ref(idx)?,
+                    ValueRef::Null,
+                    "col {idx} should be null"
+                );
+            }
+            assert!(row.get_ref(99).is_err());
+        }
+        assert!(qr.next().await?.is_none());
+        assert!(qr.next().await?.is_none());
+        drop(qr);
+
+        let mut extra_qr = conn
+            .query_refs(
+                "SELECT B'10'::bit(2), '{\"k\":1}'::json, 'X'::\"char\" FROM generate_series(1, 2)",
+                &[],
+            )
+            .await?;
+        let mut extra_rows = 0usize;
+        while let Some(row) = extra_qr.next().await? {
+            assert_eq!(row.get_ref(0)?, ValueRef::Str("10"));
+            assert!(!row.get_ref(1)?.is_null());
+            assert_eq!(row.get_ref(2)?, ValueRef::Str("X"));
+            extra_rows += 1;
+        }
+        assert_eq!(extra_rows, 2);
+        drop(extra_qr);
+
+        let mut xml_qr = conn.query_refs("SELECT '<a>b</a>'::xml AS x", &[]).await?;
+        if let Some(row) = xml_qr.next().await? {
+            assert!(matches!(
+                row.get_ref(0),
+                Err(Error::UnsupportedColumnType { .. })
+            ));
+        }
+        drop(xml_qr);
+
+        conn.close().await?;
         Ok(())
     }
 }

@@ -2,8 +2,8 @@ use indoc::indoc;
 use regex::Regex;
 use rsql_driver::Error::IoError;
 use rsql_driver::{
-    Catalog, Column, Connection, ForeignKey, Index, Metadata, PrimaryKey, Result, Schema, Table,
-    Value, View,
+    Catalog, Column, Connection, ConnectionExt, ForeignKey, Index, Metadata, PrimaryKey,
+    QueryResultExt, Result, Schema, Table, ValueRef, View,
 };
 
 pub(crate) async fn get_metadata(connection: &mut dyn Connection) -> Result<Metadata> {
@@ -15,7 +15,7 @@ pub(crate) async fn get_metadata(connection: &mut dyn Connection) -> Result<Meta
 }
 
 async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metadata) -> Result<()> {
-    let mut catalogs = vec![];
+    let mut catalogs = Vec::new();
     let sql = indoc! { r"
         SELECT
             catalog_name,
@@ -29,15 +29,12 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
     "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let catalog_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let current = matches!(row.get(1), Some(Value::Bool(true)));
-        let catalog = Catalog::new(catalog_name, current);
-        catalogs.push(catalog);
+    while let Some(row) = query_result.next().await? {
+        let catalog_name = row.get_ref(0)?.to_string();
+        let current = matches!(row.get_ref(1)?, ValueRef::Bool(true));
+        catalogs.push(Catalog::new(catalog_name, current));
     }
+    drop(query_result);
 
     for mut catalog in catalogs {
         retrieve_schemas(connection, &mut catalog).await?;
@@ -48,7 +45,7 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
 }
 
 async fn retrieve_schemas(connection: &mut dyn Connection, catalog: &mut Catalog) -> Result<()> {
-    let mut schemas = vec![];
+    let mut schemas = Vec::new();
     let sql = indoc! { r"
         SELECT
             schema_name,
@@ -64,15 +61,12 @@ async fn retrieve_schemas(connection: &mut dyn Connection, catalog: &mut Catalog
     "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let schema_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let current = matches!(row.get(1), Some(Value::Bool(true)));
-        let schema = Schema::new(schema_name, current);
-        schemas.push(schema);
+    while let Some(row) = query_result.next().await? {
+        let schema_name = row.get_ref(0)?.to_string();
+        let current = matches!(row.get_ref(1)?, ValueRef::Bool(true));
+        schemas.push(Schema::new(schema_name, current));
     }
+    drop(query_result);
 
     for mut schema in schemas {
         if schema.current() {
@@ -112,41 +106,32 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let view_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let column_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let column_type = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let not_null = match row.get(3) {
-            Some(value) => value.to_string() == "NO",
-            None => continue,
-        };
-        let default_value = match row.get(4) {
-            Some(value) => {
-                if value.is_null() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            None => continue,
-        };
+    while let Some(row) = query_result.next().await? {
+        let view_name_ref = row.get_ref(0)?;
+        let column_name = row.get_ref(1)?.to_string();
+        let column_type = row.get_ref(2)?.to_string();
+        let not_null = row.get_ref(3)?.as_str() == Some("NO");
+        let default_ref = row.get_ref(4)?;
+        let default_value = (!default_ref.is_null()).then(|| default_ref.to_string());
 
         let column = Column::new(column_name, column_type, not_null, default_value);
-        if let Some(view) = schema.get_view_mut(&view_name) {
-            view.add_column(column);
+        if let Some(view_name) = view_name_ref.as_str() {
+            if let Some(view) = schema.get_view_mut(view_name) {
+                view.add_column(column);
+            } else {
+                let mut view = View::new(view_name);
+                view.add_column(column);
+                schema.add_view(view);
+            }
         } else {
-            let mut view = View::new(view_name);
-            view.add_column(column);
-            schema.add_view(view);
+            let view_name = view_name_ref.to_string();
+            if let Some(view) = schema.get_view_mut(&view_name) {
+                view.add_column(column);
+            } else {
+                let mut view = View::new(view_name);
+                view.add_column(column);
+                schema.add_view(view);
+            }
         }
     }
 
@@ -172,41 +157,32 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let column_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let column_type = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let not_null = match row.get(3) {
-            Some(value) => value.to_string() == "NO",
-            None => continue,
-        };
-        let default_value = match row.get(4) {
-            Some(value) => {
-                if value.is_null() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
-            }
-            None => continue,
-        };
+    while let Some(row) = query_result.next().await? {
+        let table_name_ref = row.get_ref(0)?;
+        let column_name = row.get_ref(1)?.to_string();
+        let column_type = row.get_ref(2)?.to_string();
+        let not_null = row.get_ref(3)?.as_str() == Some("NO");
+        let default_ref = row.get_ref(4)?;
+        let default_value = (!default_ref.is_null()).then(|| default_ref.to_string());
 
         let column = Column::new(column_name, column_type, not_null, default_value);
-        if let Some(table) = schema.get_mut(&table_name) {
-            table.add_column(column);
+        if let Some(table_name) = table_name_ref.as_str() {
+            if let Some(table) = schema.get_mut(table_name) {
+                table.add_column(column);
+            } else {
+                let mut table = Table::new(table_name);
+                table.add_column(column);
+                schema.add(table);
+            }
         } else {
-            let mut table = Table::new(table_name);
-            table.add_column(column);
-            schema.add(table);
+            let table_name = table_name_ref.to_string();
+            if let Some(table) = schema.get_mut(&table_name) {
+                table.add_column(column);
+            } else {
+                let mut table = Table::new(table_name);
+                table.add_column(column);
+                schema.add(table);
+            }
         }
     }
 
@@ -229,37 +205,37 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
     let mut query_result = connection.query(sql, &[]).await?;
     let regex = Regex::new(r"\((.*?)\)").map_err(|error| IoError(error.to_string()))?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let table_name_ref = row.get_ref(0)?;
+        let index_name = row.get_ref(1)?.to_string();
+        let sql_ref = row.get_ref(2)?;
+        let ValueRef::Bool(unique) = row.get_ref(3)? else {
+            continue;
         };
-        let index_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let columns = match row.get(2) {
-            Some(value) => {
-                let sql = value.to_string();
-                let mut columns: Vec<String> = Vec::new();
 
-                for captures in regex.captures_iter(sql.as_str()) {
-                    let column_string = &captures[1];
-                    for column in column_string.split(", ") {
-                        columns.push(column.to_string());
-                    }
+        let mut columns: Vec<String> = Vec::new();
+        let sql_owned;
+        let sql_str = if let Some(s) = sql_ref.as_str() {
+            s
+        } else {
+            sql_owned = sql_ref.to_string();
+            sql_owned.as_str()
+        };
+        for captures in regex.captures_iter(sql_str) {
+            if let Some(matched) = captures.get(1) {
+                for column in matched.as_str().split(", ") {
+                    columns.push(column.to_string());
                 }
-
-                columns
             }
-            None => continue,
-        };
-        let unique = match row.get(3) {
-            Some(Value::Bool(value)) => *value,
-            _ => continue,
-        };
+        }
 
-        if let Some(table) = schema.get_mut(table_name) {
+        let table = if let Some(name) = table_name_ref.as_str() {
+            schema.get_mut(name)
+        } else {
+            let owned = table_name_ref.to_string();
+            schema.get_mut(&owned)
+        };
+        if let Some(table) = table {
             let index = Index::new(index_name, columns, unique);
             table.add_index(index);
         }
@@ -290,20 +266,15 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let table_name_ref = row.get_ref(0)?;
+        let table = if let Some(name) = table_name_ref.as_str() {
+            schema.get_mut(name)
+        } else {
+            let owned = table_name_ref.to_string();
+            schema.get_mut(&owned)
         };
-        let constraint_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let column_name = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let Some(table) = schema.get_mut(table_name) else {
+        let Some(table) = table else {
             continue;
         };
 
@@ -311,6 +282,8 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
             continue;
         }
 
+        let constraint_name = row.get_ref(1)?.to_string();
+        let column_name = row.get_ref(2)?.to_string();
         let pk = PrimaryKey::new(constraint_name, vec![column_name], false);
         table.set_primary_key(pk);
     }
@@ -345,34 +318,34 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
         "};
     let mut query_result = connection.query(sql, &[]).await?;
 
-    while let Some(row) = query_result.next().await {
-        let table_name = match row.first() {
-            Some(value) => value.to_string(),
-            None => continue,
+    while let Some(row) = query_result.next().await? {
+        let table_name_ref = row.get_ref(0)?;
+        let table = if let Some(name) = table_name_ref.as_str() {
+            schema.get_mut(name)
+        } else {
+            let owned = table_name_ref.to_string();
+            schema.get_mut(&owned)
         };
-        let constraint_name = match row.get(1) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let column_name = match row.get(2) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let referenced_table = match row.get(3) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let referenced_column = match row.get(4) {
-            Some(value) => value.to_string(),
-            None => continue,
-        };
-        let Some(table) = schema.get_mut(table_name) else {
+        let Some(table) = table else {
             continue;
         };
 
-        if table.get_foreign_key(&constraint_name).is_some() {
+        let constraint_name_ref = row.get_ref(1)?;
+        let exists = if let Some(name) = constraint_name_ref.as_str() {
+            table.get_foreign_key(name).is_some()
+        } else {
+            table
+                .get_foreign_key(constraint_name_ref.to_string())
+                .is_some()
+        };
+        if exists {
             continue;
         }
+
+        let constraint_name = constraint_name_ref.to_string();
+        let column_name = row.get_ref(2)?.to_string();
+        let referenced_table = row.get_ref(3)?.to_string();
+        let referenced_column = row.get_ref(4)?.to_string();
 
         let fk = ForeignKey::new(
             constraint_name,
@@ -477,6 +450,259 @@ mod test {
         assert!(!pk.inferred());
 
         connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_metadata_views_foreign_keys_defaults_indexes_and_schemas() -> Result<()> {
+        let driver = crate::Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+
+        let _ = connection
+            .execute("CREATE SCHEMA secondary_schema", &[])
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE TABLE parents ( \
+                    id INTEGER PRIMARY KEY, \
+                    code VARCHAR NOT NULL DEFAULT 'default_code', \
+                    tag VARCHAR \
+                )",
+                &[],
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE INDEX parents_code_tag_idx ON parents (code, tag)",
+                &[],
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE TABLE children ( \
+                    id INTEGER, \
+                    sub_id INTEGER, \
+                    parent_id INTEGER REFERENCES parents(id), \
+                    PRIMARY KEY (id, sub_id) \
+                )",
+                &[],
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE VIEW parent_summary AS SELECT id, code, tag FROM parents",
+                &[],
+            )
+            .await?;
+
+        let metadata = connection.metadata().await?;
+        let catalog = metadata.current_catalog().expect("catalog");
+        assert!(catalog.schemas().len() >= 2);
+        let schema = catalog.current_schema().expect("schema");
+
+        let parents = schema.get("parents").expect("parents");
+        let code_col = parents.get_column("code").expect("code");
+        assert!(code_col.not_null());
+        assert!(code_col.default().is_some());
+        let idx = parents.get_index("parents_code_tag_idx").expect("idx");
+        assert!(!idx.unique());
+        assert_eq!(idx.columns(), &["code".to_string(), "tag".to_string()]);
+
+        let children = schema.get("children").expect("children");
+        let pk = children.primary_key().expect("pk");
+        assert_eq!(pk.columns(), &["id".to_string()]);
+        assert_eq!(children.foreign_keys().len(), 1);
+
+        let view = schema.get_view("parent_summary").expect("view");
+        assert_eq!(view.columns().len(), 3);
+        assert!(view.get_column("id").is_some());
+        assert!(view.get_column("code").is_some());
+        assert!(view.get_column("tag").is_some());
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    fn mock_metadata_query_tables_and_views(sql: &str) -> Option<rsql_driver::MemoryQueryResult> {
+        use rsql_driver::{MemoryQueryResult, Value};
+        let cols5 = vec![
+            "table_name".to_string(),
+            "column_name".to_string(),
+            "data_type".to_string(),
+            "is_nullable".to_string(),
+            "column_default".to_string(),
+        ];
+        if sql.contains("current_catalog") {
+            Some(MemoryQueryResult::new(
+                vec!["catalog_name".to_string(), "current_catalog".to_string()],
+                vec![vec![Value::String("mem".to_string()), Value::Bool(true)]],
+            ))
+        } else if sql.contains("current_schema") && sql.contains("information_schema.schemata") {
+            Some(MemoryQueryResult::new(
+                vec!["schema_name".to_string(), "current_schema".to_string()],
+                vec![vec![Value::String("main".to_string()), Value::Bool(true)]],
+            ))
+        } else if sql.contains("table_type = 'VIEW'") {
+            Some(MemoryQueryResult::new(
+                cols5,
+                vec![
+                    vec![
+                        Value::I64(2),
+                        Value::String("v1".to_string()),
+                        Value::String("INT".to_string()),
+                        Value::String("YES".to_string()),
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::I64(2),
+                        Value::String("v2".to_string()),
+                        Value::String("VARCHAR".to_string()),
+                        Value::String("NO".to_string()),
+                        Value::Null,
+                    ],
+                ],
+            ))
+        } else if sql.contains("information_schema.columns") {
+            Some(MemoryQueryResult::new(
+                cols5,
+                vec![
+                    vec![
+                        Value::I64(1),
+                        Value::String("c1".to_string()),
+                        Value::String("INT".to_string()),
+                        Value::String("NO".to_string()),
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::I64(1),
+                        Value::String("c2".to_string()),
+                        Value::String("INT".to_string()),
+                        Value::String("YES".to_string()),
+                        Value::Null,
+                    ],
+                ],
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn mock_metadata_query_constraints(sql: &str) -> rsql_driver::MemoryQueryResult {
+        use rsql_driver::{MemoryQueryResult, Value};
+        if sql.contains("duckdb_indexes()") {
+            MemoryQueryResult::new(
+                vec![
+                    "table_name".to_string(),
+                    "index_name".to_string(),
+                    "sql".to_string(),
+                    "is_unique".to_string(),
+                ],
+                vec![
+                    vec![
+                        Value::I64(1),
+                        Value::String("skip_idx".to_string()),
+                        Value::String("CREATE INDEX i ON t (c1)".to_string()),
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::I64(1),
+                        Value::String("num_idx".to_string()),
+                        Value::I64(123),
+                        Value::Bool(true),
+                    ],
+                    vec![
+                        Value::String("ghost_table".to_string()),
+                        Value::String("ghost_idx".to_string()),
+                        Value::String("CREATE INDEX g ON ghost (a)".to_string()),
+                        Value::Bool(false),
+                    ],
+                ],
+            )
+        } else if sql.contains("tc.constraint_type = 'PRIMARY KEY'") {
+            MemoryQueryResult::new(
+                vec![
+                    "table_name".to_string(),
+                    "constraint_name".to_string(),
+                    "column_name".to_string(),
+                ],
+                vec![
+                    vec![
+                        Value::String("ghost_table".to_string()),
+                        Value::String("pk_ghost".to_string()),
+                        Value::String("id".to_string()),
+                    ],
+                    vec![
+                        Value::I64(1),
+                        Value::String("pk_1".to_string()),
+                        Value::String("c1".to_string()),
+                    ],
+                    vec![
+                        Value::I64(1),
+                        Value::String("pk_1".to_string()),
+                        Value::String("c2".to_string()),
+                    ],
+                ],
+            )
+        } else {
+            MemoryQueryResult::new(
+                vec![
+                    "table_name".to_string(),
+                    "constraint_name".to_string(),
+                    "column_name".to_string(),
+                    "referenced_table_name".to_string(),
+                    "referenced_column_name".to_string(),
+                ],
+                vec![
+                    vec![
+                        Value::String("ghost_table".to_string()),
+                        Value::String("fk_ghost".to_string()),
+                        Value::String("c1".to_string()),
+                        Value::String("1".to_string()),
+                        Value::String("c1".to_string()),
+                    ],
+                    vec![
+                        Value::I64(1),
+                        Value::I64(99),
+                        Value::String("c1".to_string()),
+                        Value::String("1".to_string()),
+                        Value::String("c1".to_string()),
+                    ],
+                    vec![
+                        Value::I64(1),
+                        Value::I64(99),
+                        Value::String("c2".to_string()),
+                        Value::String("1".to_string()),
+                        Value::String("c2".to_string()),
+                    ],
+                ],
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_metadata_non_string_and_duplicate_fallback_paths() -> Result<()> {
+        use rsql_driver::MockConnection;
+
+        let mut mock = MockConnection::new();
+        mock.expect_query().returning(|sql, _params| {
+            let result = mock_metadata_query_tables_and_views(sql)
+                .unwrap_or_else(|| mock_metadata_query_constraints(sql));
+            Ok(Box::pin(result))
+        });
+
+        let metadata = get_metadata(&mut mock).await?;
+        let schema = metadata
+            .current_catalog()
+            .expect("catalog")
+            .current_schema()
+            .expect("schema");
+        let table = schema.get("1").expect("table 1");
+        assert_eq!(table.columns().len(), 2);
+        assert_eq!(table.indexes().len(), 1);
+        assert!(table.primary_key().is_some());
+        assert_eq!(table.foreign_keys().len(), 1);
+        let view = schema.get_view("2").expect("view 2");
+        assert_eq!(view.columns().len(), 2);
         Ok(())
     }
 }

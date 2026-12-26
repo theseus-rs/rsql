@@ -1,4 +1,5 @@
 [package]
+autobenches = false
 authors.workspace = true
 categories = ["database"]
 description = "Collection of SQL drivers for databases, structured files, compression, and remote data sources"
@@ -16,7 +17,7 @@ workspace = true
 
 [dependencies]
 file_type = { workspace = true }
-rsql_driver = { path = "../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../rsql_driver", version = "0.21.0", features = ["full"] }
 rsql_driver_arrow = { path = "../drivers/arrow", optional = true, version = "0.21.0" }
 rsql_driver_avro = { path = "../drivers/avro", optional = true, version = "0.21.0" }
 rsql_driver_brotli = { path = "../drivers/brotli", optional = true, version = "0.21.0" }
@@ -66,9 +67,11 @@ tracing = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
+criterion = { workspace = true, features = ["async_tokio"] }
 indoc = { workspace = true }
 rsql_driver_file = { path = "../drivers/file", version = "0.21.0" }
 rsql_driver_test_utils = { path = "../drivers/test_utils", version = "0.21.0" }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
 [features]
@@ -249,3 +252,7 @@ tls-rustls-ring = [
 [package.metadata.docs.rs]
 features = []
 targets = ["x86_64-unknown-linux-gnu"]
+
+[[bench]]
+harness = false
+name = "drivers_bench"

@@ -14,20 +14,18 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 file_type = { workspace = true }
 indexmap = { workspace = true }
 polars = { workspace = true, features = ["json", "lazy"] }
 polars-sql = { workspace = true }
 quick-xml = { workspace = true, features = ["serde"] }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
 rsql_driver_polars = { path = "../polars", version = "0.21.0" }
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { workspace = true }
 url = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 indoc = { workspace = true }
