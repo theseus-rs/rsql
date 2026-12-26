@@ -334,6 +334,13 @@ mod tests {
     use rsql_driver::{ConnectionExt, QueryResultExt, Value};
     use rsql_driver_test_utils::dataset_url;
 
+    fn excel_file_url(path: &std::path::Path) -> String {
+        Url::from_file_path(path)
+            .expect("valid file path")
+            .as_str()
+            .replacen("file://", "excel://", 1)
+    }
+
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in data {
@@ -500,6 +507,7 @@ mod tests {
         let mut conn = rsql_driver::Driver::connect(&driver, &url_with_params)
             .await
             .expect("connect");
+        assert!(conn.url().contains("infer_schema_length=50"));
         let mut res = conn
             .query("SELECT id, name FROM users ORDER BY id", &[])
             .await
@@ -518,10 +526,13 @@ mod tests {
         drop(res);
         conn.close().await.expect("close");
 
-        let url_no_header = format!("{base_url}?has_header=false");
+        let url_no_header = format!(
+            "{base_url}?has_header=false&infer_schema_length=0&skip_rows=1&skip_rows_after_header=0"
+        );
         let mut conn2 = rsql_driver::Driver::connect(&driver, &url_no_header)
             .await
             .expect("no header");
+        assert!(conn2.url().contains("has_header=false"));
         let mut res2 = conn2
             .query("SELECT A, B FROM users", &[])
             .await
@@ -532,12 +543,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("rsql_multi_{}.xlsx", std::process::id()));
         write_multi_sheet_xlsx(&tmp);
-        let tmp_str = tmp.to_string_lossy().replace('\\', "/");
-        let multi_url = if tmp_str.starts_with('/') {
-            format!("excel://{tmp_str}")
-        } else {
-            format!("excel:///{tmp_str}")
-        };
+        let multi_url = excel_file_url(&tmp);
         let mut mconn = rsql_driver::Driver::connect(&driver, &multi_url)
             .await
             .expect("multi connect");
@@ -727,6 +733,30 @@ mod tests {
             &DataType::Float64
         );
         assert_eq!(df.column("str_col").expect("c4").dtype(), &DataType::String);
+
+        // Verify has_header=false with skip_rows generates A..E columns
+        let df_no_header = range_to_dataframe(&range, false, 1, 0).expect("no header df");
+        assert_eq!(df_no_header.height(), 6);
+        assert_eq!(
+            df_no_header.column("A").expect("A").dtype(),
+            &DataType::Null
+        );
+        assert_eq!(
+            df_no_header.column("B").expect("B").dtype(),
+            &DataType::Boolean
+        );
+        assert_eq!(
+            df_no_header.column("C").expect("C").dtype(),
+            &DataType::Int64
+        );
+        assert_eq!(
+            df_no_header.column("D").expect("D").dtype(),
+            &DataType::Float64
+        );
+        assert_eq!(
+            df_no_header.column("E").expect("E").dtype(),
+            &DataType::String
+        );
 
         // Verify null cell in String column as well
         let mut range2: Range<Data> = Range::new((0, 0), (2, 0));

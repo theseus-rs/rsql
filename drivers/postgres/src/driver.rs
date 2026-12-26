@@ -706,6 +706,17 @@ mod test {
         assert!(res.next().await?.is_none());
         drop(res);
 
+        let mut param_qr = connection
+            .query("SELECT ?::INT4, ?::TEXT", &[&7i32, &"ok"])
+            .await?;
+        let row = param_qr.next().await?.expect("row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(7), Value::String("ok".to_string())]
+        );
+        assert!(param_qr.next().await?.is_none());
+        drop(param_qr);
+
         // Stream 2000 rows + early drop via LimitQueryResult + verify connection remains usable
         let stream = connection
             .query(
@@ -915,18 +926,20 @@ mod test {
                 NULL::"char",
                 NULL::timestamptz,
                 NULL::timestamptz[],
-                NULL::int4[]
+                NULL::int4[],
+                NULL::text,
+                NULL::bytea
         "#;
         let mut qr = conn.query_refs(sql, &[]).await?;
         assert!(format!("{qr:?}").contains("PostgresQueryResult"));
         assert!(qr.current_row().is_none());
         if let Some(row) = qr.next().await? {
-            assert_eq!(row.schema().len(), 19);
-            assert_eq!(row.len(), 19);
+            assert_eq!(row.schema().len(), 21);
+            assert_eq!(row.len(), 21);
             for idx in 0..13 {
                 assert!(!row.get_ref(idx)?.is_null(), "col {idx} should not be null");
             }
-            for idx in 13..19 {
+            for idx in 13..21 {
                 assert_eq!(
                     row.get_ref(idx)?,
                     ValueRef::Null,

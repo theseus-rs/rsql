@@ -162,4 +162,36 @@ mod tests {
         assert!(matches!(result, Err(IoError(message)) if message.contains("shorter")));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_missing_widths_invalid_widths_and_mismatched_headers() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"abcd\n").unwrap();
+        let base = Url::from_file_path(file.path()).unwrap();
+
+        // Missing widths
+        assert!(
+            rsql_driver::Driver::connect(&Driver, base.as_str())
+                .await
+                .is_err()
+        );
+
+        // Invalid widths
+        let mut bad_widths = base.clone();
+        bad_widths.set_query(Some("widths=2,x"));
+        assert!(
+            rsql_driver::Driver::connect(&Driver, bad_widths.as_str())
+                .await
+                .is_err()
+        );
+
+        // Mismatched headers count
+        let mut bad_headers = base.clone();
+        bad_headers.set_query(Some("widths=2,2&headers=only_one"));
+        assert!(
+            rsql_driver::Driver::connect(&Driver, bad_headers.as_str())
+                .await
+                .is_err()
+        );
+    }
 }

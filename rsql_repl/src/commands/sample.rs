@@ -188,4 +188,88 @@ mod tests {
         assert_eq!(parsed[0]["name"], "alice");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_sample_edge_cases_and_timeout() {
+        assert_ne!(Command.args("en"), "");
+
+        let mut metadata = Metadata::default();
+        let mut catalog = Catalog::new("main", true);
+        let mut schema = Schema::new("public", true);
+        schema.add(Table::new("users"));
+        catalog.add(schema);
+        metadata.add(catalog);
+
+        let mut config = Configuration {
+            color: false,
+            results_format: "json".to_string(),
+            query_timeout: Some(std::time::Duration::from_secs(5)),
+            ..Default::default()
+        };
+
+        // Invalid limit and zero limit
+        for bad in ["abc", "0"] {
+            assert!(
+                Command
+                    .execute(CommandOptions {
+                        configuration: &mut config,
+                        command_manager: &CommandManager::default(),
+                        formatter_manager: &FormatterManager::default(),
+                        connection: &mut MockConnection::new(),
+                        history: &DefaultHistory::new(),
+                        input: vec![".sample".to_string(), "users".to_string(), bad.to_string()],
+                        output: &mut Output::default(),
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Unknown object
+        let md_unknown = metadata.clone();
+        let mut conn_unknown = MockConnection::new();
+        conn_unknown
+            .expect_metadata()
+            .returning(move || Ok(md_unknown.clone()));
+        assert!(
+            Command
+                .execute(CommandOptions {
+                    configuration: &mut config,
+                    command_manager: &CommandManager::default(),
+                    formatter_manager: &FormatterManager::default(),
+                    connection: &mut conn_unknown,
+                    history: &DefaultHistory::new(),
+                    input: vec![".sample".to_string(), "missing".to_string()],
+                    output: &mut Output::default(),
+                })
+                .await
+                .is_err()
+        );
+
+        // Default limit + query_timeout
+        let mut conn_ok = MockConnection::new();
+        conn_ok
+            .expect_metadata()
+            .returning(move || Ok(metadata.clone()));
+        conn_ok.expect_query().returning(|sql, _| {
+            assert_eq!(sql, r#"SELECT * FROM "users" LIMIT 5"#);
+            Ok(Box::pin(MemoryQueryResult::new(
+                vec!["id".to_string()],
+                vec![],
+            )))
+        });
+        let mut out = Output::default();
+        Command
+            .execute(CommandOptions {
+                configuration: &mut config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut conn_ok,
+                history: &DefaultHistory::new(),
+                input: vec![".sample".to_string(), "users".to_string()],
+                output: &mut out,
+            })
+            .await
+            .unwrap();
+    }
 }

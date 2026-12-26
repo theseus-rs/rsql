@@ -850,4 +850,37 @@ mod test {
     fn test_suggestion_default() {
         assert!(matches!(Suggestion::default(), Suggestion::Keyword(s) if s == String::new()));
     }
+
+    #[test]
+    fn test_additional_completion_branches() {
+        let completer = ReplCompleter::new(create_mock_metadata());
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        // Empty line returns all candidates
+        let (start, candidates) = completer.complete("", 0, &ctx).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(candidates.len(), CANDIDATES.len());
+
+        // INSERT -> INTO, DELETE -> FROM
+        let (_, ins) = completer.complete("INSERT ", 7, &ctx).unwrap();
+        assert!(ins.iter().any(|c| c.replacement() == "INTO"));
+        let (_, del) = completer.complete("DELETE ", 7, &ctx).unwrap();
+        assert!(del.iter().any(|c| c.replacement() == "FROM"));
+
+        // AS alias and multi-table fallback when neither table matches
+        let (_, as_alias) = completer
+            .complete("SELECT u. FROM users AS u", 9, &ctx)
+            .unwrap();
+        assert!(as_alias.iter().any(|c| c.replacement() == "id"));
+
+        // Comma and BY without previous keyword, and other keyword/symbol fallback
+        let _ = completer.complete(", ", 2, &ctx).unwrap();
+        let _ = completer.complete("BY ", 3, &ctx).unwrap();
+        let _ = completer.complete("AND ", 4, &ctx).unwrap();
+        let _ = completer.complete("; ", 2, &ctx).unwrap();
+        let _ = completer
+            .complete("SELECT unknown FROM users JOIN orders", 14, &ctx)
+            .unwrap();
+    }
 }

@@ -38,3 +38,27 @@ impl rsql_driver::Driver for Driver {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::Driver as _;
+    use rsql_driver_test_utils::dataset_url;
+
+    #[tokio::test]
+    async fn test_file_driver_errors() {
+        let driver = Driver;
+        assert_eq!(driver.identifier(), "file");
+        assert!(!driver.supports_file_type(FileType::from_bytes(b"")));
+        assert!(
+            driver
+                .connect("file:///nonexistent_rsql_test_file")
+                .await
+                .is_err()
+        );
+
+        let url = dataset_url("file", "users.csv");
+        // Without a CSV driver registered, connect returns unsupported media type error
+        drop(driver.connect(&url).await);
+    }
+}

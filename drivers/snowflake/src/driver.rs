@@ -1202,11 +1202,10 @@ mod test {
             .to_pem()
             .map_err(|error| IoError(error.to_string()))?;
 
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        let priv_path = dir.join(format!("rsql_sf_priv_{pid}.pem"));
-        let pub_path = dir.join(format!("rsql_sf_pub_{pid}.pem"));
-        let bad_path = dir.join(format!("rsql_sf_bad_{pid}.pem"));
+        let dir = tempfile::tempdir()?;
+        let priv_path = dir.path().join("priv.pem");
+        let pub_path = dir.path().join("pub.pem");
+        let bad_path = dir.path().join("bad.pem");
         std::fs::write(&priv_path, &priv_pem)?;
         std::fs::write(&pub_path, &pub_pem)?;
         std::fs::write(&bad_path, "not-a-pem")?;
@@ -1230,10 +1229,7 @@ mod test {
         assert_eq!(conn.jwt_expires_at, initial_expiry);
 
         // Missing public key file on disk (private key exists)
-        let missing_pub = make_url(
-            &priv_path,
-            &dir.join(format!("rsql_sf_nonexistent_{pid}.pem")),
-        )?;
+        let missing_pub = make_url(&priv_path, &dir.path().join("nonexistent.pem"))?;
         assert!(SnowflakeConnection::new(&missing_pub, None).is_err());
 
         // Malformed private key PEM on disk
@@ -1243,11 +1239,16 @@ mod test {
         // Malformed public key PEM on disk
         let bad_pub = make_url(&priv_path, &bad_path)?;
         assert!(SnowflakeConnection::new(&bad_pub, None).is_err());
-
-        std::fs::remove_file(&priv_path)?;
-        std::fs::remove_file(&pub_path)?;
-        std::fs::remove_file(&bad_path)?;
         Ok(())
+    }
+
+    async fn mount_statement_once(mock: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path("/api/v2/statements"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(mock)
+            .await;
     }
 
     #[tokio::test]
@@ -1263,109 +1264,94 @@ mod test {
 
         connection.set_base_url(&mock.uri());
 
-        // Execute: HTTP 500
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(500))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        // Execute: HTTP 500, non-JSON, missing row count, non-numeric row count
+        mount_statement_once(&mock, ResponseTemplate::new(500)).await;
         assert!(connection.execute("DELETE FROM t", &[&1i32]).await.is_err());
 
-        // Execute: non-JSON response
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_string("not-json"),
+        )
+        .await;
         assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
 
-        // Execute: missing row count
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({"data": []})),
+        )
+        .await;
         assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
 
-        // Execute: non-numeric row count
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [["nan"]]})))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({"data": [["nan"]]})),
+        )
+        .await;
         assert!(connection.execute("DELETE FROM t", &[]).await.is_err());
 
-        // Query: HTTP 500
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(500))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        // Query: HTTP 500, invalid JSON, missing handle/partitionInfo/rowType/data
+        mount_statement_once(&mock, ResponseTemplate::new(500)).await;
         assert!(connection.query("SELECT 1", &[]).await.is_err());
 
-        // Query: invalid JSON
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_string("not-json"),
+        )
+        .await;
         assert!(connection.query("SELECT 1", &[]).await.is_err());
 
-        // Query: missing statementHandle
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({"data": []})),
+        )
+        .await;
         assert!(connection.query("SELECT 1", &[]).await.is_err());
 
-        // Query: missing partitionInfo
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({
                 "statementHandle": "h",
                 "resultSetMetaData": { "rowType": [] },
                 "data": []
-            })))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+            })),
+        )
+        .await;
         assert!(connection.query("SELECT 1", &[]).await.is_err());
 
-        // Query: missing rowType
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({
                 "statementHandle": "h",
                 "resultSetMetaData": { "partitionInfo": [{}] },
                 "data": []
-            })))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+            })),
+        )
+        .await;
+        assert!(connection.query("SELECT 1", &[]).await.is_err());
+
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "statementHandle": "h",
+                "resultSetMetaData": { "partitionInfo": [{}], "rowType": [] }
+            })),
+        )
+        .await;
         assert!(connection.query("SELECT 1", &[]).await.is_err());
 
         // Query: single partition (fetcher = None)
-        Mock::given(method("POST"))
-            .and(path("/api/v2/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({
                 "statementHandle": "h",
                 "resultSetMetaData": {
                     "partitionInfo": [{"rowCount": 1}],
                     "rowType": [{"name": "txt", "type": "text", "scale": null}]
                 },
                 "data": [["only"]]
-            })))
-            .up_to_n_times(1)
-            .mount(&mock)
-            .await;
+            })),
+        )
+        .await;
         let mut res = connection.query("SELECT 'only'", &[]).await?;
         let row = res
             .next()

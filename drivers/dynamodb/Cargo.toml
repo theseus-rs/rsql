@@ -25,6 +25,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+jiff = { workspace = true }
 rust_decimal = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["dynamodb"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
