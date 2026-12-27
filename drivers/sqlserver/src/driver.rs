@@ -355,6 +355,16 @@ fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) -> Re
                 query.bind(v.to_string());
             }
         }
+        ValueRef::Timestamp(ts) => {
+            if let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp(
+                ts.as_second(),
+                ts.subsec_nanosecond().cast_unsigned(),
+            ) {
+                query.bind(utc.fixed_offset());
+            } else {
+                query.bind(ts.to_string());
+            }
+        }
         ValueRef::Uuid(v) => query.bind(*v),
         _ => query.bind(value.to_string()),
     }

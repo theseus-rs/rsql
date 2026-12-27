@@ -28,65 +28,364 @@ use sqlparser::parser::Parser;
 /// [`Driver`](crate::Driver) traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Convert `?` placeholders to numbered `$1, $2, ...` placeholders.
+/// Convert `?` placeholders to numbered `$1, $2, ...` placeholders for PostgreSQL.
 ///
-/// Returns [`Cow::Borrowed`] with zero heap allocation when `sql` contains no `?`.
+/// Preserves single-quoted strings (including `''` and PostgreSQL `E'...'` backslash escapes),
+/// double-quoted identifiers (`""`), `--` line comments, nested `/* ... */` block comments,
+/// dollar-quoted strings (`$$...$$` / `$tag$...$tag$`), and PostgreSQL JSONB operators
+/// (`?|`, `?&`, `??` unescaped to `?`, and infix `?` following value expressions).
+///
+/// Returns [`Cow::Borrowed`] with zero heap allocation when `sql` needs no modification.
 #[must_use]
 pub fn convert_to_numbered_placeholders(sql: &str) -> Cow<'_, str> {
-    convert_question_marks(sql, "$")
+    convert_question_marks(sql, "$", true)
 }
 
-/// Convert `?` placeholders to numbered `@P1, @P2, ...` placeholders.
+/// Convert `?` placeholders to numbered `@P1, @P2, ...` placeholders for SQL Server.
 ///
-/// Returns [`Cow::Borrowed`] with zero heap allocation when `sql` contains no `?`.
+/// Preserves single-quoted strings (`''`), double-quoted identifiers (`""`), `--` line comments,
+/// nested `/* ... */` block comments, and dollar-quoted strings.
+///
+/// Returns [`Cow::Borrowed`] with zero heap allocation when `sql` needs no modification.
 #[must_use]
 pub fn convert_to_at_placeholders(sql: &str) -> Cow<'_, str> {
-    convert_question_marks(sql, "@P")
+    convert_question_marks(sql, "@P", false)
 }
 
-fn convert_question_marks<'a>(sql: &'a str, prefix: &str) -> Cow<'a, str> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrevToken {
+    ExpectsExpr,
+    ValueExpr,
+}
+
+fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let next = *bytes.get(start + 1)?;
+    if next == b'$' {
+        return Some(start + 2);
+    }
+    if !(next.is_ascii_alphabetic() || next == b'_' || next >= 0x80) {
+        return None;
+    }
+    let mut j = start + 2;
+    while let Some(&b) = bytes.get(j) {
+        if b == b'$' {
+            return Some(j + 1);
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 {
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_expr_introducing_keyword(word: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "ALL",
+        "AND",
+        "ANY",
+        "ARRAY",
+        "AS",
+        "AT",
+        "BETWEEN",
+        "BOTH",
+        "BY",
+        "CASE",
+        "CAST",
+        "COLLATE",
+        "DEFAULT",
+        "DELETE",
+        "DISTINCT",
+        "DO",
+        "ELSE",
+        "ESCAPE",
+        "EXISTS",
+        "FETCH",
+        "FILTER",
+        "FIRST",
+        "FOR",
+        "FROM",
+        "GLOB",
+        "GROUP",
+        "HAVING",
+        "ILIKE",
+        "IN",
+        "INSERT",
+        "INTERVAL",
+        "INTO",
+        "IS",
+        "JOIN",
+        "LATERAL",
+        "LEADING",
+        "LIKE",
+        "LIMIT",
+        "MATCH",
+        "NEXT",
+        "NOT",
+        "OF",
+        "OFFSET",
+        "ON",
+        "OR",
+        "ORDER",
+        "OVER",
+        "PARTITION",
+        "PASSING",
+        "PLACING",
+        "REGEXP",
+        "RETURN",
+        "RETURNING",
+        "RLIKE",
+        "ROW",
+        "SELECT",
+        "SET",
+        "SIMILAR",
+        "SOME",
+        "THEN",
+        "TO",
+        "TRAILING",
+        "UPDATE",
+        "USING",
+        "VALUE",
+        "VALUES",
+        "WHEN",
+        "WHERE",
+        "WITHIN",
+        "XOR",
+        "ZONE",
+    ];
+    KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
+}
+
+fn scan_single_quoted(bytes: &[u8], start: usize, backslash_escape: bool) -> usize {
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        if backslash_escape && b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn scan_double_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
+            if bytes.get(i + 1) == Some(&b'"') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1u32;
+    while i < bytes.len() && depth > 0 {
+        match (bytes.get(i), bytes.get(i + 1)) {
+            (Some(b'/'), Some(b'*')) => {
+                depth += 1;
+                i += 2;
+            }
+            (Some(b'*'), Some(b'/')) => {
+                depth -= 1;
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn scan_dollar_quoted(bytes: &[u8], start: usize, tag_end: usize) -> usize {
+    let Some(tag) = bytes.get(start..tag_end) else {
+        return bytes.len();
+    };
+    let tag_len = tag.len();
+    let mut k = tag_end;
+    while k + tag_len <= bytes.len() {
+        if bytes.get(k..k + tag_len) == Some(tag) {
+            return k + tag_len;
+        }
+        k += 1;
+    }
+    bytes.len()
+}
+
+fn scan_line_comment(bytes: &[u8], start: usize) -> usize {
+    let mut end = start + 2;
+    while let Some(&c) = bytes.get(end) {
+        end += 1;
+        if c == b'\n' {
+            break;
+        }
+    }
+    end
+}
+
+fn scan_dollar_token(bytes: &[u8], start: usize) -> (usize, PrevToken) {
+    if let Some(tag_end) = parse_dollar_tag(bytes, start) {
+        return (
+            scan_dollar_quoted(bytes, start, tag_end),
+            PrevToken::ValueExpr,
+        );
+    }
+    let mut end = start + 1;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    let token = if end > start + 1 {
+        PrevToken::ValueExpr
+    } else {
+        PrevToken::ExpectsExpr
+    };
+    (end, token)
+}
+
+fn scan_word_or_escape_str(
+    sql: &str,
+    bytes: &[u8],
+    start: usize,
+    postgres_mode: bool,
+) -> (usize, PrevToken) {
+    let first = bytes.get(start).copied().unwrap_or_default();
+    if postgres_mode && (first == b'E' || first == b'e') && bytes.get(start + 1) == Some(&b'\'') {
+        return (
+            scan_single_quoted(bytes, start + 1, true),
+            PrevToken::ValueExpr,
+        );
+    }
+    let mut end = start + 1;
+    while bytes
+        .get(end)
+        .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch >= 0x80)
+    {
+        end += 1;
+    }
+    let token = sql.get(start..end).map_or(PrevToken::ValueExpr, |word| {
+        if is_expr_introducing_keyword(word) {
+            PrevToken::ExpectsExpr
+        } else {
+            PrevToken::ValueExpr
+        }
+    });
+    (end, token)
+}
+
+struct PlaceholderRewriter<'a> {
+    prefix: &'a str,
+    postgres_mode: bool,
+    param_index: u32,
+    modified: bool,
+    result: String,
+}
+
+impl PlaceholderRewriter<'_> {
+    fn push_question_mark(
+        &mut self,
+        bytes: &[u8],
+        i: usize,
+        prev_token: PrevToken,
+    ) -> (usize, PrevToken) {
+        if self.postgres_mode {
+            match bytes.get(i + 1) {
+                Some(&op @ (b'|' | b'&')) => {
+                    self.result.push('?');
+                    self.result.push(char::from(op));
+                    return (i + 2, PrevToken::ExpectsExpr);
+                }
+                Some(b'?') => {
+                    self.result.push('?');
+                    self.modified = true;
+                    return (i + 2, PrevToken::ExpectsExpr);
+                }
+                _ if prev_token == PrevToken::ValueExpr => {
+                    self.result.push('?');
+                    return (i + 1, PrevToken::ExpectsExpr);
+                }
+                _ => {}
+            }
+        }
+        self.modified = true;
+        self.param_index += 1;
+        self.result.push_str(self.prefix);
+        let mut buf = itoa::Buffer::new();
+        self.result.push_str(buf.format(self.param_index));
+        (i + 1, PrevToken::ValueExpr)
+    }
+}
+
+fn convert_question_marks<'a>(sql: &'a str, prefix: &str, postgres_mode: bool) -> Cow<'a, str> {
     if !sql.contains('?') {
         return Cow::Borrowed(sql);
     }
 
-    let mut result = String::with_capacity(sql.len() + 16);
-    let mut param_index = 0u32;
-    let mut chars = sql.chars();
-    let mut replaced = false;
+    let bytes = sql.as_bytes();
+    let mut state = PlaceholderRewriter {
+        prefix,
+        postgres_mode,
+        param_index: 0,
+        modified: false,
+        result: String::with_capacity(sql.len() + 16),
+    };
+    let mut prev_token = PrevToken::ExpectsExpr;
+    let mut i = 0usize;
 
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                result.push(ch);
-                for ch in chars.by_ref() {
-                    result.push(ch);
-                    if ch == '\'' {
-                        break;
-                    }
+    while let Some(&b) = bytes.get(i) {
+        let (end, next_token) = match b {
+            b'\'' => (scan_single_quoted(bytes, i, false), PrevToken::ValueExpr),
+            b'"' => (scan_double_quoted(bytes, i), PrevToken::ValueExpr),
+            b'-' if bytes.get(i + 1) == Some(&b'-') => (scan_line_comment(bytes, i), prev_token),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => (scan_block_comment(bytes, i), prev_token),
+            b'$' => scan_dollar_token(bytes, i),
+            b'?' => {
+                let (next_i, tok) = state.push_question_mark(bytes, i, prev_token);
+                prev_token = tok;
+                i = next_i;
+                continue;
+            }
+            c if c.is_ascii_whitespace() => (i + 1, prev_token),
+            b')' | b']' => (i + 1, PrevToken::ValueExpr),
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                scan_word_or_escape_str(sql, bytes, i, postgres_mode)
+            }
+            c if c.is_ascii_digit() => {
+                let mut end = i + 1;
+                while bytes
+                    .get(end)
+                    .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'.')
+                {
+                    end += 1;
                 }
+                (end, PrevToken::ValueExpr)
             }
-            '"' => {
-                result.push(ch);
-                for ch in chars.by_ref() {
-                    result.push(ch);
-                    if ch == '"' {
-                        break;
-                    }
-                }
-            }
-            '?' => {
-                replaced = true;
-                param_index += 1;
-                result.push_str(prefix);
-                let mut buf = itoa::Buffer::new();
-                result.push_str(buf.format(param_index));
-            }
-            _ => result.push(ch),
+            _ => (i + 1, PrevToken::ExpectsExpr),
+        };
+        if let Some(slice) = sql.get(i..end) {
+            state.result.push_str(slice);
         }
+        prev_token = next_token;
+        i = end;
     }
 
-    if replaced {
-        Cow::Owned(result)
+    if state.modified {
+        Cow::Owned(state.result)
     } else {
         Cow::Borrowed(sql)
     }
@@ -1737,6 +2036,102 @@ mod tests {
         assert_eq!(
             convert_to_numbered_placeholders(sql_mixed),
             r#"SELECT "col?" FROM t WHERE a = $1 AND b = '?'"#
+        );
+    }
+
+    #[test]
+    fn test_placeholder_conversion_comments_quotes_and_dollar_quotes() {
+        // Escaped single quotes, Postgres E'...' backslash escapes, and escaped double quotes.
+        assert_eq!(
+            convert_to_numbered_placeholders(
+                "SELECT 'it''s ? here', E'don\\'t ? care', e'\\\\' FROM \"t\"\"?\" WHERE a = ?"
+            ),
+            "SELECT 'it''s ? here', E'don\\'t ? care', e'\\\\' FROM \"t\"\"?\" WHERE a = $1"
+        );
+
+        // Line comments and nested block comments.
+        assert_eq!(
+            convert_to_numbered_placeholders(
+                "SELECT ? -- ignore ? here\n + /* outer /* inner ? */ still ? */ ?"
+            ),
+            "SELECT $1 -- ignore ? here\n + /* outer /* inner ? */ still ? */ $2"
+        );
+        assert_eq!(
+            convert_to_at_placeholders("SELECT ? -- ?\n + /* /* ? */ ? */ ?"),
+            "SELECT @P1 -- ?\n + /* /* ? */ ? */ @P2"
+        );
+
+        // Dollar-quoted strings ($$...$$ and $tag$...$tag$) vs positional $1.
+        assert_eq!(
+            convert_to_numbered_placeholders(
+                "SELECT $$hello ? world$$, $fn$a ? $other$ b ?$fn$, ?"
+            ),
+            "SELECT $$hello ? world$$, $fn$a ? $other$ b ?$fn$, $1"
+        );
+        assert!(matches!(
+            convert_to_numbered_placeholders("SELECT $$only ? inside$$ -- and ? /* ? */"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            convert_to_numbered_placeholders("SELECT $1 + ?"),
+            "SELECT $1 + $1"
+        );
+        assert_eq!(
+            convert_to_numbered_placeholders("SELECT $unterminated, ?"),
+            "SELECT $unterminated, $1"
+        );
+    }
+
+    #[test]
+    fn test_placeholder_conversion_postgres_jsonb_operators() {
+        // ?| and ?& operators preserved while operand ? still converts.
+        assert!(matches!(
+            convert_to_numbered_placeholders("SELECT * FROM t WHERE data ?| array['a', 'b']"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            convert_to_numbered_placeholders("SELECT * FROM t WHERE data ?| ? AND data ?& ?"),
+            "SELECT * FROM t WHERE data ?| $1 AND data ?& $2"
+        );
+
+        // ?? unescapes to literal ? operator.
+        assert_eq!(
+            convert_to_numbered_placeholders("SELECT * FROM t WHERE data ?? 'key' AND id = ?"),
+            "SELECT * FROM t WHERE data ? 'key' AND id = $1"
+        );
+        assert_eq!(
+            convert_to_numbered_placeholders("SELECT * FROM t WHERE data ?? ?"),
+            "SELECT * FROM t WHERE data ? $1"
+        );
+
+        // Unescaped infix ? following value expressions (ident, quoted ident, ), ], ::jsonb, $1).
+        assert!(matches!(
+            convert_to_numbered_placeholders("SELECT * FROM t WHERE data ? 'key'"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            convert_to_numbered_placeholders(
+                "SELECT * FROM t WHERE t.data ? 'key' AND (t.data -> 'nested') ? 'sub' AND t.data['a'] ? 'b' AND t.data::jsonb ? 'c' AND \"select\" ? 'd' AND t.data /* c */ ? ? AND id = ?"
+            ),
+            "SELECT * FROM t WHERE t.data ? 'key' AND (t.data -> 'nested') ? 'sub' AND t.data['a'] ? 'b' AND t.data::jsonb ? 'c' AND \"select\" ? 'd' AND t.data /* c */ ? $1 AND id = $2"
+        );
+        assert_eq!(
+            convert_to_numbered_placeholders("SELECT ?::jsonb ? 'key', $1 ? 'other'"),
+            "SELECT $1::jsonb ? 'key', $1 ? 'other'"
+        );
+
+        // SQL keywords before ? still convert to placeholders.
+        assert_eq!(
+            convert_to_numbered_placeholders(
+                "SELECT CASE WHEN ? THEN ? ELSE ? END FROM t WHERE a BETWEEN ? AND ? AND b LIKE ? ESCAPE ? LIMIT ? OFFSET ?"
+            ),
+            "SELECT CASE WHEN $1 THEN $2 ELSE $3 END FROM t WHERE a BETWEEN $4 AND $5 AND b LIKE $6 ESCAPE $7 LIMIT $8 OFFSET $9"
+        );
+        assert_eq!(
+            convert_to_numbered_placeholders(
+                "SELECT SUBSTRING(? FROM ? FOR ?) FROM t WHERE x SIMILAR TO ? FETCH FIRST ? ROWS ONLY"
+            ),
+            "SELECT SUBSTRING($1 FROM $2 FOR $3) FROM t WHERE x SIMILAR TO $4 FETCH FIRST $5 ROWS ONLY"
         );
     }
 

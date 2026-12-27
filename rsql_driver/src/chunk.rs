@@ -683,7 +683,7 @@ impl ColumnBuffer {
             ValueRef::DateTime(_) => DataType::DateTime,
             ValueRef::Uuid(_) => DataType::Uuid,
             ValueRef::Array(_) => DataType::Array,
-            ValueRef::Map(_) | ValueRef::Json(_) => DataType::Map,
+            ValueRef::Map(_) | ValueRef::Json(_) | ValueRef::Timestamp(_) => DataType::Map,
         };
         let target_cap = capacity.max(existing_nulls + 1);
         let mut buf = Self::with_type_and_capacity(dtype, target_cap);

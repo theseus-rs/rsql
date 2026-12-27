@@ -324,7 +324,10 @@ impl Connection {
                     .map_err(jdbc_error)?;
                 ("setBigDecimal(ILjava/math/BigDecimal;)V", decimal)
             }
-            ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) => {
+            ValueRef::Date(_)
+            | ValueRef::Time(_)
+            | ValueRef::DateTime(_)
+            | ValueRef::Timestamp(_) => {
                 let setter = match value {
                     ValueRef::Date(_) => "setDate(ILjava/sql/Date;)V",
                     ValueRef::Time(_) => "setObject(ILjava/lang/Object;)V",

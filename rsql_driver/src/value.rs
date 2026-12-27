@@ -1,6 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use indexmap::IndexMap;
+use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use rust_decimal::Decimal;
 use std::fmt;
@@ -175,6 +176,7 @@ impl ValueFormatter {
             ValueRef::Date(v) => write_date(*v, out),
             ValueRef::Time(v) => write_time(*v, out),
             ValueRef::DateTime(v) => write_datetime(*v, out),
+            ValueRef::Timestamp(v) => write!(out, "{v}"),
             ValueRef::Uuid(v) => {
                 let mut buf = Uuid::encode_buffer();
                 out.write_str(v.hyphenated().encode_lower(&mut buf))
@@ -264,6 +266,8 @@ pub enum Value {
     Time(Time),
     /// Civil date and time without a time zone.
     DateTime(DateTime),
+    /// Timezone-aware UTC instant (e.g. PostgreSQL `TIMESTAMPTZ`, MySQL `TIMESTAMP`, SQL Server `DATETIMEOFFSET`).
+    Timestamp(Timestamp),
     /// Universally unique identifier (UUID).
     Uuid(Uuid),
     /// Ordered list of values.
@@ -329,6 +333,8 @@ pub enum ValueRef<'a> {
     Time(Time),
     /// Civil date and time without a time zone.
     DateTime(DateTime),
+    /// Timezone-aware UTC instant.
+    Timestamp(Timestamp),
     /// Universally unique identifier (UUID).
     Uuid(Uuid),
     /// Zero-copy borrowed array slice.
@@ -439,6 +445,15 @@ impl<'a> ValueRef<'a> {
         }
     }
 
+    /// Returns the timezone-aware instant if this is [`ValueRef::Timestamp`].
+    #[must_use]
+    pub const fn as_timestamp(&self) -> Option<Timestamp> {
+        match self {
+            Self::Timestamp(ts) => Some(*ts),
+            _ => None,
+        }
+    }
+
     /// Returns the borrowed array slice if this is [`ValueRef::Array`].
     #[must_use]
     pub const fn as_array(&self) -> Option<&'a [Value]> {
@@ -492,6 +507,7 @@ impl<'a> ValueRef<'a> {
             Self::Date(v) => Value::Date(*v),
             Self::Time(v) => Value::Time(*v),
             Self::DateTime(v) => Value::DateTime(*v),
+            Self::Timestamp(v) => Value::Timestamp(*v),
             Self::Uuid(v) => Value::Uuid(*v),
             Self::Array(v) => Value::Array((*v).to_vec()),
             Self::Map(v) => Value::Map(Box::new((*v).clone())),
@@ -537,6 +553,7 @@ impl<'a> ValueRef<'a> {
             Self::Date(v) => write_date(*v, out),
             Self::Time(v) => write_time(*v, out),
             Self::DateTime(v) => write_datetime(*v, out),
+            Self::Timestamp(v) => write!(out, "{v}"),
             Self::Uuid(v) => {
                 let mut buf = Uuid::encode_buffer();
                 out.write_str(v.hyphenated().encode_lower(&mut buf))
@@ -618,6 +635,7 @@ impl PartialEq for ValueRef<'_> {
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::Time(a), Self::Time(b)) => a == b,
             (Self::DateTime(a), Self::DateTime(b)) => a == b,
+            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Uuid(a), Self::Uuid(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => a == b,
             (Self::Map(a), Self::Map(b)) => {
@@ -655,6 +673,7 @@ impl Hash for ValueRef<'_> {
             Self::Date(v) => v.hash(state),
             Self::Time(v) => v.hash(state),
             Self::DateTime(v) => v.hash(state),
+            Self::Timestamp(v) => v.hash(state),
             Self::Uuid(v) => v.hash(state),
             Self::Array(v) => v.hash(state),
             Self::Map(v) => {
@@ -727,6 +746,7 @@ impl Serialize for ValueRef<'_> {
                     serializer.collect_str(value)
                 }
             }
+            Self::Timestamp(value) => serializer.collect_str(value),
             Self::Uuid(value) => {
                 let mut buf = Uuid::encode_buffer();
                 serializer.serialize_str(value.hyphenated().encode_lower(&mut buf))
@@ -768,6 +788,7 @@ impl Value {
             Self::Date(v) => ValueRef::Date(*v),
             Self::Time(v) => ValueRef::Time(*v),
             Self::DateTime(v) => ValueRef::DateTime(*v),
+            Self::Timestamp(v) => ValueRef::Timestamp(*v),
             Self::Uuid(v) => ValueRef::Uuid(*v),
             Self::Array(v) => ValueRef::Array(v.as_slice()),
             Self::Map(v) => ValueRef::Map(v.as_ref()),
@@ -1233,6 +1254,12 @@ impl From<Time> for Value {
 impl From<DateTime> for Value {
     fn from(value: DateTime) -> Self {
         Self::DateTime(value)
+    }
+}
+
+impl From<Timestamp> for Value {
+    fn from(value: Timestamp) -> Self {
+        Self::Timestamp(value)
     }
 }
 
@@ -1817,6 +1844,55 @@ mod tests {
             Value::String("not-json".to_string())
         );
         assert_eq!(serde_json::to_string(&vref)?, raw);
+        Ok(())
+    }
+
+    #[test]
+    fn test_value_and_value_ref_timestamp() -> Result<()> {
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
+            .parse()
+            .map_err(|e: jiff::Error| anyhow::anyhow!("{e}"))?;
+        let v = Value::from(ts);
+        let vr = v.as_ref();
+        assert_eq!(vr, ValueRef::Timestamp(ts));
+        assert_eq!(vr.as_timestamp(), Some(ts));
+        assert_eq!(ValueRef::Null.as_timestamp(), None);
+        assert_eq!(vr.into_owned(), v);
+        assert_eq!(v.to_string(), "2025-06-15T12:34:56.789Z");
+        assert_eq!(vr.to_string(), "2025-06-15T12:34:56.789Z");
+
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        v.hash(&mut h1);
+        vr.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+        Ok(())
+    }
+
+    #[cfg(feature = "format")]
+    #[test]
+    fn test_value_timestamp_format() -> Result<()> {
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
+            .parse()
+            .map_err(|e: jiff::Error| anyhow::anyhow!("{e}"))?;
+        let fmt = ValueFormatter::new("en")?;
+        assert_eq!(
+            Value::from(ts).to_formatted_string(&fmt),
+            "2025-06-15T12:34:56.789Z"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_value_timestamp_serialize() -> Result<()> {
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
+            .parse()
+            .map_err(|e: jiff::Error| anyhow::anyhow!("{e}"))?;
+        assert_eq!(
+            serde_json::to_string(&ValueRef::Timestamp(ts))?,
+            r#""2025-06-15T12:34:56.789Z""#
+        );
         Ok(())
     }
 }

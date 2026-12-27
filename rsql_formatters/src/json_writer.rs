@@ -254,6 +254,13 @@ pub(crate) fn write_json_value_ref(
             }
             buf.push(b'"');
         }
+        ValueRef::Timestamp(v) => {
+            buf.push(b'"');
+            let mut formatted = String::new();
+            write!(&mut formatted, "{v}").unwrap_or_default();
+            buf.extend_from_slice(formatted.as_bytes());
+            buf.push(b'"');
+        }
         ValueRef::Uuid(v) => {
             let mut ubuf = [0u8; 36];
             buf.push(b'"');

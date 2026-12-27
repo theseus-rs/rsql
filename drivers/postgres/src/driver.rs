@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio_postgres::types::private::BytesMut;
-use tokio_postgres::types::{IsNull, ToSql as PgToSql, Type};
+use tokio_postgres::types::{IsNull, Kind, ToSql as PgToSql, Type};
 use tokio_postgres::{Client, NoTls, Statement as PgStatement};
 use tracing::debug;
 use url::Url;
@@ -32,6 +32,25 @@ struct CachedPgStatement {
 #[derive(Debug)]
 struct PgParam<'a>(ValueRef<'a>);
 
+fn write_pg_json_bytes(
+    ty: &Type,
+    raw: &[u8],
+    out: &mut BytesMut,
+) -> core::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+    match *ty {
+        Type::JSONB => {
+            out.extend_from_slice(&[1]);
+            out.extend_from_slice(raw);
+            Ok(IsNull::No)
+        }
+        Type::JSON => {
+            out.extend_from_slice(raw);
+            Ok(IsNull::No)
+        }
+        _ => std::str::from_utf8(raw)?.to_sql_checked(ty, out),
+    }
+}
+
 impl PgToSql for PgParam<'_> {
     fn to_sql(
         &self,
@@ -41,40 +60,95 @@ impl PgToSql for PgParam<'_> {
         match &self.0 {
             ValueRef::Null => Ok(IsNull::Yes),
             ValueRef::Bool(v) => v.to_sql_checked(ty, out),
-            ValueRef::I8(v) => i16::from(*v).to_sql_checked(ty, out),
-            ValueRef::I16(v) => v.to_sql_checked(ty, out),
-            ValueRef::I32(v) => v.to_sql_checked(ty, out),
-            ValueRef::I64(v) => v.to_sql_checked(ty, out),
-            ValueRef::U8(v) => i16::from(*v).to_sql_checked(ty, out),
-            ValueRef::U16(v) => i32::from(*v).to_sql_checked(ty, out),
-            ValueRef::U32(v) => v.to_sql_checked(ty, out),
+            ValueRef::I8(v) => match *ty {
+                Type::INT4 => i32::from(*v).to_sql_checked(ty, out),
+                Type::INT8 => i64::from(*v).to_sql_checked(ty, out),
+                _ => i16::from(*v).to_sql_checked(ty, out),
+            },
+            ValueRef::I16(v) => match *ty {
+                Type::INT4 => i32::from(*v).to_sql_checked(ty, out),
+                Type::INT8 => i64::from(*v).to_sql_checked(ty, out),
+                _ => v.to_sql_checked(ty, out),
+            },
+            ValueRef::I32(v) => match *ty {
+                Type::INT8 => i64::from(*v).to_sql_checked(ty, out),
+                Type::INT2 => i16::try_from(*v)?.to_sql_checked(ty, out),
+                _ => v.to_sql_checked(ty, out),
+            },
+            ValueRef::I64(v) => match *ty {
+                Type::INT4 => i32::try_from(*v)?.to_sql_checked(ty, out),
+                Type::INT2 => i16::try_from(*v)?.to_sql_checked(ty, out),
+                _ => v.to_sql_checked(ty, out),
+            },
+            ValueRef::U8(v) => match *ty {
+                Type::INT4 => i32::from(*v).to_sql_checked(ty, out),
+                Type::INT8 => i64::from(*v).to_sql_checked(ty, out),
+                _ => i16::from(*v).to_sql_checked(ty, out),
+            },
+            ValueRef::U16(v) => match *ty {
+                Type::INT8 => i64::from(*v).to_sql_checked(ty, out),
+                Type::INT2 => i16::try_from(*v)?.to_sql_checked(ty, out),
+                _ => i32::from(*v).to_sql_checked(ty, out),
+            },
+            ValueRef::U32(v) => match *ty {
+                Type::OID => v.to_sql_checked(ty, out),
+                Type::INT4 => i32::try_from(*v)
+                    .map_err(|error| {
+                        format!("u32 parameter {v} exceeds PostgreSQL INT4 range: {error}")
+                    })?
+                    .to_sql_checked(ty, out),
+                _ => i64::from(*v).to_sql_checked(ty, out),
+            },
             ValueRef::U64(v) => {
                 let signed = i64::try_from(*v).map_err(|error| {
                     format!("u64 parameter {v} exceeds PostgreSQL BIGINT range: {error}")
                 })?;
                 signed.to_sql_checked(ty, out)
             }
-            ValueRef::F32(v) => v.to_sql_checked(ty, out),
-            ValueRef::F64(v) => v.to_sql_checked(ty, out),
-            ValueRef::Str(v) => v.to_sql_checked(ty, out),
-            ValueRef::Json(raw) => match *ty {
-                Type::JSONB => {
-                    out.extend_from_slice(&[1]);
-                    out.extend_from_slice(raw.as_bytes());
-                    Ok(IsNull::No)
-                }
-                Type::JSON => {
-                    out.extend_from_slice(raw.as_bytes());
-                    Ok(IsNull::No)
-                }
-                _ => raw.to_sql_checked(ty, out),
+            ValueRef::F32(v) => match *ty {
+                Type::FLOAT8 => f64::from(*v).to_sql_checked(ty, out),
+                _ => v.to_sql_checked(ty, out),
             },
+            ValueRef::F64(v) => v.to_sql_checked(ty, out),
+            ValueRef::Str(v) => match *ty {
+                Type::JSON | Type::JSONB => write_pg_json_bytes(ty, v.as_bytes(), out),
+                _ => v.to_sql_checked(ty, out),
+            },
+            ValueRef::Json(raw) => write_pg_json_bytes(ty, raw.as_bytes(), out),
             ValueRef::Bytes(v) => v.to_sql_checked(ty, out),
             ValueRef::Decimal(v) => v.to_sql_checked(ty, out),
             ValueRef::Date(v) => v.to_sql_checked(ty, out),
             ValueRef::Time(v) => v.to_sql_checked(ty, out),
-            ValueRef::DateTime(v) => v.to_sql_checked(ty, out),
+            ValueRef::DateTime(v) => match *ty {
+                Type::TIMESTAMPTZ => {
+                    let ts = jiff::tz::Offset::UTC.to_timestamp(*v)?;
+                    ts.to_sql_checked(ty, out)
+                }
+                _ => v.to_sql_checked(ty, out),
+            },
+            ValueRef::Timestamp(ts) => match *ty {
+                Type::TIMESTAMPTZ => ts.to_sql_checked(ty, out),
+                Type::TIMESTAMP => jiff::tz::Offset::UTC
+                    .to_datetime(*ts)
+                    .to_sql_checked(ty, out),
+                _ => ts.to_string().to_sql_checked(ty, out),
+            },
             ValueRef::Uuid(v) => v.to_sql_checked(ty, out),
+            ValueRef::Array(items) => {
+                if matches!(ty.kind(), Kind::Array(_)) {
+                    let elems: Vec<Self> = items.iter().map(|item| Self(item.as_ref())).collect();
+                    elems.to_sql_checked(ty, out)
+                } else if matches!(*ty, Type::JSON | Type::JSONB) {
+                    let encoded = serde_json::to_vec(&self.0)?;
+                    write_pg_json_bytes(ty, &encoded, out)
+                } else {
+                    self.0.to_string().to_sql_checked(ty, out)
+                }
+            }
+            ValueRef::Map(_) => {
+                let encoded = serde_json::to_vec(&self.0)?;
+                write_pg_json_bytes(ty, &encoded, out)
+            }
             other => other.to_string().to_sql_checked(ty, out),
         }
     }
@@ -1307,6 +1381,117 @@ mod test {
                 .await
                 .is_err()
         );
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_typed_null_json_array_timestamp_and_jsonb_ops() -> Result<()> {
+        use super::*;
+        use rsql_driver::{RawJson, TypedConnectionExt};
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE pg_param_matrix (
+                    id INT4 PRIMARY KEY,
+                    i8_col INT8,
+                    b_col BOOL,
+                    ts_col TIMESTAMPTZ,
+                    j_col JSON,
+                    jb_col JSONB,
+                    i4_arr INT4[],
+                    txt_arr TEXT[],
+                    ts_arr TIMESTAMPTZ[]
+                );",
+            )
+            .await?;
+
+        // 1. Typed NULLs + empty typed array.
+        let empty_arr: Vec<Value> = Vec::new();
+        let _ = conn
+            .execute(
+                "INSERT INTO pg_param_matrix VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    1u32,
+                    Option::<i64>::None,
+                    Option::<bool>::None,
+                    Option::<Timestamp>::None,
+                    Option::<&str>::None,
+                    Option::<&str>::None,
+                    &empty_arr,
+                    Option::<&[Value]>::None,
+                    Option::<&[Value]>::None,
+                ),
+            )
+            .await?;
+
+        // 2. Timezone-aware ZonedDateTime, RawJson, Map, Arrays with NULLs, TIMESTAMPTZ[].
+        let instant: Timestamp = "2025-06-15T10:00:00Z"
+            .parse()
+            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let zoned = instant.to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(-4)));
+        let map_val = Value::from(json!({"role": "admin", "level": 3}));
+        let i4_arr = vec![Value::I32(10), Value::Null, Value::I32(30)];
+        let txt_arr = vec![
+            Value::String("x".to_string()),
+            Value::String("y".to_string()),
+        ];
+        let ts_arr = vec![Value::Timestamp(instant)];
+        let _ = conn
+            .execute(
+                "INSERT INTO pg_param_matrix VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    2u32,
+                    99u32,
+                    true,
+                    &zoned,
+                    RawJson(r#"{"kind":"raw"}"#),
+                    &map_val,
+                    &i4_arr,
+                    &txt_arr,
+                    &ts_arr,
+                ),
+            )
+            .await?;
+
+        let filter_ids = vec![Value::I32(1), Value::I32(2)];
+        let mut qr = conn
+            .query(
+                "SELECT id, i8_col, EXTRACT(EPOCH FROM ts_col)::INT8, i4_arr, txt_arr FROM pg_param_matrix WHERE id = ANY(?) ORDER BY id",
+                (&filter_ids,),
+            )
+            .await?;
+        let r1 = qr.next().await?.expect("row 1");
+        assert_eq!(r1.get_ref(0)?, ValueRef::I32(1));
+        assert!(r1.is_null(1)?);
+        assert_eq!(r1.get_ref(3)?.into_owned(), Value::Array(Vec::new()));
+        let r2 = qr.next().await?.expect("row 2");
+        assert_eq!(r2.get_ref(0)?, ValueRef::I32(2));
+        assert_eq!(r2.get_ref(1)?, ValueRef::I64(99));
+        assert_eq!(r2.get_ref(2)?, ValueRef::I64(instant.as_second()));
+        assert_eq!(r2.get_ref(3)?.into_owned(), Value::Array(i4_arr));
+        assert_eq!(r2.get_ref(4)?.into_owned(), Value::Array(txt_arr));
+        drop(qr);
+
+        // 3. Real PostgreSQL JSONB ?, ?|, ?&, ??, comments, and dollar quotes with ? params.
+        let keys_all = vec![
+            Value::String("role".to_string()),
+            Value::String("level".to_string()),
+        ];
+        let mut jqr = conn
+            .query(
+                "SELECT id, $tag$keep ? me$tag$ FROM pg_param_matrix WHERE jb_col ? 'role' AND jb_col ?? ? AND jb_col ?& ? AND id = ?",
+                ("level", &keys_all, 2i32),
+            )
+            .await?;
+        let jrow = jqr.next().await?.expect("jsonb match row");
+        assert_eq!(jrow.get_ref(0)?, ValueRef::I32(2));
+        assert_eq!(jrow.get_ref(1)?, ValueRef::Str("keep ? me"));
+        drop(jqr);
 
         conn.close().await?;
         Ok(())

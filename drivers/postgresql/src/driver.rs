@@ -4,15 +4,16 @@ use futures_util::TryStreamExt;
 use postgresql_embedded::{PostgreSQL, Settings, Status, VersionReq};
 use rsql_driver::{
     DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
-    StatementMetadata, TypedConnection, TypedDriver, ValueRef, convert_to_numbered_placeholders,
-    default_match_statement, may_invalidate_schema,
+    StatementMetadata, TypedConnection, TypedDriver, Value, ValueRef,
+    convert_to_numbered_placeholders, default_match_statement, may_invalidate_schema,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
-use sqlx::postgres::{PgArguments, PgConnectOptions};
+use sqlx::postgres::types::Oid;
+use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgConnectOptions, PgTypeInfo};
 use sqlx::{
-    Arguments, AssertSqlSafe, Connection as SqlxConnection, Executor, PgConnection, Row as SqlxRow,
-    SqlSafeStr, SqlStr,
+    Arguments, AssertSqlSafe, Connection as SqlxConnection, Encode, Executor, PgConnection,
+    Postgres, Row as SqlxRow, SqlSafeStr, SqlStr, Type as SqlxType,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -417,11 +418,251 @@ pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
     }
 }
 
+/// Untyped PostgreSQL `NULL` parameter (OID 0) so PostgreSQL infers the parameter type from
+/// column/expression context instead of assuming `TEXT`.
+struct PgNull;
+
+impl SqlxType<Postgres> for PgNull {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_oid(Oid(0))
+    }
+
+    fn compatible(_ty: &PgTypeInfo) -> bool {
+        true
+    }
+}
+
+impl Encode<'_, Postgres> for PgNull {
+    fn encode_by_ref(
+        &self,
+        _buf: &mut PgArgumentBuffer,
+    ) -> std::result::Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        Ok(sqlx::encode::IsNull::Yes)
+    }
+}
+
+fn jiff_date_to_chrono(v: jiff::civil::Date) -> Result<chrono::NaiveDate> {
+    chrono::NaiveDate::from_ymd_opt(
+        i32::from(v.year()),
+        u32::try_from(v.month())?,
+        u32::try_from(v.day())?,
+    )
+    .ok_or_else(|| Error::conversion(format!("invalid date: {v}")))
+}
+
+fn jiff_time_to_chrono(v: jiff::civil::Time) -> Result<chrono::NaiveTime> {
+    chrono::NaiveTime::from_hms_nano_opt(
+        u32::try_from(v.hour())?,
+        u32::try_from(v.minute())?,
+        u32::try_from(v.second())?,
+        u32::try_from(v.subsec_nanosecond())?,
+    )
+    .ok_or_else(|| Error::conversion(format!("invalid time: {v}")))
+}
+
+fn jiff_datetime_to_chrono(v: jiff::civil::DateTime) -> Result<chrono::NaiveDateTime> {
+    Ok(chrono::NaiveDateTime::new(
+        jiff_date_to_chrono(v.date())?,
+        jiff_time_to_chrono(v.time())?,
+    ))
+}
+
+fn jiff_timestamp_to_chrono(ts: jiff::Timestamp) -> Result<chrono::DateTime<chrono::Utc>> {
+    let nanos = u32::try_from(ts.subsec_nanosecond())
+        .map_err(|error| Error::conversion(format!("invalid timestamp nanos: {error}")))?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp(ts.as_second(), nanos)
+        .ok_or_else(|| Error::conversion(format!("timestamp out of chrono range: {ts}")))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PgArrayElemKind {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Text,
+    Bytes,
+    Decimal,
+    Date,
+    Time,
+    DateTime,
+    Timestamp,
+    Uuid,
+    Jsonb,
+}
+
+fn infer_pg_array_kind(items: &[Value]) -> Option<PgArrayElemKind> {
+    let mut kind: Option<PgArrayElemKind> = None;
+    for item in items {
+        let item_kind = match item {
+            Value::Null => continue,
+            Value::Bool(_) => PgArrayElemKind::Bool,
+            Value::I8(_) | Value::I16(_) | Value::U8(_) => PgArrayElemKind::Int2,
+            Value::I32(_) | Value::U16(_) => PgArrayElemKind::Int4,
+            Value::I64(_) | Value::U32(_) | Value::U64(_) => PgArrayElemKind::Int8,
+            Value::F32(_) => PgArrayElemKind::Float4,
+            Value::F64(_) => PgArrayElemKind::Float8,
+            Value::Bytes(_) => PgArrayElemKind::Bytes,
+            Value::Decimal(_) => PgArrayElemKind::Decimal,
+            Value::Date(_) => PgArrayElemKind::Date,
+            Value::Time(_) => PgArrayElemKind::Time,
+            Value::DateTime(_) => PgArrayElemKind::DateTime,
+            Value::Timestamp(_) => PgArrayElemKind::Timestamp,
+            Value::Uuid(_) => PgArrayElemKind::Uuid,
+            Value::Map(_) => PgArrayElemKind::Jsonb,
+            _ => PgArrayElemKind::Text,
+        };
+        kind = Some(match (kind, item_kind) {
+            (None, k) => k,
+            (Some(a), b) if a == b => a,
+            (Some(PgArrayElemKind::Int2), PgArrayElemKind::Int4)
+            | (Some(PgArrayElemKind::Int4), PgArrayElemKind::Int2) => PgArrayElemKind::Int4,
+            (Some(PgArrayElemKind::Int2 | PgArrayElemKind::Int4), PgArrayElemKind::Int8)
+            | (Some(PgArrayElemKind::Int8), PgArrayElemKind::Int2 | PgArrayElemKind::Int4) => {
+                PgArrayElemKind::Int8
+            }
+            (Some(PgArrayElemKind::Float4), PgArrayElemKind::Float8)
+            | (Some(PgArrayElemKind::Float8), PgArrayElemKind::Float4) => PgArrayElemKind::Float8,
+            _ => PgArrayElemKind::Text,
+        });
+    }
+    kind
+}
+
+fn value_to_i16(v: &Value) -> Result<i16> {
+    match v {
+        Value::I8(n) => Ok(i16::from(*n)),
+        Value::I16(n) => Ok(*n),
+        Value::U8(n) => Ok(i16::from(*n)),
+        other => Err(Error::conversion(format!(
+            "cannot convert array element {other} to INT2"
+        ))),
+    }
+}
+
+fn value_to_i32(v: &Value) -> Result<i32> {
+    match v {
+        Value::I8(n) => Ok(i32::from(*n)),
+        Value::I16(n) => Ok(i32::from(*n)),
+        Value::I32(n) => Ok(*n),
+        Value::U8(n) => Ok(i32::from(*n)),
+        Value::U16(n) => Ok(i32::from(*n)),
+        other => Err(Error::conversion(format!(
+            "cannot convert array element {other} to INT4"
+        ))),
+    }
+}
+
+fn value_to_i64(v: &Value) -> Result<i64> {
+    match v {
+        Value::I8(n) => Ok(i64::from(*n)),
+        Value::I16(n) => Ok(i64::from(*n)),
+        Value::I32(n) => Ok(i64::from(*n)),
+        Value::I64(n) => Ok(*n),
+        Value::U8(n) => Ok(i64::from(*n)),
+        Value::U16(n) => Ok(i64::from(*n)),
+        Value::U32(n) => Ok(i64::from(*n)),
+        Value::U64(n) => i64::try_from(*n).map_err(|error| {
+            Error::conversion(format!(
+                "u64 array element {n} exceeds PostgreSQL BIGINT range: {error}"
+            ))
+        }),
+        other => Err(Error::conversion(format!(
+            "cannot convert array element {other} to INT8"
+        ))),
+    }
+}
+
+fn bind_typed_pg_array<T>(
+    args: &mut PgArguments,
+    items: &[Value],
+    convert: impl Fn(&Value) -> Result<T>,
+) -> Result<()>
+where
+    Vec<Option<T>>: for<'q> Encode<'q, Postgres> + SqlxType<Postgres> + Send + 'static,
+{
+    let vals: Vec<Option<T>> = items
+        .iter()
+        .map(|v| match v {
+            Value::Null => Ok(None),
+            other => convert(other).map(Some),
+        })
+        .collect::<Result<_>>()?;
+    args.add(vals).map_err(|error| Error::io(error.to_string()))
+}
+
+fn bind_pg_array(args: &mut PgArguments, items: &[Value]) -> Result<()> {
+    match infer_pg_array_kind(items) {
+        None => {
+            let nulls: Vec<Option<String>> = items.iter().map(|_| None).collect();
+            args.add(nulls)
+                .map_err(|error| Error::io(error.to_string()))
+        }
+        Some(PgArrayElemKind::Bool) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Bool(b) => Ok(*b),
+            other => Err(Error::conversion(format!("expected bool, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Int2) => bind_typed_pg_array(args, items, value_to_i16),
+        Some(PgArrayElemKind::Int4) => bind_typed_pg_array(args, items, value_to_i32),
+        Some(PgArrayElemKind::Int8) => bind_typed_pg_array(args, items, value_to_i64),
+        Some(PgArrayElemKind::Float4) => bind_typed_pg_array(args, items, |v| match v {
+            Value::F32(f) => Ok(*f),
+            other => Err(Error::conversion(format!("expected f32, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Float8) => bind_typed_pg_array(args, items, |v| match v {
+            Value::F32(f) => Ok(f64::from(*f)),
+            Value::F64(f) => Ok(*f),
+            other => Err(Error::conversion(format!("expected f64, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Bytes) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Bytes(b) => Ok(b.clone()),
+            other => Err(Error::conversion(format!("expected bytes, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Decimal) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Decimal(d) => Ok(*d),
+            other => Err(Error::conversion(format!("expected decimal, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Date) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Date(d) => jiff_date_to_chrono(*d),
+            other => Err(Error::conversion(format!("expected date, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Time) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Time(t) => jiff_time_to_chrono(*t),
+            other => Err(Error::conversion(format!("expected time, got {other}"))),
+        }),
+        Some(PgArrayElemKind::DateTime) => bind_typed_pg_array(args, items, |v| match v {
+            Value::DateTime(dt) => jiff_datetime_to_chrono(*dt),
+            other => Err(Error::conversion(format!("expected datetime, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Timestamp) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Timestamp(ts) => jiff_timestamp_to_chrono(*ts),
+            other => Err(Error::conversion(format!(
+                "expected timestamp, got {other}"
+            ))),
+        }),
+        Some(PgArrayElemKind::Uuid) => bind_typed_pg_array(args, items, |v| match v {
+            Value::Uuid(u) => Ok(*u),
+            other => Err(Error::conversion(format!("expected uuid, got {other}"))),
+        }),
+        Some(PgArrayElemKind::Jsonb) => bind_typed_pg_array(args, items, |v| {
+            serde_json::to_value(v)
+                .map(sqlx::types::Json)
+                .map_err(|error| Error::conversion(format!("invalid JSON element: {error}")))
+        }),
+        Some(PgArrayElemKind::Text) => bind_typed_pg_array(args, items, |v| match v {
+            Value::String(s) => Ok(s.clone()),
+            other => Ok(other.to_string()),
+        }),
+    }
+}
+
 fn bind_pg_params(params: &[ValueRef<'_>]) -> Result<PgArguments> {
     let mut args = PgArguments::default();
     for value in params {
         let bind_res = match value {
-            ValueRef::Null => args.add(None::<String>),
+            ValueRef::Null => args.add(PgNull),
             ValueRef::Bool(v) => args.add(*v),
             ValueRef::I8(v) => args.add(i16::from(*v)),
             ValueRef::I16(v) => args.add(*v),
@@ -450,42 +691,23 @@ fn bind_pg_params(params: &[ValueRef<'_>]) -> Result<PgArguments> {
             }
             ValueRef::Bytes(v) => args.add(*v),
             ValueRef::Decimal(v) => args.add(*v),
-            ValueRef::Date(v) => {
-                let d = chrono::NaiveDate::from_ymd_opt(
-                    i32::from(v.year()),
-                    u32::from(v.month().unsigned_abs()),
-                    u32::from(v.day().unsigned_abs()),
-                )
-                .unwrap_or_default();
-                args.add(d)
-            }
-            ValueRef::Time(v) => {
-                let t = chrono::NaiveTime::from_hms_nano_opt(
-                    u32::from(v.hour().unsigned_abs()),
-                    u32::from(v.minute().unsigned_abs()),
-                    u32::from(v.second().unsigned_abs()),
-                    v.subsec_nanosecond().unsigned_abs(),
-                )
-                .unwrap_or_default();
-                args.add(t)
-            }
-            ValueRef::DateTime(v) => {
-                let d = chrono::NaiveDate::from_ymd_opt(
-                    i32::from(v.year()),
-                    u32::from(v.month().unsigned_abs()),
-                    u32::from(v.day().unsigned_abs()),
-                )
-                .unwrap_or_default();
-                let t = chrono::NaiveTime::from_hms_nano_opt(
-                    u32::from(v.hour().unsigned_abs()),
-                    u32::from(v.minute().unsigned_abs()),
-                    u32::from(v.second().unsigned_abs()),
-                    v.subsec_nanosecond().unsigned_abs(),
-                )
-                .unwrap_or_default();
-                args.add(chrono::NaiveDateTime::new(d, t))
-            }
+            ValueRef::Date(v) => args.add(jiff_date_to_chrono(*v)?),
+            ValueRef::Time(v) => args.add(jiff_time_to_chrono(*v)?),
+            ValueRef::DateTime(v) => args.add(jiff_datetime_to_chrono(*v)?),
+            ValueRef::Timestamp(ts) => args.add(jiff_timestamp_to_chrono(*ts)?),
             ValueRef::Uuid(v) => args.add(*v),
+            ValueRef::Array(items) => {
+                bind_pg_array(&mut args, items)?;
+                continue;
+            }
+            ValueRef::Map(_) => {
+                let json_str = serde_json::to_string(value)
+                    .map_err(|error| Error::conversion(format!("invalid JSON map: {error}")))?;
+                let raw = sqlx::types::JsonRawValue::from_string(json_str).map_err(|error| {
+                    Error::conversion(format!("invalid JSON parameter: {error}"))
+                })?;
+                args.add(raw)
+            }
             other => args.add(other.to_string()),
         };
         bind_res.map_err(|error| Error::io(error.to_string()))?;
@@ -1387,6 +1609,110 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_embedded_typed_null_json_array_timestamp_and_jsonb_ops() -> Result<()> {
+        use super::*;
+        use rsql_driver::{RawJson, TypedConnectionExt};
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE param_matrix (
+                    id INT4 PRIMARY KEY,
+                    i8_col INT8,
+                    b_col BOOL,
+                    f8_col FLOAT8,
+                    num_col NUMERIC,
+                    txt_col TEXT,
+                    bin_col BYTEA,
+                    uid_col UUID,
+                    d_col DATE,
+                    t_col TIME,
+                    dt_col TIMESTAMP,
+                    ts_col TIMESTAMPTZ,
+                    j_col JSON,
+                    jb_col JSONB,
+                    i4_arr INT4[],
+                    txt_arr TEXT[]
+                );",
+            )
+            .await?;
+
+        let mut null_row = [ValueRef::Null; 16];
+        null_row[0] = ValueRef::I32(1);
+        let _ = conn
+            .execute_refs(
+                "INSERT INTO param_matrix VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &null_row,
+            )
+            .await?;
+
+        // 2. Timezone-aware Timestamp + ZonedDateTime (+05:30 -> exact UTC), RawJson, Map, Arrays.
+        let instant: Timestamp = "2025-06-15T10:00:00Z"
+            .parse()
+            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let zoned = instant.to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(5)));
+        let map_val = Value::from(json!({"role": "admin", "level": 3}));
+        let i4_arr = vec![Value::I32(10), Value::Null, Value::I32(30)];
+        let txt_arr = vec![
+            Value::String("a".to_string()),
+            Value::String("b".to_string()),
+        ];
+        let _ = conn
+            .execute(
+                "INSERT INTO param_matrix (id, ts_col, j_col, jb_col, i4_arr, txt_arr) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    2i32,
+                    &zoned,
+                    RawJson(r#"{"kind":"raw"}"#),
+                    &map_val,
+                    &i4_arr,
+                    &txt_arr,
+                ),
+            )
+            .await?;
+
+        // Verify TIMESTAMPTZ instant preserved (exact UTC epoch match) and ANY(?) works.
+        let filter_ids = vec![Value::I32(1), Value::I32(2)];
+        let mut qr = conn
+            .query(
+                "SELECT id, EXTRACT(EPOCH FROM ts_col)::INT8, i4_arr, txt_arr FROM param_matrix WHERE id = ANY(?) ORDER BY id",
+                (&filter_ids,),
+            )
+            .await?;
+        let r1 = qr.next().await?.expect("row 1");
+        assert_eq!(r1.get_ref(0)?, ValueRef::I32(1));
+        assert!(r1.is_null(1)?);
+        assert!(r1.is_null(2)?);
+        let r2 = qr.next().await?.expect("row 2");
+        assert_eq!(r2.get_ref(0)?, ValueRef::I32(2));
+        assert_eq!(r2.get_ref(1)?, ValueRef::I64(instant.as_second()));
+        assert_eq!(r2.get_ref(2)?.into_owned(), Value::Array(i4_arr));
+        assert_eq!(r2.get_ref(3)?.into_owned(), Value::Array(txt_arr));
+        drop(qr);
+
+        // 3. Real PostgreSQL JSONB ?, ?|, ?&, ??, comments, and dollar quotes with ? params.
+        let keys_any = vec![
+            Value::String("role".to_string()),
+            Value::String("none".to_string()),
+        ];
+        let mut jqr = conn
+            .query(
+                "SELECT id, $$literal ? tag$$ -- ignore ?\n FROM param_matrix WHERE jb_col ? 'role' AND jb_col ?? ? AND jb_col ?| ? /* nested /* ? */ */ AND id = ?",
+                ("level", &keys_any, 2i32),
+            )
+            .await?;
+        let jrow = jqr.next().await?.expect("jsonb match row");
+        assert_eq!(jrow.get_ref(0)?, ValueRef::I32(2));
+        assert_eq!(jrow.get_ref(1)?, ValueRef::Str("literal ? tag"));
+        drop(jqr);
+
+        conn.close().await?;
+        Ok(())
+    }
+
     fn assert_pg_row_edge_paths(typed: &crate::results::PgRowView) -> Result<()> {
         use super::*;
         assert!(!crate::results::schema_matches_pg_columns(
@@ -1463,5 +1789,38 @@ mod test {
         );
         view.replace_row(second_raw, true);
         assert_eq!(view.get_ref(0).expect("bit value"), ValueRef::Str("10"));
+    }
+
+    #[test]
+    fn test_bind_pg_array_all_element_kinds() -> Result<()> {
+        use super::*;
+
+        let ts: Timestamp = "2025-06-15T10:00:00Z"
+            .parse()
+            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let arrays: Vec<Vec<Value>> = vec![
+            vec![],
+            vec![Value::Null],
+            vec![Value::Bool(true), Value::Null],
+            vec![Value::I8(-1), Value::I16(2), Value::U8(3)],
+            vec![Value::I16(1), Value::I32(2), Value::U16(3)],
+            vec![Value::I32(1), Value::I64(2), Value::U32(3), Value::U64(4)],
+            vec![Value::F32(1.5), Value::Null],
+            vec![Value::F32(1.5), Value::F64(2.5)],
+            vec![Value::Bytes(vec![1, 2]), Value::Null],
+            vec![Value::Decimal(rust_decimal::Decimal::new(123, 2))],
+            vec![Value::Date(civil::date(2025, 1, 2))],
+            vec![Value::Time(civil::time(3, 4, 5, 0))],
+            vec![Value::DateTime(civil::datetime(2025, 1, 2, 3, 4, 5, 0))],
+            vec![Value::Timestamp(ts)],
+            vec![Value::Uuid(uuid::Uuid::nil())],
+            vec![Value::from(json!({"a": 1}))],
+            vec![Value::String("hi".to_string()), Value::I32(1)],
+        ];
+        for arr in &arrays {
+            let _args = bind_pg_params(&[ValueRef::Array(arr)])?;
+        }
+        assert!(bind_pg_params(&[ValueRef::Array(&[Value::U64(u64::MAX)])]).is_err());
+        Ok(())
     }
 }

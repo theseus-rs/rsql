@@ -490,6 +490,9 @@ fn convert_time(value: &ValueRef<'_>) -> Result<CqlTime> {
 }
 
 fn convert_timestamp(value: &ValueRef<'_>) -> Result<CqlTimestamp> {
+    if let ValueRef::Timestamp(ts) = value {
+        return Ok(CqlTimestamp(ts.as_millisecond()));
+    }
     if let ValueRef::DateTime(dt) = value {
         let ts = Offset::UTC
             .to_timestamp(*dt)

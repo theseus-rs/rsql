@@ -1,6 +1,7 @@
 use crate::value::{Value, ValueRef};
 use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime, Time};
+use jiff::{Timestamp, ZonedDateTime};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -365,10 +366,44 @@ impl ToSql for Time {
     }
 }
 
+/// Zero-copy SQL parameter wrapper marking a borrowed JSON string so drivers bind it
+/// natively as `JSON` / `JSONB` rather than plain `TEXT`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawJson<'a>(pub &'a str);
+
+impl ToSql for RawJson<'_> {
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Json(self.0)
+    }
+}
+
+#[cfg(feature = "json")]
+impl ToSql for serde_json::value::RawValue {
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Json(self.get())
+    }
+}
+
 impl ToSql for DateTime {
     #[inline]
     fn as_value_ref(&self) -> ValueRef<'_> {
         ValueRef::DateTime(*self)
+    }
+}
+
+impl ToSql for Timestamp {
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Timestamp(*self)
+    }
+}
+
+impl ToSql for ZonedDateTime {
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        ValueRef::Timestamp(self.timestamp())
     }
 }
 
@@ -576,5 +611,29 @@ mod tests {
         let owned = to_values(&params);
         let expected_owned: Vec<Value> = expected.iter().map(ValueRef::to_owned).collect();
         assert_eq!(owned, expected_owned);
+    }
+
+    #[test]
+    fn test_raw_json_timestamp_and_zoned_to_sql() -> crate::Result<()> {
+        let raw = RawJson(r#"{"a":1}"#);
+        assert_eq!(raw.as_value_ref(), ValueRef::Json(r#"{"a":1}"#));
+
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
+            .parse()
+            .map_err(|e: jiff::Error| crate::Error::conversion(e.to_string()))?;
+        assert_eq!(ts.as_value_ref(), ValueRef::Timestamp(ts));
+
+        let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(5)));
+        assert_eq!(zoned.as_value_ref(), ValueRef::Timestamp(ts));
+        Ok(())
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_serde_raw_value_to_sql() -> crate::Result<()> {
+        let boxed_raw = serde_json::value::RawValue::from_string(r#"{"b":2}"#.to_string())
+            .map_err(|e| crate::Error::conversion(e.to_string()))?;
+        assert_eq!(boxed_raw.as_value_ref(), ValueRef::Json(r#"{"b":2}"#));
+        Ok(())
     }
 }
