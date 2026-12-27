@@ -63,7 +63,7 @@ async fn exercise_driver(url: &str) -> Result<()> {
     let mut connection = driver.connect(url).await?;
     assert_eq!(connection.url(), url);
     let outcome = async {
-        connection.execute("SET TIME ZONE 'UTC'", &[]).await?;
+        connection.execute("SET TIME ZONE 'UTC'", ()).await?;
         query_and_execute(connection.as_mut())
             .await
             .context("query/execute")?;
@@ -85,8 +85,8 @@ async fn exercise_driver(url: &str) -> Result<()> {
     connection.close().await?;
     outcome?;
     connection.close().await?;
-    assert!(connection.query("SELECT 1", &[]).await.is_err());
-    assert!(connection.execute("SELECT 1", &[]).await.is_err());
+    assert!(connection.query("SELECT 1", ()).await.is_err());
+    assert!(connection.execute("SELECT 1", ()).await.is_err());
     assert!(connection.metadata().await.is_err());
 
     let discovered_url = url.replace("&driver=org.postgresql.Driver", "");
@@ -154,32 +154,26 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
     ));
     assert_eq!(
         connection
-            .execute(
-                "CREATE TABLE sample(id INTEGER PRIMARY KEY, name TEXT)",
-                &[]
-            )
+            .execute("CREATE TABLE sample(id INTEGER PRIMARY KEY, name TEXT)", ())
             .await?,
         0
     );
     assert_eq!(
         connection
-            .execute(
-                "INSERT INTO sample VALUES (?, ?)",
-                &[&1i32, &"O'Reilly 🦀 ?"]
-            )
+            .execute("INSERT INTO sample VALUES (?, ?)", (1i32, "O'Reilly 🦀 ?"))
             .await?,
         1
     );
     assert_eq!(
         connection
-            .execute("INSERT INTO sample VALUES (2, 'two'), (3, 'three')", &[])
+            .execute("INSERT INTO sample VALUES (2, 'two'), (3, 'three')", ())
             .await?,
         2
     );
     let mut rows = connection
         .query(
             "SELECT id AS \"Identifier\", name FROM sample ORDER BY id",
-            &[],
+            (),
         )
         .await?;
     assert!(rows.schema().column_names().eq(["Identifier", "name"]));
@@ -199,34 +193,31 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
     assert!(rows.next().await?.is_none());
     drop(rows);
     let mut empty = connection
-        .query("SELECT id, name FROM sample WHERE false", &[])
+        .query("SELECT id, name FROM sample WHERE false", ())
         .await?;
     assert!(empty.schema().column_names().eq(["id", "name"]));
     assert!(empty.next().await?.is_none());
     drop(empty);
     assert_eq!(
         connection
-            .execute(
-                "UPDATE sample SET name = ? WHERE id = ?",
-                &[&"updated", &2i32]
-            )
+            .execute("UPDATE sample SET name = ? WHERE id = ?", ("updated", 2i32))
             .await?,
         1
     );
     assert_eq!(
         connection
-            .execute("DELETE FROM sample WHERE id > ?", &[&1i32])
+            .execute("DELETE FROM sample WHERE id > ?", (1i32,))
             .await?,
         2
     );
     assert_eq!(
         connection
-            .execute("DELETE FROM sample WHERE id = 999", &[])
+            .execute("DELETE FROM sample WHERE id = 999", ())
             .await?,
         0
     );
     let mut returning = connection
-        .query("INSERT INTO sample VALUES (4, 'four') RETURNING id", &[])
+        .query("INSERT INTO sample VALUES (4, 'four') RETURNING id", ())
         .await?;
     assert_eq!(
         next_values(&mut returning).await?,
@@ -239,7 +230,7 @@ async fn query_and_execute(connection: &mut dyn Connection) -> Result<()> {
 
 async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
     let mut duplicate_labels = connection
-        .query("SELECT 1 AS same, 2 AS same, NULL AS empty", &[])
+        .query("SELECT 1 AS same, 2 AS same, NULL AS empty", ())
         .await?;
     assert!(
         duplicate_labels
@@ -252,7 +243,7 @@ async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
         Some(vec![Value::I32(1), Value::I32(2), Value::Null])
     );
     drop(duplicate_labels);
-    let mut mixed_nulls = connection.query("SELECT n, CASE WHEN n = 2 THEN NULL ELSE n END AS nullable FROM generate_series(1, 3) AS n", &[]).await?;
+    let mut mixed_nulls = connection.query("SELECT n, CASE WHEN n = 2 THEN NULL ELSE n END AS nullable FROM generate_series(1, 3) AS n", ()).await?;
     for (n, value) in [(1, Value::I32(1)), (2, Value::Null), (3, Value::I32(3))] {
         assert_eq!(
             next_values(&mut mixed_nulls).await?,
@@ -418,16 +409,16 @@ async fn custom_types(connection: &mut dyn Connection) -> Result<()> {
         matches!(scalar(connection, "SELECT 'NaN'::real", None).await?, Value::F32(value) if value.is_nan())
     );
     connection
-        .execute("CREATE TYPE mood AS ENUM ('happy', 'sad')", &[])
+        .execute("CREATE TYPE mood AS ENUM ('happy', 'sad')", ())
         .await?;
     connection
         .execute(
             "CREATE DOMAIN positive_int AS integer CHECK (VALUE > 0)",
-            &[],
+            (),
         )
         .await?;
     connection
-        .execute("CREATE TYPE pair AS (n integer, label text)", &[])
+        .execute("CREATE TYPE pair AS (n integer, label text)", ())
         .await?;
     for (expression, expected) in [
         ("'happy'::mood", Value::String("happy".into())),
@@ -612,11 +603,11 @@ async fn array_types(connection: &mut dyn Connection) -> Result<()> {
 }
 
 async fn transactions(connection: &mut dyn Connection) -> Result<()> {
-    connection.execute("BEGIN", &[]).await?;
+    connection.execute("BEGIN", ()).await?;
     connection
-        .execute("INSERT INTO sample VALUES (10, 'rollback')", &[])
+        .execute("INSERT INTO sample VALUES (10, 'rollback')", ())
         .await?;
-    connection.execute("ROLLBACK", &[]).await?;
+    connection.execute("ROLLBACK", ()).await?;
     assert_eq!(
         scalar(
             connection,
@@ -626,18 +617,18 @@ async fn transactions(connection: &mut dyn Connection) -> Result<()> {
         .await?,
         Value::I64(0)
     );
-    connection.execute("BEGIN", &[]).await?;
+    connection.execute("BEGIN", ()).await?;
     connection
-        .execute("INSERT INTO sample VALUES (11, 'commit')", &[])
+        .execute("INSERT INTO sample VALUES (11, 'commit')", ())
         .await?;
-    connection.execute("SAVEPOINT point", &[]).await?;
+    connection.execute("SAVEPOINT point", ()).await?;
     connection
-        .execute("DELETE FROM sample WHERE id = 11", &[])
+        .execute("DELETE FROM sample WHERE id = 11", ())
         .await?;
     connection
-        .execute("ROLLBACK TO SAVEPOINT point", &[])
+        .execute("ROLLBACK TO SAVEPOINT point", ())
         .await?;
-    connection.execute("COMMIT", &[]).await?;
+    connection.execute("COMMIT", ()).await?;
     assert_eq!(
         scalar(
             connection,
@@ -651,25 +642,25 @@ async fn transactions(connection: &mut dyn Connection) -> Result<()> {
 }
 
 async fn metadata(connection: &mut dyn Connection) -> Result<()> {
-    connection.execute("CREATE TABLE parent (b INTEGER NOT NULL, a INTEGER NOT NULL, label TEXT DEFAULT 'default', PRIMARY KEY (b, a))", &[]).await?;
-    connection.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, b INTEGER, a INTEGER, CONSTRAINT child_parent FOREIGN KEY (b, a) REFERENCES parent(b, a))", &[]).await?;
+    connection.execute("CREATE TABLE parent (b INTEGER NOT NULL, a INTEGER NOT NULL, label TEXT DEFAULT 'default', PRIMARY KEY (b, a))", ()).await?;
+    connection.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, b INTEGER, a INTEGER, CONSTRAINT child_parent FOREIGN KEY (b, a) REFERENCES parent(b, a))", ()).await?;
     connection
-        .execute("CREATE UNIQUE INDEX parent_label ON parent(label)", &[])
+        .execute("CREATE UNIQUE INDEX parent_label ON parent(label)", ())
         .await?;
     connection
-        .execute("CREATE INDEX parent_reverse ON parent(a, b)", &[])
+        .execute("CREATE INDEX parent_reverse ON parent(a, b)", ())
         .await?;
     connection
         .execute(
             "CREATE VIEW parent_view AS SELECT b, a, label FROM parent",
-            &[],
+            (),
         )
         .await?;
     connection
-        .execute("CREATE TABLE pattern_1 (one INTEGER)", &[])
+        .execute("CREATE TABLE pattern_1 (one INTEGER)", ())
         .await?;
     connection
-        .execute("CREATE TABLE patternA1 (two INTEGER)", &[])
+        .execute("CREATE TABLE patternA1 (two INTEGER)", ())
         .await?;
     let metadata = connection.metadata().await?;
     let catalog = metadata.current_catalog().context("current catalog")?;
@@ -690,12 +681,12 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
     );
     parent_metadata(schema)?;
     child_and_view_metadata(schema)?;
-    connection.execute("CREATE SCHEMA secondary", &[]).await?;
+    connection.execute("CREATE SCHEMA secondary", ()).await?;
     connection
-        .execute("SET search_path TO secondary", &[])
+        .execute("SET search_path TO secondary", ())
         .await?;
     connection
-        .execute("CREATE TABLE other (id INTEGER)", &[])
+        .execute("CREATE TABLE other (id INTEGER)", ())
         .await?;
     let metadata = connection.metadata().await?;
     let schema = metadata
@@ -705,7 +696,7 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
     assert!(schema.get("other").is_some());
     assert!(schema.get("parent").is_none());
     assert_eq!(schema.views().len(), 0);
-    connection.execute("SET search_path TO public", &[]).await?;
+    connection.execute("SET search_path TO public", ()).await?;
     Ok(())
 }
 
@@ -855,29 +846,29 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
 async fn errors(connection: &mut dyn Connection) -> Result<()> {
     assert!(
         connection
-            .query("SELECT missing FROM sample", &[])
+            .query("SELECT missing FROM sample", ())
             .await
             .is_err()
     );
     assert!(
         connection
-            .execute("INSERT INTO sample VALUES (1, 'duplicate')", &[])
+            .execute("INSERT INTO sample VALUES (1, 'duplicate')", ())
             .await
             .is_err()
     );
     assert!(
         connection
-            .query("SELECT CAST(? AS INTEGER)", &[&"not an integer"])
+            .query("SELECT CAST(? AS INTEGER)", ("not an integer",))
             .await
             .is_err()
     );
     assert!(
         connection
-            .query("SELECT CAST(? AS INTEGER)", &[])
+            .query("SELECT CAST(? AS INTEGER)", ())
             .await
             .is_err()
     );
-    assert!(connection.query("SELECT 1", &[&1i32]).await.is_err());
+    assert!(connection.query("SELECT 1", (1i32,)).await.is_err());
     assert_eq!(scalar(connection, "SELECT 42", None).await?, Value::I32(42));
     Ok(())
 }

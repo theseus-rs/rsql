@@ -16,8 +16,7 @@ use polars::prelude::{
 };
 use polars::series::Series;
 use polars_sql::SQLContext;
-use rsql_driver::Error::IoError;
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::fs::File;
 use url::Url;
@@ -40,7 +39,7 @@ impl TypedDriver for Driver {
         #[cfg(not(target_family = "wasm"))]
         let data_frame = tokio::task::spawn_blocking(move || read_orc(&file_name))
             .await
-            .map_err(|error| IoError(error.to_string()))??;
+            .map_err(|error| Error::io(error.to_string()))??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_orc(&file_name)?;
 
@@ -61,17 +60,17 @@ rsql_driver::impl_dyn_driver!(Driver);
 fn read_orc(file_name: &str) -> Result<DataFrame> {
     let file = File::open(file_name)?;
     let reader = ArrowReaderBuilder::try_new(file)
-        .map_err(|error| IoError(format!("{error:?}")))?
+        .map_err(|error| Error::io(format!("{error:?}")))?
         .build();
 
     let mut combined: Option<DataFrame> = None;
     for batch_result in reader {
-        let batch = batch_result.map_err(|error| IoError(format!("{error:?}")))?;
+        let batch = batch_result.map_err(|error| Error::io(format!("{error:?}")))?;
         let batch_df = record_batch_to_dataframe(&batch)?;
         match &mut combined {
             Some(df) => {
                 df.vstack_mut_owned(batch_df)
-                    .map_err(|error| IoError(error.to_string()))?;
+                    .map_err(|error| Error::io(error.to_string()))?;
             }
             None => {
                 combined = Some(batch_df);
@@ -213,7 +212,7 @@ fn arrow_column_to_series(name: PlSmallStr, column: &dyn Array) -> Result<Series
         }
         return Ok(builder.finish().into_series());
     }
-    Err(IoError(format!("Unsupported data type {column:?}")))
+    Err(Error::io(format!("Unsupported data type {column:?}")))
 }
 
 fn record_batch_to_dataframe(batch: &RecordBatch) -> Result<DataFrame> {
@@ -227,7 +226,7 @@ fn record_batch_to_dataframe(batch: &RecordBatch) -> Result<DataFrame> {
         columns.push(Column::from(series));
     }
 
-    DataFrame::new_infer_height(columns).map_err(|error| IoError(error.to_string()))
+    DataFrame::new_infer_height(columns).map_err(|error| Error::io(error.to_string()))
 }
 
 #[cfg(test)]
@@ -235,7 +234,7 @@ mod tests {
     use super::*;
     use arrow_array::{ArrayRef, Date32Array, LargeBinaryArray, NullArray};
     use polars::datatypes::DataType;
-    use rsql_driver::{ConnectionExt, QueryResultExt, Value};
+    use rsql_driver::{ConnectionExt, QueryResultExt, Row, Value};
     use rsql_driver_test_utils::dataset_url;
     use std::sync::Arc;
 
@@ -269,7 +268,7 @@ mod tests {
         let mut result = rsql_driver::TypedConnectionExt::query(
             &mut connection,
             "SELECT id, name FROM users ORDER BY id",
-            &[],
+            (),
         )
         .await
         .expect("query");
@@ -307,7 +306,7 @@ mod tests {
             .expect("dyn connect");
         assert_eq!(dyn_conn.url(), url);
         let mut res = dyn_conn
-            .query("SELECT COUNT(*) FROM users", &[])
+            .query("SELECT COUNT(*) FROM users", ())
             .await
             .expect("dyn query");
         let count_row = res.next().await.expect("count").expect("some count");

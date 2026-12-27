@@ -1,9 +1,8 @@
 use crate::SnowflakeError;
 use jiff::civil::{Date, DateTime, Time};
-use rsql_driver::Error::{Decode, IoError};
-#[cfg(test)]
-use rsql_driver::Value;
-use rsql_driver::{DataType, QueryResult, Result, ResultSchema, Row, ValueRef};
+use rsql_driver::{
+    DataType, Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, ValueRef,
+};
 use std::collections::VecDeque;
 use std::fmt::Display;
 use std::future::Future;
@@ -108,28 +107,28 @@ impl ColumnDefinition {
                     "row data contained non-string value before parsing {value}"
                 ))
             })
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         match self.kind {
             ColumnKind::FixedFloat => {
                 let parsed: f64 = value
                     .parse()
                     .map_err(|error| Self::translate_error(value, error))
-                    .map_err(|error| IoError(error.to_string()))?;
+                    .map_err(|error| Error::io(error.to_string()))?;
                 Ok(ValueRef::F64(parsed))
             }
             ColumnKind::FixedInt => {
                 let parsed: i64 = value
                     .parse()
                     .map_err(|error| Self::translate_error(value, error))
-                    .map_err(|error| IoError(error.to_string()))?;
+                    .map_err(|error| Error::io(error.to_string()))?;
                 Ok(ValueRef::I64(parsed))
             }
             ColumnKind::Boolean => {
                 let parsed: bool = value
                     .parse()
                     .map_err(|error| Self::translate_error(value, error))
-                    .map_err(|error| IoError(error.to_string()))?;
+                    .map_err(|error| Error::io(error.to_string()))?;
                 Ok(ValueRef::Bool(parsed))
             }
             ColumnKind::Date => Ok(ValueRef::Date(Date::from_str(value)?)),
@@ -140,7 +139,7 @@ impl ColumnDefinition {
     }
 
     #[cfg(test)]
-    pub(crate) fn convert_to_value(&self, value: &serde_json::Value) -> Result<Value> {
+    pub(crate) fn convert_to_value(&self, value: &serde_json::Value) -> Result<rsql_driver::Value> {
         self.convert_to_value_ref(value).map(ValueRef::into_owned)
     }
 
@@ -151,7 +150,7 @@ impl ColumnDefinition {
             .ok_or_else(|| {
                 SnowflakeError::ResponseContent("missing column name in response".into())
             })
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
             .to_string();
         let snowflake_type = value
             .get("type")
@@ -159,7 +158,7 @@ impl ColumnDefinition {
             .ok_or_else(|| {
                 SnowflakeError::ResponseContent("missing column type in response".into())
             })
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
             .to_string();
         let scale = value.get("scale").and_then(serde_json::Value::as_u64);
 
@@ -169,7 +168,7 @@ impl ColumnDefinition {
 
 /// Active Snowflake row supporting zero-copy string borrowing from JSON row values.
 #[derive(Debug)]
-struct SnowflakeRow {
+pub struct SnowflakeRow {
     schema: Arc<ResultSchema>,
     column_definitions: Arc<[ColumnDefinition]>,
     values: Vec<serde_json::Value>,
@@ -188,7 +187,7 @@ impl Row for SnowflakeRow {
         let column_def = self
             .column_definitions
             .get(index)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
         let Some(value) = self.values.get(index) else {
             return Ok(ValueRef::Null);
         };
@@ -236,10 +235,10 @@ impl PartitionFetcher {
                 .send()
                 .await
                 .map_err(SnowflakeError::Request)
-                .map_err(|error| IoError(error.to_string()))?
+                .map_err(|error| Error::io(error.to_string()))?
                 .error_for_status()
                 .map_err(SnowflakeError::Response)
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
             let mut response_json: serde_json::Value = response
                 .json()
                 .await
@@ -248,7 +247,7 @@ impl PartitionFetcher {
                         "Error parsing partition response: {error}"
                     ))
                 })
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
             take_data_rows(&mut response_json)
         }))
     }
@@ -262,7 +261,7 @@ pub(crate) fn take_data_rows(
         .and_then(serde_json::Value::as_array_mut)
         .map(std::mem::take)
         .ok_or_else(|| {
-            IoError(
+            Error::io(
                 SnowflakeError::ResponseContent("Snowflake Response missing row data".into())
                     .to_string(),
             )
@@ -329,7 +328,7 @@ impl QueryResult for SnowflakeQueryResult {
                 let Some(values) = row_json.as_array_mut().map(std::mem::take) else {
                     this.current = None;
                     this.done = true;
-                    return Poll::Ready(Err(IoError(
+                    return Poll::Ready(Err(Error::io(
                         SnowflakeError::ResponseContent(
                             "Snowflake row data was not a JSON array".into(),
                         )
@@ -382,6 +381,18 @@ impl QueryResult for SnowflakeQueryResult {
 
     fn current_row(&self) -> Option<&dyn Row> {
         self.current.as_ref().map(|row| row as &dyn Row)
+    }
+}
+
+impl TypedQueryResult for SnowflakeQueryResult {
+    type Row<'r>
+        = SnowflakeRow
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&SnowflakeRow> {
+        self.current.as_ref()
     }
 }
 

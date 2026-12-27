@@ -29,7 +29,7 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
         ORDER BY
             catalog_name
     "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let catalog_name = row.get_ref(0)?.to_string();
@@ -61,7 +61,7 @@ async fn retrieve_schemas(connection: &mut dyn Connection, catalog: &mut Catalog
         ORDER BY
             schema_name
     "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let schema_name = row.get_ref(0)?.to_string();
@@ -106,7 +106,7 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
                 c.table_name,
                 c.ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let view_name_ref = row.get_ref(0)?;
@@ -164,7 +164,7 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
                 table_name,
                 ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -226,7 +226,7 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
                 index_name,
                 array_position(ix.indkey, a.attnum)
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -286,7 +286,7 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
                 tc.constraint_name,
                 kcu.ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -337,7 +337,7 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
                 tc.constraint_name,
                 kcu.ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -403,7 +403,7 @@ mod test {
                         email VARCHAR(20) NULL UNIQUE
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
@@ -414,11 +414,11 @@ mod test {
                         email VARCHAR(20) NULL UNIQUE
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
-            .execute("CREATE INDEX users_emails ON users (id, email)", &[])
+            .execute("CREATE INDEX users_emails ON users (id, email)", ())
             .await?;
 
         let metadata = connection.metadata().await?;
@@ -788,7 +788,7 @@ mod test {
                     id INT4 NOT NULL PRIMARY KEY, \
                     label VARCHAR(30) DEFAULT 'none'\
                 )",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
@@ -799,13 +799,13 @@ mod test {
                     parent_id INT4 REFERENCES parents(id), \
                     PRIMARY KEY (id, seq)\
                 )",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
             .execute(
                 "CREATE VIEW parent_labels AS SELECT id, label FROM parents",
-                &[],
+                (),
             )
             .await?;
 

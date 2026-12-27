@@ -89,7 +89,7 @@ async fn write_html_body<W: Write>(
                 ValueRef::Null => {
                     writer.write_event(Event::Empty(BytesStart::new("td")))?;
                 }
-                ValueRef::Str(text) => {
+                ValueRef::Str(text) | ValueRef::Json(text) => {
                     let string_value = truncate_str(text, options.max_cell_bytes);
                     writer.write_event(Event::Start(BytesStart::new("td")))?;
                     writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;

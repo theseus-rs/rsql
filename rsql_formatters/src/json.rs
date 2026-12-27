@@ -2,20 +2,24 @@ use crate::Results::{Execute, Query};
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
-use crate::truncate::TruncatedValueRef;
+use crate::json_writer::{
+    JSON_BUF_CAPACITY, maybe_flush, precompute_key_prefixes, write_json_column_cell,
+    write_json_value_ref,
+};
 use crate::writers::Output;
 use crate::{Highlighter, Results};
+#[cfg(feature = "json")]
 use async_trait::async_trait;
-use rsql_drivers::{QueryResultExt, ResultSchema, Row};
-use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use rsql_drivers::{BoxQueryResult, ColumnData, QueryResultExt, ResultSchema};
 use serde_json::json;
 use std::io::Write;
 
 /// A formatter for JSON.
+#[cfg(feature = "json")]
 #[derive(Debug, Default)]
 pub struct Formatter;
 
+#[cfg(feature = "json")]
 #[async_trait]
 impl crate::Formatter for Formatter {
     fn identifier(&self) -> &'static str {
@@ -29,29 +33,6 @@ impl crate::Formatter for Formatter {
         output: &mut Output,
     ) -> Result<()> {
         format_json(options, false, results, output).await
-    }
-}
-
-struct StreamingRowObject<'a> {
-    schema: &'a ResultSchema,
-    row: &'a dyn Row,
-    max_cell_bytes: usize,
-}
-
-impl Serialize for StreamingRowObject<'_> {
-    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(self.schema.len()))?;
-        for (idx, col) in self.schema.columns().iter().enumerate() {
-            let val = self.row.get_ref(idx).map_err(serde::ser::Error::custom)?;
-            map.serialize_entry(
-                col.name(),
-                &TruncatedValueRef::new(val, self.max_cell_bytes),
-            )?;
-        }
-        map.end()
     }
 }
 
@@ -77,92 +58,204 @@ pub(crate) async fn format_json(
 
     let schema = std::sync::Arc::clone(query_result.schema());
     let highlight = highlighter.is_active();
-    let mut rows: u64 = 0;
 
     if jsonl {
-        let mut line_buf = Vec::with_capacity(256);
-        while let Some(row) = query_result.next().await? {
-            if rows > 0 {
-                writeln!(output)?;
-            }
-            let obj = StreamingRowObject {
-                schema: &schema,
-                row,
-                max_cell_bytes: options.max_cell_bytes,
-            };
-            if highlight {
-                line_buf.clear();
-                serde_json::to_writer(&mut line_buf, &obj)?;
-                let text =
-                    std::str::from_utf8(&line_buf).map_err(|e| crate::Error::IoError(e.into()))?;
-                write!(output, "{}", highlighter.highlight(text)?)?;
-            } else {
-                serde_json::to_writer(&mut *output, &obj)?;
-            }
-            rows += 1;
-        }
-        writeln!(output)?;
+        let rows = if highlight {
+            write_jsonl_highlighted(
+                output,
+                &highlighter,
+                query_result,
+                &schema,
+                options.max_cell_bytes,
+            )
+            .await?
+        } else {
+            write_jsonl_buffered(output, query_result, &schema, options.max_cell_bytes).await?
+        };
         return write_footer(options, results, rows, output);
     }
 
-    // Pretty-printed JSON array streamed row-by-row with ZERO intermediate DOM or Value clones!
-    if highlight {
+    // Pretty-printed JSON array streamed single-pass through a 64 KiB buffer with pre-escaped keys.
+    let rows = if highlight {
         let mut buf = Vec::with_capacity(4096);
-        rows = write_pretty_json_array(&mut buf, query_result, &schema, options.max_cell_bytes)
+        let rows = write_pretty_json_array(&mut buf, query_result, &schema, options.max_cell_bytes)
             .await?;
         let text = String::from_utf8(buf)?;
         write!(output, "{}", highlighter.highlight(text.as_str())?)?;
+        rows
     } else {
-        rows =
-            write_pretty_json_array(output, query_result, &schema, options.max_cell_bytes).await?;
-    }
+        write_pretty_json_array(output, query_result, &schema, options.max_cell_bytes).await?
+    };
 
     writeln!(output)?;
     write_footer(options, results, rows, output)
 }
 
-async fn write_pretty_json_array<W: Write>(
+async fn write_jsonl_buffered<W: Write>(
     writer: &mut W,
-    query_result: &mut rsql_drivers::BoxQueryResult<'_>,
+    query_result: &mut BoxQueryResult<'_>,
     schema: &ResultSchema,
     max_cell_bytes: usize,
 ) -> Result<u64> {
+    let key_prefixes = precompute_key_prefixes(schema.column_names(), false);
+    let num_cols = key_prefixes.len();
+    let mut buf = Vec::with_capacity(JSON_BUF_CAPACITY);
     let mut rows: u64 = 0;
-    let mut row_buf = Vec::with_capacity(256);
+    let mut used_batches = false;
+
+    while let Some(batch) = query_result.next_batch().await? {
+        used_batches = true;
+        let mut cols: Vec<ColumnData<'_>> = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            cols.push(batch.column(c)?);
+        }
+        let num_rows = batch.num_rows();
+        for r in 0..num_rows {
+            if rows > 0 {
+                buf.push(b'\n');
+            }
+            buf.push(b'{');
+            for (col, prefix) in cols.iter().zip(&key_prefixes) {
+                buf.extend_from_slice(prefix);
+                write_json_column_cell(&mut buf, col, r, max_cell_bytes, None)?;
+            }
+            buf.push(b'}');
+            rows += 1;
+            maybe_flush(&mut buf, writer)?;
+        }
+    }
+
+    if !used_batches {
+        while let Some(row) = query_result.next().await? {
+            if rows > 0 {
+                buf.push(b'\n');
+            }
+            buf.push(b'{');
+            for (idx, prefix) in key_prefixes.iter().enumerate() {
+                buf.extend_from_slice(prefix);
+                let val = row.get_ref(idx)?;
+                write_json_value_ref(&mut buf, val, max_cell_bytes, None)?;
+            }
+            buf.push(b'}');
+            rows += 1;
+            maybe_flush(&mut buf, writer)?;
+        }
+    }
+
+    if rows > 0 {
+        buf.push(b'\n');
+    }
+    writer.write_all(&buf)?;
+    Ok(rows)
+}
+
+async fn write_jsonl_highlighted(
+    output: &mut Output,
+    highlighter: &Highlighter,
+    query_result: &mut BoxQueryResult<'_>,
+    schema: &ResultSchema,
+    max_cell_bytes: usize,
+) -> Result<u64> {
+    let key_prefixes = precompute_key_prefixes(schema.column_names(), false);
+    let mut line_buf = Vec::with_capacity(256);
+    let mut rows: u64 = 0;
 
     while let Some(row) = query_result.next().await? {
-        if rows == 0 {
-            writer.write_all(b"[\n")?;
-        } else {
-            writer.write_all(b",\n")?;
+        if rows > 0 {
+            writeln!(output)?;
         }
-        row_buf.clear();
-        let obj = StreamingRowObject {
-            schema,
-            row,
-            max_cell_bytes,
-        };
-        serde_json::to_writer_pretty(&mut row_buf, &obj)?;
-        // Indent every line of the object by 2 spaces to match `serde_json::to_string_pretty(&array)`.
-        for (line_idx, line) in row_buf.split(|&b| b == b'\n').enumerate() {
-            if line_idx > 0 {
-                writer.write_all(b"\n")?;
-            }
-            writer.write_all(b"  ")?;
-            writer.write_all(line)?;
+        line_buf.clear();
+        line_buf.push(b'{');
+        for (idx, prefix) in key_prefixes.iter().enumerate() {
+            line_buf.extend_from_slice(prefix);
+            let val = row.get_ref(idx)?;
+            write_json_value_ref(&mut line_buf, val, max_cell_bytes, None)?;
         }
+        line_buf.push(b'}');
+        let text = std::str::from_utf8(&line_buf).map_err(|e| crate::Error::IoError(e.into()))?;
+        write!(output, "{}", highlighter.highlight(text)?)?;
         rows += 1;
     }
 
-    if rows == 0 {
-        writer.write_all(b"[]")?;
-    } else {
-        writer.write_all(b"\n]")?;
+    if rows > 0 {
+        writeln!(output)?;
     }
     Ok(rows)
 }
 
-#[cfg(test)]
+async fn write_pretty_json_array<W: Write>(
+    writer: &mut W,
+    query_result: &mut BoxQueryResult<'_>,
+    schema: &ResultSchema,
+    max_cell_bytes: usize,
+) -> Result<u64> {
+    let key_prefixes = precompute_key_prefixes(schema.column_names(), true);
+    let num_cols = key_prefixes.len();
+    let mut buf = Vec::with_capacity(JSON_BUF_CAPACITY);
+    let mut rows: u64 = 0;
+    let mut used_batches = false;
+
+    while let Some(batch) = query_result.next_batch().await? {
+        used_batches = true;
+        let mut cols: Vec<ColumnData<'_>> = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            cols.push(batch.column(c)?);
+        }
+        let num_rows = batch.num_rows();
+        for r in 0..num_rows {
+            if rows == 0 {
+                buf.extend_from_slice(b"[\n");
+            } else {
+                buf.extend_from_slice(b",\n");
+            }
+            if num_cols == 0 {
+                buf.extend_from_slice(b"  {}");
+            } else {
+                buf.extend_from_slice(b"  {\n");
+                for (col, prefix) in cols.iter().zip(&key_prefixes) {
+                    buf.extend_from_slice(prefix);
+                    write_json_column_cell(&mut buf, col, r, max_cell_bytes, Some(b"    "))?;
+                }
+                buf.extend_from_slice(b"\n  }");
+            }
+            rows += 1;
+            maybe_flush(&mut buf, writer)?;
+        }
+    }
+
+    if !used_batches {
+        while let Some(row) = query_result.next().await? {
+            if rows == 0 {
+                buf.extend_from_slice(b"[\n");
+            } else {
+                buf.extend_from_slice(b",\n");
+            }
+            if num_cols == 0 {
+                buf.extend_from_slice(b"  {}");
+            } else {
+                buf.extend_from_slice(b"  {\n");
+                for (idx, prefix) in key_prefixes.iter().enumerate() {
+                    buf.extend_from_slice(prefix);
+                    let val = row.get_ref(idx)?;
+                    write_json_value_ref(&mut buf, val, max_cell_bytes, Some(b"    "))?;
+                }
+                buf.extend_from_slice(b"\n  }");
+            }
+            rows += 1;
+            maybe_flush(&mut buf, writer)?;
+        }
+    }
+
+    if rows == 0 {
+        buf.extend_from_slice(b"[]");
+    } else {
+        buf.extend_from_slice(b"\n]");
+    }
+    writer.write_all(&buf)?;
+    Ok(rows)
+}
+
+#[cfg(all(test, feature = "json"))]
 mod test {
     use super::*;
     use crate::Formatter;
@@ -170,7 +263,9 @@ mod test {
     use crate::formatter::FormatterOptions;
     use crate::writers::Output;
     use indoc::indoc;
-    use rsql_drivers::{MemoryQueryResult, Value};
+    use rsql_drivers::{
+        ColumnChunk, MemoryQueryResult, ResultSchema, SingleChunkQueryResult, Value, ValueRef,
+    };
     use std::time::Duration;
 
     #[tokio::test]
@@ -236,6 +331,34 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_format_query_column_batch_path() -> anyhow::Result<()> {
+        let schema = ResultSchema::from_names(["id", "label"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::I64(1));
+        chunk.push_cell(1, ValueRef::Str("a\"b\nc"));
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(2));
+        chunk.push_cell(1, ValueRef::Null);
+        chunk.finish_row();
+
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let mut results = Query(Box::pin(SingleChunkQueryResult::new(chunk)));
+        let output = &mut Output::default();
+        Formatter.format(&options, &mut results, output).await?;
+
+        let parsed: serde_json::Value = serde_json::from_str(&output.to_string())?;
+        assert_eq!(
+            parsed,
+            json!([{"id": 1, "label": "a\"b\nc"}, {"id": 2, "label": null}])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_format_execute_without_footer() -> anyhow::Result<()> {
         let options = FormatterOptions {
             color: false,
@@ -273,6 +396,188 @@ mod test {
 
         let parsed: serde_json::Value = serde_json::from_str(&output.to_string())?;
         assert_eq!(parsed, json!([{"text": "hello... [truncated 6 bytes]"}]));
+        Ok(())
+    }
+
+    #[cfg(feature = "jsonl")]
+    #[tokio::test]
+    async fn test_jsonl_multiline_malformed_and_empty() -> anyhow::Result<()> {
+        use crate::jsonl;
+        use rsql_drivers::{QueryResult, Result as DriverResult, Row, ValueRef};
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        #[derive(Debug)]
+        struct JsonRefRow {
+            schema: Arc<ResultSchema>,
+            cells: Vec<String>,
+        }
+        impl Row for JsonRefRow {
+            fn schema(&self) -> &ResultSchema {
+                &self.schema
+            }
+            fn len(&self) -> usize {
+                self.cells.len()
+            }
+            fn get_ref(&self, index: usize) -> DriverResult<ValueRef<'_>> {
+                Ok(ValueRef::Json(
+                    self.cells.get(index).map_or("", String::as_str),
+                ))
+            }
+        }
+        #[derive(Debug)]
+        struct JsonRowsResult {
+            schema: Arc<ResultSchema>,
+            rows: Vec<JsonRefRow>,
+            current: Option<JsonRefRow>,
+        }
+        impl QueryResult for JsonRowsResult {
+            fn schema(&self) -> &Arc<ResultSchema> {
+                &self.schema
+            }
+            fn poll_advance(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<DriverResult<bool>> {
+                let this = self.get_mut();
+                if this.rows.is_empty() {
+                    this.current = None;
+                    Poll::Ready(Ok(false))
+                } else {
+                    this.current = Some(this.rows.remove(0));
+                    Poll::Ready(Ok(true))
+                }
+            }
+            fn current_row(&self) -> Option<&dyn Row> {
+                self.current.as_ref().map(|r| r as &dyn Row)
+            }
+        }
+
+        let schema = ResultSchema::from_names(["good", "bad"]);
+        let row = JsonRefRow {
+            schema: Arc::clone(&schema),
+            cells: vec![
+                "{\n  \"a\": 1,\n  \"b\": [2, 3]\n}".to_string(),
+                "123abc".to_string(),
+            ],
+        };
+        let mut results = Query(Box::pin(JsonRowsResult {
+            schema: Arc::clone(&schema),
+            rows: vec![row],
+            current: None,
+        }));
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let output = &mut Output::default();
+        jsonl::Formatter
+            .format(&options, &mut results, output)
+            .await?;
+        let text = output.to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "JSONL must stay single-line: {text:?}");
+        let parsed: serde_json::Value = serde_json::from_str(lines.first().copied().unwrap_or(""))?;
+        assert_eq!(
+            parsed,
+            json!({"good": {"a": 1, "b": [2, 3]}, "bad": "123abc"})
+        );
+
+        // 0-row JSONL without footer emits empty output (no spurious blank line)
+        let mut empty_results = Query(Box::pin(MemoryQueryResult::new(vec!["id".into()], vec![])));
+        let empty_out = &mut Output::default();
+        jsonl::Formatter
+            .format(&options, &mut empty_results, empty_out)
+            .await?;
+        assert_eq!(empty_out.to_string(), "");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json_short_batch_returns_error() -> anyhow::Result<()> {
+        use rsql_drivers::{ColumnBatch, ColumnData, QueryResult, Result as DriverResult, Row};
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        #[derive(Debug)]
+        struct ShortBatch {
+            schema: Arc<ResultSchema>,
+        }
+        impl ColumnBatch for ShortBatch {
+            fn schema(&self) -> &Arc<ResultSchema> {
+                &self.schema
+            }
+            fn num_rows(&self) -> usize {
+                3
+            }
+            fn column(&self, _index: usize) -> DriverResult<ColumnData<'_>> {
+                Ok(ColumnData::I64 {
+                    values: &[1],
+                    nulls: None,
+                })
+            }
+        }
+        #[derive(Debug)]
+        struct ShortBatchResult {
+            schema: Arc<ResultSchema>,
+            batch: Option<ShortBatch>,
+            yielded: bool,
+        }
+        impl QueryResult for ShortBatchResult {
+            fn schema(&self) -> &Arc<ResultSchema> {
+                &self.schema
+            }
+            fn poll_advance(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<DriverResult<bool>> {
+                Poll::Ready(Ok(false))
+            }
+            fn current_row(&self) -> Option<&dyn Row> {
+                None
+            }
+            fn poll_advance_batch(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<DriverResult<bool>> {
+                let this = self.get_mut();
+                if this.yielded {
+                    this.batch = None;
+                    Poll::Ready(Ok(false))
+                } else {
+                    this.yielded = true;
+                    Poll::Ready(Ok(true))
+                }
+            }
+            fn current_batch(&self) -> Option<&dyn ColumnBatch> {
+                if self.yielded {
+                    self.batch.as_ref().map(|b| b as &dyn ColumnBatch)
+                } else {
+                    None
+                }
+            }
+        }
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let s_schema = ResultSchema::from_names(["id"]);
+        let mut short_res = Query(Box::pin(ShortBatchResult {
+            schema: Arc::clone(&s_schema),
+            batch: Some(ShortBatch { schema: s_schema }),
+            yielded: false,
+        }));
+        let err_out = &mut Output::default();
+        assert!(
+            Formatter
+                .format(&options, &mut short_res, err_out)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

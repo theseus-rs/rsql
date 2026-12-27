@@ -13,3 +13,4 @@ mod results;
 
 pub use driver::Driver;
 pub use error::SnowflakeError;
+pub use results::{SnowflakeQueryResult, SnowflakeRow};

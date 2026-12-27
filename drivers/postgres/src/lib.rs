@@ -11,4 +11,4 @@ mod driver;
 mod results;
 
 pub use driver::{Connection, Driver};
-pub use results::PostgresQueryResult;
+pub use results::{PgRowView, PostgresQueryResult};

@@ -8,8 +8,7 @@ use polars::prelude::{
 };
 use polars::series::Series;
 use polars_sql::SQLContext;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
 use url::Url;
@@ -37,18 +36,18 @@ impl TypedDriver for Driver {
             .get("skip_rows")
             .map_or("0", String::as_str)
             .parse::<usize>()
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
         let skip_rows_after_header = query_parameters
             .get("skip_rows_after_header")
             .map_or("0", String::as_str)
             .parse::<usize>()
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
 
         // Validate optional legacy query parameters for compatibility.
         if let Some(infer_schema_length) = query_parameters.get("infer_schema_length") {
             let _length = infer_schema_length
                 .parse::<usize>()
-                .map_err(|error| ConversionError(error.to_string()))?;
+                .map_err(|error| Error::conversion(error.to_string()))?;
         }
 
         let base_table_name = rsql_driver_polars::get_table_name(&file_name)?;
@@ -64,7 +63,7 @@ impl TypedDriver for Driver {
             )
         })
         .await
-        .map_err(|error| IoError(error.to_string()))??;
+        .map_err(|error| Error::io(error.to_string()))??;
 
         #[cfg(target_family = "wasm")]
         let tables = load_workbook_tables(
@@ -101,12 +100,12 @@ fn load_workbook_tables(
 ) -> Result<Vec<(String, DataFrame)>> {
     #[cfg(not(target_family = "wasm"))]
     let mut sheets =
-        calamine::open_workbook_auto(file_name).map_err(|error| IoError(error.to_string()))?;
+        calamine::open_workbook_auto(file_name).map_err(|error| Error::io(error.to_string()))?;
     #[cfg(target_family = "wasm")]
     let mut sheets = {
         let data = std::fs::read(file_name)?;
         calamine::open_workbook_auto_from_rs(std::io::Cursor::new(data))
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
     };
 
     let sheet_names = sheets.sheet_names();
@@ -115,7 +114,7 @@ fn load_workbook_tables(
     for sheet_name in &sheet_names {
         let range = sheets
             .worksheet_range(sheet_name)
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let data_frame = range_to_dataframe(&range, has_header, skip_rows, skip_rows_after_header)?;
 
         let table_name = if sheet_names.len() > 1 {
@@ -204,7 +203,7 @@ fn range_to_dataframe(
     let headers: Vec<String> = if has_header {
         let header_row = header_iter
             .next()
-            .ok_or_else(|| ConversionError("No header row found".to_string()))?;
+            .ok_or_else(|| Error::conversion("No header row found".to_string()))?;
         header_row.iter().map(ToString::to_string).collect()
     } else {
         (0..width).map(column_name).collect()
@@ -236,7 +235,7 @@ fn range_to_dataframe(
         columns.push(Column::from(series));
     }
 
-    DataFrame::new_infer_height(columns).map_err(|error| IoError(error.to_string()))
+    DataFrame::new_infer_height(columns).map_err(|error| Error::io(error.to_string()))
 }
 
 #[expect(
@@ -509,7 +508,7 @@ mod tests {
             .expect("connect");
         assert!(conn.url().contains("infer_schema_length=50"));
         let mut res = conn
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await
             .expect("query");
         let row = res
@@ -533,10 +532,7 @@ mod tests {
             .await
             .expect("no header");
         assert!(conn2.url().contains("has_header=false"));
-        let mut res2 = conn2
-            .query("SELECT A, B FROM users", &[])
-            .await
-            .expect("q2");
+        let mut res2 = conn2.query("SELECT A, B FROM users", ()).await.expect("q2");
         assert!(res2.next().await.expect("r1").is_some());
         drop(res2);
         conn2.close().await.expect("close2");
@@ -549,7 +545,7 @@ mod tests {
             .expect("multi connect");
         let stem = tmp.file_stem().expect("stem").to_string_lossy();
         let mut r1 = mconn
-            .query(&format!("SELECT id FROM {stem}__Sheet_1"), &[])
+            .query(&format!("SELECT id FROM {stem}__Sheet_1"), ())
             .await
             .expect("sheet1");
         assert_eq!(
@@ -563,7 +559,7 @@ mod tests {
         );
         drop(r1);
         let mut r2 = mconn
-            .query(&format!("SELECT val FROM {stem}__Data_2"), &[])
+            .query(&format!("SELECT val FROM {stem}__Data_2"), ())
             .await
             .expect("sheet2");
         assert_eq!(

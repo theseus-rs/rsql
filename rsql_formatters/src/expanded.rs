@@ -65,7 +65,9 @@ async fn process_data(
             for column in 0..num_cols {
                 let cell = match row.get_ref(column)? {
                     ValueRef::Null => "NULL".to_string(),
-                    ValueRef::Str(text) => truncate_str(text, options.max_cell_bytes).into_owned(),
+                    ValueRef::Str(text) | ValueRef::Json(text) => {
+                        truncate_str(text, options.max_cell_bytes).into_owned()
+                    }
                     other => {
                         let formatted = value_formatter.format_value_ref(&other);
                         truncate_string_owned(formatted, options.max_cell_bytes)

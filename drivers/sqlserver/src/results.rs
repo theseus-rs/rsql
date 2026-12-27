@@ -1,7 +1,8 @@
 use chrono::{Datelike, Timelike};
 use futures_util::Stream;
-use rsql_driver::Error::{Decode, IoError};
-use rsql_driver::{DataType, QueryResult, Result, ResultSchema, Row, ValueRef};
+use rsql_driver::{
+    DataType, Error, FromSql, QueryResult, Result, ResultSchema, Row, TypedQueryResult, ValueRef,
+};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -105,9 +106,9 @@ pub(crate) const fn tiberius_to_data_type(column_type: ColumnType) -> DataType {
     }
 }
 
-/// Active SQL Server row supporting zero-copy ordinal `ValueRef<'_>` decoding.
+/// Active SQL Server row supporting zero-copy ordinal `ValueRef<'_>` and typed decoding.
 #[derive(Debug)]
-struct SqlServerRow {
+pub struct SqlServerRow {
     schema: Arc<ResultSchema>,
     col_kinds: Arc<[SqlServerColKind]>,
     row: TiberiusRow,
@@ -125,23 +126,174 @@ impl SqlServerRow {
             row,
         }
     }
+
+    fn replace_row(&mut self, row: TiberiusRow) {
+        self.row = row;
+    }
+
+    #[inline]
+    fn kind_at(&self, index: usize) -> Result<SqlServerColKind> {
+        self.col_kinds
+            .get(index)
+            .copied()
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))
+    }
 }
 
 impl Row for SqlServerRow {
+    #[inline]
     fn schema(&self) -> &ResultSchema {
         &self.schema
     }
 
+    #[inline]
     fn len(&self) -> usize {
         self.schema.len()
     }
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let kind = *self
-            .col_kinds
-            .get(index)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
+        let kind = self.kind_at(index)?;
         decode_cell(&self.row, kind, index)
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        if self.kind_at(index)? == SqlServerColKind::Null {
+            return Ok(true);
+        }
+        let data = self
+            .row
+            .get_column_data(index)
+            .map_err(|error| Error::decode(error.to_string()))?;
+        Ok(column_data_is_null(data))
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        if self.kind_at(index)? == SqlServerColKind::Bool {
+            return self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string()));
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        match self.kind_at(index)? {
+            SqlServerColKind::I32 => self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string())),
+            SqlServerColKind::I16 => Ok(self
+                .row
+                .try_get::<i16, _>(index)
+                .map_err(|error| Error::decode(error.to_string()))?
+                .map(i32::from)),
+            SqlServerColKind::U8 => Ok(self
+                .row
+                .try_get::<u8, _>(index)
+                .map_err(|error| Error::decode(error.to_string()))?
+                .map(i32::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => i32::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        match self.kind_at(index)? {
+            SqlServerColKind::I64 => self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string())),
+            SqlServerColKind::I32 => Ok(self
+                .row
+                .try_get::<i32, _>(index)
+                .map_err(|error| Error::decode(error.to_string()))?
+                .map(i64::from)),
+            SqlServerColKind::I16 => Ok(self
+                .row
+                .try_get::<i16, _>(index)
+                .map_err(|error| Error::decode(error.to_string()))?
+                .map(i64::from)),
+            SqlServerColKind::U8 => Ok(self
+                .row
+                .try_get::<u8, _>(index)
+                .map_err(|error| Error::decode(error.to_string()))?
+                .map(i64::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => i64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        if self.kind_at(index)? == SqlServerColKind::F32 {
+            return self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string()));
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        match self.kind_at(index)? {
+            SqlServerColKind::F64 => self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string())),
+            SqlServerColKind::F32 => Ok(self
+                .row
+                .try_get::<f32, _>(index)
+                .map_err(|error| Error::decode(error.to_string()))?
+                .map(f64::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => f64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        if self.kind_at(index)? == SqlServerColKind::Str {
+            return self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string()));
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => <&str>::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        if self.kind_at(index)? == SqlServerColKind::Bytes {
+            return self
+                .row
+                .try_get(index)
+                .map_err(|error| Error::decode(error.to_string()));
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => <&[u8]>::from_value_ref(value).map(Some),
+        }
     }
 }
 
@@ -201,18 +353,22 @@ impl QueryResult for SqlServerQueryResult<'_> {
                 Poll::Ready(Some(Err(error))) => {
                     this.current = None;
                     this.done = true;
-                    return Poll::Ready(Err(IoError(error.to_string())));
+                    return Poll::Ready(Err(Error::io(error.to_string())));
                 }
                 Poll::Ready(Some(Ok(QueryItem::Metadata(_)))) => {}
                 Poll::Ready(Some(Ok(QueryItem::Row(row)))) => {
                     if row.result_index() != 0 {
                         continue;
                     }
-                    this.current = Some(SqlServerRow::new(
-                        Arc::clone(&this.schema),
-                        Arc::clone(&this.col_kinds),
-                        row,
-                    ));
+                    if let Some(active) = &mut this.current {
+                        active.replace_row(row);
+                    } else {
+                        this.current = Some(SqlServerRow::new(
+                            Arc::clone(&this.schema),
+                            Arc::clone(&this.col_kinds),
+                            row,
+                        ));
+                    }
                     return Poll::Ready(Ok(true));
                 }
             }
@@ -221,6 +377,18 @@ impl QueryResult for SqlServerQueryResult<'_> {
 
     fn current_row(&self) -> Option<&dyn Row> {
         self.current.as_ref().map(|row| row as &dyn Row)
+    }
+}
+
+impl TypedQueryResult for SqlServerQueryResult<'_> {
+    type Row<'r>
+        = SqlServerRow
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&SqlServerRow> {
+        self.current.as_ref()
     }
 }
 
@@ -240,43 +408,43 @@ fn decode_cell(row: &TiberiusRow, kind: SqlServerColKind, index: usize) -> Resul
         SqlServerColKind::Str => {
             let value: Option<&str> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             Ok(value.map_or(ValueRef::Null, ValueRef::Str))
         }
         SqlServerColKind::Bytes => {
             let value: Option<&[u8]> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             Ok(value.map_or(ValueRef::Null, ValueRef::Bytes))
         }
         SqlServerColKind::Uuid => {
             let value: Option<Uuid> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             Ok(value.map_or(ValueRef::Null, ValueRef::Uuid))
         }
         SqlServerColKind::Date => {
             let value: Option<chrono::NaiveDate> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), naive_date_to_value_ref)
         }
         SqlServerColKind::Time => {
             let value: Option<chrono::NaiveTime> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), naive_time_to_value_ref)
         }
         SqlServerColKind::DateTime => {
             let value: Option<chrono::NaiveDateTime> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), naive_datetime_to_value_ref)
         }
         SqlServerColKind::DateTimeOffset => {
             let value: Option<chrono::DateTime<chrono::FixedOffset>> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), |dt| {
                 naive_datetime_to_value_ref(dt.naive_utc())
             })
@@ -298,14 +466,37 @@ where
 {
     let value: Option<T> = row
         .try_get(index)
-        .map_err(|error| Decode(error.to_string()))?;
+        .map_err(|error| Error::decode(error.to_string()))?;
     Ok(value.map_or(ValueRef::Null, wrap))
+}
+
+const fn column_data_is_null(data: &ColumnData<'_>) -> bool {
+    match data {
+        ColumnData::U8(v) => v.is_none(),
+        ColumnData::I16(v) => v.is_none(),
+        ColumnData::I32(v) => v.is_none(),
+        ColumnData::I64(v) => v.is_none(),
+        ColumnData::F32(v) => v.is_none(),
+        ColumnData::F64(v) => v.is_none(),
+        ColumnData::Bit(v) => v.is_none(),
+        ColumnData::String(v) => v.is_none(),
+        ColumnData::Binary(v) => v.is_none(),
+        ColumnData::Guid(v) => v.is_none(),
+        ColumnData::Xml(v) => v.is_none(),
+        ColumnData::Numeric(v) => v.is_none(),
+        ColumnData::Date(v) => v.is_none(),
+        ColumnData::Time(v) => v.is_none(),
+        ColumnData::DateTime(v) => v.is_none(),
+        ColumnData::SmallDateTime(v) => v.is_none(),
+        ColumnData::DateTime2(v) => v.is_none(),
+        ColumnData::DateTimeOffset(v) => v.is_none(),
+    }
 }
 
 fn decode_column_data(row: &TiberiusRow, index: usize) -> Result<ValueRef<'_>> {
     let data = row
         .get_column_data(index)
-        .map_err(|error| Decode(error.to_string()))?;
+        .map_err(|error| Error::decode(error.to_string()))?;
     match data {
         ColumnData::U8(v) => Ok(v.map_or(ValueRef::Null, ValueRef::U8)),
         ColumnData::I16(v) => Ok(v.map_or(ValueRef::Null, ValueRef::I16)),
@@ -326,25 +517,25 @@ fn decode_column_data(row: &TiberiusRow, index: usize) -> Result<ValueRef<'_>> {
         ColumnData::Date(_) => {
             let value: Option<chrono::NaiveDate> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), naive_date_to_value_ref)
         }
         ColumnData::Time(_) => {
             let value: Option<chrono::NaiveTime> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), naive_time_to_value_ref)
         }
         ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
             let value: Option<chrono::NaiveDateTime> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), naive_datetime_to_value_ref)
         }
         ColumnData::DateTimeOffset(_) => {
             let value: Option<chrono::DateTime<chrono::FixedOffset>> = row
                 .try_get(index)
-                .map_err(|error| Decode(error.to_string()))?;
+                .map_err(|error| Error::decode(error.to_string()))?;
             value.map_or(Ok(ValueRef::Null), |dt| {
                 naive_datetime_to_value_ref(dt.naive_utc())
             })
@@ -430,7 +621,78 @@ mod tests {
         assert!((row.get::<f64>(5)? - 99.5).abs() < f64::EPSILON);
         assert_eq!(row.get::<Uuid>(6)?, uuid);
         assert_eq!(row.get::<Option<i64>>(7)?, None);
+        assert!(!row.is_null(0)?);
+        assert!(row.is_null(7)?);
+        assert!(row.is_null(99).is_err());
         assert!(row.get_ref(99).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_typed_accessors_widening_and_replace_row() -> Result<()> {
+        let row1 = TiberiusRow::builder()
+            .column("u8", ColumnType::Int1, ColumnData::U8(Some(7)))
+            .column("i16", ColumnType::Int2, ColumnData::I16(Some(-12)))
+            .column("i32", ColumnType::Int4, ColumnData::I32(Some(100)))
+            .column("i64", ColumnType::Int8, ColumnData::I64(Some(1000)))
+            .column("f32", ColumnType::Float4, ColumnData::F32(Some(1.5)))
+            .column("f64", ColumnType::Float8, ColumnData::F64(Some(2.5)))
+            .column("b", ColumnType::Bit, ColumnData::Bit(Some(true)))
+            .column(
+                "s",
+                ColumnType::NVarchar,
+                ColumnData::String(Some(Cow::Borrowed("hi"))),
+            )
+            .column(
+                "bin",
+                ColumnType::BigVarBin,
+                ColumnData::Binary(Some(Cow::Borrowed(&[4u8, 5]))),
+            )
+            .column("n", ColumnType::Null, ColumnData::I32(None))
+            .build();
+        let schema = ResultSchema::from_names([
+            "u8", "i16", "i32", "i64", "f32", "f64", "b", "s", "bin", "n",
+        ]);
+        let col_kinds: Arc<[SqlServerColKind]> = Arc::from(
+            row1.columns()
+                .iter()
+                .map(|c| SqlServerColKind::from_column_type(c.column_type()))
+                .collect::<Vec<_>>(),
+        );
+        let mut view = SqlServerRow::new(schema, col_kinds, row1);
+
+        assert_eq!(view.get_i32(0)?, Some(7));
+        assert_eq!(view.get_i32(1)?, Some(-12));
+        assert_eq!(view.get_i32(2)?, Some(100));
+        assert_eq!(view.get_i64(0)?, Some(7));
+        assert_eq!(view.get_i64(1)?, Some(-12));
+        assert_eq!(view.get_i64(2)?, Some(100));
+        assert_eq!(view.get_i64(3)?, Some(1000));
+        assert!(matches!(view.get_f32(4)?, Some(v) if (v - 1.5).abs() < f32::EPSILON));
+        assert!(matches!(view.get_f64(4)?, Some(v) if (v - 1.5).abs() < f64::EPSILON));
+        assert!(matches!(view.get_f64(5)?, Some(v) if (v - 2.5).abs() < f64::EPSILON));
+        assert_eq!(view.get_bool(6)?, Some(true));
+        assert_eq!(view.get_str(7)?, Some("hi"));
+        assert_eq!(view.get_bytes(8)?, Some([4u8, 5].as_slice()));
+        assert!(view.is_null(9)?);
+
+        let row2 = TiberiusRow::builder()
+            .column("u8", ColumnType::Int1, ColumnData::U8(None))
+            .column("i16", ColumnType::Int2, ColumnData::I16(None))
+            .column("i32", ColumnType::Int4, ColumnData::I32(Some(200)))
+            .column("i64", ColumnType::Int8, ColumnData::I64(None))
+            .column("f32", ColumnType::Float4, ColumnData::F32(None))
+            .column("f64", ColumnType::Float8, ColumnData::F64(None))
+            .column("b", ColumnType::Bit, ColumnData::Bit(None))
+            .column("s", ColumnType::NVarchar, ColumnData::String(None))
+            .column("bin", ColumnType::BigVarBin, ColumnData::Binary(None))
+            .column("n", ColumnType::Null, ColumnData::I32(None))
+            .build();
+        view.replace_row(row2);
+        assert!(view.is_null(0)?);
+        assert_eq!(view.get_i32(2)?, Some(200));
+        assert_eq!(view.get_str(7)?, None);
+        assert_eq!(view.get_bytes(8)?, None);
         Ok(())
     }
 
@@ -849,5 +1111,141 @@ mod tests {
         assert!(decode_cell(&row, SqlServerColKind::Time, 5).is_err());
         assert!(decode_cell(&row, SqlServerColKind::DateTime, 6).is_err());
         assert!(decode_cell(&row, SqlServerColKind::DateTimeOffset, 7).is_err());
+    }
+
+    #[test]
+    fn test_column_data_is_null_all_variants() {
+        let variants = [
+            ColumnData::U8(None),
+            ColumnData::I16(None),
+            ColumnData::I32(None),
+            ColumnData::I64(None),
+            ColumnData::F32(None),
+            ColumnData::F64(None),
+            ColumnData::Bit(None),
+            ColumnData::String(None),
+            ColumnData::Binary(None),
+            ColumnData::Guid(None),
+            ColumnData::Xml(None),
+            ColumnData::Numeric(None),
+            ColumnData::Date(None),
+            ColumnData::Time(None),
+            ColumnData::DateTime(None),
+            ColumnData::SmallDateTime(None),
+            ColumnData::DateTime2(None),
+            ColumnData::DateTimeOffset(None),
+        ];
+        for v in &variants {
+            assert!(column_data_is_null(v));
+        }
+    }
+
+    #[test]
+    fn test_sqlserver_row_typed_getter_fallbacks_and_nulls() -> Result<()> {
+        let tiberius_row = TiberiusRow::builder()
+            .column("b", ColumnType::SSVariant, ColumnData::Bit(Some(true)))
+            .column("i32", ColumnType::Intn, ColumnData::I32(Some(12)))
+            .column("i64", ColumnType::Intn, ColumnData::I64(Some(34)))
+            .column("f32", ColumnType::Floatn, ColumnData::F32(Some(1.5)))
+            .column("f64", ColumnType::Floatn, ColumnData::F64(Some(2.5)))
+            .column(
+                "s",
+                ColumnType::SSVariant,
+                ColumnData::String(Some(Cow::Borrowed("ok"))),
+            )
+            .column(
+                "bin",
+                ColumnType::SSVariant,
+                ColumnData::Binary(Some(Cow::Borrowed(b"xy"))),
+            )
+            .column("n", ColumnType::SSVariant, ColumnData::I32(None))
+            .build();
+        let schema = ResultSchema::from_names(["b", "i32", "i64", "f32", "f64", "s", "bin", "n"]);
+        let col_kinds: Arc<[SqlServerColKind]> = Arc::from(
+            tiberius_row
+                .columns()
+                .iter()
+                .map(|c| SqlServerColKind::from_column_type(c.column_type()))
+                .collect::<Vec<_>>(),
+        );
+        let row = SqlServerRow::new(schema, col_kinds, tiberius_row);
+
+        assert_eq!(row.get_bool(0)?, Some(true));
+        assert_eq!(row.get_i32(1)?, Some(12));
+        assert_eq!(row.get_i64(2)?, Some(34));
+        assert_eq!(row.get_f32(3)?.map(f32::to_bits), Some(1.5f32.to_bits()));
+        assert_eq!(row.get_f64(4)?.map(f64::to_bits), Some(2.5f64.to_bits()));
+        assert_eq!(row.get_str(5)?, Some("ok"));
+        assert_eq!(row.get_bytes(6)?, Some(b"xy".as_slice()));
+
+        assert_eq!(row.get_bool(7)?, None);
+        assert_eq!(row.get_i32(7)?, None);
+        assert_eq!(row.get_i64(7)?, None);
+        assert_eq!(row.get_f32(7)?, None);
+        assert_eq!(row.get_f64(7)?, None);
+        assert_eq!(row.get_str(7)?, None);
+        assert_eq!(row.get_bytes(7)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_sqlserver_row_typed_getter_decode_errors() {
+        let bad = TiberiusRow::builder()
+            .column("b", ColumnType::Bit, ColumnData::I32(Some(1)))
+            .column(
+                "i32",
+                ColumnType::Int4,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column(
+                "i16",
+                ColumnType::Int2,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column(
+                "u8",
+                ColumnType::Int1,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column(
+                "i64",
+                ColumnType::Int8,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column(
+                "f32",
+                ColumnType::Float4,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column(
+                "f64",
+                ColumnType::Float8,
+                ColumnData::String(Some(Cow::Borrowed("x"))),
+            )
+            .column("s", ColumnType::NVarchar, ColumnData::I32(Some(1)))
+            .column("bin", ColumnType::BigVarBin, ColumnData::I32(Some(1)))
+            .build();
+        let schema =
+            ResultSchema::from_names(["b", "i32", "i16", "u8", "i64", "f32", "f64", "s", "bin"]);
+        let col_kinds: Arc<[SqlServerColKind]> = Arc::from(
+            bad.columns()
+                .iter()
+                .map(|c| SqlServerColKind::from_column_type(c.column_type()))
+                .collect::<Vec<_>>(),
+        );
+        let row = SqlServerRow::new(schema, col_kinds, bad);
+        assert!(row.get_bool(0).is_err());
+        assert!(row.get_i32(1).is_err());
+        assert!(row.get_i32(2).is_err());
+        assert!(row.get_i32(3).is_err());
+        assert!(row.get_i64(4).is_err());
+        assert!(row.get_i64(1).is_err());
+        assert!(row.get_i64(2).is_err());
+        assert!(row.get_i64(3).is_err());
+        assert!(row.get_f32(5).is_err());
+        assert!(row.get_f64(6).is_err());
+        assert!(row.get_f64(5).is_err());
+        assert!(row.get_str(7).is_err());
+        assert!(row.get_bytes(8).is_err());
     }
 }

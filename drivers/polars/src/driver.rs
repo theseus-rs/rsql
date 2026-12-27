@@ -2,8 +2,7 @@ use crate::metadata;
 use crate::results::PolarsQueryResult;
 use polars::frame::DataFrame;
 use polars_sql::SQLContext;
-use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{BoxFuture, BoxQueryResult, Metadata, Result, TypedConnection, ValueRef};
+use rsql_driver::{BoxFuture, BoxQueryResult, Error, Metadata, Result, TypedConnection, ValueRef};
 use std::borrow::Cow;
 use std::fmt::{Debug, Formatter, Write};
 use std::future::Future;
@@ -47,14 +46,14 @@ impl Connection {
                     let mut guard = context.blocking_lock();
                     guard
                         .execute(&sql_owned)
-                        .map_err(|error| IoError(error.to_string()))?
+                        .map_err(|error| Error::io(error.to_string()))?
                 };
                 lazy_frame
                     .collect()
-                    .map_err(|error| IoError(error.to_string()))
+                    .map_err(|error| Error::io(error.to_string()))
             })
             .await
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
         }
 
         #[cfg(target_family = "wasm")]
@@ -63,11 +62,11 @@ impl Connection {
                 let mut guard = self.context.lock().await;
                 guard
                     .execute(sql.as_ref())
-                    .map_err(|error| IoError(error.to_string()))?
+                    .map_err(|error| Error::io(error.to_string()))?
             };
             lazy_frame
                 .collect()
-                .map_err(|error| IoError(error.to_string()))
+                .map_err(|error| Error::io(error.to_string()))
         }
     }
 }
@@ -80,9 +79,9 @@ pub fn get_table_name<S: AsRef<str>>(file_name: S) -> Result<String> {
     let file_name = file_name.as_ref();
     let file_name = Path::new(file_name)
         .file_name()
-        .ok_or_else(|| InvalidUrl("Invalid file name".to_string()))?
+        .ok_or_else(|| Error::invalid_url("Invalid file name"))?
         .to_str()
-        .ok_or_else(|| InvalidUrl("Invalid file name".to_string()))?;
+        .ok_or_else(|| Error::invalid_url("Invalid file name"))?;
     let table_name = file_name.split('.').next().unwrap_or(file_name);
     Ok(table_name.to_string())
 }
@@ -105,7 +104,7 @@ impl TypedConnection for Connection {
         let sql = substitute_params(sql, params);
         let data_frame = self.collect_query(sql).await?;
         let rows =
-            u64::try_from(data_frame.height()).map_err(|error| IoError(error.to_string()))?;
+            u64::try_from(data_frame.height()).map_err(|error| Error::io(error.to_string()))?;
         Ok(rows)
     }
 
@@ -218,7 +217,7 @@ fn write_value_inline(value: &ValueRef<'_>, out: &mut String) {
     match value {
         ValueRef::Null => out.push_str("NULL"),
         ValueRef::Bool(v) => out.push_str(if *v { "TRUE" } else { "FALSE" }),
-        ValueRef::Str(v) => {
+        ValueRef::Str(v) | ValueRef::Json(v) => {
             out.push('\'');
             for ch in v.chars() {
                 if ch == '\'' {
@@ -258,21 +257,25 @@ mod test {
     use super::*;
     use polars::prelude::{Column, DataFrame, IntoLazy, NamedFrom, Series};
     use rsql_driver::{
-        QueryResult, QueryResultExt, RowExt, TypedConnectionExt, Value, collect_params,
+        QueryResult, QueryResultExt, Row, RowExt, TypedConnectionExt, Value, collect_params,
     };
+
+    fn sample_users_df(ids: &[i64], names: &[&str]) -> DataFrame {
+        let id_series = Series::new("id".into(), ids);
+        let name_series = Series::new("name".into(), names);
+        DataFrame::new_infer_height(vec![Column::from(id_series), Column::from(name_series)])
+            .expect("valid sample DataFrame")
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_connection() -> Result<()> {
-        let ids = Series::new("id".into(), &[1i64, 2i64]);
-        let names = Series::new("name".into(), &["John Doe", "Jane Smith"]);
-        let data_frame = DataFrame::new_infer_height(vec![Column::from(ids), Column::from(names)])
-            .map_err(|error| IoError(error.to_string()))?;
+        let data_frame = sample_users_df(&[1, 2], &["John Doe", "Jane Smith"]);
         let context = SQLContext::new();
         context.register("users", data_frame.lazy());
         let mut connection = Connection::new("polars://", context).await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await?;
 
         let col_names: Vec<&str> = query_result.schema().column_names().collect();
@@ -305,17 +308,14 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_query_with_params() -> Result<()> {
-        let ids = Series::new("id".into(), &[1i64, 2i64, 3i64]);
-        let names = Series::new("name".into(), &["Alice", "Bob", "Charlie"]);
-        let data_frame = DataFrame::new_infer_height(vec![Column::from(ids), Column::from(names)])
-            .map_err(|error| IoError(error.to_string()))?;
+        let data_frame = sample_users_df(&[1, 2, 3], &["Alice", "Bob", "Charlie"]);
         let context = SQLContext::new();
         context.register("users", data_frame.lazy());
         let mut connection = Connection::new("polars://", context).await?;
 
         let id_param: i64 = 2;
         let mut query_result = connection
-            .query("SELECT id, name FROM users WHERE id = ?", &[&id_param])
+            .query("SELECT id, name FROM users WHERE id = ?", (id_param,))
             .await?;
 
         let col_names: Vec<&str> = query_result.schema().column_names().collect();
@@ -401,6 +401,16 @@ mod test {
         let borrowed = substitute_params("SELECT '?' FROM t", &params_one);
         assert!(matches!(borrowed, Cow::Borrowed(_)));
 
+        // ValueRef::Json must be properly SQL-quoted and single-quote escaped
+        let json_sub = substitute_params(
+            "SELECT * FROM t WHERE payload = ?",
+            &[ValueRef::Json(r#"{"name":"O'Brien"}"#)],
+        );
+        assert_eq!(
+            json_sub,
+            r#"SELECT * FROM t WHERE payload = '{"name":"O''Brien"}'"#
+        );
+
         // get_table_name
         assert_eq!(
             get_table_name("/tmp/data/users.csv").expect("name"),
@@ -416,10 +426,7 @@ mod test {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_connection_dyn_execute_prepare_health_errors_and_debug() -> Result<()> {
-        let ids = Series::new("id".into(), &[1i64, 2i64, 3i64]);
-        let names = Series::new("name".into(), &["Alice", "Bob", "Cara"]);
-        let data_frame = DataFrame::new_infer_height(vec![Column::from(ids), Column::from(names)])
-            .map_err(|error| IoError(error.to_string()))?;
+        let data_frame = sample_users_df(&[1, 2, 3], &["Alice", "Bob", "Cara"]);
         let context = SQLContext::new();
         context.register("users", data_frame.lazy());
         let mut connection = Connection::new("polars://test", context).await?;
@@ -435,15 +442,24 @@ mod test {
             TypedConnection::execute_refs(&mut connection, "SELECT * FROM users", &[]).await?;
         assert_eq!(affected, 3);
 
-        let qr = connection.query("SELECT id FROM users", &[]).await?;
+        let qr = connection.query("SELECT id FROM users", ()).await?;
         assert!(format!("{qr:?}").contains("PolarsQueryResult"));
         drop(qr);
 
-        // Invalid SQL errors
+        // Invalid SQL errors and runtime collect error
         assert!(
             TypedConnection::query_refs(&mut connection, "SELECT * FROM nonexistent_table", &[])
                 .await
                 .is_err()
+        );
+        assert!(
+            TypedConnection::query_refs(
+                &mut connection,
+                "SELECT CAST(name AS INT) FROM users",
+                &[]
+            )
+            .await
+            .is_err()
         );
         assert!(
             TypedConnection::execute_refs(&mut connection, "INVALID SQL SYNTAX", &[])

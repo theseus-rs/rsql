@@ -120,16 +120,24 @@ impl Serialize for TruncatedValueRef<'_> {
                 let truncated = truncate_str(text, self.max_bytes);
                 serializer.serialize_str(truncated.as_ref())
             }
+            ValueRef::Json(raw) => {
+                if self.max_bytes == 0 {
+                    ValueRef::Json(raw).serialize(serializer)
+                } else {
+                    let owned = ValueRef::Json(raw).into_owned();
+                    TruncatedValueRef::new(owned.as_ref(), self.max_bytes).serialize(serializer)
+                }
+            }
             ValueRef::Array(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items.iter() {
+                for item in *items {
                     seq.serialize_element(&TruncatedValueRef::new(item.as_ref(), self.max_bytes))?;
                 }
                 seq.end()
             }
             ValueRef::Map(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
-                for (key, val) in entries.iter() {
+                for (key, val) in *entries {
                     map.serialize_entry(
                         &TruncatedValueRef::new(key.as_ref(), self.max_bytes),
                         &TruncatedValueRef::new(val.as_ref(), self.max_bytes),

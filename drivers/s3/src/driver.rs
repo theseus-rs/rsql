@@ -2,8 +2,7 @@ use aws_config::{AppName, Region};
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
 use file_type::FileType;
-use rsql_driver::Error::IoError;
-use rsql_driver::{BoxFuture, Connection, DriverManager, Result, ScopedConnection};
+use rsql_driver::{BoxFuture, Connection, DriverManager, Error, Result, ScopedConnection};
 use std::collections::HashMap;
 use std::env;
 use std::fs::create_dir_all;
@@ -44,7 +43,7 @@ impl rsql_driver::Driver for Driver {
                     Ok(Box::new(ScopedConnection::new(connection, temp_dir))
                         as Box<dyn Connection>)
                 }
-                None => Err(IoError(format!(
+                None => Err(Error::io(format!(
                     "{file_path:?}: {:?}",
                     file_type.media_types()
                 ))),
@@ -65,17 +64,17 @@ impl Driver {
         let path = parsed_url.path().trim_start_matches('/');
         let (bucket, key) = if use_endpoint_url {
             let Some((bucket, key)) = path.split_once('/') else {
-                return Err(IoError("Invalid S3 URL; no bucket".to_string()));
+                return Err(Error::io("Invalid S3 URL; no bucket".to_string()));
             };
             (bucket, key)
         } else {
             let Some(host) = parsed_url.host_str() else {
-                return Err(IoError("Invalid S3 URL; no bucket (host) ".to_string()));
+                return Err(Error::io("Invalid S3 URL; no bucket (host) ".to_string()));
             };
             (host, path)
         };
-        let Some(file_name) = key.split('/').next_back() else {
-            return Err(IoError("Invalid S3 URL; no file".to_string()));
+        let Some(file_name) = key.split('/').next_back().filter(|name| !name.is_empty()) else {
+            return Err(Error::io("Invalid S3 URL; no file".to_string()));
         };
 
         let sdk_config = aws_config::from_env().load().await;
@@ -92,7 +91,7 @@ impl Driver {
         }
         if use_endpoint_url {
             let Some(endpoint_url) = Self::endpoint_url(&parsed_url, &parameters) else {
-                return Err(IoError(
+                return Err(Error::io(
                     "Invalid S3 URL; no endpoint url defined".to_string(),
                 ));
             };
@@ -111,17 +110,17 @@ impl Driver {
             .key(key)
             .send()
             .await
-            .map_err(|error| IoError(format!("Error getting object from S3: {error:?}")))?;
+            .map_err(|error| Error::io(format!("Error getting object from S3: {error:?}")))?;
 
         create_dir_all(temp_dir)?;
         let file_path = temp_dir.join(file_name);
         let file = File::create_new(&file_path)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
 
         while let Some(bytes) = object.body.try_next().await.map_err(|error| {
-            IoError(format!("Failed to read from S3 download stream: {error:?}"))
+            Error::io(format!("Failed to read from S3 download stream: {error:?}"))
         })? {
             writer.write_all(&bytes).await?;
         }
@@ -143,7 +142,7 @@ impl Driver {
             }
         }
         let file_type =
-            FileType::try_from_file(file_path).map_err(|error| IoError(error.to_string()))?;
+            FileType::try_from_file(file_path).map_err(|error| Error::io(error.to_string()))?;
         Ok(file_type)
     }
 
@@ -251,6 +250,19 @@ mod tests {
             Driver::retrieve_file("s3:///bucket/key?scheme=http", dir.path())
                 .await
                 .is_err()
+        );
+        assert!(
+            Driver::retrieve_file("s3://bucket/", dir.path())
+                .await
+                .is_err()
+        );
+        assert!(
+            Driver::retrieve_file(
+                "s3://ak:sk@127.0.0.1:1/bucket/file.csv?scheme=http&region=us-east-1&force_path_style=true",
+                dir.path(),
+            )
+            .await
+            .is_err()
         );
     }
 }

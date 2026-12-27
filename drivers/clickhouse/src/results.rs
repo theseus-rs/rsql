@@ -7,11 +7,10 @@ use clickhouse::query::BytesCursor;
 use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::Offset;
-use jiff::{Span, Timestamp};
-use rsql_driver::Error::{Decode, IoError};
+use jiff::{SignedDuration, Timestamp};
 use rsql_driver::{
-    ArrayRef, ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType, MapRef,
-    QueryResult, Result, ResultSchema, Row, Value, ValueRef,
+    ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType, Error, QueryResult,
+    Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
 use rust_decimal::Decimal;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -23,6 +22,12 @@ use uuid::Uuid;
 const CHUNK_ROWS: usize = 1024;
 const COMPACT_THRESHOLD: usize = 64 * 1024;
 const EPOCH_DATE: Date = Date::constant(1970, 1, 1);
+
+fn clickhouse_days_to_date(days: i64) -> Result<Date> {
+    EPOCH_DATE
+        .checked_add(SignedDuration::from_hours(days * 24))
+        .map_err(|error| Error::decode(format!("invalid ClickHouse Date ({days}): {error}")))
+}
 
 /// Pre-compiled `ClickHouse` column wire type for zero-allocation `RowBinaryWithNamesAndTypes`
 /// decoding.
@@ -125,7 +130,7 @@ pub(crate) fn parse_ch_type(type_str: &str) -> Result<ChType> {
         (Some("Array"), inner) => Ok(ChType::Array(Box::new(parse_ch_type(inner)?))),
         (Some("FixedString"), len_str) => {
             let len: usize = len_str.parse().map_err(|error| {
-                Decode(format!("invalid FixedString length '{len_str}': {error}"))
+                Error::decode(format!("invalid FixedString length '{len_str}': {error}"))
             })?;
             Ok(ChType::FixedString(len))
         }
@@ -147,7 +152,9 @@ pub(crate) fn parse_ch_type(type_str: &str) -> Result<ChType> {
         (Some("Map"), args) => {
             let parts = split_top_level_args(args);
             if parts.len() != 2 {
-                return Err(Decode(format!("invalid ClickHouse Map type: {type_str}")));
+                return Err(Error::decode(format!(
+                    "invalid ClickHouse Map type: {type_str}"
+                )));
             }
             let key_type = parse_ch_type(parts.first().copied().unwrap_or_default())?;
             let val_type = parse_ch_type(parts.get(1).copied().unwrap_or_default())?;
@@ -165,14 +172,15 @@ pub(crate) fn parse_ch_type(type_str: &str) -> Result<ChType> {
         (Some("Enum16"), args) => Ok(ChType::Enum16(parse_enum16_entries(args)?)),
         (Some("SimpleAggregateFunction"), args) => {
             let parts = split_top_level_args(args);
-            let inner = parts
-                .get(1)
-                .copied()
-                .ok_or_else(|| Decode(format!("invalid SimpleAggregateFunction: {type_str}")))?;
+            let inner = parts.get(1).copied().ok_or_else(|| {
+                Error::decode(format!("invalid SimpleAggregateFunction: {type_str}"))
+            })?;
             parse_ch_type(inner)
         }
         (None, name) => parse_scalar_ch_type(name, type_str),
-        _ => Err(Decode(format!("unsupported ClickHouse type: {type_str}"))),
+        _ => Err(Error::decode(format!(
+            "unsupported ClickHouse type: {type_str}"
+        ))),
     }
 }
 
@@ -183,12 +191,12 @@ fn parse_datetime64_type(args: &str) -> Result<ChType> {
         .unwrap_or("3")
         .trim();
     let precision: u32 = precision_str.parse().map_err(|error| {
-        Decode(format!(
+        Error::decode(format!(
             "invalid DateTime64 precision '{precision_str}': {error}"
         ))
     })?;
     if precision > 9 {
-        return Err(Decode(format!(
+        return Err(Error::decode(format!(
             "unsupported DateTime64 precision: {precision}"
         )));
     }
@@ -204,7 +212,7 @@ fn parse_decimal_type(args: &str) -> Result<ChType> {
         10..=18 => Ok(ChType::Decimal64(scale)),
         19..=38 => Ok(ChType::Decimal128(scale)),
         39..=76 => Ok(ChType::Decimal256(scale)),
-        _ => Err(Decode(format!(
+        _ => Err(Error::decode(format!(
             "invalid ClickHouse Decimal precision: {precision}"
         ))),
     }
@@ -233,14 +241,16 @@ fn parse_scalar_ch_type(name: &str, type_str: &str) -> Result<ChType> {
         "UUID" => Ok(ChType::Uuid),
         "IPv4" => Ok(ChType::Ipv4),
         "IPv6" => Ok(ChType::Ipv6),
-        _ => Err(Decode(format!("unsupported ClickHouse type: {type_str}"))),
+        _ => Err(Error::decode(format!(
+            "unsupported ClickHouse type: {type_str}"
+        ))),
     }
 }
 
 fn parse_u32_arg(raw: &str, name: &str) -> Result<u32> {
     raw.trim()
         .parse()
-        .map_err(|error| Decode(format!("invalid {name} argument '{raw}': {error}")))
+        .map_err(|error| Error::decode(format!("invalid {name} argument '{raw}': {error}")))
 }
 
 fn strip_named_tuple_field(part: &str) -> &str {
@@ -300,9 +310,9 @@ fn parse_enum8_entries(args: &str) -> Result<Vec<(i8, String)>> {
     let mut entries = Vec::new();
     for part in split_top_level_args(args) {
         let (label, value_str) = split_enum_entry(part)?;
-        let value: i8 = value_str
-            .parse()
-            .map_err(|error| Decode(format!("invalid Enum8 value '{value_str}': {error}")))?;
+        let value: i8 = value_str.parse().map_err(|error| {
+            Error::decode(format!("invalid Enum8 value '{value_str}': {error}"))
+        })?;
         entries.push((value, label));
     }
     Ok(entries)
@@ -312,9 +322,9 @@ fn parse_enum16_entries(args: &str) -> Result<Vec<(i16, String)>> {
     let mut entries = Vec::new();
     for part in split_top_level_args(args) {
         let (label, value_str) = split_enum_entry(part)?;
-        let value: i16 = value_str
-            .parse()
-            .map_err(|error| Decode(format!("invalid Enum16 value '{value_str}': {error}")))?;
+        let value: i16 = value_str.parse().map_err(|error| {
+            Error::decode(format!("invalid Enum16 value '{value_str}': {error}"))
+        })?;
         entries.push((value, label));
     }
     Ok(entries)
@@ -323,7 +333,7 @@ fn parse_enum16_entries(args: &str) -> Result<Vec<(i16, String)>> {
 fn split_enum_entry(entry: &str) -> Result<(String, &str)> {
     let (raw_label, raw_val) = entry
         .rsplit_once('=')
-        .ok_or_else(|| Decode(format!("invalid ClickHouse Enum entry: {entry}")))?;
+        .ok_or_else(|| Error::decode(format!("invalid ClickHouse Enum entry: {entry}")))?;
     let trimmed = raw_label.trim();
     let unquoted = trimmed
         .strip_prefix('\'')
@@ -512,22 +522,24 @@ fn decode_into_column(
     col: &mut ColumnBuffer,
 ) -> Result<()> {
     let map_err = |err: ReadErr| match err {
-        ReadErr::NeedMore => Decode("unexpected EOF while decoding ClickHouse row".to_string()),
-        ReadErr::Malformed(msg) => Decode(msg),
+        ReadErr::NeedMore => {
+            Error::decode("unexpected EOF while decoding ClickHouse row".to_string())
+        }
+        ReadErr::Malformed(msg) => Error::decode(msg),
     };
 
     match ch_type {
         ChType::Nullable(inner) => {
             let flag = *buf
                 .get(*pos)
-                .ok_or_else(|| Decode("unexpected EOF in Nullable".to_string()))?;
+                .ok_or_else(|| Error::decode("unexpected EOF in Nullable".to_string()))?;
             *pos += 1;
             if flag == 1 {
                 col.push_null();
                 return Ok(());
             }
             if flag != 0 {
-                return Err(Decode(format!(
+                return Err(Error::decode(format!(
                     "invalid ClickHouse Nullable marker byte: {flag}"
                 )));
             }
@@ -622,26 +634,16 @@ fn decode_into_column(
         }
         ChType::Date => {
             let bytes = read_exact::<2>(buf, pos).map_err(map_err)?;
-            let days = i64::from(u16::from_le_bytes(bytes));
-            let span = Span::new()
-                .try_days(days)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
-            let date = EPOCH_DATE
-                .checked_add(span)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
-            col.push_value_ref(ValueRef::Date(date));
+            col.push_value_ref(ValueRef::Date(clickhouse_days_to_date(i64::from(
+                u16::from_le_bytes(bytes),
+            ))?));
             Ok(())
         }
         ChType::Date32 => {
             let bytes = read_exact::<4>(buf, pos).map_err(map_err)?;
-            let days = i64::from(i32::from_le_bytes(bytes));
-            let span = Span::new()
-                .try_days(days)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
-            let date = EPOCH_DATE
-                .checked_add(span)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
-            col.push_value_ref(ValueRef::Date(date));
+            col.push_value_ref(ValueRef::Date(clickhouse_days_to_date(i64::from(
+                i32::from_le_bytes(bytes),
+            ))?));
             Ok(())
         }
         ChType::DateTime => {
@@ -725,7 +727,7 @@ fn decode_into_column(
             for _ in 0..count {
                 items.push(decode_owned_value(buf, pos, inner)?);
             }
-            col.push_value_ref(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())));
+            col.push_value(Value::Array(items));
             Ok(())
         }
         ChType::Tuple(elements) => {
@@ -733,7 +735,7 @@ fn decode_into_column(
             for elem in elements {
                 items.push(decode_owned_value(buf, pos, elem)?);
             }
-            col.push_value_ref(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())));
+            col.push_value(Value::Array(items));
             Ok(())
         }
         ChType::Map(key_type, val_type) => {
@@ -744,7 +746,7 @@ fn decode_into_column(
                 let val = decode_owned_value(buf, pos, val_type)?;
                 map.insert(key, val);
             }
-            col.push_value_ref(ValueRef::Map(MapRef::Owned(Box::new(map))));
+            col.push_value(Value::map(map));
             Ok(())
         }
     }
@@ -756,22 +758,24 @@ fn decode_into_column(
 )]
 fn decode_owned_value(buf: &[u8], pos: &mut usize, ch_type: &ChType) -> Result<Value> {
     let map_err = |err: ReadErr| match err {
-        ReadErr::NeedMore => Decode("unexpected EOF while decoding nested value".to_string()),
-        ReadErr::Malformed(msg) => Decode(msg),
+        ReadErr::NeedMore => {
+            Error::decode("unexpected EOF while decoding nested value".to_string())
+        }
+        ReadErr::Malformed(msg) => Error::decode(msg),
     };
 
     match ch_type {
         ChType::Nullable(inner) => {
             let flag = *buf
                 .get(*pos)
-                .ok_or_else(|| Decode("unexpected EOF in Nullable".to_string()))?;
+                .ok_or_else(|| Error::decode("unexpected EOF in Nullable".to_string()))?;
             *pos += 1;
             if flag == 1 {
                 Ok(Value::Null)
             } else if flag == 0 {
                 decode_owned_value(buf, pos, inner)
             } else {
-                Err(Decode(format!(
+                Err(Error::decode(format!(
                     "invalid ClickHouse Nullable marker byte: {flag}"
                 )))
             }
@@ -836,25 +840,13 @@ fn decode_owned_value(buf: &[u8], pos: &mut usize, ch_type: &ChType) -> Result<V
             let days = i64::from(u16::from_le_bytes(
                 read_exact::<2>(buf, pos).map_err(map_err)?,
             ));
-            let span = Span::new()
-                .try_days(days)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
-            let date = EPOCH_DATE
-                .checked_add(span)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date ({days}): {error}")))?;
-            Ok(Value::Date(date))
+            Ok(Value::Date(clickhouse_days_to_date(days)?))
         }
         ChType::Date32 => {
             let days = i64::from(i32::from_le_bytes(
                 read_exact::<4>(buf, pos).map_err(map_err)?,
             ));
-            let span = Span::new()
-                .try_days(days)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
-            let date = EPOCH_DATE
-                .checked_add(span)
-                .map_err(|error| Decode(format!("invalid ClickHouse Date32 ({days}): {error}")))?;
-            Ok(Value::Date(date))
+            Ok(Value::Date(clickhouse_days_to_date(days)?))
         }
         ChType::DateTime => {
             let secs = i64::from(u32::from_le_bytes(
@@ -1046,7 +1038,7 @@ fn format_scaled_digits(negative: bool, digits: &str, scale: usize) -> String {
 
 fn unix_secs_nanos_to_datetime(secs: i64, nanos: i32) -> Result<DateTime> {
     let ts = Timestamp::new(secs, nanos).map_err(|error| {
-        Decode(format!(
+        Error::decode(format!(
             "invalid ClickHouse DateTime ({secs}.{nanos}): {error}"
         ))
     })?;
@@ -1126,7 +1118,7 @@ impl RowBinaryDecoder {
             match skip_row(&self.buf, &mut probe, &self.col_types) {
                 Ok(()) => {}
                 Err(ReadErr::NeedMore) => break,
-                Err(ReadErr::Malformed(msg)) => return Err(Decode(msg)),
+                Err(ReadErr::Malformed(msg)) => return Err(Error::decode(msg)),
             }
 
             let chunk = self.in_progress.get_or_insert_with(|| {
@@ -1134,9 +1126,9 @@ impl RowBinaryDecoder {
             });
             let mut cursor = self.pos;
             for (col_idx, ch_type) in self.col_types.iter().enumerate() {
-                let col_buf = chunk
-                    .column_mut(col_idx)
-                    .ok_or_else(|| Decode(format!("column index {col_idx} out of bounds")))?;
+                let col_buf = chunk.column_mut(col_idx).ok_or_else(|| {
+                    Error::decode(format!("column index {col_idx} out of bounds"))
+                })?;
                 decode_into_column(&self.buf, &mut cursor, ch_type, col_buf)?;
             }
             chunk.finish_row();
@@ -1168,7 +1160,7 @@ impl RowBinaryDecoder {
             return Ok(Some(full));
         }
         if self.pos < self.buf.len() {
-            return Err(Decode(format!(
+            return Err(Error::decode(format!(
                 "unexpected EOF in ClickHouse RowBinary stream with {} trailing bytes",
                 self.buf.len() - self.pos
             )));
@@ -1208,7 +1200,7 @@ impl ClickHouseQueryResult {
                 match parse_header(&buf) {
                     Ok(parsed) => break parsed,
                     Err(ReadErr::NeedMore) => {}
-                    Err(ReadErr::Malformed(msg)) => return Err(Decode(msg)),
+                    Err(ReadErr::Malformed(msg)) => return Err(Error::decode(msg)),
                 }
             }
 
@@ -1216,7 +1208,7 @@ impl ClickHouseQueryResult {
                 if buf.is_empty() {
                     break (ResultSchema::empty(), Vec::new(), 0);
                 }
-                return Err(Decode(
+                return Err(Error::decode(
                     "unexpected EOF while reading ClickHouse RowBinary header".to_string(),
                 ));
             }
@@ -1224,7 +1216,7 @@ impl ClickHouseQueryResult {
             match cursor
                 .next()
                 .await
-                .map_err(|error| IoError(error.to_string()))?
+                .map_err(|error| Error::io(error.to_string()))?
             {
                 Some(chunk) => buf.extend_from_slice(&chunk),
                 None => eof = true,
@@ -1257,7 +1249,7 @@ impl ClickHouseQueryResult {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.eof = true;
-                    return Poll::Ready(Err(IoError(error.to_string())));
+                    return Poll::Ready(Err(Error::io(error.to_string())));
                 }
                 Poll::Ready(Ok(None)) => {
                     self.eof = true;
@@ -1343,6 +1335,21 @@ impl QueryResult for ClickHouseQueryResult {
         self.active
             .as_ref()
             .map(|cursor| cursor.chunk() as &dyn ColumnBatch)
+    }
+}
+
+impl TypedQueryResult for ClickHouseQueryResult {
+    type Row<'r>
+        = ChunkCursor
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&ChunkCursor> {
+        if !self.started_row_in_chunk {
+            return None;
+        }
+        self.active.as_ref()
     }
 }
 
@@ -1660,7 +1667,7 @@ mod tests {
             }
         }
         let (schema, col_types, header_end) =
-            parsed.ok_or_else(|| Decode("header not parsed".to_string()))?;
+            parsed.ok_or_else(|| Error::decode("header not parsed".to_string()))?;
         assert_eq!(header_end, fed);
         assert_eq!(schema.len(), 24);
 
@@ -1669,20 +1676,14 @@ mod tests {
             decoder.push_bytes(&[byte]);
             let _ = decoder.decode_step()?;
         }
-        let chunk = decoder
-            .finish_eof()?
-            .ok_or_else(|| Decode("expected decoded chunk".to_string()))?;
+        let chunk = decoder.finish_eof()?.expect("expected decoded chunk");
         assert_eq!(chunk.row_count(), 2);
 
-        let r0 = chunk
-            .row_view(0)
-            .ok_or_else(|| Decode("expected row 0".to_string()))?;
+        let r0 = chunk.row_view(0).expect("expected row 0");
         assert_row0_scalars(&r0)?;
         assert_row0_complex(&r0, uuid)?;
 
-        let r1 = chunk
-            .row_view(1)
-            .ok_or_else(|| Decode("expected row 1".to_string()))?;
+        let r1 = chunk.row_view(1).expect("expected row 1");
         assert!(!r1.get::<bool>(0)?);
         assert_eq!(r1.get::<Option<&str>>(15)?, None);
         assert_eq!(r1.get::<Value>(16)?, Value::Array(Vec::new()));
@@ -1723,7 +1724,7 @@ mod tests {
 
         let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
         let mut conn = Driver.connect(&url).await?;
-        let mut res = conn.query("SELECT id, name FROM users", &[]).await?;
+        let mut res = conn.query("SELECT id, name FROM users", ()).await?;
         assert_eq!(res.schema().len(), 2);
         assert_eq!(res.schema().column(0).map(ColumnInfo::name), Some("id"));
 
@@ -1734,7 +1735,7 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, total_rows);
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 
@@ -1766,14 +1767,14 @@ mod tests {
 
         let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
         let mut conn = Driver.connect(&url).await?;
-        let mut res = conn.query("SELECT n FROM numbers(2050)", &[]).await?;
+        let mut res = conn.query("SELECT n FROM numbers(2050)", ()).await?;
 
         let mut batch_sizes = Vec::new();
         while let Some(batch) = res.next_batch().await? {
             batch_sizes.push(batch.num_rows());
         }
         assert_eq!(batch_sizes, vec![1024, 1024, 2]);
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 
@@ -2016,14 +2017,10 @@ mod tests {
     fn test_row_binary_extended_top_level_types() -> Result<()> {
         let wire = build_extended_top_level_wire();
         let (schema, col_types, header_end) =
-            parse_header(&wire).map_err(|e| Decode(format!("{e:?}")))?;
+            parse_header(&wire).map_err(|e| Error::decode(format!("{e:?}")))?;
         let mut decoder = RowBinaryDecoder::new(schema, col_types, wire, header_end);
-        let chunk = decoder
-            .finish_eof()?
-            .ok_or_else(|| Decode("expected chunk".to_string()))?;
-        let r = chunk
-            .row_view(0)
-            .ok_or_else(|| Decode("expected row 0".to_string()))?;
+        let chunk = decoder.finish_eof()?.expect("expected chunk");
+        let r = chunk.row_view(0).expect("expected row 0");
 
         assert_eq!(r.get_ref(0)?, ValueRef::Null);
         assert_eq!(r.get::<&[u8]>(1)?, &[0xff, 0xfe]);
@@ -2144,19 +2141,19 @@ mod tests {
         append_nested_all_types_row(&mut wire, uuid);
 
         let (schema, col_types, header_end) =
-            parse_header(&wire).map_err(|e| Decode(format!("{e:?}")))?;
+            parse_header(&wire).map_err(|e| Error::decode(format!("{e:?}")))?;
         let mut decoder = RowBinaryDecoder::new(schema, col_types, wire, header_end);
-        let chunk = decoder
-            .finish_eof()?
-            .ok_or_else(|| Decode("expected chunk".to_string()))?;
-        let val = chunk
-            .row_view(0)
-            .ok_or_else(|| Decode("expected row".to_string()))?
-            .get::<Value>(0)?;
+        let chunk = decoder.finish_eof()?.expect("expected chunk");
+        let val = chunk.row_view(0).expect("expected row").get::<Value>(0)?;
 
-        let Value::Array(items) = val else {
-            return Err(Decode("expected array for Tuple".to_string()));
-        };
+        assert!(matches!(&val, Value::Array(items) if items.len() == 39));
+        if let Value::Array(items) = val {
+            assert_nested_tuple_items(&items, uuid);
+        }
+        Ok(())
+    }
+
+    fn assert_nested_tuple_items(items: &[Value], uuid: Uuid) {
         assert_eq!(items.len(), 39);
         assert_eq!(items[0], Value::Null);
         assert_eq!(items[1], Value::I32(42));
@@ -2189,7 +2186,6 @@ mod tests {
         let mut expected_map = IndexMap::new();
         expected_map.insert(Value::String("k".to_string()), Value::U8(7));
         assert_eq!(items[38], Value::map(expected_map));
-        Ok(())
     }
 
     #[test]
@@ -2259,10 +2255,25 @@ mod tests {
             write_str(&mut big_buf, &big_str);
         }
         let mut big_dec = RowBinaryDecoder::new(schema, vec![ChType::String], big_buf, 0);
-        let chunk = big_dec
-            .finish_eof()?
-            .ok_or_else(|| Decode("expected chunk".to_string()))?;
+        let chunk = big_dec.finish_eof()?.expect("expected chunk");
         assert_eq!(chunk.row_count(), 200);
+        // Out-of-range Date32 in columnar decode_cell path + ReadErr::Malformed
+        let mut bad_date32 = RowBinaryDecoder::new(
+            ResultSchema::from_names(["d"]),
+            vec![ChType::Date32],
+            i32::MAX.to_le_bytes().to_vec(),
+            0,
+        );
+        assert!(bad_date32.finish_eof().is_err());
+        let mut bad_nested = RowBinaryDecoder::new(
+            ResultSchema::from_names(["a"]),
+            vec![ChType::Array(Box::new(ChType::Nullable(Box::new(
+                ChType::Int32,
+            ))))],
+            vec![1u8, 2u8],
+            0,
+        );
+        assert!(bad_nested.finish_eof().is_err());
         Ok(())
     }
 
@@ -2315,7 +2326,7 @@ mod tests {
         let mut conn = Driver.connect(&url).await?;
 
         // 1: empty body
-        let mut empty_res = conn.query("SELECT 1", &[]).await?;
+        let mut empty_res = conn.query("SELECT 1", ()).await?;
         assert!(empty_res.schema().is_empty());
         assert!(empty_res.current_row().is_none());
         assert!(empty_res.current_batch().is_none());
@@ -2325,28 +2336,33 @@ mod tests {
         drop(empty_res);
 
         // 2: truncated header
-        assert!(conn.query("SELECT 2", &[]).await.is_err());
+        assert!(conn.query("SELECT 2", ()).await.is_err());
 
         // 3: malformed header
-        assert!(conn.query("SELECT 3", &[]).await.is_err());
+        assert!(conn.query("SELECT 3", ()).await.is_err());
 
         // 4: truncated row body
-        let mut trunc_res = conn.query("SELECT 4", &[]).await?;
+        let mut trunc_res = conn.query("SELECT 4", ()).await?;
         assert!(trunc_res.next().await.is_err());
         drop(trunc_res);
 
         // 5: early stop after 1 row
-        let mut res = conn.query("SELECT 5", &[]).await?;
+        let mut res = conn.query("SELECT 5", ()).await?;
         assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
         assert!(res.current_batch().is_none());
-        let first = res
-            .next()
-            .await?
-            .ok_or_else(|| Decode("expected first row".to_string()))?;
+        let first = res.next().await?.expect("expected first row");
         assert_eq!(first.get::<i64>(0)?, 0);
         drop(res);
 
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        // Malformed LEB128 varint errors in decode_into_column and decode_owned_value
+        let mut bad_col = ColumnBuffer::with_type_and_capacity(ChType::String.data_type(), 1);
+        let mut p1 = 0usize;
+        assert!(decode_into_column(&[0x80; 11], &mut p1, &ChType::String, &mut bad_col).is_err());
+        let mut p2 = 0usize;
+        assert!(decode_owned_value(&[0x80; 11], &mut p2, &ChType::String).is_err());
+
+        assert!(server.await.is_ok());
         Ok(())
     }
 }

@@ -320,7 +320,7 @@ async fn run_query<'c>(
 ) -> Result<BoxQueryResult<'c>> {
     match timeout {
         Some(duration) if !duration.is_zero() => {
-            let result = tokio::time::timeout(duration, connection.query(sql, &[]))
+            let result = tokio::time::timeout(duration, connection.query(sql, ()))
                 .await
                 .map_err(|_elapsed| {
                     crate::commands::Error::IoError(anyhow::anyhow!(
@@ -329,7 +329,7 @@ async fn run_query<'c>(
                 })??;
             Ok(result)
         }
-        _ => Ok(connection.query(sql, &[]).await?),
+        _ => Ok(connection.query(sql, ()).await?),
     }
 }
 
@@ -598,7 +598,7 @@ mod tests {
                     vec![vec![Value::I64(4)]],
                 )))
             } else if sql.contains(r#"MIN("a")"#) {
-                Err(rsql_drivers::Error::IoError("no min".to_string()))
+                Err(rsql_drivers::Error::io("no min"))
             } else if sql == r#"SELECT COUNT("a"), COUNT(DISTINCT "a") FROM "items""# {
                 Ok(Box::pin(MemoryQueryResult::new(
                     vec!["c".to_string(), "d".to_string()],
@@ -615,7 +615,7 @@ mod tests {
                     vec![vec![Value::I32(2)]],
                 )))
             } else {
-                Err(rsql_drivers::Error::IoError("unsupported".to_string()))
+                Err(rsql_drivers::Error::io("unsupported"))
             }
         });
 

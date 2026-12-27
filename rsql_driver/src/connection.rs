@@ -1,10 +1,10 @@
 use crate::error::{Error, Result};
 use crate::metadata::Metadata;
-use crate::result::{BoxQueryResult, QueryResult, QueryResultExt};
+use crate::result::{BoxQueryResult, QueryResultExt, TypedQueryResult};
 use crate::row::FromRow;
 use crate::schema::ResultSchema;
 use crate::statement::Statement;
-use crate::to_sql::{ToSql, collect_params};
+use crate::to_sql::Params;
 use crate::value::{Value, ValueRef};
 use jiff::civil::DateTime;
 use jiff::tz::Offset;
@@ -325,26 +325,26 @@ impl<'c, C: Connection + ?Sized> SqlTransaction<'c, C> {
         })
     }
 
-    /// Executes a SQL statement with `&[&dyn ToSql]` parameters inside the transaction.
+    /// Executes a SQL statement with zero-copy [`Params`] inside the transaction.
     ///
     /// # Errors
     /// Returns an error if execution fails.
-    pub async fn execute(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<u64> {
-        let refs = collect_params(params);
-        self.connection.execute_refs(sql, &refs).await
+    pub async fn execute<P: Params + Send>(&mut self, sql: &str, params: P) -> Result<u64> {
+        let refs = params.as_value_refs();
+        self.connection.execute_refs(sql, refs.as_ref()).await
     }
 
-    /// Executes a SQL query with `&[&dyn ToSql]` parameters inside the transaction.
+    /// Executes a SQL query with zero-copy [`Params`] inside the transaction.
     ///
     /// # Errors
     /// Returns an error if the query fails.
-    pub async fn query<'a>(
+    pub async fn query<'a, P: Params + Send>(
         &'a mut self,
         sql: &str,
-        params: &[&dyn ToSql],
+        params: P,
     ) -> Result<BoxQueryResult<'a>> {
-        let refs = collect_params(params);
-        self.connection.query_refs(sql, &refs).await
+        let refs = params.as_value_refs();
+        self.connection.query_refs(sql, refs.as_ref()).await
     }
 
     /// Commits the transaction.
@@ -374,7 +374,7 @@ impl<'c, C: Connection + ?Sized> SqlTransaction<'c, C> {
 /// via [`DynConnection`].
 pub trait TypedConnection: Debug + Send {
     /// Concrete streaming query result type borrowing this connection.
-    type QueryResult<'c>: QueryResult + Unpin + 'c
+    type QueryResult<'c>: TypedQueryResult + Unpin + 'c
     where
         Self: 'c;
 
@@ -390,7 +390,8 @@ pub trait TypedConnection: Debug + Send {
     where
         'c: 'p;
 
-    /// Executes a SQL query and returns a streaming [`QueryResult`] borrowing this connection.
+    /// Executes a SQL query and returns a streaming [`QueryResult`](crate::QueryResult) borrowing
+    /// this connection.
     fn query_refs<'c, 'p>(
         &'c mut self,
         sql: &'p str,
@@ -858,78 +859,83 @@ impl<C: TypedConnection + ?Sized> Connection for DynConnectionRef<'_, C> {
     }
 }
 
-/// Ergonomic extension methods on [`Connection`] (and `dyn Connection`) accepting `&[&dyn ToSql]`
-/// with stack-allocated zero-copy [`ValueRef`] collection, typed `FromRow` queries, and RAII
-/// transactions.
+/// Ergonomic extension methods on [`Connection`] (and `dyn Connection`) accepting zero-copy
+/// [`Params`] (`()`, tuples, arrays, `&[ValueRef]`, `&[&dyn ToSql]`), typed `FromRow` queries,
+/// and RAII transactions.
 pub trait ConnectionExt: Connection {
-    /// Executes a SQL statement with `&[&dyn ToSql]` parameters (zero heap cloning of strings/bytes).
-    fn execute<'c, 'p>(
+    /// Executes a SQL statement with zero-copy [`Params`].
+    fn execute<'c, 'p, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<u64>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.execute_refs(sql, &refs).await
+            let refs = params.as_value_refs();
+            self.execute_refs(sql, refs.as_ref()).await
         }
     }
 
-    /// Executes a SQL query with `&[&dyn ToSql]` parameters and returns a streaming result cursor.
-    fn query<'c, 'p>(
+    /// Executes a SQL query with zero-copy [`Params`] and returns a streaming result cursor.
+    fn query<'c, 'p, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<BoxQueryResult<'c>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.query_refs(sql, &refs).await
+            let refs = params.as_value_refs();
+            self.query_refs(sql, refs.as_ref()).await
         }
     }
 
-    /// Executes a previously prepared [`Statement`] with `&[&dyn ToSql]` parameters.
-    fn execute_prepared<'c, 'p>(
+    /// Executes a previously prepared [`Statement`] with zero-copy [`Params`].
+    fn execute_prepared<'c, 'p, P>(
         &'c mut self,
         stmt: &'p Statement,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<u64>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.execute_prepared_refs(stmt, &refs).await
+            let refs = params.as_value_refs();
+            self.execute_prepared_refs(stmt, refs.as_ref()).await
         }
     }
 
-    /// Queries a previously prepared [`Statement`] with `&[&dyn ToSql]` parameters.
-    fn query_prepared<'c, 'p>(
+    /// Queries a previously prepared [`Statement`] with zero-copy [`Params`].
+    fn query_prepared<'c, 'p, P>(
         &'c mut self,
         stmt: &'p Statement,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<BoxQueryResult<'c>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.query_prepared_refs(stmt, &refs).await
+            let refs = params.as_value_refs();
+            self.query_prepared_refs(stmt, refs.as_ref()).await
         }
     }
 
     /// Executes a query and decodes all returned rows into `Vec<T>` via [`FromRow`].
-    fn query_as<'c, 'p, T>(
+    fn query_as<'c, 'p, T, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<Vec<T>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
         T: for<'a> FromRow<'a> + Send,
     {
         async move {
@@ -939,13 +945,14 @@ pub trait ConnectionExt: Connection {
     }
 
     /// Executes a query and decodes the first row into `T`.
-    fn query_one_as<'c, 'p, T>(
+    fn query_one_as<'c, 'p, T, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<T>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
         T: for<'a> FromRow<'a> + Send,
     {
         async move {
@@ -955,13 +962,14 @@ pub trait ConnectionExt: Connection {
     }
 
     /// Executes a query and decodes the first row into `Option<T>`.
-    fn query_optional_as<'c, 'p, T>(
+    fn query_optional_as<'c, 'p, T, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<Option<T>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
         T: for<'a> FromRow<'a> + Send,
     {
         async move {
@@ -975,22 +983,23 @@ pub trait ConnectionExt: Connection {
         SqlTransaction::begin(self)
     }
 
-    /// Executes a query with a cooperative timeout (returns [`Error::Cancelled`] on timeout).
+    /// Executes a query with a cooperative timeout (returns [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) on timeout).
     #[cfg(not(target_family = "wasm"))]
-    fn query_with_timeout<'c, 'p>(
+    fn query_with_timeout<'c, 'p, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
         timeout: std::time::Duration,
     ) -> impl Future<Output = Result<BoxQueryResult<'c>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
             tokio::time::timeout(timeout, self.query(sql, params))
                 .await
                 .map_err(|_elapsed| {
-                    Error::Cancelled(format!("query timed out after {timeout:?}"))
+                    Error::cancelled(format!("query timed out after {timeout:?}"))
                 })?
         }
     }
@@ -998,81 +1007,120 @@ pub trait ConnectionExt: Connection {
 
 impl<C: Connection + ?Sized> ConnectionExt for C {}
 
-/// Ergonomic extension methods on concrete [`TypedConnection`]s (zero dyn boxing).
+/// Ergonomic extension methods on concrete [`TypedConnection`]s (zero dyn boxing, zero vtables).
 pub trait TypedConnectionExt: TypedConnection {
-    /// Executes a SQL statement with `&[&dyn ToSql]` parameters (zero boxing, zero payload cloning).
-    fn execute<'c, 'p>(
+    /// Executes a SQL statement with zero-copy [`Params`] (zero boxing, zero payload cloning).
+    fn execute<'c, 'p, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<u64>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.execute_refs(sql, &refs).await
+            let refs = params.as_value_refs();
+            self.execute_refs(sql, refs.as_ref()).await
         }
     }
 
-    /// Executes a SQL query with `&[&dyn ToSql]` parameters (zero boxing, zero payload cloning).
-    fn query<'c, 'p>(
+    /// Executes a SQL query with zero-copy [`Params`] (zero boxing, zero payload cloning).
+    fn query<'c, 'p, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.query_refs(sql, &refs).await
+            let refs = params.as_value_refs();
+            self.query_refs(sql, refs.as_ref()).await
         }
     }
 
-    /// Executes a prepared [`Statement`] with `&[&dyn ToSql]` parameters.
-    fn execute_prepared<'c, 'p>(
+    /// Executes a prepared [`Statement`] with zero-copy [`Params`].
+    fn execute_prepared<'c, 'p, P>(
         &'c mut self,
         stmt: &'p Statement,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<u64>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.execute_prepared_refs(stmt, &refs).await
+            let refs = params.as_value_refs();
+            self.execute_prepared_refs(stmt, refs.as_ref()).await
         }
     }
 
-    /// Queries a prepared [`Statement`] with `&[&dyn ToSql]` parameters.
-    fn query_prepared<'c, 'p>(
+    /// Queries a prepared [`Statement`] with zero-copy [`Params`].
+    fn query_prepared<'c, 'p, P>(
         &'c mut self,
         stmt: &'p Statement,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
     {
         async move {
-            let refs = collect_params(params);
-            self.query_prepared_refs(stmt, &refs).await
+            let refs = params.as_value_refs();
+            self.query_prepared_refs(stmt, refs.as_ref()).await
         }
     }
 
     /// Executes a query and decodes all returned rows into `Vec<T>` via [`FromRow`].
-    fn query_as<'c, 'p, T>(
+    fn query_as<'c, 'p, T, P>(
         &'c mut self,
         sql: &'p str,
-        params: &'p [&'p dyn ToSql],
+        params: P,
     ) -> impl Future<Output = Result<Vec<T>>> + Send
     where
         'c: 'p,
+        P: Params + Send + 'p,
         T: for<'a> FromRow<'a> + Send,
     {
         async move {
             let mut result = self.query(sql, params).await?;
             result.fetch_all_as::<T>().await
+        }
+    }
+
+    /// Executes a query and decodes the first row into `T`.
+    fn query_one_as<'c, 'p, T, P>(
+        &'c mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<T>> + Send
+    where
+        'c: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_one_as::<T>().await
+        }
+    }
+
+    /// Executes a query and decodes the first row into `Option<T>`.
+    fn query_optional_as<'c, 'p, T, P>(
+        &'c mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<Option<T>>> + Send
+    where
+        'c: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_optional_as::<T>().await
         }
     }
 }
@@ -1316,6 +1364,10 @@ impl Connection for CachedMetadataConnection {
     where
         'c: 'p,
     {
+        #[cfg(feature = "sql-parse")]
+        if self.metadata.is_some() && matches!(self.parse_sql(stmt.sql()), StatementMetadata::DDL) {
+            self.metadata = None;
+        }
         self.connection.execute_prepared_refs(stmt, params)
     }
 
@@ -1561,14 +1613,14 @@ impl Connection for MockConnection {
         let res = if let Some(expected_sql) = &self.execute_sql
             && sql != expected_sql
         {
-            Err(Error::ConversionError(format!(
+            Err(Error::conversion(format!(
                 "MockConnection: expected SQL [{expected_sql}], received [{sql}]"
             )))
         } else if let Some(f) = self.execute_fn.as_mut() {
             f(sql, &values)
         } else {
-            Err(Error::ConversionError(
-                "MockConnection: execute called without expectation".to_string(),
+            Err(Error::conversion(
+                "MockConnection: execute called without expectation",
             ))
         };
         Box::pin(async move { res })
@@ -1586,8 +1638,8 @@ impl Connection for MockConnection {
         let res: Result<BoxQueryResult<'c>> = if let Some(f) = self.query_fn.as_mut() {
             f(sql, &values).map(|qr| qr as BoxQueryResult<'c>)
         } else {
-            Err(Error::ConversionError(
-                "MockConnection: query called without expectation".to_string(),
+            Err(Error::conversion(
+                "MockConnection: query called without expectation",
             ))
         };
         Box::pin(async move { res })
@@ -1935,13 +1987,13 @@ mod tests {
     async fn exercise_conn_ref(typed: &mut DummyTypedConn) -> Result<()> {
         let mut conn_ref = DynConnectionRef(typed);
         assert_eq!(conn_ref.url(), "typed://db");
-        assert_eq!(conn_ref.execute("X", &[&1i32]).await?, 1);
+        assert_eq!(conn_ref.execute("X", (1i32,)).await?, 1);
         let s = conn_ref.prepare("SELECT 1").await?;
-        assert_eq!(conn_ref.execute_prepared(&s, &[]).await?, 0);
-        let mut r = conn_ref.query_prepared(&s, &[]).await?;
+        assert_eq!(conn_ref.execute_prepared(&s, ()).await?, 0);
+        let mut r = conn_ref.query_prepared(&s, ()).await?;
         assert_eq!(r.fetch_one_as::<(i64,)>().await?, (42,));
         drop(r);
-        let mut r2 = conn_ref.query("SELECT 1", &[]).await?;
+        let mut r2 = conn_ref.query("SELECT 1", ()).await?;
         assert_eq!(r2.fetch_one_as::<(i64,)>().await?, (42,));
         drop(r2);
         assert_eq!(conn_ref.execute_batch("X").await?, 0);
@@ -1959,15 +2011,23 @@ mod tests {
             url: "typed://db".to_string(),
         };
         assert_eq!(typed.url(), "typed://db");
-        assert_eq!(typed.execute("INSERT ?", &[&1i32]).await?, 1);
+        assert_eq!(typed.execute("INSERT ?", (1i32,)).await?, 1);
         let stmt = typed.prepare("SELECT ?").await?;
-        assert_eq!(typed.execute_prepared(&stmt, &[&1i32, &2i32]).await?, 2);
-        let mut q = typed.query_prepared(&stmt, &[]).await?;
+        assert_eq!(typed.execute_prepared(&stmt, (1i32, 2i32)).await?, 2);
+        let mut q = typed.query_prepared(&stmt, ()).await?;
         assert_eq!(q.fetch_one_as::<(i64,)>().await?, (42,));
         drop(q);
         assert_eq!(
-            typed.query_as::<(i64,)>("SELECT 1", &[]).await?,
+            typed.query_as::<(i64,), _>("SELECT 1", ()).await?,
             vec![(42,)]
+        );
+        assert_eq!(
+            typed.query_one_as::<(i64,), _>("SELECT 1", ()).await?,
+            (42,)
+        );
+        assert_eq!(
+            typed.query_optional_as::<(i64,), _>("SELECT 1", ()).await?,
+            Some((42,))
         );
         assert_eq!(typed.execute_batch("SELECT 1").await?, 0);
         assert!(typed.is_healthy().await);
@@ -1990,24 +2050,24 @@ mod tests {
         // DynConnection delegation
         let mut dyn_conn = DynConnection::new(typed);
         assert_eq!(dyn_conn.url(), "typed://db");
-        assert_eq!(dyn_conn.execute("X", &[&1i32]).await?, 1);
+        assert_eq!(dyn_conn.execute("X", (1i32,)).await?, 1);
         let s = dyn_conn.prepare("SELECT 1").await?;
-        assert_eq!(dyn_conn.execute_prepared(&s, &[]).await?, 0);
-        let mut r = dyn_conn.query_prepared(&s, &[]).await?;
+        assert_eq!(dyn_conn.execute_prepared(&s, ()).await?, 0);
+        let mut r = dyn_conn.query_prepared(&s, ()).await?;
         assert_eq!(r.fetch_one_as::<(i64,)>().await?, (42,));
         drop(r);
         assert_eq!(
-            dyn_conn.query_one_as::<(i64,)>("SELECT 1", &[]).await?,
+            dyn_conn.query_one_as::<(i64,), _>("SELECT 1", ()).await?,
             (42,)
         );
         assert_eq!(
             dyn_conn
-                .query_optional_as::<(i64,)>("SELECT 1", &[])
+                .query_optional_as::<(i64,), _>("SELECT 1", ())
                 .await?,
             Some((42,))
         );
         assert_eq!(
-            dyn_conn.query_as::<(i64,)>("SELECT 1", &[]).await?,
+            dyn_conn.query_as::<(i64,), _>("SELECT 1", ()).await?,
             vec![(42,)]
         );
         assert_eq!(dyn_conn.execute_batch("X").await?, 0);
@@ -2026,8 +2086,8 @@ mod tests {
         let mut conn = MinimalDynConn;
         assert_eq!(conn.url(), "minimal://");
         let stmt = conn.prepare("SELECT 1").await?;
-        assert_eq!(conn.execute_prepared(&stmt, &[&1i32]).await?, 1);
-        let mut res = conn.query_prepared(&stmt, &[]).await?;
+        assert_eq!(conn.execute_prepared(&stmt, (1i32,)).await?, 1);
+        let mut res = conn.query_prepared(&stmt, ()).await?;
         assert_eq!(res.fetch_one_as::<(i64,)>().await?, (7,));
         drop(res);
         assert_eq!(conn.execute_batch("SELECT 1").await?, 0);
@@ -2035,7 +2095,7 @@ mod tests {
         let _ = conn.metadata().await?;
         conn.close().await?;
         let mut timed = conn
-            .query_with_timeout("SELECT 1", &[], std::time::Duration::from_secs(1))
+            .query_with_timeout("SELECT 1", (), std::time::Duration::from_secs(1))
             .await?;
         assert_eq!(timed.fetch_one_as::<(i64,)>().await?, (7,));
         drop(timed);
@@ -2052,12 +2112,12 @@ mod tests {
 
         let mut slow = SlowConn;
         assert_eq!(slow.url(), "slow://");
-        assert_eq!(slow.execute("X", &[]).await?, 0);
+        assert_eq!(slow.execute("X", ()).await?, 0);
         let err = slow
-            .query_with_timeout("SELECT 1", &[], std::time::Duration::from_millis(5))
+            .query_with_timeout("SELECT 1", (), std::time::Duration::from_millis(5))
             .await
             .expect_err("expected timeout");
-        assert!(matches!(err, Error::Cancelled(_)));
+        assert!(matches!(err.kind(), crate::ErrorKind::Cancelled(_)));
         Ok(())
     }
 
@@ -2079,8 +2139,8 @@ mod tests {
         });
 
         let mut tx = mock.begin().await?;
-        assert_eq!(tx.execute("INSERT INTO t VALUES (?)", &[&1i32]).await?, 1);
-        let mut q = tx.query("SELECT 9", &[]).await?;
+        assert_eq!(tx.execute("INSERT INTO t VALUES (?)", (1i32,)).await?, 1);
+        let mut q = tx.query("SELECT 9", ()).await?;
         assert_eq!(q.fetch_one_as::<(i64,)>().await?, (9,));
         drop(q);
         tx.commit().await?;
@@ -2122,13 +2182,13 @@ mod tests {
         let mut scoped =
             ScopedConnection::new(Box::new(MinimalDynConn), DropFlag(Arc::clone(&dropped)));
         assert_eq!(scoped.url(), "minimal://");
-        assert_eq!(scoped.execute("A", &[&1i32]).await?, 1);
+        assert_eq!(scoped.execute("A", (1i32,)).await?, 1);
         let s = scoped.prepare("SELECT 1").await?;
-        assert_eq!(scoped.execute_prepared(&s, &[]).await?, 0);
-        let mut r = scoped.query_prepared(&s, &[]).await?;
+        assert_eq!(scoped.execute_prepared(&s, ()).await?, 0);
+        let mut r = scoped.query_prepared(&s, ()).await?;
         assert_eq!(r.fetch_one_as::<(i64,)>().await?, (7,));
         drop(r);
-        let mut r2 = scoped.query("SELECT 1", &[]).await?;
+        let mut r2 = scoped.query("SELECT 1", ()).await?;
         assert_eq!(r2.fetch_one_as::<(i64,)>().await?, (7,));
         drop(r2);
         assert_eq!(scoped.execute_batch("A").await?, 0);
@@ -2168,7 +2228,7 @@ mod tests {
         assert_eq!(cached.url(), "");
 
         // Execute before cache is populated (no-op invalidation)
-        assert_eq!(cached.execute("CREATE TABLE t (id INT)", &[]).await?, 1);
+        assert_eq!(cached.execute("CREATE TABLE t (id INT)", ()).await?, 1);
 
         // Miss -> fetches metadata (1)
         let _ = cached.metadata().await?;
@@ -2179,12 +2239,12 @@ mod tests {
         assert_eq!(meta_calls.load(Ordering::SeqCst), 1);
 
         // DML does NOT invalidate cache
-        assert_eq!(cached.execute("INSERT INTO t VALUES (1)", &[]).await?, 1);
+        assert_eq!(cached.execute("INSERT INTO t VALUES (1)", ()).await?, 1);
         let _ = cached.metadata().await?;
         assert_eq!(meta_calls.load(Ordering::SeqCst), 1);
 
         // DDL invalidates cache when sql-parse is enabled
-        assert_eq!(cached.execute("CREATE TABLE t2 (id INT)", &[]).await?, 1);
+        assert_eq!(cached.execute("CREATE TABLE t2 (id INT)", ()).await?, 1);
         let _ = cached.metadata().await?;
         #[cfg(feature = "sql-parse")]
         assert_eq!(meta_calls.load(Ordering::SeqCst), 2);
@@ -2209,11 +2269,19 @@ mod tests {
 
         // Pass-through methods
         let stmt = cached.prepare("SELECT 1").await?;
-        assert_eq!(cached.execute_prepared(&stmt, &[]).await?, 1);
-        let mut r = cached.query_prepared(&stmt, &[]).await?;
+        assert_eq!(cached.execute_prepared(&stmt, ()).await?, 1);
+        let ddl_stmt = cached.prepare("ALTER TABLE t ADD COLUMN x INT").await?;
+        let before_ddl = meta_calls.load(Ordering::SeqCst);
+        assert_eq!(cached.execute_prepared(&ddl_stmt, ()).await?, 1);
+        let _ = cached.metadata().await?;
+        #[cfg(feature = "sql-parse")]
+        assert_eq!(meta_calls.load(Ordering::SeqCst), before_ddl + 1);
+        #[cfg(not(feature = "sql-parse"))]
+        let _ = before_ddl;
+        let mut r = cached.query_prepared(&stmt, ()).await?;
         assert_eq!(r.fetch_one_as::<(i64,)>().await?, (1,));
         drop(r);
-        let mut r2 = cached.query("SELECT 1", &[]).await?;
+        let mut r2 = cached.query("SELECT 1", ()).await?;
         assert_eq!(r2.fetch_one_as::<(i64,)>().await?, (1,));
         drop(r2);
         assert!(cached.is_healthy().await);
@@ -2228,8 +2296,8 @@ mod tests {
         let mut empty_mock = MockConnection::default();
         assert_eq!(format!("{empty_mock:?}"), "MockConnection");
         assert_eq!(empty_mock.url(), "");
-        assert!(empty_mock.execute("SELECT 1", &[]).await.is_err());
-        assert!(empty_mock.query("SELECT 1", &[]).await.is_err());
+        assert!(empty_mock.execute("SELECT 1", ()).await.is_err());
+        assert!(empty_mock.query("SELECT 1", ()).await.is_err());
         empty_mock.close().await?;
         let _ = empty_mock.metadata().await?;
         #[cfg(feature = "sql-parse")]
@@ -2246,8 +2314,8 @@ mod tests {
         mock.expect_execute()
             .with("DELETE FROM t", vec![])
             .returning(|_, _| Ok(3));
-        assert!(mock.execute("WRONG SQL", &[]).await.is_err());
-        assert_eq!(mock.execute("DELETE FROM t", &[]).await?, 3);
+        assert!(mock.execute("WRONG SQL", ()).await.is_err());
+        assert_eq!(mock.execute("DELETE FROM t", ()).await?, 3);
 
         mock.expect_close()
             .returning(|| Err(Error::connection("close failed")));

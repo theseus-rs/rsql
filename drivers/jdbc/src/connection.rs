@@ -12,7 +12,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn jdbc_error(error: impl Display) -> Error {
-    Error::IoError(format!("JDBC: {error}"))
+    Error::io(format!("JDBC: {error}"))
 }
 
 pub(crate) fn vm_error(error: ristretto_vm::Error) -> Error {
@@ -237,11 +237,12 @@ impl Connection {
                 &self.inner,
                 statement,
                 index,
-                values.as_slice(),
+                values,
             )
             .await;
         }
-        if matches!(value, ValueRef::Uuid(_)) || (!self.is_h2 && matches!(value, ValueRef::Map(_)))
+        if matches!(value, ValueRef::Uuid(_))
+            || (!self.is_h2 && matches!(value, ValueRef::Map(_) | ValueRef::Json(_)))
         {
             let object = crate::values::boxed_value_ref(&self.vm, value).await?;
             invoke_cached(
@@ -292,6 +293,13 @@ impl Connection {
                 JavaValue::new_object(self.vm.garbage_collector(), Reference::from(bytes.to_vec())),
             ),
             // H2 interprets UTF-8 bytes as a JSON document, but strings as JSON strings.
+            ValueRef::Json(raw) => (
+                "setBytes(I[B)V",
+                JavaValue::new_object(
+                    self.vm.garbage_collector(),
+                    Reference::from(raw.as_bytes().to_vec()),
+                ),
+            ),
             ValueRef::Map(_) => (
                 "setBytes(I[B)V",
                 JavaValue::new_object(

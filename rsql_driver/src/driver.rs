@@ -221,11 +221,7 @@ impl Driver for MockDriver {
 
     fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Connection>>> {
         let res = self.connect.as_ref().map_or_else(
-            || {
-                Err(Error::Connection(
-                    "MockDriver: connect expectation not set".to_string(),
-                ))
-            },
+            || Err(Error::connection("MockDriver: connect expectation not set")),
             |f| f(url),
         );
         Box::pin(async move { res })
@@ -307,8 +303,8 @@ mod tests {
         assert_eq!(dyn_driver.identifier(), "dummy");
         let mut conn = dyn_driver.connect("dummy://host").await?;
         assert_eq!(conn.url(), "dummy://host");
-        assert_eq!(conn.execute("SELECT 1", &[]).await?, 0);
-        let _ = conn.query("SELECT 1", &[]).await?;
+        assert_eq!(conn.execute("SELECT 1", ()).await?, 0);
+        let _ = conn.query("SELECT 1", ()).await?;
 
         let direct: &dyn Driver = &DummyTypedDriver;
         assert_eq!(direct.identifier(), "dummy");
@@ -333,7 +329,7 @@ mod tests {
             .connect("mock://")
             .await
             .expect_err("unset connect should error");
-        assert!(matches!(err, Error::Connection(_)));
+        assert!(matches!(err.kind(), crate::ErrorKind::Connection(_)));
         #[cfg(feature = "file-type")]
         assert!(!default_driver.supports_file_type(FileType::from_bytes(b"plain text")));
 

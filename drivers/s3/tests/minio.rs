@@ -6,8 +6,7 @@
 use aws_config::Region;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
-use rsql_driver::Error::IoError;
-use rsql_driver::{ConnectionExt, Driver, DriverManager, QueryResultExt, Result, Value};
+use rsql_driver::{ConnectionExt, Driver, DriverManager, Error, QueryResultExt, Result, Value};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -34,10 +33,10 @@ async fn test_s3_driver_minio() -> Result<()> {
     DriverManager::add(Arc::new(rsql_driver_csv::Driver))?;
     let aws_config_directive = "aws_config=trace"
         .parse()
-        .map_err(|error| IoError(format!("Invalid tracing directive: {error}")))?;
+        .map_err(|error| Error::io(format!("Invalid tracing directive: {error}")))?;
     let s3_directive = "aws_sdk_s3=trace"
         .parse()
-        .map_err(|error| IoError(format!("Invalid tracing directive: {error}")))?;
+        .map_err(|error| Error::io(format!("Invalid tracing directive: {error}")))?;
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::new("trace")
@@ -58,14 +57,14 @@ async fn test_s3_driver_minio() -> Result<()> {
     let container = minio
         .start()
         .await
-        .map_err(|error| IoError(format!("{error:?}")))?;
+        .map_err(|error| Error::io(format!("{error:?}")))?;
     let database_url = upload_test_file(&container).await?;
 
     let driver = rsql_driver_s3::Driver;
     let mut connection = driver.connect(database_url.as_str()).await?;
 
     let mut query_result = connection
-        .query("SELECT id, name FROM users ORDER BY id", &[])
+        .query("SELECT id, name FROM users ORDER BY id", ())
         .await?;
 
     let cols: Vec<&str> = query_result.schema().column_names().collect();
@@ -97,7 +96,7 @@ async fn upload_test_file(container: &ContainerAsync<MinIO>) -> Result<String> {
     let port = container
         .get_host_port_ipv4(9000)
         .await
-        .map_err(|error| IoError(format!("{error:?}")))?;
+        .map_err(|error| Error::io(format!("{error:?}")))?;
     let file_name = "users.csv";
     let endpoint_url = format!("http://{HOST}:{port}");
     let credentials = Credentials::from_keys(ACCESS_KEY_ID, SECRET_ACCESS_KEY, None);
@@ -115,7 +114,7 @@ async fn upload_test_file(container: &ContainerAsync<MinIO>) -> Result<String> {
         .bucket(BUCKET)
         .send()
         .await
-        .map_err(|error| IoError(format!("{error:?}")))?;
+        .map_err(|error| Error::io(format!("{error:?}")))?;
 
     let crate_directory = env!("CARGO_MANIFEST_DIR");
     let file_path = PathBuf::from(crate_directory)
@@ -132,7 +131,7 @@ async fn upload_test_file(container: &ContainerAsync<MinIO>) -> Result<String> {
         .body(buffer.into())
         .send()
         .await
-        .map_err(|error| IoError(format!("{error:?}")))?;
+        .map_err(|error| Error::io(format!("{error:?}")))?;
 
     let database_url = format!(
         "s3://{ACCESS_KEY_ID}:{SECRET_ACCESS_KEY}@{HOST}:{port}/{BUCKET}/{file_name}?region={REGION}&scheme=http&force_path_style=true",

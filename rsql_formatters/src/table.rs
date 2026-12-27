@@ -3,16 +3,59 @@ use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::{FormatterOptions, with_value_formatter};
-use crate::truncate::{truncate_str, truncate_string_owned};
+use crate::truncate::truncate_str;
 use crate::writers::Output;
-use rsql_drivers::{BoxQueryResult, QueryResultExt, ValueRef};
+use rsql_drivers::{BoxQueryResult, ColumnData, QueryResultExt, ValueFormatter, ValueRef};
 use tabled::builder::Builder;
-use tabled::settings::object::{Cell, Rows};
+use tabled::settings::object::{Cell, Columns, Rows};
 use tabled::settings::{Alignment, Theme};
+
+/// Per-column alignment tracker avoiding per-cell `table.modify(Cell, ...)` calls for uniform
+/// numeric columns while preserving exact cell-level right-alignment for mixed or nullable numeric
+/// columns.
+enum ColAlign {
+    Empty,
+    AllNumeric,
+    AllNonNumeric,
+    MixedNumericRows(Vec<usize>),
+}
+
+impl ColAlign {
+    #[inline]
+    fn record(&mut self, table_row: usize, first_data_row: usize, is_numeric: bool) {
+        match self {
+            Self::Empty => {
+                *self = if is_numeric {
+                    Self::AllNumeric
+                } else {
+                    Self::AllNonNumeric
+                };
+            }
+            Self::AllNumeric => {
+                if !is_numeric {
+                    let numeric_rows: Vec<usize> = (first_data_row..table_row).collect();
+                    *self = Self::MixedNumericRows(numeric_rows);
+                }
+            }
+            Self::AllNonNumeric => {
+                if is_numeric {
+                    *self = Self::MixedNumericRows(vec![table_row]);
+                }
+            }
+            Self::MixedNumericRows(rows) => {
+                if is_numeric {
+                    rows.push(table_row);
+                }
+            }
+        }
+    }
+}
 
 /// Format the results of a query into a table and write to the output.
 ///
-/// Streams rows directly into the table builder without cloning intermediate `Vec<Vec<Value>>`.
+/// Streams rows directly into the table builder without cloning intermediate `Vec<Vec<Value>>`,
+/// hoists `ValueFormatter` lookup per batch when columnar batches are available, reuses a scratch
+/// buffer for formatting, and uses column-level alignment for uniform numeric columns.
 pub async fn format(
     theme: Theme,
     options: &FormatterOptions,
@@ -34,18 +77,29 @@ pub async fn format(
             builder.push_record(schema.column_names());
         }
 
-        let cells;
-        (rows, cells) = process_data(options, query_result, schema.len(), &mut builder).await?;
+        let col_aligns;
+        (rows, col_aligns) =
+            process_data(options, query_result, schema.len(), &mut builder).await?;
 
         let mut table = builder.build();
         table.with(theme);
 
-        if options.header {
-            table.modify(Rows::first(), Alignment::center());
+        for (col, align) in col_aligns.into_iter().enumerate() {
+            match align {
+                ColAlign::AllNumeric => {
+                    table.modify(Columns::new(col..=col), Alignment::right());
+                }
+                ColAlign::MixedNumericRows(numeric_rows) => {
+                    for row_idx in numeric_rows {
+                        table.modify(Cell::new(row_idx, col), Alignment::right());
+                    }
+                }
+                ColAlign::Empty | ColAlign::AllNonNumeric => {}
+            }
         }
 
-        for cell in cells {
-            table.modify(cell, Alignment::right());
+        if options.header {
+            table.modify(Rows::first(), Alignment::center());
         }
 
         writeln!(output, "{table}")?;
@@ -55,44 +109,95 @@ pub async fn format(
     Ok(())
 }
 
+#[inline]
+fn format_cell(
+    val: ValueRef<'_>,
+    value_formatter: &ValueFormatter,
+    max_cell_bytes: usize,
+    scratch: &mut String,
+) -> (String, bool) {
+    match val {
+        ValueRef::Null => ("NULL".to_string(), false),
+        ValueRef::Str(text) | ValueRef::Json(text) => {
+            (truncate_str(text, max_cell_bytes).into_owned(), false)
+        }
+        other => {
+            let is_numeric = other.is_numeric();
+            scratch.clear();
+            value_formatter
+                .write_value_ref(&other, scratch)
+                .unwrap_or_default();
+            let text = truncate_str(scratch, max_cell_bytes).into_owned();
+            (text, is_numeric)
+        }
+    }
+}
+
 async fn process_data(
     options: &FormatterOptions,
     query_result: &mut BoxQueryResult<'_>,
     num_cols: usize,
     builder: &mut Builder,
-) -> Result<(u64, Vec<Cell>)> {
+) -> Result<(u64, Vec<ColAlign>)> {
     let mut rows: u64 = 0;
-    let mut cells = Vec::new();
+    let first_data_row = usize::from(options.header);
+    let mut col_aligns = Vec::with_capacity(num_cols);
+    col_aligns.resize_with(num_cols, || ColAlign::Empty);
+    let mut scratch = String::with_capacity(64);
+    let mut used_batches = false;
 
-    while let Some(row) = query_result.next().await? {
-        let row_data = with_value_formatter(options.locale.as_str(), |value_formatter| {
-            let mut row_data = Vec::with_capacity(num_cols);
-
-            for column in 0..num_cols {
-                let val = row.get_ref(column)?;
-                let cell_text = match val {
-                    ValueRef::Null => "NULL".to_string(),
-                    ValueRef::Str(text) => truncate_str(text, options.max_cell_bytes).into_owned(),
-                    other => {
-                        if other.is_numeric() {
-                            let row_idx = if options.header { rows + 1 } else { rows };
-                            cells.push(Cell::new(usize::try_from(row_idx)?, column));
-                        }
-                        let formatted = value_formatter.format_value_ref(&other);
-                        truncate_string_owned(formatted, options.max_cell_bytes)
+    while let Some(batch) = query_result.next_batch().await? {
+        used_batches = true;
+        let mut cols: Vec<ColumnData<'_>> = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            cols.push(batch.column(c)?);
+        }
+        let num_rows = batch.num_rows();
+        with_value_formatter(options.locale.as_str(), |value_formatter| {
+            for r in 0..num_rows {
+                let table_row = first_data_row + usize::try_from(rows)?;
+                let mut row_data = Vec::with_capacity(num_cols);
+                for (col_idx, col) in cols.iter().enumerate() {
+                    let val = col.get_value_ref(r)?;
+                    let (cell_text, is_numeric) =
+                        format_cell(val, value_formatter, options.max_cell_bytes, &mut scratch);
+                    if let Some(align) = col_aligns.get_mut(col_idx) {
+                        align.record(table_row, first_data_row, is_numeric);
                     }
-                };
-                row_data.push(cell_text);
+                    row_data.push(cell_text);
+                }
+                rows += 1;
+                builder.push_record(row_data);
             }
-
-            Ok::<_, crate::Error>(row_data)
+            Ok::<_, crate::Error>(())
         })??;
-
-        rows += 1;
-        builder.push_record(row_data);
     }
 
-    Ok((rows, cells))
+    if !used_batches {
+        while let Some(row) = query_result.next().await? {
+            let table_row = first_data_row + usize::try_from(rows)?;
+            let row_data = with_value_formatter(options.locale.as_str(), |value_formatter| {
+                let mut row_data = Vec::with_capacity(num_cols);
+
+                for column in 0..num_cols {
+                    let val = row.get_ref(column)?;
+                    let (cell_text, is_numeric) =
+                        format_cell(val, value_formatter, options.max_cell_bytes, &mut scratch);
+                    if let Some(align) = col_aligns.get_mut(column) {
+                        align.record(table_row, first_data_row, is_numeric);
+                    }
+                    row_data.push(cell_text);
+                }
+
+                Ok::<_, crate::Error>(row_data)
+            })??;
+
+            rows += 1;
+            builder.push_record(row_data);
+        }
+    }
+
+    Ok((rows, col_aligns))
 }
 
 #[cfg(test)]
@@ -101,7 +206,9 @@ mod tests {
     use crate::Results::Execute;
     use crate::writers::Output;
     use indoc::indoc;
-    use rsql_drivers::{MemoryQueryResult, Value};
+    use rsql_drivers::{
+        ColumnChunk, MemoryQueryResult, ResultSchema, SingleChunkQueryResult, Value,
+    };
     use std::time::Duration;
     use tabled::settings::Style;
 
@@ -316,6 +423,38 @@ mod tests {
             |     42 | foo    | Lorem ipsum dolor sit amet |
             +--------+--------+----------------------------+
             1 row (9ns)
+        "};
+        assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_query_format_column_batch_and_mixed_alignment() -> anyhow::Result<()> {
+        let schema = ResultSchema::from_names(["number", "nullable"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::I64(42));
+        chunk.push_cell(1, ValueRef::I64(1000));
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(7));
+        chunk.push_cell(1, ValueRef::Null);
+        chunk.finish_row();
+
+        let mut options = FormatterOptions {
+            color: false,
+            locale: "en".to_string(),
+            ..Default::default()
+        };
+        let mut results = Query(Box::pin(SingleChunkQueryResult::new(chunk)));
+        let output = test_format(&mut options, &mut results).await?;
+        let expected = indoc! {r"
+            +--------+----------+
+            | number | nullable |
+            +--------+----------+
+            |     42 |    1,000 |
+            +--------+----------+
+            |      7 | NULL     |
+            +--------+----------+
+            2 rows (9ns)
         "};
         assert_eq!(output, expected);
         Ok(())

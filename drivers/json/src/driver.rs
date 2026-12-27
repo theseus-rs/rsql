@@ -2,8 +2,7 @@ use file_type::FileType;
 use polars::io::SerReader;
 use polars::prelude::{IntoLazy, JsonReader};
 use polars_sql::SQLContext;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
 use std::fs::File;
@@ -34,7 +33,7 @@ impl TypedDriver for Driver {
             Some(infer_schema_length) => {
                 let length = infer_schema_length
                     .parse::<usize>()
-                    .map_err(|error| ConversionError(error.to_string()))?;
+                    .map_err(|error| Error::conversion(error.to_string()))?;
                 if length == 0 {
                     None
                 } else {
@@ -50,7 +49,7 @@ impl TypedDriver for Driver {
             read_json(&file_name, infer_schema_length, ignore_errors)
         })
         .await
-        .map_err(|error| IoError(error.to_string()))??;
+        .map_err(|error| Error::io(error.to_string()))??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_json(&file_name, infer_schema_length, ignore_errors)?;
 
@@ -75,7 +74,7 @@ fn read_json(
         .infer_schema_len(infer_schema_length)
         .with_ignore_errors(ignore_errors)
         .finish()
-        .map_err(|error| IoError(error.to_string()))
+        .map_err(|error| Error::io(error.to_string()))
 }
 
 rsql_driver::impl_dyn_driver!(Driver);
@@ -107,7 +106,7 @@ mod test {
         let mut connection = DynDriver::connect(&driver, &database_url).await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await?;
 
         let columns: Vec<&str> = query_result.schema().column_names().collect();

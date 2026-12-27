@@ -45,6 +45,7 @@ async fn test_sqlserver_driver() -> anyhow::Result<()> {
 
     test_connection_interface(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
+    test_typed_connection_and_params(&database_url).await?;
 
     container.stop().await?;
     container.rm().await?;
@@ -52,17 +53,60 @@ async fn test_sqlserver_driver() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+async fn test_typed_connection_and_params(database_url: &str) -> anyhow::Result<()> {
+    use rsql_driver::{TypedConnection, TypedDriver, TypedQueryResult, ValueRef};
+
+    let mut typed_conn = TypedDriver::connect(&rsql_driver_sqlserver::Driver, database_url).await?;
+    let affected = typed_conn
+        .execute_refs(
+            "INSERT INTO person (id, name) VALUES (@P1, @P2)",
+            &[ValueRef::I32(2), ValueRef::Str("bar")],
+        )
+        .await?;
+    assert_eq!(affected, 1);
+
+    let mut qr = typed_conn
+        .query_refs(
+            "SELECT id, name FROM person WHERE id = @P1",
+            &[ValueRef::I32(2)],
+        )
+        .await?;
+    assert!(qr.current_typed_row().is_none());
+    let row = qr.next().await?.ok_or_else(|| anyhow::anyhow!("row"))?;
+    assert_eq!(row.get_i32(0)?, Some(2));
+    assert_eq!(row.get_str(1)?, Some("bar"));
+    assert!(qr.current_typed_row().is_some());
+    assert!(qr.next().await?.is_none());
+    drop(qr);
+
+    assert!(
+        typed_conn
+            .execute_refs("INVALID SQL SYNTAX", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        typed_conn
+            .query_refs("SELECT * FROM nonexistent_sqlserver_tbl", &[])
+            .await
+            .is_err()
+    );
+    typed_conn.close().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
-        .execute("CREATE TABLE person (id INT, name VARCHAR(20))", &[])
+        .execute("CREATE TABLE person (id INT, name VARCHAR(20))", ())
         .await?;
 
     let rows = connection
-        .execute("INSERT INTO person (id, name) VALUES (1, 'foo')", &[])
+        .execute("INSERT INTO person (id, name) VALUES (1, 'foo')", ())
         .await?;
     assert_eq!(rows, 1);
 
-    let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
+    let mut query_result = connection.query("SELECT id, name FROM person", ()).await?;
     let columns: Vec<&str> = query_result.schema().column_names().collect();
     assert_eq!(columns, vec!["id", "name"]);
     let row = query_result
@@ -114,7 +158,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
             datetime_type DATETIME
         )
     "};
-    let _ = connection.execute(sql, &[]).await?;
+    let _ = connection.execute(sql, ()).await?;
 
     let sql = indoc! {r"
         INSERT INTO data_types (
@@ -131,7 +175,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
              '2022-01-01', '14:30:00', '2022-01-01 14:30:00'
          )
     "};
-    let _ = connection.execute(sql, &[]).await?;
+    let _ = connection.execute(sql, ()).await?;
 
     let sql = indoc! {r"
         SELECT nchar_type, char_type, nvarchar_type, varchar_type, ntext_type, text_type,
@@ -141,7 +185,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
                date_type, time_type, datetime_type
           FROM data_types
     "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
     let row = query_result
         .next()
         .await?
@@ -208,13 +252,13 @@ async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
         .execute(
             "CREATE TABLE contacts (id INT PRIMARY KEY, email VARCHAR(20))",
-            &[],
+            (),
         )
         .await?;
     let _ = connection
         .execute(
             "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(20))",
-            &[],
+            (),
         )
         .await?;
 

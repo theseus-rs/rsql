@@ -5,8 +5,8 @@ use crate::connection::{
 use crate::jdbc_type::JdbcType;
 use ristretto_vm::{VM, Value as JavaValue};
 use rsql_driver::{
-    ArrayRef, BoxFuture, ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType,
-    MapRef, QueryResult, QueryResultExt, Result, ResultSchema, Row, Value, ValueRef,
+    BoxFuture, ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType,
+    QueryResult, QueryResultExt, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
 use std::fmt;
 use std::marker::PhantomData;
@@ -190,10 +190,7 @@ impl ResultSetCursor {
                         &value,
                     ))
                     .await?;
-                    chunk.push_cell(
-                        col_idx,
-                        ValueRef::Array(ArrayRef::Owned(elements.into_boxed_slice())),
-                    );
+                    chunk.push_owned_cell(col_idx, Value::Array(elements));
                 }
             }
             JdbcColDecoder::Bool
@@ -294,7 +291,7 @@ fn push_string_cell(
         }
         JdbcColDecoder::Json => {
             let json: serde_json::Value = serde_json::from_str(text).map_err(jdbc_error)?;
-            push_owned_value(chunk, col_idx, Value::from(json));
+            chunk.push_owned_cell(col_idx, Value::from(json));
         }
         JdbcColDecoder::Decimal => match rust_decimal::Decimal::from_str_exact(text) {
             Ok(decimal) => chunk.push_cell(col_idx, ValueRef::Decimal(decimal)),
@@ -306,21 +303,6 @@ fn push_string_cell(
         _ => chunk.push_cell(col_idx, ValueRef::Str(text)),
     }
     Ok(())
-}
-
-fn push_owned_value(chunk: &mut ColumnChunk, col_idx: usize, value: Value) {
-    match value {
-        Value::Array(items) => {
-            chunk.push_cell(
-                col_idx,
-                ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())),
-            );
-        }
-        Value::Map(map) => {
-            chunk.push_cell(col_idx, ValueRef::Map(MapRef::Owned(map)));
-        }
-        other => chunk.push_cell(col_idx, other.as_ref()),
-    }
 }
 
 struct FetchOutcome {
@@ -658,6 +640,21 @@ impl QueryResult for JdbcQueryResult<'_> {
         self.active
             .as_ref()
             .map(|cursor| cursor.chunk() as &dyn ColumnBatch)
+    }
+}
+
+impl TypedQueryResult for JdbcQueryResult<'_> {
+    type Row<'r>
+        = ChunkCursor
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&ChunkCursor> {
+        if !self.started_row_in_chunk {
+            return None;
+        }
+        self.active.as_ref()
     }
 }
 

@@ -27,7 +27,7 @@ async fn test_connection_interface() -> Result<()> {
     let mut connection = driver.connect(&database_url).await?;
 
     let mut query_result = connection
-        .query("SELECT id, name FROM users ORDER BY id", &[])
+        .query("SELECT id, name FROM users ORDER BY id", ())
         .await?;
 
     let columns: Vec<&str> = query_result.schema().column_names().collect();

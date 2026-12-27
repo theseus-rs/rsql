@@ -47,7 +47,7 @@ async fn test_json_metadata() -> Result<()> {
             SELECT type
               FROM cheyenne
         ",
-            &[],
+            (),
         )
         .await?;
 

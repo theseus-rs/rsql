@@ -1,10 +1,9 @@
 use crate::metadata;
 use crate::results::{SqlServerColKind, SqlServerQueryResult, tiberius_to_data_type};
 use file_type::FileType;
-use rsql_driver::Error::{InvalidUrl, IoError};
 use rsql_driver::{
-    ColumnInfo, DynConnectionRef, Metadata, Result, ResultSchema, TypedConnection, TypedDriver,
-    ValueRef, convert_to_at_placeholders,
+    ColumnInfo, DynConnectionRef, Error, Metadata, Result, ResultSchema, TypedConnection,
+    TypedDriver, ValueRef, convert_to_at_placeholders,
 };
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use std::collections::HashMap;
@@ -25,7 +24,7 @@ impl TypedDriver for Driver {
     }
 
     async fn connect(&self, url: &str) -> Result<Self::Connection> {
-        let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
+        let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         let password = parsed_url.password().map(ToString::to_string);
         Connection::new(url, password).await
     }
@@ -88,9 +87,8 @@ impl Connection {
         let application_name = take_first(&mut params, &["application name", "applicationname"]);
 
         if trust_server_certificate && trust_server_certificate_ca.is_some() {
-            return Err(InvalidUrl(
-                "TrustServerCertificate and TrustServerCertificateCA are mutually exclusive"
-                    .to_string(),
+            return Err(Error::invalid_url(
+                "TrustServerCertificate and TrustServerCertificateCA are mutually exclusive",
             ));
         }
 
@@ -109,8 +107,8 @@ impl Connection {
             }
             #[cfg(not(windows))]
             {
-                return Err(InvalidUrl(
-                    "IntegratedSecurity is only supported on Windows builds".to_string(),
+                return Err(Error::invalid_url(
+                    "IntegratedSecurity is only supported on Windows builds",
                 ));
             }
         } else if !username.is_empty() {
@@ -144,7 +142,7 @@ impl Connection {
 
         let client = Client::connect(config, tcp.compat_write())
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let connection = Self {
             url: url.to_string(),
             client,
@@ -170,7 +168,7 @@ fn parse_bool(value: &str, name: &str) -> Result<bool> {
     match value.to_ascii_lowercase().as_str() {
         "true" | "yes" => Ok(true),
         "false" | "no" => Ok(false),
-        other => Err(InvalidUrl(format!(
+        other => Err(Error::invalid_url(format!(
             "invalid value '{other}' for {name}; expected true, false, yes, or no"
         ))),
     }
@@ -193,7 +191,7 @@ fn parse_legacy_encryption(value: &str) -> Result<EncryptionLevel> {
         "on" => Ok(EncryptionLevel::On),
         "not_supported" => Ok(EncryptionLevel::NotSupported),
         "required" => Ok(EncryptionLevel::Required),
-        other => Err(InvalidUrl(format!(
+        other => Err(Error::invalid_url(format!(
             "invalid value '{other}' for encryption; expected off, on, not_supported, or required"
         ))),
     }
@@ -227,12 +225,12 @@ impl TypedConnection for Connection {
         let sql = convert_to_at_placeholders(sql);
         let mut query = Query::new(sql);
         for value in params {
-            bind_tiberius_value(&mut query, value);
+            bind_tiberius_value(&mut query, value)?;
         }
         let result = query
             .execute(&mut self.client)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let rows = result.rows_affected().first().copied().unwrap_or_default();
         Ok(rows)
     }
@@ -248,17 +246,17 @@ impl TypedConnection for Connection {
         let sql = convert_to_at_placeholders(sql);
         let mut query = Query::new(sql);
         for value in params {
-            bind_tiberius_value(&mut query, value);
+            bind_tiberius_value(&mut query, value)?;
         }
         let mut query_stream = query
             .query(&mut self.client)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let (schema, col_kinds) = match query_stream
             .columns()
             .await
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
         {
             Some(columns) => {
                 let mut col_infos = Vec::with_capacity(columns.len());
@@ -291,7 +289,7 @@ impl TypedConnection for Connection {
     }
 }
 
-fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) {
+fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) -> Result<()> {
     match value {
         ValueRef::Null => query.bind(Option::<&str>::None),
         ValueRef::Bool(v) => query.bind(*v),
@@ -302,10 +300,17 @@ fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) {
         ValueRef::U8(v) => query.bind(*v),
         ValueRef::U16(v) => query.bind(i32::from(*v)),
         ValueRef::U32(v) => query.bind(i64::from(*v)),
-        ValueRef::U64(v) => query.bind((*v).cast_signed()),
+        ValueRef::U64(v) => {
+            let signed = i64::try_from(*v).map_err(|error| {
+                Error::conversion(format!(
+                    "u64 parameter {v} exceeds SQL Server BIGINT range: {error}"
+                ))
+            })?;
+            query.bind(signed);
+        }
         ValueRef::F32(v) => query.bind(*v),
         ValueRef::F64(v) => query.bind(*v),
-        ValueRef::Str(v) => query.bind(*v),
+        ValueRef::Str(v) | ValueRef::Json(v) => query.bind(*v),
         ValueRef::Bytes(v) => query.bind(*v),
         ValueRef::Decimal(v) => query.bind(*v),
         ValueRef::Date(v) => {
@@ -353,12 +358,13 @@ fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) {
         ValueRef::Uuid(v) => query.bind(*v),
         _ => query.bind(value.to_string()),
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsql_driver::{ArrayRef, Driver as DynDriverTrait, Value};
+    use rsql_driver::{Driver as DynDriverTrait, ErrorKind, Value};
     use tokio::net::TcpListener;
 
     #[test]
@@ -396,7 +402,10 @@ mod tests {
         assert!(parse_bool("yes", "flag")?);
         assert!(!parse_bool("false", "flag")?);
         assert!(!parse_bool("NO", "flag")?);
-        assert!(matches!(parse_bool("maybe", "flag"), Err(InvalidUrl(_))));
+        assert!(matches!(
+            parse_bool("maybe", "flag").map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
+        ));
 
         assert!(matches!(
             parse_encrypt("DANGER_PLAINTEXT")?,
@@ -408,7 +417,10 @@ mod tests {
         ));
         assert!(matches!(parse_encrypt("true")?, EncryptionLevel::Required));
         assert!(matches!(parse_encrypt("false")?, EncryptionLevel::Off));
-        assert!(matches!(parse_encrypt("bogus"), Err(InvalidUrl(_))));
+        assert!(matches!(
+            parse_encrypt("bogus").map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
+        ));
         Ok(())
     }
 
@@ -431,8 +443,8 @@ mod tests {
             EncryptionLevel::Required
         ));
         assert!(matches!(
-            parse_legacy_encryption("bogus"),
-            Err(InvalidUrl(_))
+            parse_legacy_encryption("bogus").map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
 
         assert_eq!(
@@ -455,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bind_tiberius_value_all_variants() {
+    fn test_bind_tiberius_value_all_variants() -> Result<()> {
         let bytes = [1u8, 2, 3];
         let array_items = [Value::I32(1), Value::I32(2)];
         let params = [
@@ -474,65 +486,93 @@ mod tests {
             ValueRef::F32(1.5),
             ValueRef::F64(2.5),
             ValueRef::Str("hello"),
+            ValueRef::Json(r#"{"k":1}"#),
             ValueRef::Bytes(&bytes),
             ValueRef::Decimal(rust_decimal::Decimal::new(1234, 2)),
             ValueRef::Date(jiff::civil::date(2024, 6, 15)),
             ValueRef::Time(jiff::civil::time(12, 34, 56, 789_000_000)),
             ValueRef::DateTime(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000)),
             ValueRef::Uuid(uuid::Uuid::nil()),
-            ValueRef::Array(ArrayRef::Borrowed(&array_items)),
+            ValueRef::Array(&array_items),
         ];
         let mut query = Query::new("SELECT @P1");
         for value in &params {
-            bind_tiberius_value(&mut query, value);
+            bind_tiberius_value(&mut query, value)?;
         }
+        let overflow = ValueRef::U64(u64::MAX);
+        assert!(matches!(
+            bind_tiberius_value(&mut query, &overflow).map_err(Error::into_kind),
+            Err(ErrorKind::ConversionError(_))
+        ));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_connection_url_validation_and_handshake_failure() -> Result<()> {
+    async fn test_connection_url_validation() {
         let driver = Driver;
         assert!(matches!(
-            TypedDriver::connect(&driver, "not a url").await,
-            Err(InvalidUrl(_))
+            TypedDriver::connect(&driver, "not a url")
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            DynDriverTrait::connect(&driver, "not a url").await,
-            Err(InvalidUrl(_))
+            DynDriverTrait::connect(&driver, "not a url")
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            Connection::new("not a url", None).await,
-            Err(InvalidUrl(_))
+            Connection::new("not a url", None)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
             Connection::new(
                 "sqlserver://localhost?TrustServerCertificate=true&TrustServerCertificateCA=/ca.pem",
                 None
             )
-            .await,
-            Err(InvalidUrl(_))
+            .await
+            .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         #[cfg(not(windows))]
         assert!(matches!(
-            Connection::new("sqlserver://localhost?IntegratedSecurity=true", None).await,
-            Err(InvalidUrl(_))
+            Connection::new("sqlserver://localhost?IntegratedSecurity=true", None)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            Connection::new("sqlserver://localhost?IntegratedSecurity=bad", None).await,
-            Err(InvalidUrl(_))
+            Connection::new("sqlserver://localhost?IntegratedSecurity=bad", None)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            Connection::new("sqlserver://localhost?TrustServerCertificate=bad", None).await,
-            Err(InvalidUrl(_))
+            Connection::new("sqlserver://localhost?TrustServerCertificate=bad", None)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            Connection::new("sqlserver://localhost?encrypt=bad", None).await,
-            Err(InvalidUrl(_))
+            Connection::new("sqlserver://localhost?encrypt=bad", None)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            Connection::new("sqlserver://localhost?encryption=bad", None).await,
-            Err(InvalidUrl(_))
+            Connection::new("sqlserver://localhost?encryption=bad", None)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::InvalidUrl(_))
         ));
+    }
 
+    #[tokio::test]
+    async fn test_connection_handshake_failure() -> Result<()> {
+        let driver = Driver;
         // Bind a local TCP listener that immediately drops accepted connections so
         // Connection::new executes config construction, TCP connect, nodelay, and handshake error.
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -549,22 +589,24 @@ mod tests {
             "sqlserver://sa:pass@127.0.0.1:{port}/mydb?server=tcp:127.0.0.1,{port}&database=otherdb&uid=sa&pwd=secret&TrustServerCertificate=true&encrypt=DANGER_PLAINTEXT&application%20name=rsql"
         );
         assert!(matches!(
-            TypedDriver::connect(&driver, &url1).await,
-            Err(IoError(_))
+            TypedDriver::connect(&driver, &url1)
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::IoError(_))
         ));
 
         let url2 = format!(
             "sqlserver://127.0.0.1:{port}?TrustServerCertificateCA=/nonexistent/ca.pem&encryption=off&ApplicationName=rsql2"
         );
         assert!(matches!(
-            Connection::new(&url2, None).await,
-            Err(IoError(_))
+            Connection::new(&url2, None).await.map_err(Error::into_kind),
+            Err(ErrorKind::IoError(_))
         ));
 
         let url3 = format!("sqlserver://127.0.0.1:{port}");
         assert!(matches!(
-            Connection::new(&url3, None).await,
-            Err(IoError(_))
+            Connection::new(&url3, None).await.map_err(Error::into_kind),
+            Err(ErrorKind::IoError(_))
         ));
 
         drop(accept_task.await);

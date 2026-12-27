@@ -17,7 +17,8 @@ use std::time::Instant;
 pub struct PoolConfig {
     /// Maximum number of concurrent physical connections managed by the pool.
     pub max_connections: usize,
-    /// Maximum duration to wait for an available connection before returning [`Error::PoolTimeout`].
+    /// Maximum duration to wait for an available connection before returning
+    /// [`ErrorKind::PoolTimeout`](crate::ErrorKind::PoolTimeout).
     pub acquire_timeout: Duration,
     /// Optional idle duration after which an unused connection is recycled.
     pub idle_timeout: Option<Duration>,
@@ -81,6 +82,18 @@ impl<C> IdleEntry<C> {
     const fn touch(&mut self) {}
 
     #[cfg(not(target_family = "wasm"))]
+    fn is_max_lifetime_expired(&self, config: &PoolConfig) -> bool {
+        config.max_lifetime.is_some_and(|max_lifetime| {
+            Instant::now().duration_since(self.created_at) > max_lifetime
+        })
+    }
+
+    #[cfg(target_family = "wasm")]
+    const fn is_max_lifetime_expired(&self, _config: &PoolConfig) -> bool {
+        false
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn is_expired(&self, config: &PoolConfig) -> bool {
         let now = Instant::now();
         if let Some(idle_timeout) = config.idle_timeout
@@ -133,15 +146,17 @@ impl<C> PoolInner<C> {
     }
 
     fn return_entry(&self, mut entry: IdleEntry<C>) {
-        if entry.is_expired(&self.config) {
+        // Only check max_lifetime on return; the connection was actively used, not idle.
+        if entry.is_max_lifetime_expired(&self.config) {
             return;
         }
         entry.touch();
+        let max_connections = self.config.max_connections.max(1);
         let mut queue = self
             .idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if queue.len() < self.config.max_connections {
+        if queue.len() < max_connections {
             queue.push_back(entry);
         }
     }
@@ -251,8 +266,8 @@ impl<D: TypedDriver> Pool<D> {
     /// Acquires a pooled concrete connection, establishing a new one if needed.
     ///
     /// # Errors
-    /// Returns [`Error::PoolTimeout`] if acquiring a permit times out, or a driver error if
-    /// establishing a new connection fails.
+    /// Returns [`ErrorKind::PoolTimeout`](crate::ErrorKind::PoolTimeout) if acquiring a permit
+    /// times out, or a driver error if establishing a new connection fails.
     pub async fn get(&self) -> Result<PooledConnection<D::Connection>> {
         let permit =
             acquire_permit(&self.inner.semaphore, self.inner.config.acquire_timeout).await?;
@@ -310,13 +325,13 @@ impl DynPool {
     /// Creates a new [`DynPool`] by resolving the driver for `url` via [`DriverManager`].
     ///
     /// # Errors
-    /// Returns [`Error::InvalidUrl`] or [`Error::DriverNotFound`] if the scheme is unrecognized.
+    /// Returns [`ErrorKind::InvalidUrl`](crate::ErrorKind::InvalidUrl) or
+    /// [`ErrorKind::DriverNotFound`](crate::ErrorKind::DriverNotFound) if the scheme is unrecognized.
     pub fn from_url(url: impl Into<Arc<str>>, config: PoolConfig) -> Result<Self> {
         let url: Arc<str> = url.into();
         let parsed = url::Url::parse(&url)?;
         let scheme = parsed.scheme();
-        let driver =
-            DriverManager::get(scheme)?.ok_or_else(|| Error::DriverNotFound(scheme.to_string()))?;
+        let driver = DriverManager::get(scheme)?.ok_or_else(|| Error::driver_not_found(scheme))?;
         Ok(Self::new(driver, url, config))
     }
 
@@ -333,8 +348,8 @@ impl DynPool {
     /// Acquires a pooled `Box<dyn Connection>`.
     ///
     /// # Errors
-    /// Returns [`Error::PoolTimeout`] if acquiring a permit times out, or a driver error if
-    /// establishing a new connection fails.
+    /// Returns [`ErrorKind::PoolTimeout`](crate::ErrorKind::PoolTimeout) if acquiring a permit
+    /// times out, or a driver error if establishing a new connection fails.
     pub async fn get(&self) -> Result<PooledConnection<Box<dyn Connection>>> {
         let permit =
             acquire_permit(&self.inner.semaphore, self.inner.config.acquire_timeout).await?;
@@ -389,11 +404,11 @@ async fn acquire_permit(
         tokio::time::timeout(timeout, Arc::clone(semaphore).acquire_owned())
             .await
             .map_err(|_elapsed| {
-                Error::PoolTimeout(format!(
+                Error::pool_timeout(format!(
                     "timed out after {timeout:?} waiting for an available connection"
                 ))
             })?
-            .map_err(|_closed| Error::PoolTimeout("connection pool closed".to_string()))
+            .map_err(|_closed| Error::pool_timeout("connection pool closed"))
     }
     #[cfg(target_family = "wasm")]
     {
@@ -401,7 +416,7 @@ async fn acquire_permit(
         Arc::clone(semaphore)
             .acquire_owned()
             .await
-            .map_err(|_| Error::PoolTimeout("connection pool closed".to_string()))
+            .map_err(|_| Error::pool_timeout("connection pool closed"))
     }
 }
 
@@ -439,7 +454,7 @@ mod tests {
 
         // Pool exhausted -> should time out cleanly.
         let err = pool.get().await.expect_err("expected pool timeout");
-        assert!(matches!(err, Error::PoolTimeout(_)));
+        assert!(matches!(err.kind(), crate::ErrorKind::PoolTimeout(_)));
         assert!(err.is_retryable());
 
         // Returning conn1 makes it idle and reused without creating a 2nd connection.
@@ -584,7 +599,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pool_expiration_and_dyn_pool_from_url_and_close_idle() -> Result<()> {
+    async fn test_pool_expiration() -> Result<()> {
         // Test idle_timeout and max_lifetime expiration
         let next_id = Arc::new(AtomicUsize::new(1));
         let driver = TestTypedDriver {
@@ -631,12 +646,17 @@ mod tests {
         let fresh = pool2.get().await?;
         assert_eq!(fresh.id, 2);
         drop(fresh);
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn test_dyn_pool_from_url_close_idle_and_eviction() -> Result<()> {
         // DynPool::from_url, close_idle, test_before_acquire eviction
         assert!(DynPool::from_url("not a url", PoolConfig::default()).is_err());
         assert!(matches!(
-            DynPool::from_url("nosuchpooldriver://db", PoolConfig::default()),
-            Err(Error::DriverNotFound(_))
+            DynPool::from_url("nosuchpooldriver://db", PoolConfig::default())
+                .map_err(Error::into_kind),
+            Err(crate::ErrorKind::DriverNotFound(_))
         ));
 
         let mut mock = MockDriver::new();
@@ -696,6 +716,39 @@ mod tests {
         drop(fresh_dyn);
         assert_eq!(created_count.load(Ordering::SeqCst), 2);
         assert_eq!(closed_count.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pool_long_active_checkout_not_idle_expired_and_zero_max_clamped() -> Result<()> {
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let driver = TestTypedDriver {
+            next_id: Arc::clone(&next_id),
+            healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            closed: Arc::new(AtomicUsize::new(0)),
+        };
+        let pool = Pool::new(
+            driver,
+            "typed_pool://",
+            PoolConfig {
+                max_connections: 0, // clamped to 1
+                idle_timeout: Some(Duration::from_millis(15)),
+                max_lifetime: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(pool.stats().max_connections, 1);
+
+        let conn = pool.get().await?;
+        assert_eq!(conn.id, 1);
+        // Hold active longer than idle_timeout, then return -> should stay in idle pool!
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(conn);
+        assert_eq!(pool.stats().idle, 1);
+
+        let reused = pool.get().await?;
+        assert_eq!(reused.id, 1);
+        drop(reused);
         Ok(())
     }
 }

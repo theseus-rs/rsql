@@ -19,10 +19,12 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 colored = { workspace = true }
 csv = { workspace = true, optional = true }
+itoa = { workspace = true, optional = true }
 jiff = { workspace = true }
 quick-xml = { workspace = true, features = ["serialize"], optional = true }
 rsql_drivers = { path = "../rsql_drivers", version = "0.21.0" }
 rust-i18n = { workspace = true }
+ryu = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["preserve_order"], optional = true }
 serde-saphyr = { workspace = true, optional = true }
@@ -36,6 +38,7 @@ supports-color = { workspace = true }
 syntect = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true, features = ["async_tokio"] }
 indoc = { workspace = true }
 tempfile = { workspace = true }
 test-log = { workspace = true }
@@ -61,20 +64,24 @@ all = [
 ]
 default = []
 ascii = ["dep:tabled"]
-columnar = ["dep:serde", "dep:serde_json"]
-csv = ["dep:csv"]
+columnar = ["dep:itoa", "dep:ryu", "dep:serde", "dep:serde_json"]
+csv = ["dep:csv", "dep:itoa", "dep:ryu"]
 expanded = ["dep:tabled"]
 html = ["dep:quick-xml"]
-json = ["dep:serde", "dep:serde_json"]
-jsonl = ["dep:serde", "dep:serde_json"]
+json = ["dep:itoa", "dep:ryu", "dep:serde", "dep:serde_json"]
+jsonl = ["dep:itoa", "dep:ryu", "dep:serde", "dep:serde_json"]
 markdown = ["dep:tabled"]
 plain = ["dep:tabled"]
 psql = ["dep:tabled"]
-sqlite = ["dep:csv"]
-tsv = ["dep:csv"]
+sqlite = ["dep:csv", "dep:itoa", "dep:ryu"]
+tsv = ["dep:csv", "dep:itoa", "dep:ryu"]
 unicode = ["dep:tabled"]
 xml = ["dep:quick-xml"]
 yaml = ["dep:serde", "dep:serde-saphyr"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[bench]]
+harness = false
+name = "formatters_bench"

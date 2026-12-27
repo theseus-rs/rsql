@@ -49,7 +49,7 @@ async fn test_typed_driver_columnar_and_metadata() -> Result<()> {
     let mut query_result = TypedConnectionExt::query(
         &mut connection,
         "SELECT id, name FROM users ORDER BY id LIMIT 1",
-        &[],
+        (),
     )
     .await?;
     let row = query_result.next().await?.expect("row");
@@ -62,7 +62,7 @@ async fn test_typed_driver_columnar_and_metadata() -> Result<()> {
     let mut batch_result = TypedConnectionExt::query(
         &mut connection,
         "SELECT id, name FROM users ORDER BY id",
-        &[],
+        (),
     )
     .await?;
     assert_eq!(batch_result.schema().len(), 2);
@@ -87,7 +87,7 @@ async fn test_connection_interface() -> Result<()> {
     let mut connection = Driver::connect(&driver, &database_url).await?;
 
     let mut query_result = connection
-        .query("SELECT id, name FROM users ORDER BY id", &[])
+        .query("SELECT id, name FROM users ORDER BY id", ())
         .await?;
 
     let columns: Vec<&str> = query_result.schema().column_names().collect();

@@ -1,5 +1,4 @@
-use crate::Error::{DriverNotFound, InvalidUrl, IoError};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::{CachedMetadataConnection, Connection, Driver};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -27,7 +26,7 @@ impl DriverManager {
         let identifier = driver.identifier();
         let _ = DRIVERS
             .write()
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
             .insert(identifier, driver);
         Ok(())
     }
@@ -40,7 +39,7 @@ impl DriverManager {
         let identifier = identifier.as_ref();
         let driver = DRIVERS
             .read()
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
             .get(identifier)
             .map(Arc::clone);
         Ok(driver)
@@ -54,7 +53,7 @@ impl DriverManager {
     pub fn get_by_file_type(file_type: &FileType) -> Result<Option<Arc<dyn Driver>>> {
         let driver = DRIVERS
             .read()
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
             .values()
             .find(|driver| driver.supports_file_type(file_type))
             .map(Arc::clone);
@@ -66,7 +65,9 @@ impl DriverManager {
     /// # Errors
     /// * If a lock for drivers cannot be acquired
     pub fn drivers() -> Result<Vec<Arc<dyn Driver>>> {
-        let drivers = DRIVERS.read().map_err(|error| IoError(error.to_string()))?;
+        let drivers = DRIVERS
+            .read()
+            .map_err(|error| Error::io(error.to_string()))?;
         Ok(drivers.values().cloned().collect())
     }
 
@@ -77,19 +78,19 @@ impl DriverManager {
     /// [`DriverManager::connect_with_metadata_cache`].
     ///
     /// # Errors
-    /// * [`InvalidUrl`] if `url` cannot be parsed as a valid URL
-    /// * [`DriverNotFound`] if no driver is registered for the URL scheme
-    /// * [`IoError`] if a lock for drivers cannot be acquired
+    /// * [`ErrorKind::InvalidUrl`](crate::ErrorKind::InvalidUrl) if `url` cannot be parsed as a valid URL
+    /// * [`ErrorKind::DriverNotFound`](crate::ErrorKind::DriverNotFound) if no driver is registered for the URL scheme
+    /// * [`ErrorKind::IoError`](crate::ErrorKind::IoError) if a lock for drivers cannot be acquired
     /// * Any error returned by the underlying driver when establishing the connection
     #[instrument(name = "connect", level = "info", skip(url))]
     pub async fn connect<S: AsRef<str>>(url: S) -> Result<Box<dyn Connection>> {
         let url = url.as_ref();
-        let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
+        let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         let scheme = parsed_url.scheme();
 
         match Self::get(scheme)? {
             Some(driver) => driver.connect(url).await,
-            None => Err(DriverNotFound(scheme.to_string())),
+            None => Err(Error::driver_not_found(scheme)),
         }
     }
 
@@ -162,7 +163,7 @@ mod tests {
         let err = DriverManager::connect("nonexistent-scheme://db")
             .await
             .expect_err("expected DriverNotFound");
-        assert!(matches!(err, DriverNotFound(_)));
+        assert!(matches!(err.kind(), crate::ErrorKind::DriverNotFound(_)));
 
         let mut cached =
             DriverManager::connect_with_metadata_cache(format!("{IDENTIFIER}:")).await?;

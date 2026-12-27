@@ -1,8 +1,7 @@
 use file_type::FileType;
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{BoxFuture, Connection, DriverManager, Result, ScopedConnection};
+use rsql_driver::{BoxFuture, Connection, DriverManager, Error, Result, ScopedConnection};
 use std::collections::HashMap;
 use std::fs::create_dir_all;
 use std::path::{Path, PathBuf};
@@ -61,7 +60,7 @@ impl rsql_driver::Driver for Driver {
                     Ok(Box::new(ScopedConnection::new(connection, temp_dir))
                         as Box<dyn Connection>)
                 }
-                None => Err(IoError(format!(
+                None => Err(Error::io(format!(
                     "{file_path:?}: {:?}",
                     file_type.media_types()
                 ))),
@@ -124,18 +123,18 @@ impl Driver {
 
         let header_map: HeaderMap = (&request_headers)
             .try_into()
-            .map_err(|error| ConversionError(format!("MalformedHeaders: {error}")))?;
+            .map_err(|error| Error::conversion(format!("MalformedHeaders: {error}")))?;
 
         let client = SHARED_HTTP_CLIENT
             .as_ref()
-            .map_err(|error| IoError(error.clone()))?;
+            .map_err(|error| Error::io(error.clone()))?;
 
         let response = client
             .get(parsed_url.as_str())
             .headers(header_map)
             .send()
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let response_headers: HashMap<String, String> = response
             .headers()
@@ -157,20 +156,20 @@ impl Driver {
 
         let file = tokio::fs::File::create_new(&file_path)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         let mut stream = response.bytes_stream();
         while let Some(item) = stream.next().await {
-            let item = item.map_err(|error| IoError(error.to_string()))?;
+            let item = item.map_err(|error| Error::io(error.to_string()))?;
             writer
                 .write_all(&item)
                 .await
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
         }
         writer
             .flush()
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let file_type = Self::file_type(content_type, &file_path)?;
         Ok((request_headers, file_path, file_type, response_headers))
@@ -185,7 +184,7 @@ impl Driver {
             }
         }
         let file_type =
-            FileType::try_from_file(file_path).map_err(|error| IoError(error.to_string()))?;
+            FileType::try_from_file(file_path).map_err(|error| Error::io(error.to_string()))?;
         Ok(file_type)
     }
 }
@@ -299,5 +298,16 @@ mod tests {
         // Unregistered file type -> connect returns Err
         let unreg = format!("{}/", server.uri());
         assert!(Driver.connect(&unreg).await.is_err());
+
+        // Existing destination file -> File::create_new error
+        assert!(Driver::retrieve_file(&url, dir.path()).await.is_err());
+
+        // Unreachable host -> reqwest send error
+        let fresh_dir = TempDir::new().expect("fresh dir");
+        assert!(
+            Driver::retrieve_file("http://127.0.0.1:1/file.csv", fresh_dir.path())
+                .await
+                .is_err()
+        );
     }
 }

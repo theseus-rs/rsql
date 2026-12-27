@@ -1,7 +1,7 @@
 use crate::Connection;
 use crate::convert::type_name;
 use rsql_driver::{
-    Catalog, Column, Index, Metadata, PrimaryKey, QueryResultExt, Result, Schema, Table,
+    Catalog, Column, Index, Metadata, PrimaryKey, QueryResultExt, Result, Row, Schema, Table,
     TypedConnectionExt, Value, ValueRef, View,
 };
 use scylla::cluster::metadata::{ColumnKind, MaterializedView};
@@ -110,7 +110,7 @@ async fn add_secondary_indexes(
     metadata: &mut Metadata,
     catalog_name: &str,
 ) -> Result<()> {
-    let mut query_result = connection.query(SECONDARY_INDEX_QUERY, &[]).await?;
+    let mut query_result = connection.query(SECONDARY_INDEX_QUERY, ()).await?;
     let mut indexes = Vec::new();
     let target_key = Value::String("target".to_string());
     while let Some(row) = query_result.next().await? {

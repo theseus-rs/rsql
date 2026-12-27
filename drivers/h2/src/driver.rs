@@ -22,7 +22,7 @@ impl_dyn_driver!(Driver);
 fn options(url: &str) -> Result<Options> {
     let database = url
         .strip_prefix("h2:")
-        .ok_or_else(|| Error::InvalidUrl("Expected h2:<database>".into()))?;
+        .ok_or_else(|| Error::invalid_url("Expected h2:<database>"))?;
     let (database, query) = database.split_once('?').unwrap_or((database, ""));
     let database = database.strip_prefix("//").unwrap_or(database);
     let database = if database.is_empty() {

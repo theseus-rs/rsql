@@ -66,11 +66,109 @@ impl Statement {
         self.rewritten_sql.as_deref().unwrap_or(&self.sql)
     }
 
+    /// Returns the shared `Arc<str>` for [`Self::effective_sql`] (zero-allocation clone for worker
+    /// thread drivers).
+    #[must_use]
+    pub const fn effective_sql_arc(&self) -> &Arc<str> {
+        match &self.rewritten_sql {
+            Some(rewritten) => rewritten,
+            None => &self.sql,
+        }
+    }
+
     /// Returns the shared result column schema.
     #[must_use]
     pub const fn schema(&self) -> &Arc<ResultSchema> {
         &self.schema
     }
+}
+
+/// Returns `true` when `sql` may alter database schema or session state.
+///
+/// Statements such as `CREATE`, `ALTER`, `DROP`, `ATTACH`, `DETACH`, `RENAME`, `SET`, `USE`, or
+/// `PRAGMA` return `true` so callers can invalidate per-connection statement/schema caches.
+/// Pure DML, query, and transaction-control statements (`INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+/// `REPLACE`, `SELECT`, `WITH`, `VALUES`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`)
+/// return `false` in O(1) without heap allocation.
+#[must_use]
+pub fn may_invalidate_schema(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+
+    loop {
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(i..i + 2) == Some(b"--") {
+            i += 2;
+            while let Some(&b) = bytes.get(i) {
+                i += 1;
+                if b == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return true;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let start = i;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(keyword) = sql.get(start..i) else {
+        return true;
+    };
+    if keyword.is_empty() {
+        return true;
+    }
+
+    !(keyword.eq_ignore_ascii_case("SELECT")
+        || keyword.eq_ignore_ascii_case("INSERT")
+        || keyword.eq_ignore_ascii_case("UPDATE")
+        || keyword.eq_ignore_ascii_case("DELETE")
+        || keyword.eq_ignore_ascii_case("MERGE")
+        || keyword.eq_ignore_ascii_case("REPLACE")
+        || keyword.eq_ignore_ascii_case("WITH")
+        || keyword.eq_ignore_ascii_case("VALUES")
+        || keyword.eq_ignore_ascii_case("EXPLAIN")
+        || keyword.eq_ignore_ascii_case("BEGIN")
+        || keyword.eq_ignore_ascii_case("START")
+        || keyword.eq_ignore_ascii_case("COMMIT")
+        || keyword.eq_ignore_ascii_case("END")
+        || keyword.eq_ignore_ascii_case("ROLLBACK")
+        || keyword.eq_ignore_ascii_case("SAVEPOINT")
+        || keyword.eq_ignore_ascii_case("RELEASE")
+        || keyword.eq_ignore_ascii_case("SHOW")
+        || keyword.eq_ignore_ascii_case("DESCRIBE")
+        || keyword.eq_ignore_ascii_case("DESC"))
 }
 
 /// Default per-connection statement cache capacity.
@@ -155,6 +253,15 @@ impl<K: Eq + Hash, V> StatementCache<K, V> {
         self.entries.insert(key, value)
     }
 
+    /// Removes a single cached statement by key, returning the previous value if present.
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.entries.shift_remove(key)
+    }
+
     /// Clears all cached statements.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -237,5 +344,31 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.len(), 0);
+
+        cache.insert("x".to_string(), 9);
+        assert_eq!(cache.remove("x"), Some(9));
+        assert_eq!(cache.remove("x"), None);
+    }
+
+    #[test]
+    fn test_may_invalidate_schema() {
+        assert!(!may_invalidate_schema("SELECT 1"));
+        assert!(!may_invalidate_schema(
+            "  -- comment\n  INSERT INTO t VALUES (1)"
+        ));
+        assert!(!may_invalidate_schema(
+            "/* outer /* inner */ */ UPDATE t SET a = 1"
+        ));
+        assert!(!may_invalidate_schema(
+            "WITH cte AS (SELECT 1) SELECT * FROM cte"
+        ));
+        assert!(!may_invalidate_schema("BEGIN"));
+        assert!(!may_invalidate_schema("COMMIT"));
+        assert!(may_invalidate_schema("CREATE TABLE t (id INT)"));
+        assert!(may_invalidate_schema("  ALTER TABLE t ADD COLUMN b TEXT"));
+        assert!(may_invalidate_schema("-- ddl\nDROP TABLE t"));
+        assert!(may_invalidate_schema("PRAGMA journal_mode=WAL"));
+        assert!(may_invalidate_schema("/* unterminated comment SELECT 1"));
+        assert!(may_invalidate_schema("   "));
     }
 }

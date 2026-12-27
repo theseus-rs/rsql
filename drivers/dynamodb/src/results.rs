@@ -1,22 +1,46 @@
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::AttributeValue;
 use indexmap::IndexMap;
-use rsql_driver::Error::{Decode, IoError, UnsupportedColumnType};
-use rsql_driver::{ArrayRef, MapRef, QueryResult, Result, ResultSchema, Row, Value, ValueRef};
+use rsql_driver::{
+    Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
+};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 type DynamoItem = HashMap<String, AttributeValue>;
 type PageFuture = Pin<Box<dyn Future<Output = Result<(Vec<DynamoItem>, Option<String>)>> + Send>>;
 
 /// Active `DynamoDB` item row supporting zero-copy `ValueRef<'_>` decoding.
+///
+/// Complex collection attributes (`Bs`/`L`/`M`/`Ns`/`Ss`) are decoded lazily per column on first
+/// access via [`OnceLock`], avoiding allocations for scalar rows or unread complex columns.
 #[derive(Debug)]
-struct DynamoDbRow {
+pub struct DynamoDbRow {
     schema: Arc<ResultSchema>,
     item: DynamoItem,
+    extras: OnceLock<Vec<OnceLock<Option<Value>>>>,
+}
+
+impl DynamoDbRow {
+    const fn new(schema: Arc<ResultSchema>, item: DynamoItem) -> Self {
+        Self {
+            schema,
+            item,
+            extras: OnceLock::new(),
+        }
+    }
+
+    fn replace_item(&mut self, item: DynamoItem) {
+        self.item = item;
+        if let Some(slots) = self.extras.get_mut() {
+            for slot in slots {
+                drop(slot.take());
+            }
+        }
+    }
 }
 
 impl Row for DynamoDbRow {
@@ -32,11 +56,30 @@ impl Row for DynamoDbRow {
         let column = self
             .schema
             .column(index)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
-        match self.item.get(column.name()) {
-            Some(attribute) => convert_to_value_ref(column.name(), attribute),
-            None => Ok(ValueRef::Null),
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
+        if let Some(slots) = self.extras.get()
+            && let Some(slot) = slots.get(index)
+            && let Some(cached) = slot.get()
+        {
+            return Ok(cached.as_ref().map_or(ValueRef::Null, Value::as_ref));
         }
+        let Some(attribute) = self.item.get(column.name()) else {
+            return Ok(ValueRef::Null);
+        };
+        if is_complex_attribute(attribute) {
+            let owned = convert_to_value(column.name(), attribute)?;
+            let slots = self.extras.get_or_init(|| {
+                let mut vec = Vec::with_capacity(self.schema.len());
+                vec.resize_with(self.schema.len(), OnceLock::new);
+                vec
+            });
+            let slot = slots
+                .get(index)
+                .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
+            let stored = slot.get_or_init(|| Some(owned));
+            return Ok(stored.as_ref().map_or(ValueRef::Null, Value::as_ref));
+        }
+        convert_to_value_ref(column.name(), attribute)
     }
 }
 
@@ -100,10 +143,11 @@ impl QueryResult for DynamoDbQueryResult {
 
         loop {
             if let Some(item) = this.pending_items.pop_front() {
-                this.current = Some(DynamoDbRow {
-                    schema: Arc::clone(&this.schema),
-                    item,
-                });
+                if let Some(active) = &mut this.current {
+                    active.replace_item(item);
+                } else {
+                    this.current = Some(DynamoDbRow::new(Arc::clone(&this.schema), item));
+                }
                 return Poll::Ready(Ok(true));
             }
 
@@ -124,7 +168,7 @@ impl QueryResult for DynamoDbQueryResult {
                     let result = builder
                         .send()
                         .await
-                        .map_err(|error| IoError(format!("{error:?}")))?;
+                        .map_err(|error| Error::io(format!("{error:?}")))?;
                     Ok((result.items.unwrap_or_default(), result.next_token))
                 }));
             }
@@ -158,6 +202,29 @@ impl QueryResult for DynamoDbQueryResult {
     }
 }
 
+impl TypedQueryResult for DynamoDbQueryResult {
+    type Row<'r>
+        = DynamoDbRow
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&DynamoDbRow> {
+        self.current.as_ref()
+    }
+}
+
+const fn is_complex_attribute(attribute: &AttributeValue) -> bool {
+    matches!(
+        attribute,
+        AttributeValue::Bs(_)
+            | AttributeValue::L(_)
+            | AttributeValue::M(_)
+            | AttributeValue::Ns(_)
+            | AttributeValue::Ss(_)
+    )
+}
+
 fn convert_to_value_ref<'a>(
     column_name: &str,
     attribute: &'a AttributeValue,
@@ -168,19 +235,33 @@ fn convert_to_value_ref<'a>(
         AttributeValue::Null(_) => Ok(ValueRef::Null),
         AttributeValue::S(value) => Ok(ValueRef::Str(value.as_str())),
         AttributeValue::N(value) => parse_number_ref(value),
+        _ => Err(Error::unsupported_column_type(
+            column_name.to_string(),
+            format!("{attribute:?}"),
+        )),
+    }
+}
+
+fn convert_to_value(column_name: &str, attribute: &AttributeValue) -> Result<Value> {
+    match attribute {
+        AttributeValue::B(value) => Ok(Value::Bytes(value.as_ref().to_vec())),
+        AttributeValue::Bool(value) => Ok(Value::Bool(*value)),
+        AttributeValue::Null(_) => Ok(Value::Null),
+        AttributeValue::S(value) => Ok(Value::String(value.clone())),
+        AttributeValue::N(value) => parse_number_ref(value).map(ValueRef::into_owned),
         AttributeValue::Bs(values) => {
             let mut items = Vec::with_capacity(values.len());
             for value in values {
                 items.push(Value::Bytes(value.as_ref().to_vec()));
             }
-            Ok(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())))
+            Ok(Value::Array(items))
         }
         AttributeValue::L(values) => {
             let mut items = Vec::with_capacity(values.len());
             for item in values {
                 items.push(convert_to_value(column_name, item)?);
             }
-            Ok(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())))
+            Ok(Value::Array(items))
         }
         AttributeValue::M(values) => {
             let mut items = IndexMap::with_capacity(values.len());
@@ -194,44 +275,42 @@ fn convert_to_value_ref<'a>(
                     convert_to_value(column_name, value)?,
                 );
             }
-            Ok(ValueRef::Map(MapRef::Owned(Box::new(items))))
+            Ok(Value::map(items))
         }
         AttributeValue::Ns(values) => {
             let mut items = Vec::with_capacity(values.len());
             for value in values {
                 items.push(parse_number_ref(value)?.into_owned());
             }
-            Ok(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())))
+            Ok(Value::Array(items))
         }
         AttributeValue::Ss(values) => {
             let mut items = Vec::with_capacity(values.len());
             for value in values {
                 items.push(Value::String(value.clone()));
             }
-            Ok(ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice())))
+            Ok(Value::Array(items))
         }
-        _ => Err(UnsupportedColumnType {
-            column_name: column_name.to_string(),
-            column_type: format!("{attribute:?}"),
-        }),
+        _ => Err(Error::unsupported_column_type(
+            column_name.to_string(),
+            format!("{attribute:?}"),
+        )),
     }
 }
 
-fn convert_to_value(column_name: &str, attribute: &AttributeValue) -> Result<Value> {
-    convert_to_value_ref(column_name, attribute).map(ValueRef::into_owned)
-}
-
 fn parse_number_ref<'a>(value: &str) -> Result<ValueRef<'a>> {
-    if value.contains('.') {
-        let parsed: f64 = value
-            .parse()
-            .map_err(|error| IoError(format!("{error:?}")))?;
+    if value.contains(['.', 'e', 'E']) {
+        let parsed: f64 = value.parse().map_err(|error| {
+            Error::decode(format!("invalid DynamoDB number '{value}': {error}"))
+        })?;
         Ok(ValueRef::F64(parsed))
-    } else {
-        let parsed: i128 = value
-            .parse()
-            .map_err(|error| IoError(format!("{error:?}")))?;
+    } else if let Ok(parsed) = value.parse::<i128>() {
         Ok(ValueRef::I128(parsed))
+    } else {
+        let parsed: f64 = value.parse().map_err(|error| {
+            Error::decode(format!("invalid DynamoDB number '{value}': {error}"))
+        })?;
+        Ok(ValueRef::F64(parsed))
     }
 }
 
@@ -271,7 +350,7 @@ mod tests {
                 AttributeValue::B(Blob::new(vec![0xde, 0xad])),
             ),
         ]);
-        let row = DynamoDbRow { schema, item };
+        let row = DynamoDbRow::new(schema, item);
 
         assert_eq!(row.get::<i128>(0)?, 42);
         assert_eq!(row.get::<&str>(1)?, "Alice");
@@ -309,6 +388,21 @@ mod tests {
             convert_to_value_ref("n_float", &AttributeValue::N("3.25".to_string()))?,
             ValueRef::F64(3.25)
         );
+        assert_eq!(
+            convert_to_value_ref("n_sci_pos", &AttributeValue::N("1E+5".to_string()))?,
+            ValueRef::F64(100_000.0)
+        );
+        assert_eq!(
+            convert_to_value_ref("n_sci_neg", &AttributeValue::N("5e-3".to_string()))?,
+            ValueRef::F64(0.005)
+        );
+        assert!(matches!(
+            convert_to_value_ref(
+                "n_huge",
+                &AttributeValue::N("9999999999999999999999999999999999999999".to_string())
+            )?,
+            ValueRef::F64(_)
+        ));
         assert!(convert_to_value_ref("n_bad_int", &AttributeValue::N("abc".to_string())).is_err());
         assert!(
             convert_to_value_ref("n_bad_float", &AttributeValue::N("1.2.3".to_string())).is_err()
@@ -434,15 +528,9 @@ mod tests {
             vec![item1],
             Some("tok1".to_string()),
         );
-        let r1 = paged
-            .next()
-            .await?
-            .ok_or_else(|| Decode("row 1".to_string()))?;
+        let r1 = paged.next().await?.ok_or_else(|| Error::decode("row 1"))?;
         assert_eq!(r1.get::<i128>(0)?, 1);
-        let r2 = paged
-            .next()
-            .await?
-            .ok_or_else(|| Decode("row 2".to_string()))?;
+        let r2 = paged.next().await?.ok_or_else(|| Error::decode("row 2"))?;
         assert_eq!(r2.get::<i128>(0)?, 2);
         assert!(paged.next().await?.is_none());
 
@@ -457,6 +545,52 @@ mod tests {
         );
         assert!(err_res.next().await.is_err());
         assert!(err_res.next().await?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_row_extras_cache_replace_and_binary_value() -> Result<()> {
+        assert_eq!(
+            convert_to_value("bin", &AttributeValue::B(Blob::new(vec![1, 2])))?,
+            Value::Bytes(vec![1, 2])
+        );
+        assert!(convert_to_value_ref("list", &AttributeValue::L(Vec::new())).is_err());
+        let schema = ResultSchema::from_names(["items", "meta"]);
+        let item1 = HashMap::from([
+            (
+                "items".to_string(),
+                AttributeValue::L(vec![AttributeValue::S("a".to_string())]),
+            ),
+            (
+                "meta".to_string(),
+                AttributeValue::M(HashMap::from([(
+                    "k".to_string(),
+                    AttributeValue::N("1".to_string()),
+                )])),
+            ),
+        ]);
+        let mut row = DynamoDbRow::new(schema, item1);
+        // First read populates extras OnceLock; second read hits cache
+        assert_eq!(
+            row.get_ref(0)?,
+            ValueRef::Array(&[Value::String("a".to_string())])
+        );
+        assert_eq!(
+            row.get_ref(0)?,
+            ValueRef::Array(&[Value::String("a".to_string())])
+        );
+        assert!(matches!(row.get_ref(1)?, ValueRef::Map(_)));
+
+        let item2 = HashMap::from([(
+            "items".to_string(),
+            AttributeValue::L(vec![AttributeValue::S("b".to_string())]),
+        )]);
+        row.replace_item(item2);
+        assert_eq!(
+            row.get_ref(0)?,
+            ValueRef::Array(&[Value::String("b".to_string())])
+        );
+        assert_eq!(row.get_ref(1)?, ValueRef::Null);
         Ok(())
     }
 }

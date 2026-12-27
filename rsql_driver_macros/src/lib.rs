@@ -4,7 +4,7 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-    Data, DeriveInput, Expr, ExprLit, Fields, FieldsNamed, FieldsUnnamed, GenericParam, Lit, Path,
+    Data, DeriveInput, Fields, FieldsNamed, FieldsUnnamed, GenericParam, LitInt, LitStr, Path,
     parse_macro_input,
 };
 
@@ -32,6 +32,33 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
     }
 }
 
+/// Derive `rsql_driver::FromBatch` for high-throughput columnar decoding directly from a
+/// `ColumnBatch`.
+///
+/// Resolves column indices and binds typed `ColumnReader`s once per batch before scanning all rows
+/// in a tight slice loop.
+///
+/// # Attributes
+///
+/// Optional struct attribute:
+/// - `#[rsql(crate = "path::to::rsql_driver")]` — override the crate path (defaults to `::rsql_driver`).
+///
+/// Supported field attributes under `#[rsql(...)]`:
+/// - `rename = "column_name"` — look up the column by an alternate name.
+/// - `column = 0` — decode by 0-based column ordinal instead of column name.
+/// - `default` — use `Default::default()` when the column is absent or `NULL`.
+/// - `skip` — do not read from the batch; initialize with `Default::default()`.
+///
+/// Tuple structs decode fields positionally by ordinal index (`0`, `1`, ...).
+#[proc_macro_derive(FromBatch, attributes(rsql))]
+pub fn derive_from_batch(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_from_batch(&input) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
 #[derive(Default)]
 struct FieldOptions {
     rename: Option<String>,
@@ -49,17 +76,9 @@ fn parse_crate_path(attrs: &[syn::Attribute]) -> syn::Result<TokenStream2> {
         }
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {
-                let expr: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(lit_str),
-                    ..
-                }) = expr
-                {
-                    crate_path = Some(lit_str.parse()?);
-                    Ok(())
-                } else {
-                    Err(meta.error("expected string literal for `crate`"))
-                }
+                let lit_str: LitStr = meta.value()?.parse()?;
+                crate_path = Some(lit_str.parse()?);
+                Ok(())
             } else {
                 Err(meta.error("unsupported struct-level #[rsql(...)] attribute"))
             }
@@ -68,7 +87,7 @@ fn parse_crate_path(attrs: &[syn::Attribute]) -> syn::Result<TokenStream2> {
     Ok(crate_path.map_or_else(|| quote! { ::rsql_driver }, |path| quote! { #path }))
 }
 
-fn parse_field_options(attrs: &[syn::Attribute]) -> syn::Result<FieldOptions> {
+fn parse_field_options(attrs: &[syn::Attribute], is_named: bool) -> syn::Result<FieldOptions> {
     let mut options = FieldOptions::default();
 
     for attr in attrs {
@@ -77,29 +96,13 @@ fn parse_field_options(attrs: &[syn::Attribute]) -> syn::Result<FieldOptions> {
         }
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename") {
-                let expr: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(lit_str),
-                    ..
-                }) = expr
-                {
-                    options.rename = Some(lit_str.value());
-                    Ok(())
-                } else {
-                    Err(meta.error("expected string literal for `rename`"))
-                }
+                let lit_str: LitStr = meta.value()?.parse()?;
+                options.rename = Some(lit_str.value());
+                Ok(())
             } else if meta.path.is_ident("column") {
-                let expr: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Int(lit_int),
-                    ..
-                }) = expr
-                {
-                    options.column = Some(lit_int.base10_parse()?);
-                    Ok(())
-                } else {
-                    Err(meta.error("expected integer literal for `column`"))
-                }
+                let lit_int: LitInt = meta.value()?.parse()?;
+                options.column = Some(lit_int.base10_parse()?);
+                Ok(())
             } else if meta.path.is_ident("default") {
                 options.default = true;
                 Ok(())
@@ -115,10 +118,37 @@ fn parse_field_options(attrs: &[syn::Attribute]) -> syn::Result<FieldOptions> {
         })?;
     }
 
+    if options.rename.is_some() && !is_named {
+        return Err(syn::Error::new_spanned(
+            attrs.first(),
+            "`rename` is only supported on named struct fields",
+        ));
+    }
+
     if options.rename.is_some() && options.column.is_some() {
         return Err(syn::Error::new_spanned(
             attrs.first(),
             "`rename` and `column` cannot be combined on the same field",
+        ));
+    }
+
+    if options.skip
+        && (options.flatten
+            || options.rename.is_some()
+            || options.column.is_some()
+            || options.default)
+    {
+        return Err(syn::Error::new_spanned(
+            attrs.first(),
+            "`skip` cannot be combined with `flatten`, `rename`, `column`, or `default`",
+        ));
+    }
+
+    if options.flatten && (options.rename.is_some() || options.column.is_some() || options.default)
+    {
+        return Err(syn::Error::new_spanned(
+            attrs.first(),
+            "`flatten` cannot be combined with `rename`, `column`, or `default`",
         ));
     }
 
@@ -128,18 +158,16 @@ fn parse_field_options(attrs: &[syn::Attribute]) -> syn::Result<FieldOptions> {
 fn expand_by_index(crate_path: &TokenStream2, idx: usize, default: bool) -> TokenStream2 {
     if default {
         quote! {
-            if #idx < row.len() {
-                match row.get_ref(#idx)? {
-                    #crate_path::ValueRef::Null => ::core::default::Default::default(),
-                    value => #crate_path::FromValueRef::from_value_ref(value)?,
-                }
+            if #idx < __rsql_row.len() {
+                #crate_path::FromSql::from_row_opt(__rsql_row, #idx)?
+                    .unwrap_or_else(::core::default::Default::default)
             } else {
                 ::core::default::Default::default()
             }
         }
     } else {
         quote! {
-            #crate_path::FromValueRef::from_value_ref(row.get_ref(#idx)?)?
+            #crate_path::FromSql::from_row_at(__rsql_row, #idx)?
         }
     }
 }
@@ -147,23 +175,23 @@ fn expand_by_index(crate_path: &TokenStream2, idx: usize, default: bool) -> Toke
 fn expand_by_name(crate_path: &TokenStream2, col_name: &str, default: bool) -> TokenStream2 {
     if default {
         quote! {
-            match row.schema().index_of(#col_name) {
-                ::core::option::Option::Some(idx) => match row.get_ref(idx)? {
-                    #crate_path::ValueRef::Null => ::core::default::Default::default(),
-                    value => #crate_path::FromValueRef::from_value_ref(value)?,
-                },
+            match __rsql_row.schema().index_of(#col_name) {
+                ::core::option::Option::Some(__idx) => {
+                    #crate_path::FromSql::from_row_opt(__rsql_row, __idx)?
+                        .unwrap_or_else(::core::default::Default::default)
+                }
                 ::core::option::Option::None => ::core::default::Default::default(),
             }
         }
     } else {
         quote! {
             {
-                let idx = row.schema().index_of(#col_name).ok_or_else(|| {
-                    #crate_path::Error::Decode(
+                let __idx = __rsql_row.schema().index_of(#col_name).ok_or_else(|| {
+                    #crate_path::Error::decode(
                         ::std::format!("column not found: {}", #col_name),
                     )
                 })?;
-                #crate_path::FromValueRef::from_value_ref(row.get_ref(idx)?)?
+                #crate_path::FromSql::from_row_at(__rsql_row, __idx)?
             }
         }
     }
@@ -178,15 +206,17 @@ fn expand_named_fields(
         let Some(field_ident) = &field.ident else {
             continue;
         };
-        let opts = parse_field_options(&field.attrs)?;
+        let opts = parse_field_options(&field.attrs, true)?;
         let init_expr = if opts.skip {
             quote! { ::core::default::Default::default() }
         } else if opts.flatten {
-            quote! { #crate_path::FromRow::from_row(row)? }
+            quote! { #crate_path::FromRow::from_row(__rsql_row)? }
         } else if let Some(col_idx) = opts.column {
             expand_by_index(crate_path, col_idx, opts.default)
         } else {
-            let col_name = opts.rename.unwrap_or_else(|| field_ident.to_string());
+            let col_name = opts
+                .rename
+                .unwrap_or_else(|| field_ident.to_string().trim_start_matches("r#").to_string());
             expand_by_name(crate_path, &col_name, opts.default)
         };
         inits.push(quote! { #field_ident: #init_expr });
@@ -200,12 +230,12 @@ fn expand_unnamed_fields(
 ) -> syn::Result<TokenStream2> {
     let mut inits = Vec::with_capacity(fields.unnamed.len());
     for (pos, field) in fields.unnamed.iter().enumerate() {
-        let opts = parse_field_options(&field.attrs)?;
+        let opts = parse_field_options(&field.attrs, false)?;
         let idx = opts.column.unwrap_or(pos);
         let init_expr = if opts.skip {
             quote! { ::core::default::Default::default() }
         } else if opts.flatten {
-            quote! { #crate_path::FromRow::from_row(row)? }
+            quote! { #crate_path::FromRow::from_row(__rsql_row)? }
         } else {
             expand_by_index(crate_path, idx, opts.default)
         };
@@ -214,19 +244,11 @@ fn expand_unnamed_fields(
     Ok(quote! { ::core::result::Result::Ok(Self(#(#inits,)*)) })
 }
 
-fn expand_from_row(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let Data::Struct(data_struct) = &input.data else {
-        return Err(syn::Error::new_spanned(
-            input,
-            "#[derive(FromRow)] is only supported on structs",
-        ));
-    };
-
-    let crate_path = parse_crate_path(&input.attrs)?;
-    let ident = &input.ident;
-    let generics = &input.generics;
-    let (_, ty_generics, where_clause) = generics.split_for_impl();
-
+fn build_impl_generics_with_lifetime(
+    generics: &syn::Generics,
+    synthetic_name: &str,
+    macro_name: &str,
+) -> syn::Result<(syn::Lifetime, syn::Generics)> {
     let lifetimes: Vec<_> = generics
         .params
         .iter()
@@ -239,23 +261,38 @@ fn expand_from_row(input: &DeriveInput) -> syn::Result<TokenStream2> {
     if lifetimes.len() > 1 {
         return Err(syn::Error::new_spanned(
             generics,
-            "#[derive(FromRow)] supports at most one lifetime parameter on the struct",
+            format!("{macro_name} supports at most one lifetime parameter on the struct"),
         ));
     }
 
-    let (row_lifetime, impl_generics_tokens) = if let Some(lt) = lifetimes.first() {
-        let params = &generics.params;
-        (quote! { #lt }, quote! { <#params> })
+    let mut impl_gen = generics.clone();
+    if let Some(lt) = lifetimes.into_iter().next() {
+        Ok((lt, impl_gen))
     } else {
-        let lt = format_ident!("__rsql_row");
-        let lt_token = syn::Lifetime::new(&format!("'{lt}"), proc_macro2::Span::call_site());
-        if generics.params.is_empty() {
-            (quote! { #lt_token }, quote! { <#lt_token> })
-        } else {
-            let params = &generics.params;
-            (quote! { #lt_token }, quote! { <#lt_token, #params> })
-        }
+        let lt_ident = format_ident!("{synthetic_name}");
+        let lt_token = syn::Lifetime::new(&format!("'{lt_ident}"), proc_macro2::Span::call_site());
+        impl_gen.params.insert(
+            0,
+            GenericParam::Lifetime(syn::LifetimeParam::new(lt_token.clone())),
+        );
+        Ok((lt_token, impl_gen))
+    }
+}
+
+fn expand_from_row(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Struct(data_struct) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            input,
+            "#[derive(FromRow)] is only supported on structs",
+        ));
     };
+
+    let crate_path = parse_crate_path(&input.attrs)?;
+    let ident = &input.ident;
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    let (row_lifetime, impl_gen) =
+        build_impl_generics_with_lifetime(&input.generics, "__rsql_row", "#[derive(FromRow)]")?;
+    let (impl_generics, _, _) = impl_gen.split_for_impl();
 
     let body = match &data_struct.fields {
         Fields::Named(fields) => expand_named_fields(&crate_path, fields)?,
@@ -264,9 +301,210 @@ fn expand_from_row(input: &DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        impl #impl_generics_tokens #crate_path::FromRow<#row_lifetime> for #ident #ty_generics #where_clause {
-            fn from_row(row: &#row_lifetime dyn #crate_path::Row) -> #crate_path::Result<Self> {
+        impl #impl_generics #crate_path::FromRow<#row_lifetime> for #ident #ty_generics #where_clause {
+            #[inline]
+            fn from_row<__RsqlRow: #crate_path::Row + ?Sized>(
+                __rsql_row: &#row_lifetime __RsqlRow,
+            ) -> #crate_path::Result<Self> {
                 #body
+            }
+        }
+    })
+}
+
+fn expand_batch_field_binding(
+    crate_path: &TokenStream2,
+    reader_ident: &syn::Ident,
+    field_ty: &syn::Type,
+    opts: &FieldOptions,
+    col_name_fallback: Option<&str>,
+    positional_idx: Option<usize>,
+) -> (TokenStream2, TokenStream2) {
+    if opts.skip {
+        return (quote! {}, quote! { ::core::default::Default::default() });
+    }
+
+    if let Some(col_idx) = opts.column.or(positional_idx) {
+        if opts.default {
+            let bind = quote! {
+                let #reader_ident = if #col_idx < __rsql_batch.schema().len() {
+                    ::core::option::Option::Some(
+                        <#field_ty as #crate_path::FromColumn>::bind(
+                            __rsql_batch.column(#col_idx)?
+                        )?
+                    )
+                } else {
+                    ::core::option::Option::None
+                };
+            };
+            let read = quote! {
+                match &#reader_ident {
+                    ::core::option::Option::Some(__reader) => {
+                        #crate_path::ColumnReader::get_opt(__reader, __rsql_row_idx)?
+                            .unwrap_or_else(::core::default::Default::default)
+                    }
+                    ::core::option::Option::None => ::core::default::Default::default(),
+                }
+            };
+            (bind, read)
+        } else {
+            let bind = quote! {
+                let #reader_ident = <#field_ty as #crate_path::FromColumn>::bind(
+                    __rsql_batch.column(#col_idx)?
+                )?;
+            };
+            let read = quote! {
+                #crate_path::ColumnReader::get(&#reader_ident, __rsql_row_idx)?
+            };
+            (bind, read)
+        }
+    } else {
+        let col_name = opts
+            .rename
+            .as_deref()
+            .or(col_name_fallback)
+            .unwrap_or_default();
+        if opts.default {
+            let bind = quote! {
+                let #reader_ident = match __rsql_batch.schema().index_of(#col_name) {
+                    ::core::option::Option::Some(__idx) => ::core::option::Option::Some(
+                        <#field_ty as #crate_path::FromColumn>::bind(
+                            __rsql_batch.column(__idx)?
+                        )?
+                    ),
+                    ::core::option::Option::None => ::core::option::Option::None,
+                };
+            };
+            let read = quote! {
+                match &#reader_ident {
+                    ::core::option::Option::Some(__reader) => {
+                        #crate_path::ColumnReader::get_opt(__reader, __rsql_row_idx)?
+                            .unwrap_or_else(::core::default::Default::default)
+                    }
+                    ::core::option::Option::None => ::core::default::Default::default(),
+                }
+            };
+            (bind, read)
+        } else {
+            let bind = quote! {
+                let #reader_ident = {
+                    let __idx = __rsql_batch.schema().index_of(#col_name).ok_or_else(|| {
+                        #crate_path::Error::decode(
+                            ::std::format!("column not found: {}", #col_name),
+                        )
+                    })?;
+                    <#field_ty as #crate_path::FromColumn>::bind(
+                        __rsql_batch.column(__idx)?
+                    )?
+                };
+            };
+            let read = quote! {
+                #crate_path::ColumnReader::get(&#reader_ident, __rsql_row_idx)?
+            };
+            (bind, read)
+        }
+    }
+}
+
+fn expand_batch_fields(
+    crate_path: &TokenStream2,
+    fields: &Fields,
+) -> syn::Result<(Vec<TokenStream2>, TokenStream2)> {
+    match fields {
+        Fields::Named(named) => {
+            let mut bindings = Vec::with_capacity(named.named.len());
+            let mut inits = Vec::with_capacity(named.named.len());
+            for (pos, field) in named.named.iter().enumerate() {
+                let Some(field_ident) = &field.ident else {
+                    continue;
+                };
+                let opts = parse_field_options(&field.attrs, true)?;
+                if opts.flatten {
+                    return Err(syn::Error::new_spanned(
+                        field,
+                        "`flatten` is not supported by #[derive(FromBatch)]",
+                    ));
+                }
+                let reader_ident = format_ident!("__rsql_col_{pos}");
+                let fallback_name = field_ident.to_string().trim_start_matches("r#").to_string();
+                let (bind, read) = expand_batch_field_binding(
+                    crate_path,
+                    &reader_ident,
+                    &field.ty,
+                    &opts,
+                    Some(&fallback_name),
+                    None,
+                );
+                bindings.push(bind);
+                inits.push(quote! { #field_ident: #read });
+            }
+            Ok((bindings, quote! { Self { #(#inits,)* } }))
+        }
+        Fields::Unnamed(unnamed) => {
+            let mut bindings = Vec::with_capacity(unnamed.unnamed.len());
+            let mut inits = Vec::with_capacity(unnamed.unnamed.len());
+            for (pos, field) in unnamed.unnamed.iter().enumerate() {
+                let opts = parse_field_options(&field.attrs, false)?;
+                if opts.flatten {
+                    return Err(syn::Error::new_spanned(
+                        field,
+                        "`flatten` is not supported by #[derive(FromBatch)]",
+                    ));
+                }
+                let reader_ident = format_ident!("__rsql_col_{pos}");
+                let (bind, read) = expand_batch_field_binding(
+                    crate_path,
+                    &reader_ident,
+                    &field.ty,
+                    &opts,
+                    None,
+                    Some(pos),
+                );
+                bindings.push(bind);
+                inits.push(read);
+            }
+            Ok((bindings, quote! { Self(#(#inits,)*) }))
+        }
+        Fields::Unit => Ok((Vec::new(), quote! { Self })),
+    }
+}
+
+fn expand_from_batch(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    let Data::Struct(data_struct) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            input,
+            "#[derive(FromBatch)] is only supported on structs",
+        ));
+    };
+
+    let crate_path = parse_crate_path(&input.attrs)?;
+    let ident = &input.ident;
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    let (batch_lifetime, impl_gen) = build_impl_generics_with_lifetime(
+        &input.generics,
+        "__rsql_batch_lt",
+        "#[derive(FromBatch)]",
+    )?;
+    let (impl_generics, _, _) = impl_gen.split_for_impl();
+
+    let (bindings, construct) = expand_batch_fields(&crate_path, &data_struct.fields)?;
+
+    Ok(quote! {
+        impl #impl_generics #crate_path::FromBatch<#batch_lifetime> for #ident #ty_generics #where_clause {
+            #[inline]
+            fn visit_batch<__RsqlVisitFn>(
+                __rsql_batch: &#batch_lifetime dyn #crate_path::ColumnBatch,
+                mut __rsql_visit: __RsqlVisitFn,
+            ) -> #crate_path::Result<()>
+            where
+                __RsqlVisitFn: ::core::ops::FnMut(Self) -> #crate_path::Result<()>,
+            {
+                let __rsql_num_rows = __rsql_batch.num_rows();
+                #(#bindings)*
+                for __rsql_row_idx in 0..__rsql_num_rows {
+                    __rsql_visit(#construct)?;
+                }
+                ::core::result::Result::Ok(())
             }
         }
     })

@@ -11,12 +11,11 @@ use arrow_flight::Ticket;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use futures_util::Stream;
-use jiff::Span;
 use jiff::civil::{Date, DateTime, Time};
-use rsql_driver::Error::{Decode, IoError};
+use jiff::{SignedDuration, Span};
 use rsql_driver::{
-    BoolColumn, BytesColumn, ColumnBatch, ColumnData, DataType, DynamicColumn, NullBuffer,
-    QueryResult, Result, ResultSchema, Row, StrColumn, ValueRef,
+    BoolColumn, BytesColumn, ColumnBatch, ColumnData, DataType, DynamicColumn, Error, FromSql,
+    NullBuffer, QueryResult, Result, ResultSchema, Row, StrColumn, TypedQueryResult, ValueRef,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -89,7 +88,7 @@ fn downcast_clone<T: Array + Clone + 'static>(column: &ArrayRef) -> Result<T> {
         .as_any()
         .downcast_ref::<T>()
         .cloned()
-        .ok_or_else(|| IoError(format!("Failed to downcast {array_type_name} array")))
+        .ok_or_else(|| Error::io(format!("Failed to downcast {array_type_name} array")))
 }
 
 impl TypedArrowColumn {
@@ -136,7 +135,7 @@ impl TypedArrowColumn {
             ArrowDataType::Timestamp(TimeUnit::Nanosecond, _) => {
                 Ok(Self::TsNs(downcast_clone(column)?))
             }
-            _ => Err(IoError(format!("Unsupported data type: {data_type:?}"))),
+            _ => Err(Error::io(format!("Unsupported data type: {data_type:?}"))),
         }
     }
 
@@ -236,7 +235,9 @@ impl TypedArrowColumn {
     )]
     fn get_value_ref(&self, row_index: usize) -> Result<ValueRef<'_>> {
         if row_index >= self.len() {
-            return Err(Decode(format!("row index {row_index} out of bounds")));
+            return Err(Error::decode(format!(
+                "row index {row_index} out of bounds"
+            )));
         }
 
         macro_rules! read_arr {
@@ -272,10 +273,10 @@ impl TypedArrowColumn {
                 }
                 let span = Span::new()
                     .try_days(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 let date = EPOCH_DATE
                     .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 Ok(ValueRef::Date(date))
             }
             Self::Date64(arr) => {
@@ -284,58 +285,38 @@ impl TypedArrowColumn {
                 }
                 let span = Span::new()
                     .try_milliseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 let date = EPOCH_DATE
                     .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 Ok(ValueRef::Date(date))
             }
             Self::Time32Sec(arr) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let span = Span::new()
-                    .try_seconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
-                let time = Time::MIN
-                    .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                let time = Time::MIN + SignedDuration::from_secs(i64::from(arr.value(row_index)));
                 Ok(ValueRef::Time(time))
             }
             Self::Time32Ms(arr) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let span = Span::new()
-                    .try_milliseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
-                let time = Time::MIN
-                    .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                let time = Time::MIN + SignedDuration::from_millis(i64::from(arr.value(row_index)));
                 Ok(ValueRef::Time(time))
             }
             Self::Time64Us(arr) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let span = Span::new()
-                    .try_microseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
-                let time = Time::MIN
-                    .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                let time = Time::MIN + SignedDuration::from_micros(arr.value(row_index));
                 Ok(ValueRef::Time(time))
             }
             Self::Time64Ns(arr) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let span = Span::new()
-                    .try_nanoseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
-                let time = Time::MIN
-                    .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                let time = Time::MIN + SignedDuration::from_nanos(arr.value(row_index));
                 Ok(ValueRef::Time(time))
             }
             Self::TsSec(arr) => {
@@ -344,10 +325,10 @@ impl TypedArrowColumn {
                 }
                 let span = Span::new()
                     .try_seconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 let dt = EPOCH_DATETIME
                     .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 Ok(ValueRef::DateTime(dt))
             }
             Self::TsMs(arr) => {
@@ -356,10 +337,10 @@ impl TypedArrowColumn {
                 }
                 let span = Span::new()
                     .try_milliseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 let dt = EPOCH_DATETIME
                     .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 Ok(ValueRef::DateTime(dt))
             }
             Self::TsUs(arr) => {
@@ -368,24 +349,141 @@ impl TypedArrowColumn {
                 }
                 let span = Span::new()
                     .try_microseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 let dt = EPOCH_DATETIME
                     .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                    .map_err(|error| Error::decode(error.to_string()))?;
                 Ok(ValueRef::DateTime(dt))
             }
             Self::TsNs(arr) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let span = Span::new()
-                    .try_nanoseconds(arr.value(row_index))
-                    .map_err(|error| Decode(error.to_string()))?;
-                let dt = EPOCH_DATETIME
-                    .checked_add(span)
-                    .map_err(|error| Decode(error.to_string()))?;
+                let dt = EPOCH_DATETIME + SignedDuration::from_nanos(arr.value(row_index));
                 Ok(ValueRef::DateTime(dt))
             }
+        }
+    }
+
+    #[inline]
+    fn check_bounds(&self, row_index: usize) -> Result<()> {
+        if row_index >= self.len() {
+            Err(Error::decode(format!(
+                "row index {row_index} out of bounds"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn get_bool_at(&self, row_index: usize) -> Result<Option<bool>> {
+        self.check_bounds(row_index)?;
+        if let Self::Bool(arr) = self {
+            return Ok((!arr.is_null(row_index)).then(|| arr.value(row_index)));
+        }
+        match self.get_value_ref(row_index)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_i32_at(&self, row_index: usize) -> Result<Option<i32>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::I32(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::I16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index))))
+            }
+            Self::I8(arr) => Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index)))),
+            Self::U16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index))))
+            }
+            Self::U8(arr) => Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index)))),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => i32::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_i64_at(&self, row_index: usize) -> Result<Option<i64>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::I64(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::I32(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::I16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::I8(arr) => Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index)))),
+            Self::U32(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::U16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::U8(arr) => Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index)))),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => i64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_f32_at(&self, row_index: usize) -> Result<Option<f32>> {
+        self.check_bounds(row_index)?;
+        if let Self::F32(arr) = self {
+            return Ok((!arr.is_null(row_index)).then(|| arr.value(row_index)));
+        }
+        match self.get_value_ref(row_index)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_f64_at(&self, row_index: usize) -> Result<Option<f64>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::F64(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::F32(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| f64::from(arr.value(row_index))))
+            }
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => f64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_str_at(&self, row_index: usize) -> Result<Option<&str>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::Utf8(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::LargeUtf8(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => <&str>::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_bytes_at(&self, row_index: usize) -> Result<Option<&[u8]>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::Binary(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::LargeBinary(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => <&[u8]>::from_value_ref(value).map(Some),
+            },
         }
     }
 }
@@ -455,8 +553,15 @@ impl ArrowColumnBatch {
         let col = self
             .columns
             .get(col_index)
-            .ok_or_else(|| Decode(format!("column index {col_index} out of bounds")))?;
+            .ok_or_else(|| Error::decode(format!("column index {col_index} out of bounds")))?;
         col.get_value_ref(row_index)
+    }
+
+    #[inline]
+    fn col(&self, col_index: usize) -> Result<&TypedArrowColumn> {
+        self.columns
+            .get(col_index)
+            .ok_or_else(|| Error::decode(format!("column index {col_index} out of bounds")))
     }
 }
 
@@ -473,28 +578,66 @@ impl ColumnBatch for ArrowColumnBatch {
         self.columns
             .get(index)
             .map(TypedArrowColumn::as_column_data)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))
     }
 }
 
-/// Zero-copy [`Row`] cursor positioned over a single row inside an [`ArrowColumnBatch`].
+/// Zero-copy [`Row`] cursor positioned over a single row inside an Arrow record batch.
 #[derive(Debug)]
-struct ArrowBatchCursor {
+pub struct ArrowBatchCursor {
     batch: ArrowColumnBatch,
     row_index: usize,
 }
 
 impl Row for ArrowBatchCursor {
+    #[inline]
     fn schema(&self) -> &ResultSchema {
         &self.batch.schema
     }
 
+    #[inline]
     fn len(&self) -> usize {
         self.batch.columns.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         self.batch.get_value_ref(index, self.row_index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        self.batch.col(index)?.get_bool_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        self.batch.col(index)?.get_i32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        self.batch.col(index)?.get_i64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        self.batch.col(index)?.get_f32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        self.batch.col(index)?.get_f64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        self.batch.col(index)?.get_str_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        self.batch.col(index)?.get_bytes_at(self.row_index)
     }
 }
 
@@ -562,7 +705,7 @@ impl FlightSqlQueryResult {
                     Poll::Ready(Some(Err(error))) => {
                         self.active_stream = None;
                         self.done = true;
-                        return Poll::Ready(Err(IoError(error.to_string())));
+                        return Poll::Ready(Err(Error::io(error.to_string())));
                     }
                     Poll::Ready(None) => {
                         self.active_stream = None;
@@ -580,7 +723,7 @@ impl FlightSqlQueryResult {
                     client
                         .do_get(ticket)
                         .await
-                        .map_err(|error| IoError(error.to_string()))
+                        .map_err(|error| Error::io(error.to_string()))
                 }));
             }
 
@@ -681,6 +824,21 @@ impl QueryResult for FlightSqlQueryResult {
     }
 }
 
+impl TypedQueryResult for FlightSqlQueryResult {
+    type Row<'r>
+        = ArrowBatchCursor
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&ArrowBatchCursor> {
+        if !self.started_row_in_batch {
+            return None;
+        }
+        self.active.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,7 +883,7 @@ mod tests {
                 Arc::new(Date32Array::from(vec![Some(0), None, Some(1)])) as ArrayRef,
             ),
         ])
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
 
         let schema =
             ResultSchema::from_names(["id", "score", "flag", "name", "large", "bin", "day"]);
@@ -919,7 +1077,7 @@ mod tests {
                 Arc::new(LargeBinaryArray::from(vec![Some(b"cd".as_slice()), None])) as ArrayRef,
             ),
         ])
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
 
         let names: Vec<String> = batch
             .schema()
@@ -985,7 +1143,7 @@ mod tests {
                 ])) as ArrayRef,
             ),
         ])
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
 
         let names: Vec<String> = batch
             .schema()
@@ -1115,5 +1273,121 @@ mod tests {
         let arr: ArrayRef = Arc::new(arrow_array::Decimal128Array::from(vec![1i128]));
         assert!(TypedArrowColumn::from_array(&arr).is_err());
         assert!(downcast_clone::<Int32Array>(&arr).is_err());
+    }
+
+    #[test]
+    fn test_typed_arrow_column_int_and_bool_getters() -> Result<()> {
+        let batch = scalar_typed_arrow_columns()?;
+        assert!(batch.columns[0].get_bool_at(99).is_err());
+        assert_eq!(batch.columns[0].get_bool_at(0)?, None);
+        assert_eq!(batch.columns[1].get_bool_at(0)?, Some(true));
+        assert_eq!(batch.columns[1].get_bool_at(1)?, None);
+        assert!(batch.columns[12].get_bool_at(0).is_err());
+
+        for idx in [2, 3, 4, 6, 7] {
+            assert!(batch.columns[idx].get_i32_at(0)?.is_some());
+            assert_eq!(batch.columns[idx].get_i32_at(1)?, None);
+        }
+        assert_eq!(batch.columns[0].get_i32_at(0)?, None);
+        assert_eq!(batch.columns[5].get_i32_at(0)?, Some(-64));
+
+        for idx in [2, 3, 4, 5, 6, 7, 8] {
+            assert!(batch.columns[idx].get_i64_at(0)?.is_some());
+            assert_eq!(batch.columns[idx].get_i64_at(1)?, None);
+        }
+        assert_eq!(batch.columns[0].get_i64_at(0)?, None);
+        assert_eq!(batch.columns[9].get_i64_at(0)?, Some(64));
+        Ok(())
+    }
+
+    #[test]
+    fn test_typed_arrow_column_float_str_bytes_and_cursor() -> Result<()> {
+        let batch = scalar_typed_arrow_columns()?;
+        assert_eq!(
+            batch.columns[10].get_f32_at(0)?.map(f32::to_bits),
+            Some(1.5f32.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_f32_at(0)?, None);
+        assert_eq!(
+            batch.columns[2].get_f32_at(0)?.map(f32::to_bits),
+            Some((-8.0f32).to_bits())
+        );
+        assert_eq!(
+            batch.columns[10].get_f64_at(0)?.map(f64::to_bits),
+            Some(1.5f64.to_bits())
+        );
+        assert_eq!(
+            batch.columns[11].get_f64_at(0)?.map(f64::to_bits),
+            Some(2.5f64.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_f64_at(0)?, None);
+        assert_eq!(
+            batch.columns[2].get_f64_at(0)?.map(f64::to_bits),
+            Some((-8.0f64).to_bits())
+        );
+
+        assert_eq!(batch.columns[12].get_str_at(0)?, Some("hi"));
+        assert_eq!(batch.columns[13].get_str_at(0)?, Some("big"));
+        assert_eq!(batch.columns[0].get_str_at(0)?, None);
+        assert!(batch.columns[1].get_str_at(0).is_err());
+
+        assert_eq!(batch.columns[14].get_bytes_at(0)?, Some(b"ab".as_slice()));
+        assert_eq!(batch.columns[15].get_bytes_at(0)?, Some(b"cd".as_slice()));
+        assert_eq!(batch.columns[0].get_bytes_at(0)?, None);
+        assert!(batch.columns[1].get_bytes_at(0).is_err());
+
+        let cursor = ArrowBatchCursor {
+            batch,
+            row_index: 0,
+        };
+        assert_eq!(cursor.get_bool(1)?, Some(true));
+        assert_eq!(
+            cursor.get_f32(10)?.map(f32::to_bits),
+            Some(1.5f32.to_bits())
+        );
+        assert_eq!(
+            cursor.get_f64(11)?.map(f64::to_bits),
+            Some(2.5f64.to_bits())
+        );
+        assert!(cursor.get_bool(99).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_temporal_arrow_column_overflow_errors() {
+        let err_cols: Vec<TypedArrowColumn> = vec![
+            TypedArrowColumn::Date32(Date32Array::from(vec![Some(i32::MAX), Some(3_000_000)])),
+            TypedArrowColumn::Date64(Date64Array::from(vec![
+                Some(i64::MAX),
+                Some(3_000_000i64 * 86_400_000),
+            ])),
+            TypedArrowColumn::TsSec(TimestampSecondArray::from(vec![
+                Some(i64::MAX),
+                Some(300_000_000_000),
+            ])),
+            TypedArrowColumn::TsMs(TimestampMillisecondArray::from(vec![
+                Some(i64::MAX),
+                Some(300_000_000_000_000),
+            ])),
+            TypedArrowColumn::TsUs(TimestampMicrosecondArray::from(vec![
+                Some(i64::MAX),
+                Some(300_000_000_000_000_000),
+            ])),
+        ];
+        for col in &err_cols {
+            for row in 0..col.len() {
+                assert!(col.get_value_ref(row).is_err());
+            }
+        }
+        // Negative/extreme values for Time32/Time64/TsNs
+        let extra_cols: Vec<TypedArrowColumn> = vec![
+            TypedArrowColumn::Time32Sec(Time32SecondArray::from(vec![Some(i32::MIN)])),
+            TypedArrowColumn::Time32Ms(Time32MillisecondArray::from(vec![Some(i32::MIN)])),
+            TypedArrowColumn::Time64Ns(Time64NanosecondArray::from(vec![Some(i64::MIN)])),
+            TypedArrowColumn::TsNs(TimestampNanosecondArray::from(vec![Some(i64::MIN)])),
+        ];
+        for col in &extra_cols {
+            drop(col.get_value_ref(0));
+        }
     }
 }

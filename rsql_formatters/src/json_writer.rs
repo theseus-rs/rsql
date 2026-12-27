@@ -1,0 +1,375 @@
+//! High-throughput buffered JSON serialization helpers shared by `json`, `jsonl`, and `columnar`.
+
+use crate::error::Result;
+use crate::truncate::{TruncatedValueRef, truncate_str};
+use rsql_drivers::{
+    BoolColumn, BytesColumn, ColumnData, Error as DriverError, StrColumn, ValueRef, format_date,
+    format_datetime, format_decimal, format_time, write_base64,
+};
+use std::fmt::Write as _;
+use std::io::Write;
+
+/// Initial capacity for batched JSON output buffers (64 KiB).
+pub(crate) const JSON_BUF_CAPACITY: usize = 64 * 1024;
+/// Flush buffered bytes to the underlying `Write` sink once this threshold is reached.
+pub(crate) const JSON_FLUSH_THRESHOLD: usize = 60 * 1024;
+
+/// Flushes `buf` into `writer` whenever `buf.len() >= JSON_FLUSH_THRESHOLD`.
+#[inline]
+pub(crate) fn maybe_flush<W: Write>(buf: &mut Vec<u8>, writer: &mut W) -> Result<()> {
+    if buf.len() >= JSON_FLUSH_THRESHOLD {
+        writer.write_all(buf)?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+/// Appends a valid RFC 8259 JSON-escaped quoted string into `buf`.
+pub(crate) fn push_json_str(buf: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0C => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1F => {
+                if let Some(chunk) = bytes.get(start..i) {
+                    buf.extend_from_slice(chunk);
+                }
+                let hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
+                let lo = HEX.get(usize::from(b & 0x0F)).copied().unwrap_or(b'0');
+                buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(chunk) = bytes.get(start..i) {
+            buf.extend_from_slice(chunk);
+        }
+        buf.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if let Some(tail) = bytes.get(start..) {
+        buf.extend_from_slice(tail);
+    }
+    buf.push(b'"');
+}
+
+/// Pre-escapes object key prefixes (`"col":` or `,"col":` for compact, `    "col": ` or
+/// `,\n    "col": ` for pretty array elements) once per query.
+#[cfg(any(feature = "json", feature = "jsonl"))]
+pub(crate) fn precompute_key_prefixes<'a>(
+    column_names: impl IntoIterator<Item = &'a str>,
+    pretty: bool,
+) -> Vec<Vec<u8>> {
+    column_names
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            let mut prefix = Vec::with_capacity(name.len() + 12);
+            if pretty {
+                if idx > 0 {
+                    prefix.extend_from_slice(b",\n");
+                }
+                prefix.extend_from_slice(b"    ");
+                push_json_str(&mut prefix, name);
+                prefix.extend_from_slice(b": ");
+            } else {
+                if idx > 0 {
+                    prefix.push(b',');
+                }
+                push_json_str(&mut prefix, name);
+                prefix.push(b':');
+            }
+            prefix
+        })
+        .collect()
+}
+
+#[inline]
+fn push_int<T: itoa::Integer>(buf: &mut Vec<u8>, value: T) {
+    let mut ibuf = itoa::Buffer::new();
+    buf.extend_from_slice(ibuf.format(value).as_bytes());
+}
+
+#[inline]
+fn push_quoted_int<T: itoa::Integer>(buf: &mut Vec<u8>, value: T) {
+    let mut ibuf = itoa::Buffer::new();
+    buf.push(b'"');
+    buf.extend_from_slice(ibuf.format(value).as_bytes());
+    buf.push(b'"');
+}
+
+#[inline]
+fn push_f32(buf: &mut Vec<u8>, value: f32) {
+    if value.is_finite() {
+        let mut rbuf = ryu::Buffer::new();
+        buf.extend_from_slice(rbuf.format_finite(value).as_bytes());
+    } else {
+        buf.extend_from_slice(b"null");
+    }
+}
+
+#[inline]
+fn push_f64(buf: &mut Vec<u8>, value: f64) {
+    if value.is_finite() {
+        let mut rbuf = ryu::Buffer::new();
+        buf.extend_from_slice(rbuf.format_finite(value).as_bytes());
+    } else {
+        buf.extend_from_slice(b"null");
+    }
+}
+
+#[inline]
+fn push_truncated_str(buf: &mut Vec<u8>, text: &str, max_cell_bytes: usize) {
+    if max_cell_bytes == 0 || text.len() <= max_cell_bytes {
+        push_json_str(buf, text);
+    } else {
+        let truncated = truncate_str(text, max_cell_bytes);
+        push_json_str(buf, truncated.as_ref());
+    }
+}
+
+fn push_base64_json(buf: &mut Vec<u8>, bytes: &[u8], max_cell_bytes: usize) {
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    write_base64(bytes, &mut encoded).unwrap_or_default();
+    if max_cell_bytes == 0 || encoded.len() <= max_cell_bytes {
+        // Standard base64 alphabet contains only A-Z, a-z, 0-9, +, /, = (no JSON escaping needed).
+        buf.push(b'"');
+        buf.extend_from_slice(encoded.as_bytes());
+        buf.push(b'"');
+    } else {
+        let truncated = truncate_str(&encoded, max_cell_bytes);
+        push_json_str(buf, truncated.as_ref());
+    }
+}
+
+fn push_nested_json(
+    buf: &mut Vec<u8>,
+    value: ValueRef<'_>,
+    max_cell_bytes: usize,
+    pretty_indent: Option<&[u8]>,
+) -> Result<()> {
+    let wrapped = TruncatedValueRef::new(value, max_cell_bytes);
+    if let Some(indent) = pretty_indent {
+        let mut nested = Vec::with_capacity(128);
+        serde_json::to_writer_pretty(&mut nested, &wrapped)?;
+        for (line_idx, line) in nested.split(|&b| b == b'\n').enumerate() {
+            if line_idx > 0 {
+                buf.push(b'\n');
+                buf.extend_from_slice(indent);
+            }
+            buf.extend_from_slice(line);
+        }
+    } else {
+        serde_json::to_writer(&mut *buf, &wrapped)?;
+    }
+    Ok(())
+}
+
+/// Validates with zero heap allocation that `raw` is a syntactically valid RFC 8259 JSON value
+/// containing no raw line breaks (`\n` / `\r`), so compact/JSONL output can copy it verbatim
+/// safely without breaking JSONL framing or allowing malformed JSON injection.
+#[inline]
+fn is_valid_single_line_json(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+}
+
+/// Writes a [`ValueRef`] as compact or pretty JSON directly into `buf`.
+pub(crate) fn write_json_value_ref(
+    buf: &mut Vec<u8>,
+    value: ValueRef<'_>,
+    max_cell_bytes: usize,
+    pretty_indent: Option<&[u8]>,
+) -> Result<()> {
+    match value {
+        ValueRef::Null => buf.extend_from_slice(b"null"),
+        ValueRef::Bool(v) => buf.extend_from_slice(if v { b"true" } else { b"false" }),
+        ValueRef::Bytes(bytes) => push_base64_json(buf, bytes, max_cell_bytes),
+        ValueRef::I8(v) => push_int(buf, v),
+        ValueRef::I16(v) => push_int(buf, v),
+        ValueRef::I32(v) => push_int(buf, v),
+        ValueRef::I64(v) => push_int(buf, v),
+        ValueRef::I128(v) => push_quoted_int(buf, v),
+        ValueRef::U8(v) => push_int(buf, v),
+        ValueRef::U16(v) => push_int(buf, v),
+        ValueRef::U32(v) => push_int(buf, v),
+        ValueRef::U64(v) => push_int(buf, v),
+        ValueRef::U128(v) => push_quoted_int(buf, v),
+        ValueRef::F32(v) => push_f32(buf, v),
+        ValueRef::F64(v) => push_f64(buf, v),
+        ValueRef::Str(text) => push_truncated_str(buf, text, max_cell_bytes),
+        ValueRef::Json(raw) => {
+            if max_cell_bytes == 0 && pretty_indent.is_none() && is_valid_single_line_json(raw) {
+                buf.extend_from_slice(raw.trim().as_bytes());
+            } else {
+                push_nested_json(buf, ValueRef::Json(raw), max_cell_bytes, pretty_indent)?;
+            }
+        }
+        ValueRef::Decimal(v) => {
+            let mut dbuf = [0u8; 40];
+            buf.push(b'"');
+            buf.extend_from_slice(format_decimal(v, &mut dbuf).as_bytes());
+            buf.push(b'"');
+        }
+        ValueRef::Date(v) => {
+            let mut dbuf = [0u8; 10];
+            buf.push(b'"');
+            if let Some(s) = format_date(v, &mut dbuf) {
+                buf.extend_from_slice(s.as_bytes());
+            } else {
+                let mut fallback = String::new();
+                write!(&mut fallback, "{v}").unwrap_or_default();
+                buf.extend_from_slice(fallback.as_bytes());
+            }
+            buf.push(b'"');
+        }
+        ValueRef::Time(v) => {
+            let mut tbuf = [0u8; 18];
+            buf.push(b'"');
+            buf.extend_from_slice(format_time(v, &mut tbuf).as_bytes());
+            buf.push(b'"');
+        }
+        ValueRef::DateTime(v) => {
+            let mut dtbuf = [0u8; 32];
+            buf.push(b'"');
+            if let Some(s) = format_datetime(v, &mut dtbuf) {
+                buf.extend_from_slice(s.as_bytes());
+            } else {
+                let mut fallback = String::new();
+                write!(&mut fallback, "{v}").unwrap_or_default();
+                buf.extend_from_slice(fallback.as_bytes());
+            }
+            buf.push(b'"');
+        }
+        ValueRef::Uuid(v) => {
+            let mut ubuf = [0u8; 36];
+            buf.push(b'"');
+            buf.extend_from_slice(v.hyphenated().encode_lower(&mut ubuf).as_bytes());
+            buf.push(b'"');
+        }
+        ValueRef::Array(_) | ValueRef::Map(_) => {
+            push_nested_json(buf, value, max_cell_bytes, pretty_indent)?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn cell_oob(row: usize) -> crate::Error {
+    DriverError::decode(format!("row index {row} out of bounds")).into()
+}
+
+/// Fast columnar cell serializer writing directly from a [`ColumnData`] slice into `buf`,
+/// avoiding per-cell `ValueRef` construction on primitive, string, and binary columns.
+#[inline]
+pub(crate) fn write_json_column_cell(
+    buf: &mut Vec<u8>,
+    col: &ColumnData<'_>,
+    row: usize,
+    max_cell_bytes: usize,
+    pretty_indent: Option<&[u8]>,
+) -> Result<()> {
+    match col {
+        ColumnData::Null { len } => {
+            if row >= *len {
+                return Err(cell_oob(row));
+            }
+            buf.extend_from_slice(b"null");
+        }
+        ColumnData::I64 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                push_int(buf, v);
+            }
+        }
+        ColumnData::I32 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                push_int(buf, v);
+            }
+        }
+        ColumnData::F64 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                push_f64(buf, v);
+            }
+        }
+        ColumnData::F32 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                push_f32(buf, v);
+            }
+        }
+        ColumnData::Bool(BoolColumn::Slice { values, nulls }) => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                buf.extend_from_slice(if v { b"true" } else { b"false" });
+            }
+        }
+        ColumnData::Str(StrColumn::Packed {
+            offsets,
+            data,
+            nulls,
+        }) => {
+            let &start = offsets.get(row).ok_or_else(|| cell_oob(row))?;
+            let &end = offsets.get(row + 1).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                let text = data.get(start..end).ok_or_else(|| cell_oob(row))?;
+                push_truncated_str(buf, text, max_cell_bytes);
+            }
+        }
+        ColumnData::Str(col) => match col.try_get(row)? {
+            Some(text) => push_truncated_str(buf, text, max_cell_bytes),
+            None => buf.extend_from_slice(b"null"),
+        },
+        ColumnData::Bytes(BytesColumn::Packed {
+            offsets,
+            data,
+            nulls,
+        }) => {
+            let &start = offsets.get(row).ok_or_else(|| cell_oob(row))?;
+            let &end = offsets.get(row + 1).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                buf.extend_from_slice(b"null");
+            } else {
+                let bytes = data.get(start..end).ok_or_else(|| cell_oob(row))?;
+                push_base64_json(buf, bytes, max_cell_bytes);
+            }
+        }
+        ColumnData::Bytes(col) => match col.try_get(row)? {
+            Some(bytes) => push_base64_json(buf, bytes, max_cell_bytes),
+            None => buf.extend_from_slice(b"null"),
+        },
+        other => {
+            let val = other.get_value_ref(row)?;
+            write_json_value_ref(buf, val, max_cell_bytes, pretty_indent)?;
+        }
+    }
+    Ok(())
+}

@@ -1,8 +1,7 @@
 use indoc::indoc;
 use regex::Regex;
-use rsql_driver::Error::IoError;
 use rsql_driver::{
-    Catalog, Column, Connection, ConnectionExt, ForeignKey, Index, Metadata, PrimaryKey,
+    Catalog, Column, Connection, ConnectionExt, Error, ForeignKey, Index, Metadata, PrimaryKey,
     QueryResultExt, Result, Schema, Table, ValueRef, View,
 };
 
@@ -27,7 +26,7 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
         ORDER BY
             catalog_name
     "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let catalog_name = row.get_ref(0)?.to_string();
@@ -59,7 +58,7 @@ async fn retrieve_schemas(connection: &mut dyn Connection, catalog: &mut Catalog
         ORDER BY
             schema_name
     "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let schema_name = row.get_ref(0)?.to_string();
@@ -104,7 +103,7 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
                 c.table_name,
                 c.ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let view_name_ref = row.get_ref(0)?;
@@ -155,7 +154,7 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
                 table_name,
                 ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -202,8 +201,8 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
                 table_name,
                 index_name
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
-    let regex = Regex::new(r"\((.*?)\)").map_err(|error| IoError(error.to_string()))?;
+    let mut query_result = connection.query(sql, ()).await?;
+    let regex = Regex::new(r"\((.*?)\)").map_err(|error| Error::io(error.to_string()))?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -264,7 +263,7 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
                 tc.constraint_name,
                 kcu.ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -316,7 +315,7 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
                 kcu.constraint_name,
                 kcu.ordinal_position
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -375,23 +374,23 @@ mod test {
         let _ = connection
             .execute(
                 "CREATE TABLE contacts (id INTEGER PRIMARY KEY, email VARCHAR(20) UNIQUE)",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
             .execute(
                 "CREATE UNIQUE INDEX contacts_email_idx ON contacts (email)",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
             .execute(
                 "CREATE TABLE users (id INTEGER PRIMARY KEY, email VARCHAR(20) UNIQUE)",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
-            .execute("CREATE UNIQUE INDEX users_email_idx ON users (email)", &[])
+            .execute("CREATE UNIQUE INDEX users_email_idx ON users (email)", ())
             .await?;
 
         let metadata = connection.metadata().await?;
@@ -459,7 +458,7 @@ mod test {
         let mut connection = driver.connect(DATABASE_URL).await?;
 
         let _ = connection
-            .execute("CREATE SCHEMA secondary_schema", &[])
+            .execute("CREATE SCHEMA secondary_schema", ())
             .await?;
         let _ = connection
             .execute(
@@ -468,13 +467,13 @@ mod test {
                     code VARCHAR NOT NULL DEFAULT 'default_code', \
                     tag VARCHAR \
                 )",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
             .execute(
                 "CREATE INDEX parents_code_tag_idx ON parents (code, tag)",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
@@ -485,13 +484,13 @@ mod test {
                     parent_id INTEGER REFERENCES parents(id), \
                     PRIMARY KEY (id, sub_id) \
                 )",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
             .execute(
                 "CREATE VIEW parent_summary AS SELECT id, code, tag FROM parents",
-                &[],
+                (),
             )
             .await?;
 

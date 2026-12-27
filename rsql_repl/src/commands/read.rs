@@ -138,7 +138,7 @@ mod tests {
         let connection = &mut MockConnection::new();
         connection
             .expect_close()
-            .returning(|| Err(rsql_driver::Error::IoError("Error".to_string())));
+            .returning(|| Err(rsql_driver::Error::io("Error")));
         let options = CommandOptions {
             configuration,
             command_manager: &CommandManager::default(),

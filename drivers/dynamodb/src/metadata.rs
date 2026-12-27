@@ -1,6 +1,5 @@
 use aws_sdk_dynamodb::Client;
-use rsql_driver::Error::IoError;
-use rsql_driver::{Catalog, Column, Index, Metadata, Result, Schema, Table};
+use rsql_driver::{Catalog, Column, Error, Index, Metadata, Result, Schema, Table};
 
 pub(crate) async fn populate_metadata(metadata: &mut Metadata, client: &Client) -> Result<()> {
     retrieve_catalogs(client, metadata).await
@@ -39,7 +38,7 @@ async fn retrieve_tables(client: &Client, schema: &mut Schema) -> Result<()> {
         .list_tables()
         .send()
         .await
-        .map_err(|error| IoError(format!("{error:?}")))?;
+        .map_err(|error| Error::io(format!("{error:?}")))?;
     let table_names = tables.table_names();
 
     for table_name in table_names {
@@ -48,7 +47,7 @@ async fn retrieve_tables(client: &Client, schema: &mut Schema) -> Result<()> {
             .table_name(table_name)
             .send()
             .await
-            .map_err(|error| IoError(format!("{error:?}")))?;
+            .map_err(|error| Error::io(format!("{error:?}")))?;
 
         if let Some(description) = table_description.table() {
             let mut table = Table::new(table_name);

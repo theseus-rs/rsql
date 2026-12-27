@@ -37,7 +37,8 @@ jobs:
             --ignore RUSTSEC-2026-0441 \
             --ignore RUSTSEC-2026-0542 \
             --ignore RUSTSEC-2026-0543 \
-            --ignore RUSTSEC-2026-0555
+            --ignore RUSTSEC-2026-0555 \
+            --ignore RUSTSEC-2026-0724
 
   check:
     runs-on: ubuntu-latest

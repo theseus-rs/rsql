@@ -2,10 +2,9 @@ use crate::config::{Config, SslMode};
 use crate::convert::{cql_type_to_data_type, type_name, value_refs_to_cql};
 use crate::results::ScyllaQueryResult;
 use file_type::FileType;
-use rsql_driver::Error::{InvalidUrl, IoError};
 use rsql_driver::{
-    ColumnInfo, Metadata, Result, ResultSchema, StatementMetadata, TypedConnection, TypedDriver,
-    ValueRef,
+    ColumnInfo, Error, Metadata, Result, ResultSchema, StatementMetadata, TypedConnection,
+    TypedDriver, ValueRef,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -76,7 +75,7 @@ impl Connection {
             .session
             .add_prepared_statement(&statement)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let specs = prepared.get_variable_col_specs();
         let column_types = specs
             .iter()
@@ -109,7 +108,7 @@ impl Connection {
         let schema = ResultSchema::new(columns);
         let stream = pager
             .rows_stream::<Row>()
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         Ok(ScyllaQueryResult::new(schema, stream))
     }
 }
@@ -131,13 +130,15 @@ impl TypedConnection for Connection {
     {
         if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
             if !params.is_empty() {
-                return Err(IoError("USE does not accept bound parameters".to_string()));
+                return Err(Error::io(
+                    "USE does not accept bound parameters".to_string(),
+                ));
             }
             self.session
                 .get_session()
                 .use_keyspace(keyspace, case_sensitive)
                 .await
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
             return Ok(0);
         }
 
@@ -146,14 +147,14 @@ impl TypedConnection for Connection {
                 .get_session()
                 .query_unpaged(sql, ())
                 .await
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
         } else {
             let (prepared, values) = self.prepare_refs(sql, params).await?;
             self.session
                 .get_session()
                 .execute_unpaged(&prepared, &values)
                 .await
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
         }
         Ok(0)
     }
@@ -171,14 +172,14 @@ impl TypedConnection for Connection {
                 .get_session()
                 .query_iter(sql, ())
                 .await
-                .map_err(|error| IoError(error.to_string()))?
+                .map_err(|error| Error::io(error.to_string()))?
         } else {
             let (prepared, values) = self.prepare_refs(sql, params).await?;
             self.session
                 .get_session()
                 .execute_iter(prepared, &values)
                 .await
-                .map_err(|error| IoError(error.to_string()))?
+                .map_err(|error| Error::io(error.to_string()))?
         };
         Self::pager_to_result(pager)
     }
@@ -219,7 +220,7 @@ async fn build_session(config: &Config) -> Result<Session> {
         }
         Box::pin(builder.build())
             .await
-            .map_err(|error| IoError(error.to_string()))
+            .map_err(|error| Error::io(error.to_string()))
     } else {
         let proxies = config
             .client_routes
@@ -227,8 +228,8 @@ async fn build_session(config: &Config) -> Result<Session> {
             .cloned()
             .map(ClientRoutesProxy::new_with_connection_id)
             .collect();
-        let routes =
-            ClientRoutesConfig::new(proxies).map_err(|error| InvalidUrl(error.to_string()))?;
+        let routes = ClientRoutesConfig::new(proxies)
+            .map_err(|error| Error::invalid_url(error.to_string()))?;
         let mut builder = ClientRoutesSessionBuilder::new(routes).known_nodes(&config.nodes);
         if let (Some(username), Some(password)) = (&config.username, &config.password) {
             builder = builder.user(username, password);
@@ -241,7 +242,7 @@ async fn build_session(config: &Config) -> Result<Session> {
         }
         Box::pin(builder.build())
             .await
-            .map_err(|error| IoError(error.to_string()))
+            .map_err(|error| Error::io(error.to_string()))
     }
 }
 
@@ -252,7 +253,7 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     } else {
         let native = rustls_native_certs::load_native_certs();
         if native.certs.is_empty() {
-            return Err(IoError(format!(
+            return Err(Error::io(format!(
                 "no native root certificates could be loaded: {:?}",
                 native.errors
             )));
@@ -261,7 +262,7 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     };
     let (valid, _) = roots.add_parsable_certificates(certificates);
     if valid == 0 {
-        return Err(IoError(
+        return Err(Error::io(
             "no valid root certificates were loaded".to_string(),
         ));
     }
@@ -269,26 +270,26 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(crypto_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|error| IoError(error.to_string()))?
+        .map_err(|error| Error::io(error.to_string()))?
         .with_root_certificates(roots);
     let client_config =
         if let (Some(cert_file), Some(key_file)) = (&config.ssl_cert, &config.ssl_key) {
             let certificates = load_certificates(cert_file)?;
             if certificates.is_empty() {
-                return Err(IoError(format!(
+                return Err(Error::io(format!(
                     "no client certificates found in {}",
                     cert_file.display()
                 )));
             }
             let key = PrivateKeyDer::from_pem_file(key_file).map_err(|error| {
-                IoError(format!(
+                Error::io(format!(
                     "failed to load private key from {}: {error}",
                     key_file.display()
                 ))
             })?;
             builder
                 .with_client_auth_cert(certificates, key)
-                .map_err(|error| IoError(error.to_string()))?
+                .map_err(|error| Error::io(error.to_string()))?
         } else {
             builder.with_no_client_auth()
         };
@@ -298,13 +299,13 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
 fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     CertificateDer::pem_file_iter(path)
         .map_err(|error| {
-            IoError(format!(
+            Error::io(format!(
                 "failed to load certificates from {}: {error}",
                 path.display()
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| IoError(error.to_string()))
+        .map_err(|error| Error::io(error.to_string()))
 }
 
 #[cfg(any(

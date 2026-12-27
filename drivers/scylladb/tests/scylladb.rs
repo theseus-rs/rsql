@@ -48,23 +48,23 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     connection
         .execute(
             "CREATE KEYSPACE rsql_test WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
-            &[],
+            (),
         )
         .await?;
-    connection.execute("USE rsql_test", &[]).await?;
+    connection.execute("USE rsql_test", ()).await?;
     connection
         .execute(
             "CREATE TABLE users (tenant int, id int, name text, active boolean, tags list<text>, PRIMARY KEY (tenant, id))",
-            &[],
+            (),
         )
         .await?;
     connection
-        .execute("CREATE INDEX users_name_idx ON users (name)", &[])
+        .execute("CREATE INDEX users_name_idx ON users (name)", ())
         .await?;
     connection
         .execute(
             "CREATE MATERIALIZED VIEW users_by_name AS SELECT * FROM users WHERE name IS NOT NULL AND tenant IS NOT NULL AND id IS NOT NULL PRIMARY KEY (name, tenant, id)",
-            &[],
+            (),
         )
         .await?;
 
@@ -75,14 +75,20 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     let affected = connection
         .execute(
             "INSERT INTO users (tenant, id, name, active, tags) VALUES (?, ?, ?, ?, ?)",
-            &[&1i32, &7i32, &"Alice", &true, &tags],
+            (1i32, 7i32, "Alice", true, &tags),
         )
         .await?;
     assert_eq!(affected, 0);
+    let _ = connection
+        .execute(
+            "INSERT INTO users (tenant, id, name, active, tags) VALUES (?, ?, ?, ?, ?)",
+            (1i32, 8i32, "Bob", false, &tags),
+        )
+        .await?;
     let mut result = connection
         .query(
-            "SELECT name, active, tags FROM users WHERE tenant = ? AND id = ?",
-            &[&1i32, &7i32],
+            "SELECT name, active, tags FROM users WHERE tenant = ?",
+            (1i32,),
         )
         .await?;
     let columns: Vec<&str> = result.schema().column_names().collect();
@@ -93,9 +99,19 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
         Some(vec![
             Value::String("Alice".to_string()),
             Value::Bool(true),
+            tags.clone(),
+        ])
+    );
+    let row2 = result.next().await?.map(Row::to_owned_values).transpose()?;
+    assert_eq!(
+        row2,
+        Some(vec![
+            Value::String("Bob".to_string()),
+            Value::Bool(false),
             tags,
         ])
     );
+    assert!(result.next().await?.is_none());
     drop(result);
 
     let metadata = connection.metadata().await?;
@@ -127,6 +143,40 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     assert_eq!(
         users.get_column("tags").map(rsql_driver::Column::data_type),
         Some("list<text>")
+    );
+
+    // Exercise CQL error paths on execute_refs and query_refs (USE invalid keyspace last,
+    // because Scylla's session retains the invalid keyspace for subsequent pool reconnects).
+    assert!(
+        connection
+            .execute_refs("USE rsql_test", &[rsql_driver::ValueRef::I32(1)])
+            .await
+            .is_err()
+    );
+    assert!(connection.execute("INVALID CQL SYNTAX", ()).await.is_err());
+    assert!(
+        connection
+            .execute("SELECT * FROM nonexistent_tbl WHERE id = ?", (1i32,))
+            .await
+            .is_err()
+    );
+    assert!(
+        connection
+            .query("SELECT * FROM nonexistent_tbl", ())
+            .await
+            .is_err()
+    );
+    assert!(
+        connection
+            .query("SELECT * FROM nonexistent_tbl WHERE id = ?", (1i32,))
+            .await
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute("USE no_such_keyspace_xyz", ())
+            .await
+            .is_err()
     );
 
     connection.close().await?;

@@ -1,8 +1,7 @@
 use file_type::FileType;
 use polars::prelude::{LazyFileListReader, LazyJsonLineReader, PlRefPath};
 use polars_sql::SQLContext;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
 use std::fs::File;
@@ -37,7 +36,7 @@ impl TypedDriver for Driver {
             Some(infer_schema_length) => {
                 let length = infer_schema_length
                     .parse::<usize>()
-                    .map_err(|error| ConversionError(error.to_string()))?;
+                    .map_err(|error| Error::conversion(error.to_string()))?;
                 if length == 0 {
                     None
                 } else {
@@ -52,7 +51,7 @@ impl TypedDriver for Driver {
             .with_ignore_errors(ignore_errors)
             .low_memory(true)
             .finish()
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();
@@ -95,7 +94,7 @@ mod test {
         let mut connection = DynDriver::connect(&driver, &database_url).await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await?;
 
         let columns: Vec<&str> = query_result.schema().column_names().collect();

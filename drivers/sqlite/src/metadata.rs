@@ -31,7 +31,7 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
 async fn retrieve_schemas(connection: &mut dyn Connection, catalog: &mut Catalog) -> Result<()> {
     let mut schemas = Vec::new();
     let sql = indoc! { "SELECT name FROM pragma_database_list ORDER BY name" };
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let database_name = row.get_ref(0)?.to_string();
@@ -72,7 +72,7 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
                 p.cid,
                 column_name
         "#};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let view_name_ref = row.get_ref(0)?;
@@ -127,7 +127,7 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
                 p.cid,
                 column_name
         "#};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -186,7 +186,7 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
                 il.seq,
                 ii.seqno
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -233,7 +233,7 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
 
     for table_name in table_names {
         let sql = "SELECT name, pk FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk";
-        let mut query_result = connection.query(sql, &[&table_name]).await?;
+        let mut query_result = connection.query(sql, (&table_name,)).await?;
         let mut pk_columns = Vec::new();
 
         while let Some(row) = query_result.next().await? {
@@ -259,7 +259,7 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
 
     for table_name in table_names {
         let sql = "SELECT * FROM pragma_foreign_key_list(?)";
-        let mut query_result = connection.query(sql, &[&table_name]).await?;
+        let mut query_result = connection.query(sql, (&table_name,)).await?;
 
         while let Some(row) = query_result.next().await? {
             let id = row.get_ref(0)?.to_string();
@@ -306,7 +306,7 @@ mod test {
                         email VARCHAR(20) NULL UNIQUE
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
@@ -317,7 +317,7 @@ mod test {
                         email VARCHAR(20) NULL UNIQUE
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
 
@@ -397,7 +397,7 @@ mod test {
                         email VARCHAR(20) NULL UNIQUE
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
@@ -406,7 +406,7 @@ mod test {
                     CREATE VIEW active_users AS
                         SELECT id, email FROM users
                 ",
-                &[],
+                (),
             )
             .await?;
 
@@ -441,7 +441,7 @@ mod test {
                         name TEXT NOT NULL DEFAULT 'acme'
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
@@ -455,13 +455,13 @@ mod test {
                         FOREIGN KEY (org_id) REFERENCES orgs(id)
                     )
                 ",
-                &[],
+                (),
             )
             .await?;
         let _ = connection
             .execute(
                 "CREATE INDEX idx_members_composite ON members (email, user_id)",
-                &[],
+                (),
             )
             .await?;
 

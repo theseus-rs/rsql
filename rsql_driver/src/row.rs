@@ -1,18 +1,26 @@
 use crate::error::{Error, Result};
 use crate::schema::ResultSchema;
 use crate::value::{Value, ValueRef};
+use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime, Time};
 use rust_decimal::Decimal;
 use std::borrow::Cow;
 use std::fmt::Debug;
+use std::hash::Hash;
 use std::sync::Arc;
 use uuid::Uuid;
 
 /// A single borrowed row in a [`QueryResult`](crate::QueryResult).
 ///
-/// Drivers implement `get_ref` to return zero-copy [`ValueRef`] views directly from their wire
-/// buffer, page, or columnar chunk without allocating owned `String`/`Vec<u8>` payloads.
-pub trait Row: Debug + Send + Sync {
+/// Drivers implement [`Row::get_ref`] for dynamic zero-copy [`ValueRef`] access (formatters,
+/// generic inspection) and override the typed fast-path getters (`get_bool`, `get_i32`, `get_i64`,
+/// `get_f32`, `get_f64`, `get_str`, `get_bytes`, `is_null`) so [`FromSql`] and [`FromRow`]
+/// decode directly from native buffers without constructing intermediate [`ValueRef`] enums.
+///
+/// `Row` intentionally does not require `Send + Sync` so local synchronous drivers (such as
+/// `rusqlite::Row<'_>`) can implement `Row` directly over native cursors without copying rows
+/// across threads.
+pub trait Row: Debug {
     /// Returns the schema shared across all rows in this result set.
     fn schema(&self) -> &ResultSchema;
 
@@ -29,8 +37,94 @@ pub trait Row: Debug + Send + Sync {
     /// Returns a zero-copy [`ValueRef`] for the column at 0-based `index`.
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] if `index` is out of bounds or decoding fails.
+    /// Returns [`ErrorKind::Decode`](crate::ErrorKind::Decode) if `index` is out of bounds or
+    /// decoding fails.
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>>;
+
+    /// Returns `true` if the column at 0-based `index` is SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or decoding fails.
+    fn is_null(&self, index: usize) -> Result<bool> {
+        Ok(self.get_ref(index)?.is_null())
+    }
+
+    /// Fast-path typed boolean getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell cannot be decoded as `bool`.
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    /// Fast-path typed `i32` getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell cannot be decoded as `i32`.
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => i32::from_value_ref(value).map(Some),
+        }
+    }
+
+    /// Fast-path typed `i64` getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell cannot be decoded as `i64`.
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => i64::from_value_ref(value).map(Some),
+        }
+    }
+
+    /// Fast-path typed `f32` getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell cannot be decoded as `f32`.
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    /// Fast-path typed `f64` getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell cannot be decoded as `f64`.
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => f64::from_value_ref(value).map(Some),
+        }
+    }
+
+    /// Fast-path zero-copy `&str` getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell is not a UTF-8 string.
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => <&str>::from_value_ref(value).map(Some),
+        }
+    }
+
+    /// Fast-path zero-copy `&[u8]` getter returning `Ok(None)` on SQL `NULL`.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or the cell is not binary bytes.
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => <&[u8]>::from_value_ref(value).map(Some),
+        }
+    }
 
     /// Materializes every column of this row into an owned `Vec<Value>`.
     ///
@@ -40,84 +134,105 @@ pub trait Row: Debug + Send + Sync {
         let len = self.len();
         let mut values = Vec::with_capacity(len);
         for index in 0..len {
-            values.push(self.get_ref(index)?.into_owned());
+            values.push(self.get_ref(index)?.to_owned());
         }
         Ok(values)
     }
 }
 
-/// Extension methods for typed zero-copy access on any [`Row`] (including `&dyn Row`).
+/// Extension methods for typed zero-copy access on any [`Row`] (concrete or `&dyn Row`).
 pub trait RowExt: Row {
-    /// Decodes the column at 0-based `index` into `T` via [`FromValueRef`].
+    /// Decodes the column at 0-based `index` into `T` via [`FromSql`].
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] if `index` is out of bounds or type conversion fails.
-    fn get<'a, T: FromValueRef<'a>>(&'a self, index: usize) -> Result<T> {
-        let value = self.get_ref(index)?;
-        T::from_value_ref(value)
+    /// Returns an error if `index` is out of bounds or type conversion fails.
+    #[inline]
+    fn get<'a, T: FromSql<'a>>(&'a self, index: usize) -> Result<T> {
+        T::from_row_at(self, index)
     }
 
     /// Returns a zero-copy [`ValueRef`] for the column matching `name`.
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] if no column matches `name` or decoding fails.
+    /// Returns an error if no column matches `name` or decoding fails.
+    #[inline]
     fn get_ref_by_name(&self, name: &str) -> Result<ValueRef<'_>> {
         let index = self
             .schema()
             .index_of(name)
-            .ok_or_else(|| Error::Decode(format!("column not found: {name}")))?;
+            .ok_or_else(|| Error::decode(format!("column not found: {name}")))?;
         self.get_ref(index)
     }
 
-    /// Decodes the column matching `name` into `T` via [`FromValueRef`].
+    /// Decodes the column matching `name` into `T` via [`FromSql`].
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] if no column matches `name` or type conversion fails.
-    fn get_by_name<'a, T: FromValueRef<'a>>(&'a self, name: &str) -> Result<T> {
-        let value = self.get_ref_by_name(name)?;
-        T::from_value_ref(value)
+    /// Returns an error if no column matches `name` or type conversion fails.
+    #[inline]
+    fn get_by_name<'a, T: FromSql<'a>>(&'a self, name: &str) -> Result<T> {
+        let index = self
+            .schema()
+            .index_of(name)
+            .ok_or_else(|| Error::decode(format!("column not found: {name}")))?;
+        T::from_row_at(self, index)
     }
 
     /// Decodes this entire row into `T` via [`FromRow`].
     ///
+    /// Statically monomorphized when called on concrete row types and dynamically dispatched when
+    /// called on `&dyn Row`.
+    ///
     /// # Errors
     /// Returns an error if any field fails to decode.
-    fn decode<'a, T: FromRow<'a>>(&'a self) -> Result<T>
-    where
-        Self: Sized,
-    {
+    #[inline]
+    fn decode<'a, T: FromRow<'a>>(&'a self) -> Result<T> {
         T::from_row(self)
     }
 }
 
 impl<R: Row + ?Sized> RowExt for R {}
 
-impl dyn Row + '_ {
-    /// Decodes this dynamically dispatched row into `T` via [`FromRow`].
+/// Trait for zero-copy decoding of a Rust type from a SQL [`Row`] cell or dynamic [`ValueRef`].
+///
+/// Built-in scalar and borrowed-slice implementations call [`Row`]'s typed fast-path getters
+/// directly, completely bypassing [`ValueRef`] construction and enum dispatch on hot scans.
+pub trait FromSql<'a>: Sized {
+    /// Decodes a possibly-NULL column value at `index`, returning `Ok(None)` for SQL `NULL`.
     ///
     /// # Errors
-    /// Returns an error if any field fails to decode.
-    pub fn decode_as<'a, T: FromRow<'a>>(&'a self) -> Result<T> {
-        T::from_row(self)
+    /// Returns an error if `index` is out of bounds or the value cannot be decoded as `Self`.
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        match row.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => Self::from_value_ref(value).map(Some),
+        }
     }
-}
 
-/// Trait for decoding a Rust type from a borrowed [`ValueRef`].
-pub trait FromValueRef<'a>: Sized {
-    /// Decode `Self` from `value`.
+    /// Decodes a non-NULL column value at `index`.
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] when `value` cannot be represented as `Self`.
+    /// Returns an error if `index` is out of bounds, the cell is `NULL`, or decoding fails.
+    #[inline]
+    fn from_row_at<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Self> {
+        Self::from_row_opt(row, index)?
+            .ok_or_else(|| Error::decode(format!("unexpected NULL at column {index}")))
+    }
+
+    /// Decodes `Self` from a dynamic [`ValueRef`].
+    ///
+    /// # Errors
+    /// Returns an error when `value` cannot be represented as `Self`.
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self>;
 }
 
-/// Trait for decoding a typed Rust struct or tuple from a borrowed [`Row`].
+/// Trait for decoding a typed Rust struct or tuple from any [`Row`] (concrete or `&dyn Row`).
 pub trait FromRow<'a>: Sized {
-    /// Decode `Self` from `row`.
+    /// Decodes `Self` from `row`.
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] if any required column is missing or fails to decode.
-    fn from_row(row: &'a dyn Row) -> Result<Self>;
+    /// Returns an error if any required column is missing or fails to decode.
+    fn from_row<R: Row + ?Sized>(row: &'a R) -> Result<Self>;
 }
 
 /// An owned [`Row`] backed by a `Vec<Value>` and shared [`ResultSchema`].
@@ -147,6 +262,85 @@ impl OwnedRow {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn col_oob(index: usize) -> Error {
+    Error::decode(format!("column index {index} out of bounds"))
+}
+
+#[inline]
+pub(crate) fn slice_is_null(values: &[Value], index: usize) -> Result<bool> {
+    values
+        .get(index)
+        .map(Value::is_null)
+        .ok_or_else(|| col_oob(index))
+}
+
+#[inline]
+pub(crate) fn slice_get_bool(values: &[Value], index: usize) -> Result<Option<bool>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::Bool(v) => Ok(Some(*v)),
+        other => bool::from_value_ref(other.as_ref()).map(Some),
+    }
+}
+
+#[inline]
+pub(crate) fn slice_get_i32(values: &[Value], index: usize) -> Result<Option<i32>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::I32(v) => Ok(Some(*v)),
+        other => i32::from_value_ref(other.as_ref()).map(Some),
+    }
+}
+
+#[inline]
+pub(crate) fn slice_get_i64(values: &[Value], index: usize) -> Result<Option<i64>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::I64(v) => Ok(Some(*v)),
+        Value::I32(v) => Ok(Some(i64::from(*v))),
+        other => i64::from_value_ref(other.as_ref()).map(Some),
+    }
+}
+
+#[inline]
+pub(crate) fn slice_get_f32(values: &[Value], index: usize) -> Result<Option<f32>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::F32(v) => Ok(Some(*v)),
+        other => f32::from_value_ref(other.as_ref()).map(Some),
+    }
+}
+
+#[inline]
+pub(crate) fn slice_get_f64(values: &[Value], index: usize) -> Result<Option<f64>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::F64(v) => Ok(Some(*v)),
+        Value::F32(v) => Ok(Some(f64::from(*v))),
+        other => f64::from_value_ref(other.as_ref()).map(Some),
+    }
+}
+
+#[inline]
+pub(crate) fn slice_get_str(values: &[Value], index: usize) -> Result<Option<&str>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        other => Err(type_mismatch("&str", &other.as_ref())),
+    }
+}
+
+#[inline]
+pub(crate) fn slice_get_bytes(values: &[Value], index: usize) -> Result<Option<&[u8]>> {
+    match values.get(index).ok_or_else(|| col_oob(index))? {
+        Value::Null => Ok(None),
+        Value::Bytes(b) => Ok(Some(b.as_slice())),
+        other => Err(type_mismatch("&[u8]", &other.as_ref())),
+    }
+}
+
 impl Row for OwnedRow {
     fn schema(&self) -> &ResultSchema {
         &self.schema
@@ -156,11 +350,52 @@ impl Row for OwnedRow {
         self.values.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         self.values
             .get(index)
             .map(Value::as_ref)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))
+            .ok_or_else(|| col_oob(index))
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        slice_is_null(&self.values, index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        slice_get_bool(&self.values, index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        slice_get_i32(&self.values, index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        slice_get_i64(&self.values, index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        slice_get_f32(&self.values, index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        slice_get_f64(&self.values, index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        slice_get_str(&self.values, index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        slice_get_bytes(&self.values, index)
     }
 }
 
@@ -188,31 +423,103 @@ impl Row for SliceRow<'_> {
         self.values.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         self.values
             .get(index)
             .map(Value::as_ref)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))
+            .ok_or_else(|| col_oob(index))
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        slice_is_null(self.values, index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        slice_get_bool(self.values, index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        slice_get_i32(self.values, index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        slice_get_i64(self.values, index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        slice_get_f32(self.values, index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        slice_get_f64(self.values, index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        slice_get_str(self.values, index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        slice_get_bytes(self.values, index)
     }
 }
 
+#[cold]
+#[inline(never)]
 fn type_mismatch(expected: &str, value: &ValueRef<'_>) -> Error {
-    Error::Decode(format!("expected {expected}, got {value:?}"))
+    Error::decode(format!("expected {expected}, got {value:?}"))
 }
 
-impl<'a> FromValueRef<'a> for ValueRef<'a> {
+#[cold]
+#[inline(never)]
+fn map_int_err<E: std::fmt::Display>(error: E) -> Error {
+    Error::decode(error.to_string())
+}
+
+impl<'a> FromSql<'a> for ValueRef<'a> {
+    #[inline]
+    fn from_row_at<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Self> {
+        row.get_ref(index)
+    }
+
+    #[inline]
     fn from_value_ref(value: Self) -> Result<Self> {
         Ok(value)
     }
 }
 
-impl<'a> FromValueRef<'a> for Value {
+impl<'a> FromSql<'a> for Value {
+    #[inline]
+    fn from_row_at<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Self> {
+        row.get_ref(index).map(ValueRef::into_owned)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         Ok(value.into_owned())
     }
 }
 
-impl<'a, T: FromValueRef<'a>> FromValueRef<'a> for Option<T> {
+impl<'a, T: FromSql<'a>> FromSql<'a> for Option<T> {
+    #[inline]
+    fn from_row_at<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Self> {
+        T::from_row_opt(row, index)
+    }
+
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        T::from_row_opt(row, index).map(Some)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         if value.is_null() {
             Ok(None)
@@ -222,7 +529,13 @@ impl<'a, T: FromValueRef<'a>> FromValueRef<'a> for Option<T> {
     }
 }
 
-impl<'a> FromValueRef<'a> for bool {
+impl<'a> FromSql<'a> for bool {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_bool(index)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Bool(v) => Ok(v),
@@ -236,13 +549,10 @@ impl<'a> FromValueRef<'a> for bool {
     }
 }
 
-fn map_int_err<E: std::fmt::Display>(error: E) -> Error {
-    Error::Decode(error.to_string())
-}
-
-macro_rules! impl_from_value_ref_int {
+macro_rules! impl_from_sql_int {
     ($target:ty) => {
-        impl<'a> FromValueRef<'a> for $target {
+        impl<'a> FromSql<'a> for $target {
+            #[inline]
             fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
                 match value {
                     ValueRef::I8(v) => Self::try_from(v).map_err(map_int_err),
@@ -262,20 +572,72 @@ macro_rules! impl_from_value_ref_int {
     };
 }
 
-impl_from_value_ref_int!(i8);
-impl_from_value_ref_int!(i16);
-impl_from_value_ref_int!(i32);
-impl_from_value_ref_int!(i64);
-impl_from_value_ref_int!(i128);
-impl_from_value_ref_int!(isize);
-impl_from_value_ref_int!(u8);
-impl_from_value_ref_int!(u16);
-impl_from_value_ref_int!(u32);
-impl_from_value_ref_int!(u64);
-impl_from_value_ref_int!(u128);
-impl_from_value_ref_int!(usize);
+impl_from_sql_int!(i8);
+impl_from_sql_int!(i16);
+impl_from_sql_int!(i128);
+impl_from_sql_int!(isize);
+impl_from_sql_int!(u8);
+impl_from_sql_int!(u16);
+impl_from_sql_int!(u32);
+impl_from_sql_int!(u64);
+impl_from_sql_int!(u128);
+impl_from_sql_int!(usize);
 
-impl<'a> FromValueRef<'a> for f32 {
+impl<'a> FromSql<'a> for i32 {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_i32(index)
+    }
+
+    #[inline]
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::I32(v) => Ok(v),
+            ValueRef::I8(v) => Ok(Self::from(v)),
+            ValueRef::I16(v) => Ok(Self::from(v)),
+            ValueRef::I64(v) => Self::try_from(v).map_err(map_int_err),
+            ValueRef::I128(v) => Self::try_from(v).map_err(map_int_err),
+            ValueRef::U8(v) => Ok(Self::from(v)),
+            ValueRef::U16(v) => Ok(Self::from(v)),
+            ValueRef::U32(v) => Self::try_from(v).map_err(map_int_err),
+            ValueRef::U64(v) => Self::try_from(v).map_err(map_int_err),
+            ValueRef::U128(v) => Self::try_from(v).map_err(map_int_err),
+            other => Err(type_mismatch("i32", &other)),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for i64 {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_i64(index)
+    }
+
+    #[inline]
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::I64(v) => Ok(v),
+            ValueRef::I8(v) => Ok(Self::from(v)),
+            ValueRef::I16(v) => Ok(Self::from(v)),
+            ValueRef::I32(v) => Ok(Self::from(v)),
+            ValueRef::I128(v) => Self::try_from(v).map_err(map_int_err),
+            ValueRef::U8(v) => Ok(Self::from(v)),
+            ValueRef::U16(v) => Ok(Self::from(v)),
+            ValueRef::U32(v) => Ok(Self::from(v)),
+            ValueRef::U64(v) => Self::try_from(v).map_err(map_int_err),
+            ValueRef::U128(v) => Self::try_from(v).map_err(map_int_err),
+            other => Err(type_mismatch("i64", &other)),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for f32 {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_f32(index)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::F32(v) => Ok(v),
@@ -293,7 +655,13 @@ impl<'a> FromValueRef<'a> for f32 {
     }
 }
 
-impl<'a> FromValueRef<'a> for f64 {
+impl<'a> FromSql<'a> for f64 {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_f64(index)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::F64(v) => Ok(v),
@@ -309,34 +677,58 @@ impl<'a> FromValueRef<'a> for f64 {
     }
 }
 
-impl<'a> FromValueRef<'a> for &'a str {
+impl<'a> FromSql<'a> for &'a str {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_str(index)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
-            ValueRef::Str(v) => Ok(v),
+            ValueRef::Str(v) | ValueRef::Json(v) => Ok(v),
             other => Err(type_mismatch("&str", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for String {
+impl<'a> FromSql<'a> for String {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        Ok(row.get_str(index)?.map(str::to_owned))
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
-            ValueRef::Str(v) => Ok(v.to_string()),
+            ValueRef::Str(v) | ValueRef::Json(v) => Ok(v.to_string()),
             other => Err(type_mismatch("String", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for Cow<'a, str> {
+impl<'a> FromSql<'a> for Cow<'a, str> {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        Ok(row.get_str(index)?.map(Cow::Borrowed))
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
-            ValueRef::Str(v) => Ok(Cow::Borrowed(v)),
+            ValueRef::Str(v) | ValueRef::Json(v) => Ok(Cow::Borrowed(v)),
             other => Err(type_mismatch("Cow<str>", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for &'a [u8] {
+impl<'a> FromSql<'a> for &'a [u8] {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        row.get_bytes(index)
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Bytes(v) => Ok(v),
@@ -345,7 +737,13 @@ impl<'a> FromValueRef<'a> for &'a [u8] {
     }
 }
 
-impl<'a> FromValueRef<'a> for Vec<u8> {
+impl<'a> FromSql<'a> for Vec<u8> {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        Ok(row.get_bytes(index)?.map(<[u8]>::to_vec))
+    }
+
+    #[inline]
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Bytes(v) => Ok(v.to_vec()),
@@ -354,72 +752,146 @@ impl<'a> FromValueRef<'a> for Vec<u8> {
     }
 }
 
-impl<'a> FromValueRef<'a> for Decimal {
+impl<'a> FromSql<'a> for Cow<'a, [u8]> {
+    #[inline]
+    fn from_row_opt<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Option<Self>> {
+        Ok(row.get_bytes(index)?.map(Cow::Borrowed))
+    }
+
+    #[inline]
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Bytes(v) => Ok(Cow::Borrowed(v)),
+            other => Err(type_mismatch("Cow<[u8]>", &other)),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for Decimal {
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Decimal(v) => Ok(v),
             ValueRef::Str(s) => s
                 .parse()
-                .map_err(|e| Error::Decode(format!("invalid decimal {s}: {e}"))),
+                .map_err(|e| Error::decode(format!("invalid decimal {s}: {e}"))),
             other => Err(type_mismatch("Decimal", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for Date {
+impl<'a> FromSql<'a> for Date {
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Date(v) => Ok(v),
             ValueRef::Str(s) => s
                 .parse()
-                .map_err(|e| Error::Decode(format!("invalid date {s}: {e}"))),
+                .map_err(|e| Error::decode(format!("invalid date {s}: {e}"))),
             other => Err(type_mismatch("Date", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for Time {
+impl<'a> FromSql<'a> for Time {
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Time(v) => Ok(v),
             ValueRef::Str(s) => s
                 .parse()
-                .map_err(|e| Error::Decode(format!("invalid time {s}: {e}"))),
+                .map_err(|e| Error::decode(format!("invalid time {s}: {e}"))),
             other => Err(type_mismatch("Time", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for DateTime {
+impl<'a> FromSql<'a> for DateTime {
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::DateTime(v) => Ok(v),
             ValueRef::Str(s) => s
                 .parse()
-                .map_err(|e| Error::Decode(format!("invalid datetime {s}: {e}"))),
+                .map_err(|e| Error::decode(format!("invalid datetime {s}: {e}"))),
             other => Err(type_mismatch("DateTime", &other)),
         }
     }
 }
 
-impl<'a> FromValueRef<'a> for Uuid {
+impl<'a> FromSql<'a> for Uuid {
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::Uuid(v) => Ok(v),
             ValueRef::Str(s) => s
                 .parse()
-                .map_err(|e| Error::Decode(format!("invalid uuid {s}: {e}"))),
+                .map_err(|e| Error::decode(format!("invalid uuid {s}: {e}"))),
             other => Err(type_mismatch("Uuid", &other)),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for &'a [Value] {
+    #[inline]
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Array(items) => Ok(items),
+            other => Err(type_mismatch("&[Value]", &other)),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for &'a IndexMap<Value, Value> {
+    #[inline]
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Map(map) => Ok(map),
+            other => Err(type_mismatch("&IndexMap<Value, Value>", &other)),
+        }
+    }
+}
+
+impl<'a, K, V> FromSql<'a> for IndexMap<K, V>
+where
+    K: FromSql<'a> + Eq + Hash,
+    V: FromSql<'a>,
+{
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Map(entries) => {
+                let mut map = Self::with_capacity(entries.len());
+                for (k, v) in entries {
+                    map.insert(
+                        K::from_value_ref(k.as_ref())?,
+                        V::from_value_ref(v.as_ref())?,
+                    );
+                }
+                Ok(map)
+            }
+            other => Err(type_mismatch("IndexMap", &other)),
+        }
+    }
+}
+
+#[cfg(feature = "json")]
+impl<'a> FromSql<'a> for serde_json::Value {
+    fn from_row_at<R: Row + ?Sized>(row: &'a R, index: usize) -> Result<Self> {
+        Self::from_value_ref(row.get_ref(index)?)
+    }
+
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Json(raw) => serde_json::from_str(raw)
+                .map_err(|err| Error::decode(format!("invalid JSON value: {err}"))),
+            other => serde_json::to_value(other)
+                .map_err(|err| Error::decode(format!("failed to convert value to JSON: {err}"))),
         }
     }
 }
 
 macro_rules! impl_from_row_tuple {
     ($(($idx:tt, $name:ident)),+ $(,)?) => {
-        impl<'a, $($name: FromValueRef<'a>),+> FromRow<'a> for ($($name,)+) {
-            fn from_row(row: &'a dyn Row) -> Result<Self> {
+        impl<'a, $($name: FromSql<'a>),+> FromRow<'a> for ($($name,)+) {
+            #[inline]
+            fn from_row<R: Row + ?Sized>(row: &'a R) -> Result<Self> {
                 Ok(($(
-                    $name::from_value_ref(row.get_ref($idx)?)?,
+                    $name::from_row_at(row, $idx)?,
                 )+))
             }
         }
@@ -521,9 +993,15 @@ mod tests {
         assert_eq!(dyn_row.get::<i64>(0)?, 42);
         assert_eq!(dyn_row.get::<&str>(1)?, "Alice");
         assert_eq!(dyn_row.get_by_name::<Option<&str>>("note")?, None);
+        assert!(dyn_row.is_null(2)?);
+        assert!(!dyn_row.is_null(0)?);
 
-        let tuple: (i64, &str, Option<&str>) = dyn_row.decode_as()?;
+        let tuple: (i64, &str, Option<&str>) = dyn_row.decode()?;
         assert_eq!(tuple, (42, "Alice", None));
+
+        // Concrete row static decode
+        let tuple2: (i64, &str, Option<&str>) = row.decode()?;
+        assert_eq!(tuple2, (42, "Alice", None));
         Ok(())
     }
 
@@ -544,42 +1022,77 @@ mod tests {
 
     #[test]
     fn test_owned_row_and_slice_row_methods() -> Result<()> {
-        let schema = ResultSchema::from_names(["id", "name"]);
-        let values = vec![Value::I64(1), Value::String("Bob".to_string())];
+        let schema =
+            ResultSchema::from_names(["id", "name", "flag", "score", "f32v", "bin", "i32v"]);
+        let values = vec![
+            Value::I64(1),
+            Value::String("Bob".to_string()),
+            Value::Bool(true),
+            Value::F64(2.5),
+            Value::F32(1.5),
+            Value::Bytes(vec![9, 8]),
+            Value::I32(7),
+        ];
 
         let slice_row = SliceRow::new(&schema, &values);
-        assert_eq!(slice_row.schema().len(), 2);
-        assert_eq!(slice_row.len(), 2);
+        assert_eq!(slice_row.schema().len(), 7);
+        assert_eq!(slice_row.len(), 7);
         assert!(!slice_row.is_empty());
         assert_eq!(slice_row.get_ref(0)?, ValueRef::I64(1));
         assert_eq!(slice_row.get_ref_by_name("name")?, ValueRef::Str("Bob"));
-        assert!(slice_row.get_ref(5).is_err());
+        assert!(slice_row.get::<bool>(2)?);
+        assert_eq!(slice_row.get::<f64>(3)?.to_bits(), 2.5f64.to_bits());
+        assert_eq!(slice_row.get::<f32>(4)?.to_bits(), 1.5f32.to_bits());
+        assert_eq!(slice_row.get::<&[u8]>(5)?, &[9, 8]);
+        assert_eq!(slice_row.get::<i32>(6)?, 7);
+        assert!(!slice_row.is_null(0)?);
+        assert!(slice_row.get_ref(99).is_err());
         assert!(slice_row.get_ref_by_name("missing").is_err());
         assert_eq!(slice_row.to_owned_values()?, values);
         let decoded: (i64, String) = slice_row.decode()?;
         assert_eq!(decoded, (1, "Bob".to_string()));
 
-        let owned = OwnedRow::new(Arc::clone(&schema), values.clone());
-        assert_eq!(owned.values(), values.as_slice());
-        assert_eq!(owned.len(), 2);
+        verify_owned_row(&schema, &values)?;
+        verify_default_row(schema)?;
+        Ok(())
+    }
+
+    fn verify_owned_row(schema: &Arc<ResultSchema>, values: &[Value]) -> Result<()> {
+        let owned = OwnedRow::new(Arc::clone(schema), values.to_vec());
+        assert_eq!(owned.values(), values);
+        assert_eq!(owned.len(), 7);
         assert!(!owned.is_empty());
-        assert!(owned.get_ref(5).is_err());
+        assert!(owned.get::<bool>(2)?);
+        assert_eq!(owned.get::<f64>(3)?.to_bits(), 2.5f64.to_bits());
+        assert_eq!(owned.get::<f32>(4)?.to_bits(), 1.5f32.to_bits());
+        assert_eq!(owned.get::<&[u8]>(5)?, &[9, 8]);
+        assert_eq!(owned.get::<i32>(6)?, 7);
+        assert!(owned.get_ref(99).is_err());
         assert_eq!(owned.into_values(), values);
 
-        let empty_schema = ResultSchema::empty();
-        let empty_owned = OwnedRow::new(empty_schema, Vec::new());
+        let empty_owned = OwnedRow::new(ResultSchema::empty(), Vec::new());
         assert!(empty_owned.is_empty());
+        Ok(())
+    }
 
-        // Exercise default Row::len() implementation
+    fn verify_default_row(schema: Arc<ResultSchema>) -> Result<()> {
         let default_row = DefaultLenRow { schema };
-        assert_eq!(default_row.len(), 2);
+        assert_eq!(default_row.len(), 7);
         assert!(!default_row.is_empty());
         assert_eq!(default_row.get_ref(0)?, ValueRef::Null);
+        assert!(default_row.is_null(0)?);
+        assert_eq!(default_row.get_bool(0)?, None);
+        assert_eq!(default_row.get_i32(0)?, None);
+        assert_eq!(default_row.get_i64(0)?, None);
+        assert_eq!(default_row.get_f32(0)?, None);
+        assert_eq!(default_row.get_f64(0)?, None);
+        assert_eq!(default_row.get_str(0)?, None);
+        assert_eq!(default_row.get_bytes(0)?, None);
         Ok(())
     }
 
     #[test]
-    fn test_from_value_ref_value_option_and_bool() -> Result<()> {
+    fn test_from_sql_value_option_and_bool() -> Result<()> {
         assert_eq!(
             ValueRef::from_value_ref(ValueRef::I32(5))?,
             ValueRef::I32(5)
@@ -610,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_value_ref_floats() -> Result<()> {
+    fn test_from_sql_floats() -> Result<()> {
         let f32_cases = [
             (ValueRef::F32(1.5), 1.5f32),
             (ValueRef::F64(2.5), 2.5f32),
@@ -643,7 +1156,7 @@ mod tests {
 
     fn verify_int_type<T>() -> Result<()>
     where
-        T: for<'a> FromValueRef<'a> + PartialEq + Debug + TryFrom<u8>,
+        T: for<'a> FromSql<'a> + PartialEq + Debug + TryFrom<u8>,
         <T as TryFrom<u8>>::Error: std::fmt::Display,
     {
         let inputs = [
@@ -667,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_value_ref_all_integers() -> Result<()> {
+    fn test_from_sql_all_integers() -> Result<()> {
         verify_int_type::<i8>()?;
         verify_int_type::<i16>()?;
         verify_int_type::<i32>()?;
@@ -687,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn test_from_value_ref_strings_and_bytes() -> Result<()> {
+    fn test_from_sql_strings_bytes_and_collections() -> Result<()> {
         assert_eq!(<&str>::from_value_ref(ValueRef::Str("abc"))?, "abc");
         assert!(<&str>::from_value_ref(ValueRef::I32(1)).is_err());
         assert_eq!(String::from_value_ref(ValueRef::Str("abc"))?, "abc");
@@ -705,11 +1218,32 @@ mod tests {
             b"xy".to_vec()
         );
         assert!(Vec::<u8>::from_value_ref(ValueRef::I32(1)).is_err());
+        assert_eq!(
+            Cow::<[u8]>::from_value_ref(ValueRef::Bytes(b"xy"))?,
+            Cow::Borrowed(&b"xy"[..])
+        );
+        assert!(Cow::<[u8]>::from_value_ref(ValueRef::I32(1)).is_err());
+
+        let arr = [Value::I32(1), Value::I32(2)];
+        assert_eq!(<&[Value]>::from_value_ref(ValueRef::Array(&arr))?, &arr);
+        assert!(<&[Value]>::from_value_ref(ValueRef::I32(1)).is_err());
+
+        let mut map = IndexMap::new();
+        map.insert(Value::String("a".to_string()), Value::I32(1));
+        assert_eq!(
+            <&IndexMap<Value, Value>>::from_value_ref(ValueRef::Map(&map))?,
+            &map
+        );
+        assert!(<&IndexMap<Value, Value>>::from_value_ref(ValueRef::I32(1)).is_err());
+
+        let decoded_map = IndexMap::<&str, i32>::from_value_ref(ValueRef::Map(&map))?;
+        assert_eq!(decoded_map.get("a"), Some(&1));
+        assert!(IndexMap::<&str, i32>::from_value_ref(ValueRef::I32(1)).is_err());
         Ok(())
     }
 
     #[test]
-    fn test_from_value_ref_temporal_and_uuid() -> Result<()> {
+    fn test_from_sql_temporal_and_uuid() -> Result<()> {
         let dec = Decimal::new(1234, 2);
         assert_eq!(Decimal::from_value_ref(ValueRef::Decimal(dec))?, dec);
         assert_eq!(Decimal::from_value_ref(ValueRef::Str("12.34"))?, dec);
@@ -756,37 +1290,37 @@ mod tests {
         let row = OwnedRow::new(schema, values);
         let r: &dyn Row = &row;
 
-        assert_eq!(r.decode_as::<(i32,)>()?, (0,));
-        assert_eq!(r.decode_as::<(i32, i32)>()?, (0, 1));
-        assert_eq!(r.decode_as::<(i32, i32, i32)>()?, (0, 1, 2));
-        assert_eq!(r.decode_as::<(i32, i32, i32, i32)>()?, (0, 1, 2, 3));
-        assert_eq!(r.decode_as::<(i32, i32, i32, i32, i32)>()?, (0, 1, 2, 3, 4));
+        assert_eq!(r.decode::<(i32,)>()?, (0,));
+        assert_eq!(r.decode::<(i32, i32)>()?, (0, 1));
+        assert_eq!(r.decode::<(i32, i32, i32)>()?, (0, 1, 2));
+        assert_eq!(r.decode::<(i32, i32, i32, i32)>()?, (0, 1, 2, 3));
+        assert_eq!(r.decode::<(i32, i32, i32, i32, i32)>()?, (0, 1, 2, 3, 4));
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5)
         );
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5, 6)
         );
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5, 6, 7)
         );
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5, 6, 7, 8)
         );
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
         );
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
         );
         assert_eq!(
-            r.decode_as::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
+            r.decode::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>()?,
             (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
         );
         Ok(())
