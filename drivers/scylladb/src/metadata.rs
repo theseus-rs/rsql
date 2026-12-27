@@ -10,12 +10,12 @@ const SECONDARY_INDEX_QUERY: &str =
     "SELECT keyspace_name, table_name, index_name, options FROM system_schema.indexes";
 
 pub(crate) async fn get_metadata(connection: &mut Connection) -> Result<Metadata> {
-    let current_keyspace = connection
-        .session
+    let session = connection.session()?;
+    let current_keyspace = session
         .get_session()
         .get_keyspace()
         .map(|keyspace| keyspace.to_string());
-    let state = connection.session.get_session().get_cluster_state();
+    let state = session.get_session().get_cluster_state();
     let catalog_name = if state.cluster_name().is_empty() {
         "scylladb".to_string()
     } else {

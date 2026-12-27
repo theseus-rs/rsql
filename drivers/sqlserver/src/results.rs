@@ -353,7 +353,7 @@ impl QueryResult for SqlServerQueryResult<'_> {
                 Poll::Ready(Some(Err(error))) => {
                     this.current = None;
                     this.done = true;
-                    return Poll::Ready(Err(Error::io(error.to_string())));
+                    return Poll::Ready(Err(crate::driver::map_tiberius_error(&error)));
                 }
                 Poll::Ready(Some(Ok(QueryItem::Metadata(_)))) => {}
                 Poll::Ready(Some(Ok(QueryItem::Row(row)))) => {

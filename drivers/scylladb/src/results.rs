@@ -127,7 +127,7 @@ impl QueryResult for ScyllaQueryResult {
             Poll::Ready(Some(Err(error))) => {
                 this.current = None;
                 this.done = true;
-                Poll::Ready(Err(Error::io(error.to_string())))
+                Poll::Ready(Err(crate::connection::map_next_row_error(&error)))
             }
             Poll::Ready(Some(Ok(row))) => {
                 if let Some(active) = &mut this.current {
