@@ -1,4 +1,5 @@
 use crate::results::{PgColKind, PostgresQueryResult, build_schema_and_decoders};
+use crate::tls::{TlsConfig, connect_with_tls};
 use postgresql_embedded::{PostgreSQL, Settings, Status, VersionReq};
 use rsql_driver::{
     BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
@@ -14,7 +15,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{IsNull, Kind, ToSql as PgToSql, Type};
-use tokio_postgres::{Client, NoTls, Statement as PgStatement};
+use tokio_postgres::{Client, Statement as PgStatement};
 use tracing::debug;
 use url::Url;
 
@@ -445,7 +446,12 @@ impl Connection {
         let embedded = query_parameters
             .get("embedded")
             .is_some_and(|value| value == "true");
-        let mut database_url = url.to_string().replace("postgres://", "postgresql://");
+        let tls_config = if embedded {
+            TlsConfig::disabled()
+        } else {
+            TlsConfig::from_url(&parsed_url)?
+        };
+        let mut database_url = url.to_string();
 
         let postgresql = if embedded {
             let mut settings =
@@ -489,14 +495,7 @@ impl Connection {
             None
         };
 
-        let (client, connection) = tokio_postgres::connect(database_url.as_str(), NoTls)
-            .await
-            .map_err(|error| Error::connection(error.to_string()))?;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                tracing::error!("connection error: {e}");
-            }
-        });
+        let client = connect_with_tls(&database_url, &tls_config).await?;
 
         Ok(Self {
             url: url.to_string(),

@@ -17,29 +17,54 @@ workspace = true
 bit-vec = { workspace = true }
 futures-util = { workspace = true }
 jiff = { workspace = true }
+native-tls = { workspace = true, optional = true }
+postgres-native-tls = { workspace = true, optional = true }
 postgresql_embedded = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
 rsql_driver_postgresql = { path = "../postgresql", default-features = false, version = "0.21.0" }
 rust_decimal = { workspace = true, features = ["db-tokio-postgres"] }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sqlparser = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 tokio-postgres = { workspace = true, features = ["array-impls", "with-bit-vec-0_9", "with-jiff-1", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = { workspace = true, optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+anyhow = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 
 [features]
 default = ["tls-native-tls"]
 tls-native-tls = [
+    "dep:native-tls",
+    "dep:postgres-native-tls",
     "postgresql_embedded/tls-native-tls",
 ]
 tls-rustls-aws-lc-rs = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tokio-postgres-rustls",
+    "rustls/aws_lc_rs",
+    "rustls/std",
+    "rustls/tls12",
+    "tokio-postgres-rustls/aws-lc-rs",
     "postgresql_embedded/tls-rustls-aws-lc-rs",
 ]
 tls-rustls-ring = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tokio-postgres-rustls",
+    "rustls/ring",
+    "rustls/std",
+    "rustls/tls12",
+    "tokio-postgres-rustls/ring",
     "postgresql_embedded/tls-rustls-ring",
 ]

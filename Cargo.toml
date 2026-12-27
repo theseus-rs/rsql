@@ -82,12 +82,14 @@ jwt-simple = { version = "0.15.6", default-features = false }
 keyring = "4.2.0"
 liblzma = { version = "0.4.9", features = ["static"] }
 lz4 = "1.28.1"
+native-tls = "0.2.18"
 orc-rust = { version = "0.9.0", default-features = false }
 os_info = "3.15.0"
 polars = { version = "0.55.2", default-features = false, features = ["dtype-categorical"] }
 polars-sql = "0.55.2"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.19"
+postgres-native-tls = "0.5.3"
 postgresql_embedded = { version = "0.22.0", default-features = false, features = ["theseus"] }
 proc-macro2 = "1.0.112"
 quick-xml = "0.43.0"
@@ -129,6 +131,8 @@ thiserror = "2.0.24"
 tiberius = { version = "0.13.0", default-features = false }
 tokio = "1.55.0"
 tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14.0", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-util = "0.7.20"
 toml = "1.2.3"
 # arrow-flight 60.2.0 pins tonic =0.14.9.
