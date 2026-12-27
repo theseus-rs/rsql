@@ -550,10 +550,268 @@ pub const fn default_match_statement(statement: &SqlStatement) -> StatementMetad
     }
 }
 
-/// An active database transaction (see also [`SqlTransaction::begin`]).
+/// Validates a SQL savepoint identifier (`[A-Za-z_][A-Za-z0-9_]*`) to prevent SQL injection
+/// when issuing `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` commands.
 ///
-/// Dropping a [`Transaction`] without calling [`Transaction::commit`] rolls back (or flags the
-/// underlying connection for rollback/cleanup).
+/// # Errors
+/// Returns [`ErrorKind::ConversionError`](crate::ErrorKind::ConversionError) if `name` is empty
+/// or contains disallowed characters.
+pub fn validate_savepoint_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(Error::conversion("savepoint name cannot be empty"));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(Error::conversion(format!(
+            "invalid savepoint name '{name}': must match [A-Za-z_][A-Za-z0-9_]*"
+        )));
+    }
+    Ok(())
+}
+
+/// Zero-boxing concrete database transaction trait for static/generic service consumers.
+///
+/// Dropping a [`TypedTransaction`] without calling [`TypedTransaction::commit`] or
+/// [`TypedTransaction::rollback`] must roll back (or mark the parent connection dirty via
+/// [`TypedConnection::mark_dirty`] so [`PooledConnection`](crate::PooledConnection) cleans up or
+/// evicts it on return).
+pub trait TypedTransaction: Debug + Send {
+    /// Concrete streaming query result type borrowing this transaction.
+    type QueryResult<'t>: TypedQueryResult + Unpin + 't
+    where
+        Self: 't;
+
+    /// Executes a SQL statement with zero-copy borrowed [`ValueRef`] parameters inside this
+    /// transaction.
+    fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p;
+
+    /// Executes a SQL query with zero-copy borrowed [`ValueRef`] parameters inside this
+    /// transaction.
+    fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p;
+
+    /// Prepares a SQL statement on the transactional connection.
+    fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> impl Future<Output = Result<Statement>> + Send
+    where
+        't: 'p,
+    {
+        async move { Ok(Statement::new(sql, ResultSchema::empty())) }
+    }
+
+    /// Executes a previously prepared [`Statement`] inside this transaction.
+    fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+    {
+        async move { self.execute_refs(stmt.sql(), params).await }
+    }
+
+    /// Queries a previously prepared [`Statement`] inside this transaction.
+    fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+    {
+        async move { self.query_refs(stmt.sql(), params).await }
+    }
+
+    /// Creates a named savepoint within this transaction.
+    fn savepoint<'t, 'p>(&'t mut self, name: &'p str) -> impl Future<Output = Result<()>> + Send
+    where
+        't: 'p,
+    {
+        async move {
+            validate_savepoint_name(name)?;
+            let sql = format!("SAVEPOINT {name}");
+            let _ = self.execute_refs(&sql, &[]).await?;
+            Ok(())
+        }
+    }
+
+    /// Releases a previously created savepoint.
+    fn release_savepoint<'t, 'p>(
+        &'t mut self,
+        name: &'p str,
+    ) -> impl Future<Output = Result<()>> + Send
+    where
+        't: 'p,
+    {
+        async move {
+            validate_savepoint_name(name)?;
+            let sql = format!("RELEASE SAVEPOINT {name}");
+            let _ = self.execute_refs(&sql, &[]).await?;
+            Ok(())
+        }
+    }
+
+    /// Rolls back changes made since the named savepoint without ending the outer transaction.
+    fn rollback_to_savepoint<'t, 'p>(
+        &'t mut self,
+        name: &'p str,
+    ) -> impl Future<Output = Result<()>> + Send
+    where
+        't: 'p,
+    {
+        async move {
+            validate_savepoint_name(name)?;
+            let sql = format!("ROLLBACK TO SAVEPOINT {name}");
+            let _ = self.execute_refs(&sql, &[]).await?;
+            Ok(())
+        }
+    }
+
+    /// Commits the transaction.
+    fn commit(self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Explicitly rolls back the transaction.
+    fn rollback(self) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Ergonomic extension methods on concrete [`TypedTransaction`]s (zero boxing, zero vtables).
+pub trait TypedTransactionExt: TypedTransaction {
+    /// Executes a SQL statement with zero-copy [`Params`] inside this transaction.
+    fn execute<'t, 'p, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.execute_refs(sql, refs.as_ref()).await
+        }
+    }
+
+    /// Executes a SQL query with zero-copy [`Params`] inside this transaction.
+    fn query<'t, 'p, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.query_refs(sql, refs.as_ref()).await
+        }
+    }
+
+    /// Executes a previously prepared [`Statement`] with zero-copy [`Params`].
+    fn execute_prepared<'t, 'p, P>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: P,
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.execute_prepared_refs(stmt, refs.as_ref()).await
+        }
+    }
+
+    /// Queries a previously prepared [`Statement`] with zero-copy [`Params`].
+    fn query_prepared<'t, 'p, P>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: P,
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.query_prepared_refs(stmt, refs.as_ref()).await
+        }
+    }
+
+    /// Executes a query inside this transaction and decodes all rows into `Vec<T>`.
+    fn query_as<'t, 'p, T, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<Vec<T>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_all_as::<T>().await
+        }
+    }
+
+    /// Executes a query inside this transaction and decodes the first row into `T`.
+    fn query_one_as<'t, 'p, T, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<T>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_one_as::<T>().await
+        }
+    }
+
+    /// Executes a query inside this transaction and decodes the first row into `Option<T>`.
+    fn query_optional_as<'t, 'p, T, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<Option<T>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_optional_as::<T>().await
+        }
+    }
+}
+
+impl<T: TypedTransaction + ?Sized> TypedTransactionExt for T {}
+
+/// Dyn-compatible active database transaction.
+///
+/// Dropping a [`Transaction`] without calling [`Transaction::commit`] or [`Transaction::rollback`]
+/// rolls back (or flags the parent connection dirty so [`PooledConnection`](crate::PooledConnection)
+/// cleans up or evicts it on return).
 pub trait Transaction: Debug + Send {
     /// Executes a SQL statement with zero-copy [`ValueRef`] parameters inside this transaction.
     fn execute_refs<'c, 'p>(
@@ -596,17 +854,402 @@ pub trait Transaction: Debug + Send {
     where
         'c: 'p;
 
+    /// Creates a named savepoint within this transaction.
+    fn savepoint<'c, 'p>(&'c mut self, name: &'p str) -> BoxFuture<'p, Result<()>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            validate_savepoint_name(name)?;
+            let sql = format!("SAVEPOINT {name}");
+            let _ = self.execute_refs(&sql, &[]).await?;
+            Ok(())
+        })
+    }
+
+    /// Releases a previously created savepoint.
+    fn release_savepoint<'c, 'p>(&'c mut self, name: &'p str) -> BoxFuture<'p, Result<()>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            validate_savepoint_name(name)?;
+            let sql = format!("RELEASE SAVEPOINT {name}");
+            let _ = self.execute_refs(&sql, &[]).await?;
+            Ok(())
+        })
+    }
+
+    /// Rolls back changes made since the named savepoint without ending the outer transaction.
+    fn rollback_to_savepoint<'c, 'p>(&'c mut self, name: &'p str) -> BoxFuture<'p, Result<()>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            validate_savepoint_name(name)?;
+            let sql = format!("ROLLBACK TO SAVEPOINT {name}");
+            let _ = self.execute_refs(&sql, &[]).await?;
+            Ok(())
+        })
+    }
+
     /// Commits the transaction.
-    fn commit(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+    fn commit<'a>(self: Box<Self>) -> BoxFuture<'a, Result<()>>
+    where
+        Self: 'a;
 
     /// Explicitly rolls back the transaction.
-    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+    fn rollback<'a>(self: Box<Self>) -> BoxFuture<'a, Result<()>>
+    where
+        Self: 'a;
+}
+
+/// Ergonomic extension methods on [`Transaction`] (and `Box<dyn Transaction>`).
+pub trait TransactionExt: Transaction {
+    /// Executes a SQL statement with zero-copy [`Params`] inside this transaction.
+    fn execute<'t, 'p, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.execute_refs(sql, refs.as_ref()).await
+        }
+    }
+
+    /// Executes a SQL query with zero-copy [`Params`] inside this transaction.
+    fn query<'t, 'p, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<BoxQueryResult<'t>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.query_refs(sql, refs.as_ref()).await
+        }
+    }
+
+    /// Executes a previously prepared [`Statement`] with zero-copy [`Params`].
+    fn execute_prepared<'t, 'p, P>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: P,
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.execute_prepared_refs(stmt, refs.as_ref()).await
+        }
+    }
+
+    /// Queries a previously prepared [`Statement`] with zero-copy [`Params`].
+    fn query_prepared<'t, 'p, P>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: P,
+    ) -> impl Future<Output = Result<BoxQueryResult<'t>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            let refs = params.as_value_refs();
+            self.query_prepared_refs(stmt, refs.as_ref()).await
+        }
+    }
+
+    /// Executes a query inside this transaction and decodes all rows into `Vec<T>`.
+    fn query_as<'t, 'p, T, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<Vec<T>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_all_as::<T>().await
+        }
+    }
+
+    /// Executes a query inside this transaction and decodes the first row into `T`.
+    fn query_one_as<'t, 'p, T, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<T>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_one_as::<T>().await
+        }
+    }
+
+    /// Executes a query inside this transaction and decodes the first row into `Option<T>`.
+    fn query_optional_as<'t, 'p, T, P>(
+        &'t mut self,
+        sql: &'p str,
+        params: P,
+    ) -> impl Future<Output = Result<Option<T>>> + Send
+    where
+        't: 'p,
+        P: Params + Send + 'p,
+        T: for<'a> FromRow<'a> + Send,
+    {
+        async move {
+            let mut result = self.query(sql, params).await?;
+            result.fetch_optional_as::<T>().await
+        }
+    }
+}
+
+impl<T: Transaction + ?Sized> TransactionExt for T {}
+
+/// Blanket adapter exposing any concrete [`TypedTransaction`] as a dyn [`Transaction`].
+#[derive(Debug)]
+pub struct DynTransaction<T>(pub T);
+
+impl<T> DynTransaction<T> {
+    /// Wraps a concrete [`TypedTransaction`].
+    #[must_use]
+    pub const fn new(inner: T) -> Self {
+        Self(inner)
+    }
+}
+
+impl<T: TypedTransaction> Transaction for DynTransaction<T> {
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_refs(sql, params))
+    }
+
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            let res = self.0.query_refs(sql, params).await?;
+            let boxed: BoxQueryResult<'c> = Box::pin(res);
+            Ok(boxed)
+        })
+    }
+
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.prepare(sql))
+    }
+
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.execute_prepared_refs(stmt, params))
+    }
+
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        Box::pin(async move {
+            let res = self.0.query_prepared_refs(stmt, params).await?;
+            let boxed: BoxQueryResult<'c> = Box::pin(res);
+            Ok(boxed)
+        })
+    }
+
+    fn savepoint<'c, 'p>(&'c mut self, name: &'p str) -> BoxFuture<'p, Result<()>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.savepoint(name))
+    }
+
+    fn release_savepoint<'c, 'p>(&'c mut self, name: &'p str) -> BoxFuture<'p, Result<()>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.release_savepoint(name))
+    }
+
+    fn rollback_to_savepoint<'c, 'p>(&'c mut self, name: &'p str) -> BoxFuture<'p, Result<()>>
+    where
+        'c: 'p,
+    {
+        Box::pin(self.0.rollback_to_savepoint(name))
+    }
+
+    fn commit<'a>(self: Box<Self>) -> BoxFuture<'a, Result<()>>
+    where
+        Self: 'a,
+    {
+        Box::pin((*self).0.commit())
+    }
+
+    fn rollback<'a>(self: Box<Self>) -> BoxFuture<'a, Result<()>>
+    where
+        Self: 'a,
+    {
+        Box::pin((*self).0.rollback())
+    }
+}
+
+/// Default SQL-command-based [`TypedTransaction`] wrapper (`BEGIN` / `COMMIT` / `ROLLBACK`) for
+/// [`TypedConnection`] drivers without a driver-native transaction handle.
+///
+/// Dropping a [`TypedSqlTransaction`] without calling [`commit`](TypedTransaction::commit) or
+/// [`rollback`](TypedTransaction::rollback) synchronously marks the underlying connection dirty
+/// via [`TypedConnection::mark_dirty`] so pools roll back or evict it on return.
+#[derive(Debug)]
+pub struct TypedSqlTransaction<'c, C: TypedConnection + ?Sized> {
+    connection: &'c mut C,
+    finished: bool,
+}
+
+impl<'c, C: TypedConnection + ?Sized> TypedSqlTransaction<'c, C> {
+    /// Starts a transaction by executing `BEGIN` on `connection`.
+    ///
+    /// # Errors
+    /// Returns an error if executing `BEGIN` fails.
+    pub async fn begin(connection: &'c mut C) -> Result<Self> {
+        let _ = connection.execute_refs("BEGIN", &[]).await?;
+        Ok(Self {
+            connection,
+            finished: false,
+        })
+    }
+}
+
+impl<C: TypedConnection + ?Sized> Drop for TypedSqlTransaction<'_, C> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.mark_dirty();
+        }
+    }
+}
+
+impl<C: TypedConnection + ?Sized> TypedTransaction for TypedSqlTransaction<'_, C> {
+    type QueryResult<'t>
+        = C::QueryResult<'t>
+    where
+        Self: 't;
+
+    fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.execute_refs(sql, params)
+    }
+
+    fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.query_refs(sql, params)
+    }
+
+    fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> impl Future<Output = Result<Statement>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.prepare(sql)
+    }
+
+    fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.execute_prepared_refs(stmt, params)
+    }
+
+    fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.query_prepared_refs(stmt, params)
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        if let Err(err) = self.connection.execute_refs("COMMIT", &[]).await {
+            self.connection.mark_dirty();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        if let Err(err) = self.connection.execute_refs("ROLLBACK", &[]).await {
+            self.connection.mark_dirty();
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// Default SQL-command-based transaction wrapper (`BEGIN` / `COMMIT` / `ROLLBACK`) for drivers
 /// that execute transaction control via SQL statements on `&mut dyn Connection`.
+///
+/// Dropping a [`SqlTransaction`] without calling [`SqlTransaction::commit`] or
+/// [`SqlTransaction::rollback`] synchronously calls [`Connection::mark_dirty`] on the underlying
+/// connection so pools roll back or evict it on return.
 #[derive(Debug)]
-pub struct SqlTransaction<'c, C: ?Sized> {
+pub struct SqlTransaction<'c, C: Connection + ?Sized> {
     connection: &'c mut C,
     finished: bool,
 }
@@ -617,7 +1260,7 @@ impl<'c, C: Connection + ?Sized> SqlTransaction<'c, C> {
     /// # Errors
     /// Returns an error if executing `BEGIN` fails.
     pub async fn begin(connection: &'c mut C) -> Result<Self> {
-        connection.execute_refs("BEGIN", &[]).await?;
+        let _ = connection.execute_refs("BEGIN", &[]).await?;
         Ok(Self {
             connection,
             finished: false,
@@ -650,9 +1293,16 @@ impl<'c, C: Connection + ?Sized> SqlTransaction<'c, C> {
     ///
     /// # Errors
     /// Returns an error if executing `COMMIT` fails.
+    #[expect(
+        clippy::same_name_method,
+        reason = "inherent non-boxed commit avoids boxing when holding SqlTransaction directly"
+    )]
     pub async fn commit(mut self) -> Result<()> {
         self.finished = true;
-        self.connection.execute_refs("COMMIT", &[]).await?;
+        if let Err(err) = self.connection.execute_refs("COMMIT", &[]).await {
+            self.connection.mark_dirty();
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -660,10 +1310,92 @@ impl<'c, C: Connection + ?Sized> SqlTransaction<'c, C> {
     ///
     /// # Errors
     /// Returns an error if executing `ROLLBACK` fails.
+    #[expect(
+        clippy::same_name_method,
+        reason = "inherent non-boxed rollback avoids boxing when holding SqlTransaction directly"
+    )]
     pub async fn rollback(mut self) -> Result<()> {
         self.finished = true;
-        self.connection.execute_refs("ROLLBACK", &[]).await?;
+        if let Err(err) = self.connection.execute_refs("ROLLBACK", &[]).await {
+            self.connection.mark_dirty();
+            return Err(err);
+        }
         Ok(())
+    }
+}
+
+impl<C: Connection + ?Sized> Drop for SqlTransaction<'_, C> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.mark_dirty();
+        }
+    }
+}
+
+impl<C: Connection + ?Sized> Transaction for SqlTransaction<'_, C> {
+    fn execute_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.connection.execute_refs(sql, params)
+    }
+
+    fn query_refs<'c, 'p>(
+        &'c mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.connection.query_refs(sql, params)
+    }
+
+    fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> BoxFuture<'p, Result<Statement>>
+    where
+        'c: 'p,
+    {
+        self.connection.prepare(sql)
+    }
+
+    fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<u64>>
+    where
+        'c: 'p,
+    {
+        self.connection.execute_prepared_refs(stmt, params)
+    }
+
+    fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+    where
+        'c: 'p,
+    {
+        self.connection.query_prepared_refs(stmt, params)
+    }
+
+    fn commit<'a>(self: Box<Self>) -> BoxFuture<'a, Result<()>>
+    where
+        Self: 'a,
+    {
+        Box::pin((*self).commit())
+    }
+
+    fn rollback<'a>(self: Box<Self>) -> BoxFuture<'a, Result<()>>
+    where
+        Self: 'a,
+    {
+        Box::pin((*self).rollback())
     }
 }
 
@@ -737,6 +1469,43 @@ pub trait TypedConnection: Debug + Send {
         'c: 'p,
     {
         async move { self.execute_refs(sql, &[]).await }
+    }
+
+    /// Starts a driver-native transaction on this connection.
+    ///
+    /// Concrete OLTP drivers also expose a zero-boxing `begin_transaction(&mut self)` method
+    /// returning their concrete [`TypedTransaction`] type directly.
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = TypedSqlTransaction::begin(self).await?;
+            Ok(Box::new(DynTransaction::new(tx)) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    /// Returns `true` if this connection has uncommitted/aborted transaction state or an
+    /// unrecovered transport error and requires [`Self::reset`] (or eviction) before pool reuse.
+    fn is_dirty(&self) -> bool {
+        false
+    }
+
+    /// Synchronously marks this connection as dirty (e.g., when a transaction is dropped without
+    /// commit/rollback or a query is cancelled mid-flight).
+    fn mark_dirty(&mut self) {}
+
+    /// Attempts to clean up a dirty connection (rolling back any pending transaction and verifying
+    /// usability) before returning it to a [`Pool`](crate::Pool).
+    ///
+    /// Returning `Err(_)` causes [`PooledConnection`](crate::PooledConnection) to close and evict
+    /// the connection instead of reusing it.
+    fn reset(&mut self) -> impl Future<Output = Result<()>> + Send {
+        let dirty = self.is_dirty();
+        async move {
+            if dirty {
+                Err(Error::connection("dirty connection does not support reset"))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     /// Closes the connection and releases resources.
@@ -863,6 +1632,39 @@ pub trait Connection: Debug + Send {
         'c: 'p,
     {
         self.execute_refs(sql, &[])
+    }
+
+    /// Starts a driver-native transaction on this connection.
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = SqlTransaction::begin(self).await?;
+            Ok(Box::new(tx) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    /// Returns `true` if this connection has uncommitted/aborted transaction state or an
+    /// unrecovered transport error and requires [`Self::reset`] (or eviction) before pool reuse.
+    fn is_dirty(&self) -> bool {
+        false
+    }
+
+    /// Synchronously marks this connection as dirty (e.g., when a transaction is dropped without
+    /// commit/rollback or a query is cancelled mid-flight).
+    fn mark_dirty(&mut self) {}
+
+    /// Attempts to clean up a dirty connection (rolling back any pending transaction and verifying
+    /// usability) before returning it to a [`DynPool`](crate::DynPool).
+    ///
+    /// Returning `Err(_)` causes [`PooledConnection`](crate::PooledConnection) to close and evict
+    /// the connection instead of reusing it.
+    fn reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if self.is_dirty() {
+                Err(Error::connection("dirty connection does not support reset"))
+            } else {
+                Ok(())
+            }
+        })
     }
 
     /// Closes the connection and releases any associated resources.
@@ -1016,6 +1818,22 @@ impl<C: TypedConnection + 'static> Connection for DynConnection<C> {
         Box::pin(self.0.execute_batch(sql))
     }
 
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        self.0.begin()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.0.is_dirty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.0.mark_dirty();
+    }
+
+    fn reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.0.reset())
+    }
+
     fn close(&mut self) -> BoxFuture<'_, Result<()>> {
         Box::pin(self.0.close())
     }
@@ -1123,6 +1941,22 @@ impl<C: TypedConnection + ?Sized> Connection for DynConnectionRef<'_, C> {
         'c: 'p,
     {
         Box::pin(self.0.execute_batch(sql))
+    }
+
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        self.0.begin()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.0.is_dirty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.0.mark_dirty();
+    }
+
+    fn reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.0.reset())
     }
 
     fn close(&mut self) -> BoxFuture<'_, Result<()>> {
@@ -1277,11 +2111,6 @@ pub trait ConnectionExt: Connection {
         }
     }
 
-    /// Starts an RAII SQL transaction on this connection.
-    fn begin(&mut self) -> impl Future<Output = Result<SqlTransaction<'_, Self>>> + Send {
-        SqlTransaction::begin(self)
-    }
-
     /// Executes a query with a cooperative timeout (returns [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) on timeout).
     #[cfg(not(target_family = "wasm"))]
     fn query_with_timeout<'c, 'p, P>(
@@ -1422,6 +2251,28 @@ pub trait TypedConnectionExt: TypedConnection {
             result.fetch_optional_as::<T>().await
         }
     }
+
+    /// Executes a query with a cooperative timeout (returns
+    /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) on timeout).
+    #[cfg(not(target_family = "wasm"))]
+    fn query_with_timeout<'c, 'p, P>(
+        &'c mut self,
+        sql: &'p str,
+        params: P,
+        timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+    where
+        'c: 'p,
+        P: Params + Send + 'p,
+    {
+        async move {
+            tokio::time::timeout(timeout, self.query(sql, params))
+                .await
+                .map_err(|_elapsed| {
+                    Error::cancelled(format!("query timed out after {timeout:?}"))
+                })?
+        }
+    }
 }
 
 impl<C: TypedConnection + ?Sized> TypedConnectionExt for C {}
@@ -1509,6 +2360,22 @@ impl<G: Debug + Send> Connection for ScopedConnection<G> {
         'c: 'p,
     {
         self.inner.execute_batch(sql)
+    }
+
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        self.inner.begin()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.inner.is_dirty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.inner.mark_dirty();
+    }
+
+    fn reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.inner.reset()
     }
 
     fn close(&mut self) -> BoxFuture<'_, Result<()>> {
@@ -1689,6 +2556,23 @@ impl Connection for CachedMetadataConnection {
         self.connection.execute_batch(sql)
     }
 
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        self.metadata = None;
+        self.connection.begin()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.connection.is_dirty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.connection.mark_dirty();
+    }
+
+    fn reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        self.connection.reset()
+    }
+
     fn close(&mut self) -> BoxFuture<'_, Result<()>> {
         self.connection.close()
     }
@@ -1729,8 +2613,10 @@ pub struct MockConnection {
     execute_sql: Option<String>,
     query_fn: Option<MockQueryFn>,
     close_fn: Option<Box<dyn FnMut() -> Result<()> + Send + Sync>>,
+    reset_fn: Option<Box<dyn FnMut() -> Result<()> + Send + Sync>>,
     metadata_fn: Option<Box<dyn FnMut() -> Result<Metadata> + Send + Sync>>,
     parse_sql_fn: std::sync::Mutex<Option<MockParseSqlFn>>,
+    dirty: bool,
 }
 
 impl Debug for MockConnection {
@@ -1796,6 +2682,22 @@ impl MockCloseExpectation<'_> {
     }
 }
 
+/// Builder for setting a reset expectation on [`MockConnection`].
+#[derive(Debug)]
+pub struct MockResetExpectation<'a> {
+    mock: &'a mut MockConnection,
+}
+
+impl MockResetExpectation<'_> {
+    /// Set the closure to call when [`Connection::reset`] is invoked.
+    pub fn returning<F>(self, f: F)
+    where
+        F: FnMut() -> Result<()> + Send + Sync + 'static,
+    {
+        self.mock.reset_fn = Some(Box::new(f));
+    }
+}
+
 /// Builder for setting a metadata expectation on [`MockConnection`].
 #[derive(Debug)]
 pub struct MockMetadataExpectation<'a> {
@@ -1855,8 +2757,10 @@ impl MockConnection {
             execute_sql: None,
             query_fn: None,
             close_fn: None,
+            reset_fn: None,
             metadata_fn: None,
             parse_sql_fn: std::sync::Mutex::new(None),
+            dirty: false,
         }
     }
 
@@ -1876,6 +2780,11 @@ impl MockConnection {
     /// Set an expectation for [`Connection::close`].
     pub const fn expect_close(&mut self) -> MockCloseExpectation<'_> {
         MockCloseExpectation { mock: self }
+    }
+
+    /// Set an expectation for [`Connection::reset`].
+    pub const fn expect_reset(&mut self) -> MockResetExpectation<'_> {
+        MockResetExpectation { mock: self }
     }
 
     /// Set an expectation for [`Connection::metadata`].
@@ -1942,6 +2851,33 @@ impl Connection for MockConnection {
             ))
         };
         Box::pin(async move { res })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        if let Some(f) = self.reset_fn.as_mut() {
+            let res = f();
+            if res.is_ok() {
+                self.dirty = false;
+            }
+            return Box::pin(async move { res });
+        }
+        Box::pin(async move {
+            if self.dirty {
+                if self.execute_fn.is_some() {
+                    let _ = self.execute_refs("ROLLBACK", &[]).await?;
+                }
+                self.dirty = false;
+            }
+            Ok(())
+        })
     }
 
     fn close(&mut self) -> BoxFuture<'_, Result<()>> {
@@ -2263,6 +3199,7 @@ mod tests {
     #[derive(Debug)]
     struct DummyTypedConn {
         url: String,
+        dirty: bool,
     }
 
     impl TypedConnection for DummyTypedConn {
@@ -2270,6 +3207,19 @@ mod tests {
 
         fn url(&self) -> &str {
             &self.url
+        }
+
+        fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+
+        fn mark_dirty(&mut self) {
+            self.dirty = true;
+        }
+
+        fn reset(&mut self) -> impl Future<Output = Result<()>> + Send {
+            self.dirty = false;
+            std::future::ready(Ok(()))
         }
 
         fn execute_refs<'c, 'p>(
@@ -2404,6 +3354,7 @@ mod tests {
     async fn test_typed_dyn_and_ref_connection_delegation() -> Result<()> {
         let mut typed = DummyTypedConn {
             url: "typed://db".to_string(),
+            dirty: false,
         };
         assert_eq!(typed.url(), "typed://db");
         assert_eq!(typed.execute("INSERT ?", (1i32,)).await?, 1);
@@ -2543,8 +3494,21 @@ mod tests {
         let tx2 = mock.begin().await?;
         tx2.rollback().await?;
 
-        // Drop without commit/rollback
-        let _tx3 = mock.begin().await?;
+        // Drop without commit/rollback marks the connection dirty so reset/pool rolls it back.
+        let tx3 = mock.begin().await?;
+        drop(tx3);
+        assert!(mock.is_dirty());
+        mock.reset().await?;
+        assert!(!mock.is_dirty());
+
+        // Savepoint helpers
+        let mut tx4 = mock.begin().await?;
+        tx4.savepoint("sp_1").await?;
+        tx4.rollback_to_savepoint("sp_1").await?;
+        tx4.release_savepoint("sp_1").await?;
+        assert!(tx4.savepoint("bad; DROP TABLE x").await.is_err());
+        assert!(tx4.savepoint("").await.is_err());
+        tx4.commit().await?;
 
         let recorded = log.lock().expect("lock").clone();
         assert_eq!(
@@ -2555,7 +3519,13 @@ mod tests {
                 "COMMIT",
                 "BEGIN",
                 "ROLLBACK",
-                "BEGIN"
+                "BEGIN",
+                "ROLLBACK",
+                "BEGIN",
+                "SAVEPOINT sp_1",
+                "ROLLBACK TO SAVEPOINT sp_1",
+                "RELEASE SAVEPOINT sp_1",
+                "COMMIT",
             ]
         );
         Ok(())
@@ -2722,6 +3692,441 @@ mod tests {
             .returning(|_| StatementMetadata::DDL);
         #[cfg(feature = "sql-parse")]
         assert_eq!(mock.parse_sql("CUSTOM"), StatementMetadata::DDL);
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_savepoint_name() {
+        assert!(validate_savepoint_name("sp1").is_ok());
+        assert!(validate_savepoint_name("_sp_2").is_ok());
+        assert!(validate_savepoint_name("").is_err());
+        assert!(validate_savepoint_name("1sp").is_err());
+        assert!(validate_savepoint_name("sp; DROP TABLE x").is_err());
+    }
+
+    #[derive(Debug, Default)]
+    struct ScriptedTypedConn {
+        dirty: bool,
+        fail_sql: Option<&'static str>,
+    }
+
+    impl TypedConnection for ScriptedTypedConn {
+        type QueryResult<'c> = crate::result::MemoryQueryResult;
+
+        fn url(&self) -> &'static str {
+            "scripted://"
+        }
+
+        fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+
+        fn mark_dirty(&mut self) {
+            self.dirty = true;
+        }
+
+        fn execute_refs<'c, 'p>(
+            &'c mut self,
+            sql: &'p str,
+            params: &'p [ValueRef<'p>],
+        ) -> impl Future<Output = Result<u64>> + Send
+        where
+            'c: 'p,
+        {
+            if self.fail_sql == Some(sql) {
+                return std::future::ready(Err(Error::query(format!("forced failure on {sql}"))));
+            }
+            std::future::ready(Ok(params.len() as u64))
+        }
+
+        fn query_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+        where
+            'c: 'p,
+        {
+            std::future::ready(Ok(crate::result::MemoryQueryResult::new(
+                vec!["v".to_string()],
+                vec![vec![Value::I64(9)]],
+            )))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MinimalTypedTx {
+        committed: bool,
+    }
+
+    impl TypedTransaction for MinimalTypedTx {
+        type QueryResult<'t> = crate::result::MemoryQueryResult;
+
+        fn execute_refs<'t, 'p>(
+            &'t mut self,
+            _sql: &'p str,
+            params: &'p [ValueRef<'p>],
+        ) -> impl Future<Output = Result<u64>> + Send
+        where
+            't: 'p,
+        {
+            std::future::ready(Ok(params.len() as u64))
+        }
+
+        fn query_refs<'t, 'p>(
+            &'t mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+        where
+            't: 'p,
+        {
+            std::future::ready(Ok(crate::result::MemoryQueryResult::new(
+                vec!["v".to_string()],
+                vec![vec![Value::I64(11)]],
+            )))
+        }
+
+        fn commit(mut self) -> impl Future<Output = Result<()>> + Send {
+            self.committed = true;
+            std::future::ready(Ok(()))
+        }
+
+        fn rollback(self) -> impl Future<Output = Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ScriptedDynConn {
+        dirty: bool,
+        fail_sql: Option<&'static str>,
+    }
+
+    impl Connection for ScriptedDynConn {
+        fn url(&self) -> &'static str {
+            "scripted-dyn://"
+        }
+
+        fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+
+        fn mark_dirty(&mut self) {
+            self.dirty = true;
+        }
+
+        fn execute_refs<'c, 'p>(
+            &'c mut self,
+            sql: &'p str,
+            params: &'p [ValueRef<'p>],
+        ) -> BoxFuture<'p, Result<u64>>
+        where
+            'c: 'p,
+        {
+            let fail = self.fail_sql == Some(sql);
+            let len = params.len() as u64;
+            Box::pin(async move {
+                if fail {
+                    return Err(Error::query(format!("forced dyn failure on {sql}")));
+                }
+                Ok(len)
+            })
+        }
+
+        fn query_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [ValueRef<'p>],
+        ) -> BoxFuture<'p, Result<BoxQueryResult<'c>>>
+        where
+            'c: 'p,
+        {
+            Box::pin(async {
+                Ok(Box::pin(crate::result::MemoryQueryResult::new(
+                    vec!["v".to_string()],
+                    vec![vec![Value::I64(13)]],
+                )) as BoxQueryResult<'c>)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_typed_transaction_defaults_and_dyn_adapter() -> Result<()> {
+        // Default TypedTransaction methods + TypedTransactionExt
+        let mut tx = MinimalTypedTx::default();
+        assert_eq!(tx.execute("INSERT", (1i32,)).await?, 1);
+        let stmt = tx.prepare("SELECT 1").await?;
+        assert_eq!(tx.execute_prepared(&stmt, (1i32, 2i32)).await?, 2);
+        let mut qr = tx.query_prepared(&stmt, ()).await?;
+        assert_eq!(qr.fetch_one_as::<(i64,)>().await?, (11,));
+        drop(qr);
+        assert_eq!(tx.query_as::<(i64,), _>("SELECT 1", ()).await?, vec![(11,)]);
+        assert_eq!(tx.query_one_as::<(i64,), _>("SELECT 1", ()).await?, (11,));
+        assert_eq!(
+            tx.query_optional_as::<(i64,), _>("SELECT 1", ()).await?,
+            Some((11,))
+        );
+        tx.savepoint("sp1").await?;
+        tx.rollback_to_savepoint("sp1").await?;
+        tx.release_savepoint("sp1").await?;
+        tx.commit().await?;
+
+        // DynTransaction forwarding all Transaction + TransactionExt methods
+        let mut dtx: Box<dyn Transaction> =
+            Box::new(DynTransaction::new(MinimalTypedTx::default()));
+        assert_eq!(dtx.execute("INS", (1i32,)).await?, 1);
+        let stmt = dtx.prepare("SELECT 1").await?;
+        assert_eq!(dtx.execute_prepared(&stmt, (1i32,)).await?, 1);
+        let mut dqr = dtx.query_prepared(&stmt, ()).await?;
+        assert_eq!(dqr.fetch_one_as::<(i64,)>().await?, (11,));
+        drop(dqr);
+        assert_eq!(
+            dtx.query_as::<(i64,), _>("SELECT 1", ()).await?,
+            vec![(11,)]
+        );
+        assert_eq!(dtx.query_one_as::<(i64,), _>("SELECT 1", ()).await?, (11,));
+        assert_eq!(
+            dtx.query_optional_as::<(i64,), _>("SELECT 1", ()).await?,
+            Some((11,))
+        );
+        dtx.savepoint("sp_a").await?;
+        dtx.rollback_to_savepoint("sp_a").await?;
+        dtx.release_savepoint("sp_a").await?;
+        dtx.commit().await?;
+
+        let dtx_rb: Box<dyn Transaction> = Box::new(DynTransaction::new(MinimalTypedTx::default()));
+        dtx_rb.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_typed_connection_default_dirty_and_query_with_timeout() -> Result<()> {
+        #[derive(Debug)]
+        struct BareTypedConn;
+        impl TypedConnection for BareTypedConn {
+            type QueryResult<'c> = crate::result::MemoryQueryResult;
+            fn url(&self) -> &'static str {
+                "bare://"
+            }
+            fn execute_refs<'c, 'p>(
+                &'c mut self,
+                _sql: &'p str,
+                _params: &'p [ValueRef<'p>],
+            ) -> impl Future<Output = Result<u64>> + Send
+            where
+                'c: 'p,
+            {
+                std::future::ready(Ok(0))
+            }
+            fn query_refs<'c, 'p>(
+                &'c mut self,
+                sql: &'p str,
+                _params: &'p [ValueRef<'p>],
+            ) -> impl Future<Output = Result<Self::QueryResult<'c>>> + Send
+            where
+                'c: 'p,
+            {
+                let slow = sql == "SLOW";
+                async move {
+                    if slow {
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    }
+                    Ok(crate::result::MemoryQueryResult::new(
+                        vec!["v".to_string()],
+                        vec![vec![Value::I64(1)]],
+                    ))
+                }
+            }
+        }
+        let mut pure_default = BareTypedConn;
+        assert_eq!(pure_default.url(), "bare://");
+        assert_eq!(pure_default.execute("NOOP", ()).await?, 0);
+        assert!(!pure_default.is_dirty());
+        pure_default.mark_dirty();
+        pure_default.reset().await?;
+        let mut fast_qr = pure_default
+            .query_with_timeout("FAST", (), std::time::Duration::from_secs(1))
+            .await?;
+        assert_eq!(fast_qr.fetch_one_as::<(i64,)>().await?, (1,));
+        drop(fast_qr);
+        assert!(matches!(
+            pure_default
+                .query_with_timeout("SLOW", (), std::time::Duration::from_millis(10))
+                .await
+                .map_err(Error::into_kind),
+            Err(crate::ErrorKind::Cancelled(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_typed_sql_transaction_and_default_reset() -> Result<()> {
+        let mut bare = ScriptedTypedConn::default();
+        assert_eq!(bare.url(), "scripted://");
+        assert!(!bare.is_dirty());
+        bare.reset().await?;
+        bare.mark_dirty();
+        assert!(bare.is_dirty());
+        assert!(bare.reset().await.is_err());
+
+        // TypedSqlTransaction commit, prepared, savepoints, rollback, drop, error paths
+        let mut conn = ScriptedTypedConn::default();
+        let mut tx = TypedSqlTransaction::begin(&mut conn).await?;
+        assert_eq!(tx.execute("INSERT", (1i32,)).await?, 1);
+        let stmt = tx.prepare("SELECT 1").await?;
+        assert_eq!(tx.execute_prepared(&stmt, (1i32,)).await?, 1);
+        let mut qr = tx.query_prepared(&stmt, ()).await?;
+        assert_eq!(qr.fetch_one_as::<(i64,)>().await?, (9,));
+        drop(qr);
+        assert_eq!(tx.query_one_as::<(i64,), _>("SELECT 1", ()).await?, (9,));
+        tx.commit().await?;
+        assert!(!conn.is_dirty());
+
+        let tx_rb = TypedSqlTransaction::begin(&mut conn).await?;
+        tx_rb.rollback().await?;
+        assert!(!conn.is_dirty());
+
+        let tx_drop = TypedSqlTransaction::begin(&mut conn).await?;
+        drop(tx_drop);
+        assert!(conn.is_dirty());
+
+        // Commit & rollback failures mark connection dirty
+        conn.dirty = false;
+        conn.fail_sql = Some("COMMIT");
+        let tx_fail_commit = TypedSqlTransaction::begin(&mut conn).await?;
+        assert!(tx_fail_commit.commit().await.is_err());
+        assert!(conn.is_dirty());
+
+        conn.dirty = false;
+        conn.fail_sql = Some("ROLLBACK");
+        let tx_fail_rb = TypedSqlTransaction::begin(&mut conn).await?;
+        assert!(tx_fail_rb.rollback().await.is_err());
+        assert!(conn.is_dirty());
+
+        // Default TypedConnection::begin() returns DynTransaction<TypedSqlTransaction>
+        conn.dirty = false;
+        conn.fail_sql = None;
+        let dtx = conn.begin().await?;
+        dtx.commit().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sql_transaction_and_wrapper_forwarding() -> Result<()> {
+        // Default Connection::is_dirty/mark_dirty/reset/begin
+        let mut min_conn = MinimalDynConn;
+        assert!(!min_conn.is_dirty());
+        min_conn.mark_dirty();
+        min_conn.reset().await?;
+
+        let mut conn = ScriptedDynConn::default();
+        assert_eq!(conn.url(), "scripted-dyn://");
+        conn.reset().await?;
+        conn.mark_dirty();
+        assert!(conn.reset().await.is_err());
+        conn.dirty = false;
+
+        // Default MockConnection::reset clears dirty flag when no expectation is set
+        let mut mock_reset = MockConnection::new();
+        mock_reset.mark_dirty();
+        assert!(mock_reset.is_dirty());
+        mock_reset.reset().await?;
+        assert!(!mock_reset.is_dirty());
+
+        // Inherent SqlTransaction methods + commit/rollback/drop + errors
+        let mut stx = SqlTransaction::begin(&mut conn).await?;
+        assert_eq!(stx.execute("INS", (1i32,)).await?, 1);
+        let mut qr = stx.query("SEL", ()).await?;
+        assert_eq!(qr.fetch_one_as::<(i64,)>().await?, (13,));
+        drop(qr);
+        stx.commit().await?;
+        assert!(!conn.is_dirty());
+
+        let stx_rb = SqlTransaction::begin(&mut conn).await?;
+        stx_rb.rollback().await?;
+
+        let stx_drop = SqlTransaction::begin(&mut conn).await?;
+        drop(stx_drop);
+        assert!(conn.is_dirty());
+
+        conn.dirty = false;
+        conn.fail_sql = Some("COMMIT");
+        let fail_commit_tx = SqlTransaction::begin(&mut conn).await?;
+        assert!(fail_commit_tx.commit().await.is_err());
+        assert!(conn.is_dirty());
+
+        conn.dirty = false;
+        conn.fail_sql = Some("ROLLBACK");
+        let fail_rollback_tx = SqlTransaction::begin(&mut conn).await?;
+        assert!(fail_rollback_tx.rollback().await.is_err());
+        assert!(conn.is_dirty());
+
+        // Via dyn Transaction (exercises SqlTransaction::Transaction + default savepoint methods)
+        conn.dirty = false;
+        conn.fail_sql = None;
+        let mut dtx = conn.begin().await?;
+        assert_eq!(dtx.execute("INS", (1i32,)).await?, 1);
+        let stmt = dtx.prepare("SEL").await?;
+        assert_eq!(dtx.execute_prepared(&stmt, (1i32,)).await?, 1);
+        let mut qr = dtx.query_prepared(&stmt, ()).await?;
+        assert_eq!(qr.fetch_one_as::<(i64,)>().await?, (13,));
+        drop(qr);
+        assert_eq!(dtx.query_one_as::<(i64,), _>("SEL", ()).await?, (13,));
+        dtx.savepoint("sp1").await?;
+        dtx.rollback_to_savepoint("sp1").await?;
+        dtx.release_savepoint("sp1").await?;
+        dtx.commit().await?;
+
+        let dtx2 = conn.begin().await?;
+        dtx2.rollback().await?;
+
+        // Adapter forwarding for begin / is_dirty / mark_dirty / reset
+        assert_wrapper_tx_and_dirty_forwarding().await?;
+        Ok(())
+    }
+
+    async fn assert_wrapper_tx_and_dirty_forwarding() -> Result<()> {
+        let mut dyn_conn = DynConnection::new(DummyTypedConn {
+            url: "dummy://".to_string(),
+            dirty: false,
+        });
+        assert!(!dyn_conn.is_dirty());
+        dyn_conn.mark_dirty();
+        assert!(dyn_conn.is_dirty());
+        dyn_conn.reset().await?;
+        assert!(!dyn_conn.is_dirty());
+        let tx = dyn_conn.begin().await?;
+        tx.commit().await?;
+
+        let mut inner = DummyTypedConn {
+            url: "dummy-ref://".to_string(),
+            dirty: false,
+        };
+        let mut conn_ref = DynConnectionRef(&mut inner);
+        assert!(!conn_ref.is_dirty());
+        conn_ref.mark_dirty();
+        assert!(conn_ref.is_dirty());
+        conn_ref.reset().await?;
+        assert!(!conn_ref.is_dirty());
+        let tx = conn_ref.begin().await?;
+        tx.commit().await?;
+
+        let mut scoped = ScopedConnection::new(Box::new(dyn_conn), ());
+        assert!(!scoped.is_dirty());
+        scoped.mark_dirty();
+        assert!(scoped.is_dirty());
+        scoped.reset().await?;
+        let tx = scoped.begin().await?;
+        tx.commit().await?;
+
+        let mut cached = CachedMetadataConnection::new(Box::new(scoped));
+        assert!(!cached.is_dirty());
+        cached.mark_dirty();
+        assert!(cached.is_dirty());
+        cached.reset().await?;
+        let tx = cached.begin().await?;
+        tx.commit().await?;
         Ok(())
     }
 }

@@ -501,7 +501,7 @@ pub struct PostgresQueryResult<'c> {
     has_extras: bool,
     stream: Option<Pin<Box<RowStream>>>,
     active: Option<PgRowView>,
-    _borrow: PhantomData<&'c mut crate::driver::Connection>,
+    _borrow: PhantomData<&'c mut ()>,
 }
 
 impl std::fmt::Debug for PostgresQueryResult<'_> {

@@ -2,8 +2,9 @@ use crate::metadata;
 use crate::results::{MySqlColKind, MySqlQueryResult, build_schema_and_decoders};
 use futures_util::TryStreamExt;
 use rsql_driver::{
-    DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
-    TypedConnection, TypedDriver, ValueRef, may_invalidate_schema,
+    BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
+    StatementCache, Transaction, TypedConnection, TypedDriver, TypedTransaction, ValueRef,
+    may_invalidate_schema, validate_savepoint_name,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlx::mysql::{MySqlArguments, MySqlConnectOptions};
@@ -46,6 +47,260 @@ pub struct Connection {
     url: String,
     inner: Option<MySqlConnection>,
     statement_cache: StatementCache<String, CachedMySqlStatement>,
+    dirty: bool,
+}
+
+/// Driver-native `MySQL` transaction wrapping `sqlx::Transaction<'c, sqlx::MySql>`.
+///
+/// Dropping a [`MySqlTransaction`] without calling [`commit`](TypedTransaction::commit) or
+/// [`rollback`](TypedTransaction::rollback) queues an automatic rollback on the underlying
+/// `sqlx::MySqlConnection` and synchronously marks the parent [`Connection`] dirty so
+/// [`PooledConnection`](rsql_driver::PooledConnection) completes cleanup or evicts it on return.
+#[derive(Debug)]
+pub struct MySqlTransaction<'c> {
+    tx: Option<sqlx::Transaction<'c, sqlx::MySql>>,
+    statement_cache: &'c mut StatementCache<String, CachedMySqlStatement>,
+    dirty: &'c mut bool,
+    finished: bool,
+}
+
+impl Drop for MySqlTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self.dirty = true;
+        }
+    }
+}
+
+impl<'c> MySqlTransaction<'c> {
+    fn conn_mut(&mut self) -> Result<&mut MySqlConnection> {
+        self.tx
+            .as_deref_mut()
+            .ok_or_else(|| Error::connection("MySQL transaction is already finished"))
+    }
+
+    fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, sqlx::MySql>> {
+        self.tx
+            .take()
+            .ok_or_else(|| Error::connection("MySQL transaction is already finished"))
+    }
+
+    async fn exec_raw(&mut self, sql: &str) -> Result<u64> {
+        let conn = self.conn_mut()?;
+        let res = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(conn)
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        Ok(res.rows_affected())
+    }
+}
+
+impl TypedTransaction for MySqlTransaction<'_> {
+    type QueryResult<'t>
+        = MySqlQueryResult<'t>
+    where
+        Self: 't;
+
+    async fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
+        let sql_str = self.statement_cache.get(sql).map_or_else(
+            || AssertSqlSafe(sql).into_sql_str(),
+            |cached| cached.sql.clone(),
+        );
+        let args = bind_mysql_params(params)?;
+        let conn = self.conn_mut()?;
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+            if params.is_empty() {
+                let res = sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(conn)
+                    .await
+                    .map_err(|error| map_sqlx_error(&error))?;
+                return Ok(res.rows_affected());
+            }
+        }
+        let rows = sqlx::query_with(sql_str, args)
+            .persistent(!invalidates)
+            .execute(conn)
+            .await
+            .map_err(|error| map_sqlx_error(&error))?
+            .rows_affected();
+        Ok(rows)
+    }
+
+    async fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        let cached = self.statement_cache.get(sql).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (entry.sql, Some((entry.schema, entry.decoders))),
+            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        };
+        let conn = self.conn_mut()?;
+        query_on_conn(conn, sql_str, params, meta).await
+    }
+
+    async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
+    where
+        't: 'p,
+    {
+        if let Some(cached) = self.statement_cache.get(sql) {
+            return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
+        }
+
+        let sql_str = AssertSqlSafe(sql).into_sql_str();
+        let conn = self.conn_mut()?;
+        let desc = conn
+            .describe(sql_str.clone())
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        let (schema, decoders) = build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
+
+        self.statement_cache.insert(
+            sql.to_string(),
+            CachedMySqlStatement {
+                sql: sql_str,
+                schema: Arc::clone(&schema),
+                decoders,
+            },
+        );
+
+        Ok(Statement::new(sql, schema))
+    }
+
+    async fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        self.execute_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        let effective = stmt.effective_sql();
+        let cached = self.statement_cache.get(effective).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (entry.sql, Some((entry.schema, entry.decoders))),
+            None => (
+                AssertSqlSafe(effective).into_sql_str(),
+                if stmt.schema().is_empty() {
+                    None
+                } else {
+                    Some((Arc::clone(stmt.schema()), Arc::from([])))
+                },
+            ),
+        };
+        let conn = self.conn_mut()?;
+        query_on_conn(conn, sql_str, params, meta).await
+    }
+
+    async fn savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        let _ = self.exec_raw(&format!("SAVEPOINT {name}")).await?;
+        Ok(())
+    }
+
+    async fn release_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        let _ = self.exec_raw(&format!("RELEASE SAVEPOINT {name}")).await?;
+        Ok(())
+    }
+
+    async fn rollback_to_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        let _ = self
+            .exec_raw(&format!("ROLLBACK TO SAVEPOINT {name}"))
+            .await?;
+        Ok(())
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.commit().await {
+            *self.dirty = true;
+            return Err(map_sqlx_error(&error));
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.rollback().await {
+            *self.dirty = true;
+            return Err(map_sqlx_error(&error));
+        }
+        Ok(())
+    }
+}
+
+async fn query_on_conn<'c>(
+    conn: &'c mut MySqlConnection,
+    sql: SqlStr,
+    params: &[ValueRef<'_>],
+    cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
+) -> Result<MySqlQueryResult<'c>> {
+    let args = bind_mysql_params(params)?;
+    let mut stream = sqlx::query_with(sql, args).fetch(conn);
+    if cached.as_ref().is_some_and(|c| !c.1.is_empty())
+        && let Some((schema, decoders)) = cached
+    {
+        return Ok(MySqlQueryResult::new(schema, decoders, None, Some(stream)));
+    }
+    let first_row = stream
+        .try_next()
+        .await
+        .map_err(|error| map_sqlx_error(&error))?;
+
+    if let Some(row) = first_row {
+        let (schema, decoders) = build_schema_and_decoders(row.columns(), None);
+        Ok(MySqlQueryResult::new(
+            schema,
+            decoders,
+            Some(row),
+            Some(stream),
+        ))
+    } else {
+        let (schema, decoders) = cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+        Ok(MySqlQueryResult::new(schema, decoders, None, None))
+    }
 }
 
 impl Connection {
@@ -64,6 +319,25 @@ impl Connection {
             url: url.to_string(),
             inner: Some(connection),
             statement_cache: StatementCache::default(),
+            dirty: false,
+        })
+    }
+
+    /// Starts a zero-boxing driver-native [`MySqlTransaction`] backed by `sqlx::Transaction`.
+    ///
+    /// # Errors
+    /// Returns an error if the connection is closed or starting the transaction fails.
+    pub async fn begin_transaction(&mut self) -> Result<MySqlTransaction<'_>> {
+        let conn = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("MySQL connection is closed"))?;
+        let tx = conn.begin().await.map_err(|error| map_sqlx_error(&error))?;
+        Ok(MySqlTransaction {
+            tx: Some(tx),
+            statement_cache: &mut self.statement_cache,
+            dirty: &mut self.dirty,
+            finished: false,
         })
     }
 
@@ -84,32 +358,8 @@ impl Connection {
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
     ) -> Result<MySqlQueryResult<'c>> {
-        let args = bind_mysql_params(params)?;
         let conn = self.conn_mut()?;
-        let mut stream = sqlx::query_with(sql, args).fetch(conn);
-        if cached.as_ref().is_some_and(|c| !c.1.is_empty())
-            && let Some((schema, decoders)) = cached
-        {
-            return Ok(MySqlQueryResult::new(schema, decoders, None, Some(stream)));
-        }
-        let first_row = stream
-            .try_next()
-            .await
-            .map_err(|error| map_sqlx_error(&error))?;
-
-        if let Some(row) = first_row {
-            let (schema, decoders) = build_schema_and_decoders(row.columns(), None);
-            Ok(MySqlQueryResult::new(
-                schema,
-                decoders,
-                Some(row),
-                Some(stream),
-            ))
-        } else {
-            let (schema, decoders) =
-                cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
-            Ok(MySqlQueryResult::new(schema, decoders, None, None))
-        }
+        query_on_conn(conn, sql, params, cached).await
     }
 }
 
@@ -142,6 +392,13 @@ impl TypedConnection for Connection {
             conn.clear_cached_statements()
                 .await
                 .map_err(|error| map_sqlx_error(&error))?;
+            if params.is_empty() {
+                let res = sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(conn)
+                    .await
+                    .map_err(|error| map_sqlx_error(&error))?;
+                return Ok(res.rows_affected());
+            }
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
@@ -245,6 +502,28 @@ impl TypedConnection for Connection {
             .await
             .map_err(|error| map_sqlx_error(&error))?;
         Ok(res.rows_affected())
+    }
+
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = self.begin_transaction().await?;
+            Ok(Box::new(DynTransaction::new(tx)) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        let conn = self.conn_mut()?;
+        conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
+        self.dirty = false;
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -418,6 +697,7 @@ mod tests {
             url: "mysql://user:pass@localhost:3306/testdb".to_string(),
             inner: None,
             statement_cache: StatementCache::default(),
+            dirty: false,
         }
     }
 
@@ -654,6 +934,17 @@ mod tests {
             conn.query_prepared_refs(&prepared, &[])
                 .await
                 .map_err(Error::into_kind),
+            Err(RsqlErrorKind::Connection(_))
+        ));
+        assert!(!conn.is_dirty());
+        conn.mark_dirty();
+        assert!(conn.is_dirty());
+        assert!(matches!(
+            conn.begin().await.map_err(Error::into_kind),
+            Err(RsqlErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.reset().await.map_err(Error::into_kind),
             Err(RsqlErrorKind::Connection(_))
         ));
         Ok(())

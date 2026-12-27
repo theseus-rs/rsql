@@ -11,5 +11,5 @@ mod driver;
 pub(crate) mod metadata;
 mod results;
 
-pub use driver::{Connection, Driver};
+pub use driver::{Connection, Driver, MySqlTransaction};
 pub use results::{MySqlQueryResult, MySqlRowView};

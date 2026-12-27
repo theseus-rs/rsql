@@ -46,9 +46,104 @@ async fn test_sqlserver_driver() -> anyhow::Result<()> {
     test_connection_interface(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
     test_typed_connection_and_params(&database_url).await?;
+    test_sqlserver_transactions(&database_url).await?;
 
     container.stop().await?;
     container.rm().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn test_sqlserver_transactions(database_url: &str) -> anyhow::Result<()> {
+    use rsql_driver::{
+        TransactionExt, TypedConnection, TypedConnectionExt, TypedDriver, TypedTransactionExt,
+    };
+
+    let mut conn = TypedDriver::connect(&rsql_driver_sqlserver::Driver, database_url).await?;
+    let _ = conn
+        .execute(
+            "CREATE TABLE tx_items (id INT PRIMARY KEY, name VARCHAR(50))",
+            (),
+        )
+        .await?;
+
+    test_sqlserver_tx_commit_and_savepoint(&mut conn).await?;
+
+    // Explicit rollback via dyn Transaction
+    let mut dtx = conn.begin().await?;
+    let _ = dtx
+        .execute(
+            "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+            (3i32, "rb"),
+        )
+        .await?;
+    dtx.rollback().await?;
+    assert!(!conn.is_dirty());
+
+    // Drop uncommitted transaction -> dirty -> reset rolls back via @@TRANCOUNT
+    let mut dropped_tx = conn.begin_transaction().await?;
+    let _ = dropped_tx
+        .execute(
+            "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+            (4i32, "drop"),
+        )
+        .await?;
+    drop(dropped_tx);
+    assert!(conn.is_dirty());
+    conn.mark_dirty();
+    conn.reset().await?;
+    assert!(!conn.is_dirty());
+
+    let rows: Vec<(i32, String)> = conn
+        .query_as("SELECT id, name FROM tx_items ORDER BY id", ())
+        .await?;
+    assert_eq!(rows, vec![(1, "committed".to_string())]);
+    conn.close().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn test_sqlserver_tx_commit_and_savepoint(
+    conn: &mut rsql_driver_sqlserver::Connection,
+) -> anyhow::Result<()> {
+    use rsql_driver::{TypedConnection, TypedTransaction, TypedTransactionExt};
+
+    let mut tx = conn.begin_transaction().await?;
+    let ins_stmt = tx
+        .prepare("INSERT INTO tx_items (id, name) VALUES (?, ?)")
+        .await?;
+    assert_eq!(
+        tx.execute_prepared(&ins_stmt, (1i32, "committed")).await?,
+        1
+    );
+
+    let sel_stmt = tx.prepare("SELECT name FROM tx_items WHERE id = ?").await?;
+    let mut pqr = tx.query_prepared(&sel_stmt, (1i32,)).await?;
+    assert_eq!(
+        pqr.next()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("row"))?
+            .get_str(0)?,
+        Some("committed")
+    );
+    drop(pqr);
+
+    tx.savepoint("sp1").await?;
+    let _ = tx
+        .execute(
+            "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+            (2i32, "sp"),
+        )
+        .await?;
+    tx.rollback_to_savepoint("sp1").await?;
+    tx.release_savepoint("sp1").await?;
+    assert!(tx.savepoint("").await.is_err());
+    assert!(tx.rollback_to_savepoint("").await.is_err());
+    assert!(tx.release_savepoint("").await.is_err());
+    let count: (i32,) = tx.query_one_as("SELECT COUNT(*) FROM tx_items", ()).await?;
+    assert_eq!(count, (1,));
+    tx.commit().await?;
+    assert!(!conn.is_dirty());
     Ok(())
 }
 

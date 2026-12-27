@@ -3,9 +3,9 @@ use crate::results::{SqliteDeclaredKind, SqliteQueryResult, build_schema_and_dec
 use file_type::FileType;
 use futures_util::TryStreamExt;
 use rsql_driver::{
-    DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
-    StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
-    default_match_statement, may_invalidate_schema,
+    BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
+    StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver, TypedTransaction,
+    UrlExtension, ValueRef, default_match_statement, may_invalidate_schema,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, SQLiteDialect};
@@ -54,6 +54,215 @@ pub struct Connection {
     url: String,
     inner: Option<SqliteConnection>,
     statement_cache: StatementCache<String, CachedSqliteStatement>,
+    dirty: bool,
+}
+
+/// Driver-native `SQLite` transaction wrapping `sqlx::Transaction<'c, sqlx::Sqlite>`.
+///
+/// Dropping a [`SqliteTransaction`] without calling [`commit`](TypedTransaction::commit) or
+/// [`rollback`](TypedTransaction::rollback) queues an automatic rollback on the underlying
+/// `sqlx::SqliteConnection` and synchronously marks the parent [`Connection`] dirty so
+/// [`PooledConnection`](rsql_driver::PooledConnection) completes cleanup or evicts it on return.
+#[derive(Debug)]
+pub struct SqliteTransaction<'c> {
+    tx: Option<sqlx::Transaction<'c, sqlx::Sqlite>>,
+    statement_cache: &'c mut StatementCache<String, CachedSqliteStatement>,
+    dirty: &'c mut bool,
+    finished: bool,
+}
+
+impl Drop for SqliteTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self.dirty = true;
+        }
+    }
+}
+
+impl<'c> SqliteTransaction<'c> {
+    fn conn_mut(&mut self) -> Result<&mut SqliteConnection> {
+        self.tx
+            .as_deref_mut()
+            .ok_or_else(|| Error::connection("SQLite transaction is already finished"))
+    }
+
+    fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, sqlx::Sqlite>> {
+        self.tx
+            .take()
+            .ok_or_else(|| Error::connection("SQLite transaction is already finished"))
+    }
+}
+
+impl TypedTransaction for SqliteTransaction<'_> {
+    type QueryResult<'t>
+        = SqliteQueryResult<'t>
+    where
+        Self: 't;
+
+    async fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
+        let sql_str = self.statement_cache.get(sql).map_or_else(
+            || AssertSqlSafe(sql).into_sql_str(),
+            |cached| cached.sql.clone(),
+        );
+        let args = bind_sqlite_params(params)?;
+        let conn = self.conn_mut()?;
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        }
+        let rows = sqlx::query_with(sql_str, args)
+            .persistent(!invalidates)
+            .execute(conn)
+            .await
+            .map_err(|error| map_sqlx_error(&error))?
+            .rows_affected();
+        Ok(rows)
+    }
+
+    async fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        let cached = self.statement_cache.get(sql).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
+            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        };
+        let conn = self.conn_mut()?;
+        query_on_conn(conn, sql_str, params, meta).await
+    }
+
+    async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
+    where
+        't: 'p,
+    {
+        if let Some(cached) = self.statement_cache.get(sql) {
+            return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
+        }
+
+        let sql_str = AssertSqlSafe(sql).into_sql_str();
+        let conn = self.conn_mut()?;
+        let desc = conn
+            .describe(sql_str.clone())
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+        let (schema, declared) = build_schema_and_declared(desc.columns(), Some(&desc.nullable));
+
+        self.statement_cache.insert(
+            sql.to_string(),
+            CachedSqliteStatement {
+                sql: sql_str,
+                schema: Arc::clone(&schema),
+                declared,
+            },
+        );
+
+        Ok(Statement::new(sql, schema))
+    }
+
+    async fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        self.execute_refs(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        let effective = stmt.effective_sql();
+        let cached = self.statement_cache.get(effective).cloned();
+        let (sql_str, meta) = match cached {
+            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
+            None => (
+                AssertSqlSafe(effective).into_sql_str(),
+                if stmt.schema().is_empty() {
+                    None
+                } else {
+                    Some((Arc::clone(stmt.schema()), Arc::from([])))
+                },
+            ),
+        };
+        let conn = self.conn_mut()?;
+        query_on_conn(conn, sql_str, params, meta).await
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.commit().await {
+            *self.dirty = true;
+            return Err(map_sqlx_error(&error));
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.rollback().await {
+            *self.dirty = true;
+            return Err(map_sqlx_error(&error));
+        }
+        Ok(())
+    }
+}
+
+async fn query_on_conn<'c>(
+    conn: &'c mut SqliteConnection,
+    sql: SqlStr,
+    params: &[ValueRef<'_>],
+    cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
+) -> Result<SqliteQueryResult<'c>> {
+    let args = bind_sqlite_params(params)?;
+    let mut stream = sqlx::query_with(sql, args).fetch(conn);
+    if cached.as_ref().is_some_and(|c| !c.1.is_empty())
+        && let Some((schema, declared)) = cached
+    {
+        return Ok(SqliteQueryResult::new(schema, declared, None, Some(stream)));
+    }
+    let first_row = stream
+        .try_next()
+        .await
+        .map_err(|error| map_sqlx_error(&error))?;
+
+    if let Some(row) = first_row {
+        let (schema, declared) = build_schema_and_declared(row.columns(), None);
+        Ok(SqliteQueryResult::new(
+            schema,
+            declared,
+            Some(row),
+            Some(stream),
+        ))
+    } else {
+        let (schema, declared) = cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+        Ok(SqliteQueryResult::new(schema, declared, None, None))
+    }
 }
 
 impl Connection {
@@ -83,6 +292,25 @@ impl Connection {
             url: url.to_string(),
             inner: Some(connection),
             statement_cache: StatementCache::default(),
+            dirty: false,
+        })
+    }
+
+    /// Starts a zero-boxing driver-native [`SqliteTransaction`] backed by `sqlx::Transaction`.
+    ///
+    /// # Errors
+    /// Returns an error if the connection is closed or starting the transaction fails.
+    pub async fn begin_transaction(&mut self) -> Result<SqliteTransaction<'_>> {
+        let conn = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("SQLite connection is closed"))?;
+        let tx = conn.begin().await.map_err(|error| map_sqlx_error(&error))?;
+        Ok(SqliteTransaction {
+            tx: Some(tx),
+            statement_cache: &mut self.statement_cache,
+            dirty: &mut self.dirty,
+            finished: false,
         })
     }
 
@@ -101,32 +329,8 @@ impl Connection {
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
     ) -> Result<SqliteQueryResult<'c>> {
-        let args = bind_sqlite_params(params)?;
         let conn = self.conn_mut()?;
-        let mut stream = sqlx::query_with(sql, args).fetch(conn);
-        if cached.as_ref().is_some_and(|c| !c.1.is_empty())
-            && let Some((schema, declared)) = cached
-        {
-            return Ok(SqliteQueryResult::new(schema, declared, None, Some(stream)));
-        }
-        let first_row = stream
-            .try_next()
-            .await
-            .map_err(|error| map_sqlx_error(&error))?;
-
-        if let Some(row) = first_row {
-            let (schema, declared) = build_schema_and_declared(row.columns(), None);
-            Ok(SqliteQueryResult::new(
-                schema,
-                declared,
-                Some(row),
-                Some(stream),
-            ))
-        } else {
-            let (schema, declared) =
-                cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
-            Ok(SqliteQueryResult::new(schema, declared, None, None))
-        }
+        query_on_conn(conn, sql, params, cached).await
     }
 }
 
@@ -262,6 +466,28 @@ impl TypedConnection for Connection {
             .await
             .map_err(|error| map_sqlx_error(&error))?;
         Ok(res.rows_affected())
+    }
+
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = self.begin_transaction().await?;
+            Ok(Box::new(DynTransaction::new(tx)) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        let conn = self.conn_mut()?;
+        conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
+        self.dirty = false;
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -988,6 +1214,154 @@ mod test {
         ));
 
         conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_transaction_savepoint_drop_rollback_and_pool_hygiene() -> Result<()> {
+        use rsql_driver::{
+            Pool, PoolConfig, TransactionExt, TypedConnection, TypedConnectionExt, TypedDriver,
+            TypedTransaction, TypedTransactionExt,
+        };
+
+        let pool = Pool::new(
+            Driver,
+            DATABASE_URL,
+            PoolConfig {
+                max_connections: 1,
+                ..Default::default()
+            },
+        );
+
+        let mut conn = pool.get().await?;
+        let _ = conn
+            .execute(
+                "CREATE TABLE tx_items (id INTEGER PRIMARY KEY, name TEXT)",
+                (),
+            )
+            .await?;
+
+        // Commit via zero-boxing TypedTransaction
+        let mut tx = conn.begin_transaction().await?;
+        let stmt = tx
+            .prepare("INSERT INTO tx_items (id, name) VALUES (?, ?)")
+            .await?;
+        // Second prepare hits statement_cache
+        let _stmt_cached = tx
+            .prepare("INSERT INTO tx_items (id, name) VALUES (?, ?)")
+            .await?;
+        assert_eq!(tx.execute_prepared(&stmt, (1i64, "committed")).await?, 1);
+
+        // Prepared SELECT (cached), DDL invalidation inside tx, and external uncached Statements
+        exercise_sqlite_tx_ddl_and_external_statements(&mut tx).await?;
+
+        // Savepoint rollback inside transaction
+        tx.savepoint("sp1").await?;
+        let _ = tx
+            .execute(
+                "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+                (2i64, "sp"),
+            )
+            .await?;
+        tx.rollback_to_savepoint("sp1").await?;
+        tx.release_savepoint("sp1").await?;
+
+        let count: (i64,) = tx.query_one_as("SELECT COUNT(*) FROM tx_items", ()).await?;
+        assert_eq!(count, (1,));
+        tx.commit().await?;
+        assert!(!conn.is_dirty());
+
+        // Explicit mark_dirty + reset
+        conn.mark_dirty();
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        // Explicit rollback via dyn Transaction
+        let mut dtx = conn.begin().await?;
+        let _ = dtx
+            .execute(
+                "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+                (3i64, "rolled_back"),
+            )
+            .await?;
+        dtx.rollback().await?;
+        assert!(!conn.is_dirty());
+
+        // Drop uncommitted transaction without commit/rollback, then return to pool
+        let mut dropped_tx = conn.begin_transaction().await?;
+        let _ = dropped_tx
+            .execute(
+                "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+                (4i64, "uncommitted"),
+            )
+            .await?;
+        drop(dropped_tx);
+        assert!(conn.is_dirty());
+        drop(conn);
+
+        // Next checkout from the pool must observe rolled-back state on a clean connection
+        let mut conn2 = pool.get().await?;
+        assert!(!conn2.is_dirty());
+        let rows: Vec<(i64, String)> = conn2
+            .query_as("SELECT id, name FROM tx_items ORDER BY id", ())
+            .await?;
+        assert_eq!(rows, vec![(1, "committed".to_string())]);
+        drop(conn2);
+        pool.close_idle().await;
+
+        let mut closed_conn = TypedDriver::connect(&Driver, DATABASE_URL).await?;
+        closed_conn.close().await?;
+        assert!(closed_conn.begin_transaction().await.is_err());
+        Ok(())
+    }
+
+    async fn exercise_sqlite_tx_ddl_and_external_statements(
+        tx: &mut super::SqliteTransaction<'_>,
+    ) -> Result<()> {
+        use rsql_driver::{
+            Error, ResultSchema, Row, Statement, TypedTransaction, TypedTransactionExt,
+        };
+
+        let sel_stmt = tx.prepare("SELECT name FROM tx_items WHERE id = ?").await?;
+        let mut pqr = tx.query_prepared(&sel_stmt, (1i64,)).await?;
+        let prow = pqr.next().await?.ok_or_else(|| Error::io("missing row"))?;
+        assert_eq!(prow.get_str(0)?, Some("committed"));
+        drop(pqr);
+        let mut cqr = tx
+            .query("SELECT name FROM tx_items WHERE id = ?", (1i64,))
+            .await?;
+        let crow = cqr.next().await?.ok_or_else(|| Error::io("missing row"))?;
+        assert_eq!(crow.get_str(0)?, Some("committed"));
+        drop(cqr);
+        assert!(
+            tx.prepare("SELECT * FROM no_such_sqlite_tx_tbl")
+                .await
+                .is_err()
+        );
+        assert!(tx.execute("INVALID SQL SYNTAX", ()).await.is_err());
+        let _ = tx
+            .execute("CREATE TEMP TABLE tx_ddl_tmp (x INTEGER)", ())
+            .await?;
+        let _ = tx.execute("DROP TABLE tx_ddl_tmp", ()).await?;
+        let ext_schema = Statement::new(
+            "SELECT name FROM tx_items WHERE id = ?",
+            ResultSchema::from_names(["name"]),
+        );
+        let mut ext_qr = tx.query_prepared(&ext_schema, (999i64,)).await?;
+        assert!(ext_qr.next().await?.is_none());
+        drop(ext_qr);
+        let ext_empty = Statement::new(
+            "SELECT id FROM tx_items WHERE id = ?",
+            ResultSchema::empty(),
+        );
+        let mut ext_qr2 = tx.query_prepared(&ext_empty, (1i64,)).await?;
+        let erow = ext_qr2
+            .next()
+            .await?
+            .ok_or_else(|| Error::io("missing row"))?;
+        assert_eq!(erow.get_i64(0)?, Some(1));
+        drop(ext_qr2);
         Ok(())
     }
 }

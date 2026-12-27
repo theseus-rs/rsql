@@ -35,9 +35,155 @@ async fn test_mysql_driver() -> anyhow::Result<()> {
 
     test_connection_interface(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
+    test_mysql_transactions(&database_url).await?;
 
     container.stop().await?;
     container.rm().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn test_mysql_transactions(database_url: &str) -> anyhow::Result<()> {
+    use rsql_driver::{
+        TransactionExt, TypedConnection, TypedConnectionExt, TypedDriver, TypedTransactionExt,
+    };
+
+    let mut conn = TypedDriver::connect(&rsql_driver_mysql::Driver, database_url).await?;
+    let _ = conn
+        .execute(
+            "CREATE TABLE tx_items (id INT PRIMARY KEY, name VARCHAR(50)) ENGINE=InnoDB",
+            (),
+        )
+        .await?;
+
+    test_mysql_tx_commit_and_savepoint(&mut conn).await?;
+
+    // Explicit rollback via dyn Transaction
+    let mut dtx = conn.begin().await?;
+    let _ = dtx
+        .execute(
+            "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+            (3i32, "rb"),
+        )
+        .await?;
+    dtx.rollback().await?;
+    assert!(!conn.is_dirty());
+
+    // Drop uncommitted transaction -> dirty -> reset recovers cleanly
+    let mut dropped_tx = conn.begin_transaction().await?;
+    let _ = dropped_tx
+        .execute(
+            "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+            (4i32, "drop"),
+        )
+        .await?;
+    drop(dropped_tx);
+    assert!(conn.is_dirty());
+    conn.mark_dirty();
+    conn.reset().await?;
+    assert!(!conn.is_dirty());
+
+    let rows: Vec<(i32, String)> = conn
+        .query_as("SELECT id, name FROM tx_items ORDER BY id", ())
+        .await?;
+    assert_eq!(rows, vec![(1, "committed".to_string())]);
+    conn.close().await?;
+    assert!(conn.begin_transaction().await.is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn test_mysql_tx_commit_and_savepoint(
+    conn: &mut rsql_driver_mysql::Connection,
+) -> anyhow::Result<()> {
+    use rsql_driver::{Row, TypedConnection, TypedTransaction, TypedTransactionExt};
+
+    let mut tx = conn.begin_transaction().await?;
+    let ins_stmt = tx
+        .prepare("INSERT INTO tx_items (id, name) VALUES (?, ?)")
+        .await?;
+    let _ins_cached = tx
+        .prepare("INSERT INTO tx_items (id, name) VALUES (?, ?)")
+        .await?;
+    assert_eq!(
+        tx.execute_prepared(&ins_stmt, (1i32, "committed")).await?,
+        1
+    );
+
+    let sel_stmt = tx.prepare("SELECT name FROM tx_items WHERE id = ?").await?;
+    let mut pqr = tx.query_prepared(&sel_stmt, (1i32,)).await?;
+    assert_eq!(
+        pqr.next()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("row"))?
+            .get_str(0)?,
+        Some("committed")
+    );
+    drop(pqr);
+    let mut cqr = tx
+        .query("SELECT name FROM tx_items WHERE id = ?", (1i32,))
+        .await?;
+    assert!(cqr.next().await?.is_some());
+    drop(cqr);
+
+    let _ = tx
+        .execute("CREATE TEMPORARY TABLE mysql_tx_ddl (x INT)", ())
+        .await?;
+    let _ = tx.execute("DROP TEMPORARY TABLE mysql_tx_ddl", ()).await?;
+
+    test_mysql_tx_external_statements(&mut tx).await?;
+
+    tx.savepoint("sp1").await?;
+    let _ = tx
+        .execute(
+            "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+            (2i32, "sp"),
+        )
+        .await?;
+    tx.rollback_to_savepoint("sp1").await?;
+    tx.release_savepoint("sp1").await?;
+    let count: (i64,) = tx.query_one_as("SELECT COUNT(*) FROM tx_items", ()).await?;
+    assert_eq!(count, (1,));
+    tx.commit().await?;
+    assert!(!conn.is_dirty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn test_mysql_tx_external_statements(
+    tx: &mut rsql_driver_mysql::MySqlTransaction<'_>,
+) -> anyhow::Result<()> {
+    use rsql_driver::{ResultSchema, Row, Statement, TypedTransaction, TypedTransactionExt};
+
+    assert!(
+        tx.prepare("SELECT * FROM no_such_mysql_tx_tbl")
+            .await
+            .is_err()
+    );
+    assert!(tx.execute("INVALID SQL SYNTAX", ()).await.is_err());
+
+    let ext_schema = Statement::new(
+        "SELECT name FROM tx_items WHERE id = ?",
+        ResultSchema::from_names(["name"]),
+    );
+    let mut ext_qr = tx.query_prepared(&ext_schema, (999i32,)).await?;
+    assert!(ext_qr.next().await?.is_none());
+    drop(ext_qr);
+
+    let ext_empty = Statement::new(
+        "SELECT id FROM tx_items WHERE id = ?",
+        ResultSchema::empty(),
+    );
+    let mut ext_qr2 = tx.query_prepared(&ext_empty, (1i32,)).await?;
+    assert_eq!(
+        ext_qr2
+            .next()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("row"))?
+            .get_i32(0)?,
+        Some(1)
+    );
+    drop(ext_qr2);
     Ok(())
 }
 

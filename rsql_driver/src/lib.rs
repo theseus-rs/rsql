@@ -36,9 +36,10 @@ pub use columnar::{
 };
 pub use connection::{
     BoxFuture, CachedMetadataConnection, Connection, ConnectionExt, DynConnection,
-    DynConnectionRef, MockConnection, ScopedConnection, SqlTransaction, StatementMetadata,
-    Transaction, TypedConnection, TypedConnectionExt, convert_to_at_placeholders,
-    convert_to_numbered_placeholders,
+    DynConnectionRef, DynTransaction, MockConnection, ScopedConnection, SqlTransaction,
+    StatementMetadata, Transaction, TransactionExt, TypedConnection, TypedConnectionExt,
+    TypedSqlTransaction, TypedTransaction, TypedTransactionExt, convert_to_at_placeholders,
+    convert_to_numbered_placeholders, validate_savepoint_name,
 };
 #[cfg(feature = "sql-parse")]
 pub use connection::{default_match_statement, is_read_only_sql};
@@ -46,7 +47,7 @@ pub use driver::{Driver, DynDriver, MockDriver, TypedDriver};
 pub use driver_manager::DriverManager;
 pub use error::{Error, ErrorKind, Result};
 pub use metadata::{Catalog, Column, ForeignKey, Index, Metadata, PrimaryKey, Schema, Table, View};
-pub use pool::{DynPool, Pool, PoolConfig, PoolStats, PooledConnection};
+pub use pool::{DynPool, Pool, PoolConfig, PoolStats, PoolableConnection, PooledConnection};
 pub use result::{
     BoxQueryResult, ChannelQueryResult, LimitQueryResult, MemoryQueryResult, MemoryRow,
     QueryResult, QueryResultExt, SingleChunkQueryResult, TypedQueryResult,

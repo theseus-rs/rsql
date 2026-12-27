@@ -11,6 +11,8 @@ mod driver;
 mod local;
 mod results;
 
-pub use driver::{Connection, Driver};
-pub use local::{LocalConnection, LocalQueryResult, LocalRusqliteRow, LocalStatement};
+pub use driver::{Connection, Driver, RusqliteTransaction};
+pub use local::{
+    LocalConnection, LocalQueryResult, LocalRusqliteRow, LocalStatement, LocalTransaction,
+};
 pub use results::RusqliteQueryResult;
