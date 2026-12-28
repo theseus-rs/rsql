@@ -661,7 +661,7 @@ fn decode_array_value<'r, T>(
     to_value: impl Fn(T) -> Value,
 ) -> Result<Value>
 where
-    Vec<T>: Decode<'r, sqlx::Postgres>,
+    Vec<Option<T>>: Decode<'r, sqlx::Postgres>,
 {
     decode_array_try_value(row, index, |item| Ok(to_value(item)))
 }
@@ -672,13 +672,16 @@ fn decode_array_try_value<'r, T>(
     to_value: impl Fn(T) -> Result<Value>,
 ) -> Result<Value>
 where
-    Vec<T>: Decode<'r, sqlx::Postgres>,
+    Vec<Option<T>>: Decode<'r, sqlx::Postgres>,
 {
-    match decode_opt::<Vec<T>>(row, index)? {
+    match decode_opt::<Vec<Option<T>>>(row, index)? {
         Some(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(to_value(item)?);
+                match item {
+                    Some(val) => out.push(to_value(val)?),
+                    None => out.push(Value::Null),
+                }
             }
             Ok(Value::Array(out))
         }

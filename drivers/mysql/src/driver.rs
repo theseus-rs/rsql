@@ -341,6 +341,22 @@ fn bind_mysql_params(params: &[ValueRef<'_>]) -> Result<MySqlArguments> {
                 .unwrap_or_default();
                 args.add(chrono::NaiveDateTime::new(d, t))
             }
+            ValueRef::Timestamp(ts) => {
+                let nanos = u32::try_from(ts.subsec_nanosecond()).map_err(|error| {
+                    Error::conversion(format!("invalid timestamp nanos: {error}"))
+                })?;
+                let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(ts.as_second(), nanos)
+                    .ok_or_else(|| {
+                        Error::conversion(format!("timestamp out of chrono range: {ts}"))
+                    })?;
+                args.add(utc)
+            }
+            ValueRef::Map(_) | ValueRef::Array(_) => {
+                let json = serde_json::to_string(value).map_err(|error| {
+                    Error::conversion(format!("invalid JSON parameter: {error}"))
+                })?;
+                args.add(json)
+            }
             other => args.add(other.to_string()),
         };
         bind_res.map_err(|error| Error::io(error.to_string()))?;
@@ -539,6 +555,11 @@ mod tests {
             ValueRef::Date(jiff::civil::date(2024, 6, 15)),
             ValueRef::Time(jiff::civil::time(12, 34, 56, 789_000_000)),
             ValueRef::DateTime(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000)),
+            ValueRef::Timestamp(
+                jiff::tz::Offset::UTC
+                    .to_timestamp(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000))
+                    .map_err(|e| Error::conversion(e.to_string()))?,
+            ),
             ValueRef::Uuid(sqlx::types::Uuid::nil()),
             ValueRef::Array(&array_items),
             json_map.as_ref(),

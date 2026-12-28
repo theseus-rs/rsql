@@ -620,11 +620,14 @@ pub(crate) fn decode_extra_value(
         PgColKind::TimeArray => decode_array_value(row, idx, Value::Time)?,
         PgColKind::TimetzArray => decode_array_value(row, idx, |t: RawPgTimeTz| Value::Time(t.0))?,
         PgColKind::TimestampArray => decode_array_value(row, idx, Value::DateTime)?,
-        PgColKind::TimestamptzArray => match decode_opt::<Vec<SystemTime>>(row, idx)? {
+        PgColKind::TimestamptzArray => match decode_opt::<Vec<Option<SystemTime>>>(row, idx)? {
             Some(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(Value::DateTime(system_time_to_datetime(item)?));
+                    match item {
+                        Some(val) => out.push(Value::DateTime(system_time_to_datetime(val)?)),
+                        None => out.push(Value::Null),
+                    }
                 }
                 Value::Array(out)
             }
@@ -650,11 +653,14 @@ fn decode_array_value<'r, T: FromSql<'r>>(
     column_index: usize,
     to_value: impl Fn(T) -> Value,
 ) -> Result<Value> {
-    match decode_opt::<Vec<T>>(row, column_index)? {
+    match decode_opt::<Vec<Option<T>>>(row, column_index)? {
         Some(value_array) => {
             let mut values = Vec::with_capacity(value_array.len());
             for value in value_array {
-                values.push(to_value(value));
+                match value {
+                    Some(val) => values.push(to_value(val)),
+                    None => values.push(Value::Null),
+                }
             }
             Ok(Value::Array(values))
         }

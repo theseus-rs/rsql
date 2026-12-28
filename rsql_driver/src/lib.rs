@@ -56,7 +56,7 @@ pub use schema::{ColumnInfo, DataType, ResultSchema};
 pub use statement::{
     DEFAULT_STATEMENT_CACHE_CAPACITY, Statement, StatementCache, may_invalidate_schema,
 };
-pub use to_sql::{ParamRefs, Params, ToSql, collect_params, to_values};
+pub use to_sql::{ParamRefs, Params, RawJson, ToSql, collect_params, to_values};
 pub use url::UrlExtension;
 #[cfg(feature = "format")]
 pub use value::ValueFormatter;

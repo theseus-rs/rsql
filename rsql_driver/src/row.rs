@@ -807,10 +807,26 @@ impl<'a> FromSql<'a> for DateTime {
     fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
         match value {
             ValueRef::DateTime(v) => Ok(v),
+            ValueRef::Timestamp(ts) => Ok(jiff::tz::Offset::UTC.to_datetime(ts)),
             ValueRef::Str(s) => s
                 .parse()
                 .map_err(|e| Error::decode(format!("invalid datetime {s}: {e}"))),
             other => Err(type_mismatch("DateTime", &other)),
+        }
+    }
+}
+
+impl<'a> FromSql<'a> for jiff::Timestamp {
+    fn from_value_ref(value: ValueRef<'a>) -> Result<Self> {
+        match value {
+            ValueRef::Timestamp(ts) => Ok(ts),
+            ValueRef::DateTime(dt) => jiff::tz::Offset::UTC
+                .to_timestamp(dt)
+                .map_err(|e| Error::decode(format!("invalid datetime {dt}: {e}"))),
+            ValueRef::Str(s) => s
+                .parse()
+                .map_err(|e| Error::decode(format!("invalid timestamp {s}: {e}"))),
+            other => Err(type_mismatch("Timestamp", &other)),
         }
     }
 }
@@ -1279,6 +1295,27 @@ mod tests {
         );
         assert!(Uuid::from_value_ref(ValueRef::Str("bad-uuid")).is_err());
         assert!(Uuid::from_value_ref(ValueRef::Bool(true)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_sql_timestamp() -> Result<()> {
+        let dt = DateTime::constant(2025, 6, 7, 12, 34, 56, 0);
+        let ts = jiff::tz::Offset::UTC
+            .to_timestamp(dt)
+            .map_err(|e| Error::conversion(e.to_string()))?;
+        assert_eq!(DateTime::from_value_ref(ValueRef::Timestamp(ts))?, dt);
+        assert_eq!(
+            jiff::Timestamp::from_value_ref(ValueRef::Timestamp(ts))?,
+            ts
+        );
+        assert_eq!(jiff::Timestamp::from_value_ref(ValueRef::DateTime(dt))?, ts);
+        assert_eq!(
+            jiff::Timestamp::from_value_ref(ValueRef::Str("2025-06-07T12:34:56Z"))?,
+            ts
+        );
+        assert!(jiff::Timestamp::from_value_ref(ValueRef::Str("bad-ts")).is_err());
+        assert!(jiff::Timestamp::from_value_ref(ValueRef::Bool(true)).is_err());
         Ok(())
     }
 

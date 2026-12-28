@@ -115,23 +115,31 @@ pub(crate) async fn boxed_value_ref(vm: &VM, value: &ValueRef<'_>) -> Result<Jav
                 .await
                 .map_err(jdbc_error);
         }
-        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) => {
-            let (class, method) = match value {
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) | ValueRef::Timestamp(_) => {
+            let (class, method, formatted) = match value {
                 ValueRef::Date(_) => (
                     "java.sql.Date",
                     "valueOf(Ljava/lang/String;)Ljava/sql/Date;",
+                    value.to_string(),
                 ),
                 ValueRef::Time(_) => (
                     "java.time.LocalTime",
                     "parse(Ljava/lang/CharSequence;)Ljava/time/LocalTime;",
+                    value.to_string(),
+                ),
+                ValueRef::Timestamp(_) => (
+                    "java.sql.Timestamp",
+                    "valueOf(Ljava/lang/String;)Ljava/sql/Timestamp;",
+                    value.to_string().trim_end_matches('Z').replace('T', " "),
                 ),
                 _ => (
                     "java.sql.Timestamp",
                     "valueOf(Ljava/lang/String;)Ljava/sql/Timestamp;",
+                    value.to_string().replace('T', " "),
                 ),
             };
             return vm
-                .try_invoke(class, method, &[value.to_string().replace('T', " ")])
+                .try_invoke(class, method, &[formatted])
                 .await
                 .map_err(jdbc_error);
         }
