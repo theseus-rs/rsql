@@ -5,8 +5,7 @@ use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 use jiff::{Span, Timestamp};
-use rsql_driver::Error::ConversionError;
-use rsql_driver::{ArrayRef, DataType, MapRef, Result, Value, ValueRef};
+use rsql_driver::{DataType, Error, Result, Value, ValueRef};
 use rust_decimal::Decimal;
 use scylla::frame::response::result::{CollectionType, ColumnType, NativeType};
 use scylla::value::{
@@ -57,7 +56,7 @@ pub(crate) fn value_refs_to_cql(
     column_types: &[&ColumnType<'_>],
 ) -> Result<Vec<Option<CqlValue>>> {
     if values.len() != column_types.len() {
-        return Err(ConversionError(format!(
+        return Err(Error::conversion(format!(
             "expected {} CQL parameters, received {}",
             column_types.len(),
             values.len()
@@ -97,119 +96,118 @@ pub(crate) fn value_ref_to_cql(
     column_type: &ColumnType<'_>,
 ) -> Result<CqlValue> {
     if value.is_null() {
-        return Err(ConversionError(
+        return Err(Error::conversion(
             "NULL is only supported for top-level CQL bind markers and tuple or UDT fields"
                 .to_string(),
         ));
     }
-    let converted = match column_type {
-        ColumnType::Native(native) => match native {
-            NativeType::Ascii => CqlValue::Ascii(as_cow_str(value).into_owned()),
-            NativeType::Text => CqlValue::Text(as_cow_str(value).into_owned()),
-            NativeType::Boolean => CqlValue::Boolean(convert_bool(value)?),
-            NativeType::Blob => match value {
-                ValueRef::Bytes(bytes) => CqlValue::Blob((*bytes).to_vec()),
+    let converted =
+        match column_type {
+            ColumnType::Native(native) => match native {
+                NativeType::Ascii => CqlValue::Ascii(as_cow_str(value).into_owned()),
+                NativeType::Text => CqlValue::Text(as_cow_str(value).into_owned()),
+                NativeType::Boolean => CqlValue::Boolean(convert_bool(value)?),
+                NativeType::Blob => match value {
+                    ValueRef::Bytes(bytes) => CqlValue::Blob((*bytes).to_vec()),
+                    _ => return type_error(value, column_type),
+                },
+                NativeType::Counter => CqlValue::Counter(Counter(convert_i64(value, "counter")?)),
+                NativeType::Decimal => CqlValue::Decimal(convert_decimal(value)?),
+                NativeType::Date => CqlValue::Date(convert_date(value)?),
+                NativeType::Double => CqlValue::Double(convert_f64(value)?),
+                NativeType::Duration => CqlValue::Duration(parse_duration(&as_cow_str(value))?),
+                NativeType::Float => CqlValue::Float(convert_f32(value)?),
+                NativeType::Int => CqlValue::Int(convert_i32(value)?),
+                NativeType::BigInt => CqlValue::BigInt(convert_i64(value, "bigint")?),
+                NativeType::Timestamp => CqlValue::Timestamp(convert_timestamp(value)?),
+                NativeType::Inet => CqlValue::Inet(as_cow_str(value).parse().map_err(|error| {
+                    Error::conversion(format!("invalid inet address: {error}"))
+                })?),
+                NativeType::SmallInt => CqlValue::SmallInt(convert_i16(value)?),
+                NativeType::TinyInt => CqlValue::TinyInt(convert_i8(value)?),
+                NativeType::Time => CqlValue::Time(convert_time(value)?),
+                NativeType::Timeuuid => {
+                    let uuid = parse_uuid(value)?;
+                    CqlValue::Timeuuid(uuid.into())
+                }
+                NativeType::Uuid => CqlValue::Uuid(parse_uuid(value)?),
+                NativeType::Varint => CqlValue::Varint(convert_varint(value)?),
                 _ => return type_error(value, column_type),
             },
-            NativeType::Counter => CqlValue::Counter(Counter(convert_i64(value, "counter")?)),
-            NativeType::Decimal => CqlValue::Decimal(convert_decimal(value)?),
-            NativeType::Date => CqlValue::Date(convert_date(value)?),
-            NativeType::Double => CqlValue::Double(convert_f64(value)?),
-            NativeType::Duration => CqlValue::Duration(parse_duration(&as_cow_str(value))?),
-            NativeType::Float => CqlValue::Float(convert_f32(value)?),
-            NativeType::Int => CqlValue::Int(convert_i32(value)?),
-            NativeType::BigInt => CqlValue::BigInt(convert_i64(value, "bigint")?),
-            NativeType::Timestamp => CqlValue::Timestamp(convert_timestamp(value)?),
-            NativeType::Inet => CqlValue::Inet(
-                as_cow_str(value)
-                    .parse()
-                    .map_err(|error| ConversionError(format!("invalid inet address: {error}")))?,
-            ),
-            NativeType::SmallInt => CqlValue::SmallInt(convert_i16(value)?),
-            NativeType::TinyInt => CqlValue::TinyInt(convert_i8(value)?),
-            NativeType::Time => CqlValue::Time(convert_time(value)?),
-            NativeType::Timeuuid => {
-                let uuid = parse_uuid(value)?;
-                CqlValue::Timeuuid(uuid.into())
+            ColumnType::Collection { typ, .. } => match typ {
+                CollectionType::List(element_type) => {
+                    CqlValue::List(convert_array(value, element_type, column_type)?)
+                }
+                CollectionType::Set(element_type) => {
+                    CqlValue::Set(convert_array(value, element_type, column_type)?)
+                }
+                CollectionType::Map(key_type, value_type) => {
+                    let ValueRef::Map(map) = value else {
+                        return type_error(value, column_type);
+                    };
+                    let mut entries = Vec::with_capacity(map.len());
+                    for (key, val) in *map {
+                        entries.push((
+                            value_ref_to_cql(&key.as_ref(), key_type)?,
+                            value_ref_to_cql(&val.as_ref(), value_type)?,
+                        ));
+                    }
+                    CqlValue::Map(entries)
+                }
+                _ => return type_error(value, column_type),
+            },
+            ColumnType::Vector { typ, dimensions } => {
+                let values = convert_array(value, typ, column_type)?;
+                if values.len() != usize::from(*dimensions) {
+                    return Err(Error::conversion(format!(
+                        "CQL vector requires {dimensions} values, received {}",
+                        values.len()
+                    )));
+                }
+                CqlValue::Vector(values)
             }
-            NativeType::Uuid => CqlValue::Uuid(parse_uuid(value)?),
-            NativeType::Varint => CqlValue::Varint(convert_varint(value)?),
-            _ => return type_error(value, column_type),
-        },
-        ColumnType::Collection { typ, .. } => match typ {
-            CollectionType::List(element_type) => {
-                CqlValue::List(convert_array(value, element_type, column_type)?)
+            ColumnType::Tuple(types) => {
+                let ValueRef::Array(values) = value else {
+                    return type_error(value, column_type);
+                };
+                if values.len() != types.len() {
+                    return Err(Error::conversion(format!(
+                        "CQL tuple requires {} values, received {}",
+                        types.len(),
+                        values.len()
+                    )));
+                }
+                let mut out = Vec::with_capacity(values.len());
+                for (val, typ) in values.iter().zip(types) {
+                    if val.is_null() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(value_ref_to_cql(&val.as_ref(), typ)?));
+                    }
+                }
+                CqlValue::Tuple(out)
             }
-            CollectionType::Set(element_type) => {
-                CqlValue::Set(convert_array(value, element_type, column_type)?)
-            }
-            CollectionType::Map(key_type, value_type) => {
+            ColumnType::UserDefinedType { definition, .. } => {
                 let ValueRef::Map(map) = value else {
                     return type_error(value, column_type);
                 };
-                let mut entries = Vec::with_capacity(map.len());
-                for (key, val) in map.as_map() {
-                    entries.push((
-                        value_ref_to_cql(&key.as_ref(), key_type)?,
-                        value_ref_to_cql(&val.as_ref(), value_type)?,
-                    ));
+                let mut fields = Vec::with_capacity(definition.field_types.len());
+                for (field_name, field_type) in &definition.field_types {
+                    let key = Value::String(field_name.to_string());
+                    let field_value = match map.get(&key) {
+                        None | Some(Value::Null) => None,
+                        Some(val) => Some(value_ref_to_cql(&val.as_ref(), field_type)?),
+                    };
+                    fields.push((field_name.to_string(), field_value));
                 }
-                CqlValue::Map(entries)
+                CqlValue::UserDefinedType {
+                    keyspace: definition.keyspace.to_string(),
+                    name: definition.name.to_string(),
+                    fields,
+                }
             }
             _ => return type_error(value, column_type),
-        },
-        ColumnType::Vector { typ, dimensions } => {
-            let values = convert_array(value, typ, column_type)?;
-            if values.len() != usize::from(*dimensions) {
-                return Err(ConversionError(format!(
-                    "CQL vector requires {dimensions} values, received {}",
-                    values.len()
-                )));
-            }
-            CqlValue::Vector(values)
-        }
-        ColumnType::Tuple(types) => {
-            let ValueRef::Array(values) = value else {
-                return type_error(value, column_type);
-            };
-            if values.len() != types.len() {
-                return Err(ConversionError(format!(
-                    "CQL tuple requires {} values, received {}",
-                    types.len(),
-                    values.len()
-                )));
-            }
-            let mut out = Vec::with_capacity(values.len());
-            for (val, typ) in values.iter().zip(types) {
-                if val.is_null() {
-                    out.push(None);
-                } else {
-                    out.push(Some(value_ref_to_cql(&val.as_ref(), typ)?));
-                }
-            }
-            CqlValue::Tuple(out)
-        }
-        ColumnType::UserDefinedType { definition, .. } => {
-            let ValueRef::Map(map) = value else {
-                return type_error(value, column_type);
-            };
-            let mut fields = Vec::with_capacity(definition.field_types.len());
-            for (field_name, field_type) in &definition.field_types {
-                let key = Value::String(field_name.to_string());
-                let field_value = match map.get(&key) {
-                    None | Some(Value::Null) => None,
-                    Some(val) => Some(value_ref_to_cql(&val.as_ref(), field_type)?),
-                };
-                fields.push((field_name.to_string(), field_value));
-            }
-            CqlValue::UserDefinedType {
-                keyspace: definition.keyspace.to_string(),
-                name: definition.name.to_string(),
-                fields,
-            }
-        }
-        _ => return type_error(value, column_type),
-    };
+        };
     Ok(converted)
 }
 
@@ -222,7 +220,7 @@ fn convert_array(
         return type_error(value, parent_type);
     };
     let mut out = Vec::with_capacity(values.len());
-    for val in values.iter() {
+    for val in *values {
         out.push(value_ref_to_cql(&val.as_ref(), element_type)?);
     }
     Ok(out)
@@ -239,20 +237,16 @@ fn convert_bool(value: &ValueRef<'_>) -> Result<bool> {
     match value {
         ValueRef::Bool(v) => Ok(*v),
         ValueRef::Str(s) => s.parse().map_err(|error| {
-            ConversionError(format!("cannot convert {value} to CQL boolean: {error}"))
+            Error::conversion(format!("cannot convert {value} to CQL boolean: {error}"))
         }),
-        _ => Err(ConversionError(format!(
+        _ => Err(Error::conversion(format!(
             "cannot convert {value} to CQL boolean"
         ))),
     }
 }
 
-fn map_int_err(
-    value: &ValueRef<'_>,
-    label: &str,
-    error: impl std::fmt::Display,
-) -> rsql_driver::Error {
-    ConversionError(format!("cannot convert {value} to CQL {label}: {error}"))
+fn map_int_err(value: &ValueRef<'_>, label: &str, error: impl std::fmt::Display) -> Error {
+    Error::conversion(format!("cannot convert {value} to CQL {label}: {error}"))
 }
 
 fn convert_i8(value: &ValueRef<'_>) -> Result<i8> {
@@ -270,7 +264,7 @@ fn convert_i8(value: &ValueRef<'_>) -> Result<i8> {
         ValueRef::Str(s) => s
             .parse()
             .map_err(|error| map_int_err(value, "tinyint", error)),
-        _ => Err(ConversionError(format!(
+        _ => Err(Error::conversion(format!(
             "cannot convert {value} to CQL tinyint"
         ))),
     }
@@ -305,7 +299,7 @@ fn convert_i16(value: &ValueRef<'_>) -> Result<i16> {
         ValueRef::Str(s) => s
             .parse()
             .map_err(|error| map_int_err(value, "smallint", error)),
-        _ => Err(ConversionError(format!(
+        _ => Err(Error::conversion(format!(
             "cannot convert {value} to CQL smallint"
         ))),
     }
@@ -324,7 +318,7 @@ fn convert_i32(value: &ValueRef<'_>) -> Result<i32> {
         ValueRef::U64(v) => i32::try_from(*v).map_err(|error| map_int_err(value, "int", error)),
         ValueRef::U128(v) => i32::try_from(*v).map_err(|error| map_int_err(value, "int", error)),
         ValueRef::Str(s) => s.parse().map_err(|error| map_int_err(value, "int", error)),
-        _ => Err(ConversionError(format!(
+        _ => Err(Error::conversion(format!(
             "cannot convert {value} to CQL int"
         ))),
     }
@@ -332,7 +326,7 @@ fn convert_i32(value: &ValueRef<'_>) -> Result<i32> {
 
 fn convert_i64(value: &ValueRef<'_>, label: &str) -> Result<i64> {
     let map_err = |error: std::num::TryFromIntError| {
-        ConversionError(format!("cannot convert {value} to CQL {label}: {error}"))
+        Error::conversion(format!("cannot convert {value} to CQL {label}: {error}"))
     };
     match value {
         ValueRef::I8(v) => Ok(i64::from(*v)),
@@ -346,9 +340,9 @@ fn convert_i64(value: &ValueRef<'_>, label: &str) -> Result<i64> {
         ValueRef::U64(v) => i64::try_from(*v).map_err(map_err),
         ValueRef::U128(v) => i64::try_from(*v).map_err(map_err),
         ValueRef::Str(s) => s.parse().map_err(|error| {
-            ConversionError(format!("cannot convert {value} to CQL {label}: {error}"))
+            Error::conversion(format!("cannot convert {value} to CQL {label}: {error}"))
         }),
-        _ => Err(ConversionError(format!(
+        _ => Err(Error::conversion(format!(
             "cannot convert {value} to CQL {label}"
         ))),
     }
@@ -367,10 +361,10 @@ fn convert_f32(value: &ValueRef<'_>) -> Result<f32> {
         ValueRef::U8(v) => Ok(f32::from(*v)),
         ValueRef::U16(v) => Ok(f32::from(*v)),
         ValueRef::Str(s) => s.parse().map_err(|error| {
-            ConversionError(format!("cannot convert {value} to CQL float: {error}"))
+            Error::conversion(format!("cannot convert {value} to CQL float: {error}"))
         }),
         _ => as_cow_str(value).parse().map_err(|error| {
-            ConversionError(format!("cannot convert {value} to CQL float: {error}"))
+            Error::conversion(format!("cannot convert {value} to CQL float: {error}"))
         }),
     }
 }
@@ -386,10 +380,10 @@ fn convert_f64(value: &ValueRef<'_>) -> Result<f64> {
         ValueRef::U16(v) => Ok(f64::from(*v)),
         ValueRef::U32(v) => Ok(f64::from(*v)),
         ValueRef::Str(s) => s.parse().map_err(|error| {
-            ConversionError(format!("cannot convert {value} to CQL double: {error}"))
+            Error::conversion(format!("cannot convert {value} to CQL double: {error}"))
         }),
         _ => as_cow_str(value).parse().map_err(|error| {
-            ConversionError(format!("cannot convert {value} to CQL double: {error}"))
+            Error::conversion(format!("cannot convert {value} to CQL double: {error}"))
         }),
     }
 }
@@ -398,7 +392,7 @@ fn convert_decimal(value: &ValueRef<'_>) -> Result<CqlDecimal> {
     match value {
         ValueRef::Decimal(d) => {
             let scale =
-                i32::try_from(d.scale()).map_err(|error| ConversionError(error.to_string()))?;
+                i32::try_from(d.scale()).map_err(|error| Error::conversion(error.to_string()))?;
             Ok(CqlDecimal::from_signed_be_bytes_and_exponent(
                 i128_to_signed_be_bytes(d.mantissa()),
                 scale,
@@ -426,8 +420,8 @@ fn convert_decimal(value: &ValueRef<'_>) -> Result<CqlDecimal> {
         )),
         _ => {
             let decimal = BigDecimal::from_str(&as_cow_str(value))
-                .map_err(|error| ConversionError(error.to_string()))?;
-            CqlDecimal::try_from(decimal).map_err(|error| ConversionError(error.to_string()))
+                .map_err(|error| Error::conversion(error.to_string()))?;
+            CqlDecimal::try_from(decimal).map_err(|error| Error::conversion(error.to_string()))
         }
     }
 }
@@ -462,7 +456,7 @@ fn convert_varint(value: &ValueRef<'_>) -> Result<CqlVarint> {
         ValueRef::U128(v) => Ok(CqlVarint::from(BigInt::from(*v))),
         _ => {
             let integer = BigInt::from_str(&as_cow_str(value))
-                .map_err(|error| ConversionError(error.to_string()))?;
+                .map_err(|error| Error::conversion(error.to_string()))?;
             Ok(CqlVarint::from(integer))
         }
     }
@@ -472,13 +466,13 @@ fn convert_date(value: &ValueRef<'_>) -> Result<CqlDate> {
     if let ValueRef::Date(date) = value {
         let span = EPOCH_DATE
             .until(*date)
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
         let raw = u32::try_from(i64::from(span.get_days()) + CQL_DATE_EPOCH_OFFSET)
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
         return Ok(CqlDate(raw));
     }
     let date = NaiveDate::parse_from_str(&as_cow_str(value), "%Y-%m-%d")
-        .map_err(|error| ConversionError(error.to_string()))?;
+        .map_err(|error| Error::conversion(error.to_string()))?;
     Ok(CqlDate::from(date))
 }
 
@@ -491,15 +485,15 @@ fn convert_time(value: &ValueRef<'_>) -> Result<CqlTime> {
         return Ok(CqlTime(nanos));
     }
     let time = NaiveTime::parse_from_str(&as_cow_str(value), "%H:%M:%S%.f")
-        .map_err(|error| ConversionError(error.to_string()))?;
-    CqlTime::try_from(time).map_err(|error| ConversionError(error.to_string()))
+        .map_err(|error| Error::conversion(error.to_string()))?;
+    CqlTime::try_from(time).map_err(|error| Error::conversion(error.to_string()))
 }
 
 fn convert_timestamp(value: &ValueRef<'_>) -> Result<CqlTimestamp> {
     if let ValueRef::DateTime(dt) = value {
         let ts = Offset::UTC
             .to_timestamp(*dt)
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
         return Ok(CqlTimestamp(ts.as_millisecond()));
     }
     let datetime = parse_datetime(&as_cow_str(value))?;
@@ -510,7 +504,7 @@ fn parse_uuid(value: &ValueRef<'_>) -> Result<uuid::Uuid> {
     match value {
         ValueRef::Uuid(value) => Ok(*value),
         _ => uuid::Uuid::parse_str(&as_cow_str(value))
-            .map_err(|error| ConversionError(error.to_string())),
+            .map_err(|error| Error::conversion(error.to_string())),
     }
 }
 
@@ -518,7 +512,7 @@ fn parse_datetime(value: &str) -> Result<NaiveDateTime> {
     ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
         .iter()
         .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
-        .ok_or_else(|| ConversionError(format!("invalid CQL timestamp: {value}")))
+        .ok_or_else(|| Error::conversion(format!("invalid CQL timestamp: {value}")))
 }
 
 fn parse_duration(value: &str) -> Result<CqlDuration> {
@@ -527,7 +521,7 @@ fn parse_duration(value: &str) -> Result<CqlDuration> {
     let days = parse_duration_part(parts.next(), "days")?;
     let nanoseconds = parse_duration_part(parts.next(), "nanoseconds")?;
     if parts.next().is_some() {
-        return Err(ConversionError(format!("invalid CQL duration: {value}")));
+        return Err(Error::conversion(format!("invalid CQL duration: {value}")));
     }
     Ok(CqlDuration {
         months,
@@ -542,23 +536,23 @@ where
     T::Err: std::fmt::Display,
 {
     let part = part.ok_or_else(|| {
-        ConversionError("CQL duration must use months=<n>, days=<n>, nanoseconds=<n>".to_string())
+        Error::conversion("CQL duration must use months=<n>, days=<n>, nanoseconds=<n>".to_string())
     })?;
     let (actual_name, value) = part
         .split_once('=')
-        .ok_or_else(|| ConversionError(format!("invalid CQL duration component: {part}")))?;
+        .ok_or_else(|| Error::conversion(format!("invalid CQL duration component: {part}")))?;
     if actual_name != name {
-        return Err(ConversionError(format!(
+        return Err(Error::conversion(format!(
             "expected CQL duration component {name}, found {actual_name}"
         )));
     }
     value
         .parse()
-        .map_err(|error| ConversionError(format!("invalid CQL duration {name}: {error}")))
+        .map_err(|error| Error::conversion(format!("invalid CQL duration {name}: {error}")))
 }
 
 fn type_error<T>(value: &ValueRef<'_>, column_type: &ColumnType<'_>) -> Result<T> {
-    Err(ConversionError(format!(
+    Err(Error::conversion(format!(
         "cannot convert {value:?} to CQL type {}",
         type_name(column_type)
     )))
@@ -655,91 +649,66 @@ fn cql_decimal_to_rust_decimal(value: &CqlDecimal) -> Option<Decimal> {
     }
 }
 
-/// Computes an owned string fallback ONLY when `value` cannot be represented as a zero-copy
-/// `ValueRef` scalar/text/blob/array/map (i.e. `Inet`, `Duration`, or out-of-range
-/// temporal/decimal/varint).
-pub(crate) fn cql_format_fallback(value: &CqlValue) -> Option<String> {
+/// Attempts zero-copy borrowed conversion from `&CqlValue` to `ValueRef<'_>` directly from the
+/// active `scylla::value::Row`.
+///
+/// Returns `None` for variants that require an owned buffer (`Inet`, `Duration`, collections,
+/// `Tuple`, `UDT`) or out-of-range temporals/decimals/varints, so callers can compute
+/// [`cql_fallback_value`] once without duplicating conversion work.
+pub(crate) fn cql_try_direct_value_ref(value: &CqlValue) -> Option<ValueRef<'_>> {
     match value {
-        CqlValue::Inet(addr) => Some(addr.to_string()),
-        CqlValue::Duration(d) => Some(format!(
-            "months={}, days={}, nanoseconds={}",
-            d.months, d.days, d.nanoseconds
-        )),
-        CqlValue::Date(d) if cql_date_to_jiff(*d).is_none() => Some(d.0.to_string()),
-        CqlValue::Time(t) if cql_time_to_jiff(*t).is_none() => Some(t.0.to_string()),
-        CqlValue::Timestamp(ts) if cql_timestamp_to_jiff(*ts).is_none() => Some(ts.0.to_string()),
-        CqlValue::Decimal(d) if cql_decimal_to_rust_decimal(d).is_none() => {
-            Some(BigDecimal::from(d.clone()).to_string())
+        CqlValue::Ascii(s) | CqlValue::Text(s) => Some(ValueRef::Str(s.as_str())),
+        CqlValue::Boolean(v) => Some(ValueRef::Bool(*v)),
+        CqlValue::Blob(b) => Some(ValueRef::Bytes(b.as_slice())),
+        CqlValue::Counter(Counter(v)) | CqlValue::BigInt(v) => Some(ValueRef::I64(*v)),
+        CqlValue::Decimal(d) => cql_decimal_to_rust_decimal(d).map(ValueRef::Decimal),
+        CqlValue::Date(d) => cql_date_to_jiff(*d).map(ValueRef::Date),
+        CqlValue::Double(v) => Some(ValueRef::F64(*v)),
+        CqlValue::Empty => Some(ValueRef::Str("")),
+        CqlValue::Float(v) => Some(ValueRef::F32(*v)),
+        CqlValue::Int(v) => Some(ValueRef::I32(*v)),
+        CqlValue::Timestamp(ts) => cql_timestamp_to_jiff(*ts).map(ValueRef::DateTime),
+        CqlValue::SmallInt(v) => Some(ValueRef::I16(*v)),
+        CqlValue::TinyInt(v) => Some(ValueRef::I8(*v)),
+        CqlValue::Time(t) => cql_time_to_jiff(*t).map(ValueRef::Time),
+        CqlValue::Timeuuid(v) => Some(ValueRef::Uuid((*v).into())),
+        CqlValue::Uuid(v) => Some(ValueRef::Uuid(*v)),
+        CqlValue::Varint(v) => {
+            signed_be_bytes_to_i128(v.as_signed_bytes_be_slice()).map(ValueRef::I128)
         }
-        CqlValue::Varint(v) if signed_be_bytes_to_i128(v.as_signed_bytes_be_slice()).is_none() => {
-            Some(BigInt::from_signed_bytes_be(v.as_signed_bytes_be_slice()).to_string())
-        }
-        CqlValue::Ascii(_)
-        | CqlValue::Text(_)
-        | CqlValue::Boolean(_)
-        | CqlValue::Blob(_)
-        | CqlValue::Counter(_)
-        | CqlValue::BigInt(_)
-        | CqlValue::Decimal(_)
-        | CqlValue::Date(_)
-        | CqlValue::Double(_)
-        | CqlValue::Empty
-        | CqlValue::Float(_)
-        | CqlValue::Int(_)
-        | CqlValue::Timestamp(_)
-        | CqlValue::List(_)
-        | CqlValue::Set(_)
-        | CqlValue::Vector(_)
-        | CqlValue::Map(_)
-        | CqlValue::UserDefinedType { .. }
-        | CqlValue::SmallInt(_)
-        | CqlValue::TinyInt(_)
-        | CqlValue::Time(_)
-        | CqlValue::Timeuuid(_)
-        | CqlValue::Tuple(_)
-        | CqlValue::Uuid(_)
-        | CqlValue::Varint(_) => None,
-        other => Some(format!("{other:?}")),
+        _ => None,
     }
 }
 
-/// Zero-copy borrowed conversion from `&CqlValue` to `ValueRef<'_>` directly from the active
-/// `scylla::value::Row`.
-pub(crate) fn cql_to_value_ref<'a>(value: &'a CqlValue, fallback: Option<&'a str>) -> ValueRef<'a> {
+/// Computes an owned fallback [`Value`] when [`cql_try_direct_value_ref`] returns `None` (i.e.
+/// `Inet`, `Duration`, collections, `Tuple`, `UDT`, or out-of-range temporal/decimal/varint).
+pub(crate) fn cql_fallback_value(value: &CqlValue) -> Value {
     match value {
-        CqlValue::Ascii(s) | CqlValue::Text(s) => ValueRef::Str(s.as_str()),
-        CqlValue::Boolean(v) => ValueRef::Bool(*v),
-        CqlValue::Blob(b) => ValueRef::Bytes(b.as_slice()),
-        CqlValue::Counter(Counter(v)) | CqlValue::BigInt(v) => ValueRef::I64(*v),
-        CqlValue::Decimal(d) => cql_decimal_to_rust_decimal(d).map_or_else(
-            || ValueRef::Str(fallback.unwrap_or_default()),
-            ValueRef::Decimal,
-        ),
-        CqlValue::Date(d) => cql_date_to_jiff(*d).map_or_else(
-            || ValueRef::Str(fallback.unwrap_or_default()),
-            ValueRef::Date,
-        ),
-        CqlValue::Double(v) => ValueRef::F64(*v),
-        CqlValue::Empty => ValueRef::Str(""),
-        CqlValue::Float(v) => ValueRef::F32(*v),
-        CqlValue::Int(v) => ValueRef::I32(*v),
-        CqlValue::Timestamp(ts) => cql_timestamp_to_jiff(*ts).map_or_else(
-            || ValueRef::Str(fallback.unwrap_or_default()),
-            ValueRef::DateTime,
-        ),
+        CqlValue::Inet(addr) => Value::String(addr.to_string()),
+        CqlValue::Duration(d) => Value::String(format!(
+            "months={}, days={}, nanoseconds={}",
+            d.months, d.days, d.nanoseconds
+        )),
+        CqlValue::Date(d) => Value::String(d.0.to_string()),
+        CqlValue::Time(t) => Value::String(t.0.to_string()),
+        CqlValue::Timestamp(ts) => Value::String(ts.0.to_string()),
+        CqlValue::Decimal(d) => Value::String(BigDecimal::from(d.clone()).to_string()),
+        CqlValue::Varint(v) => {
+            Value::String(BigInt::from_signed_bytes_be(v.as_signed_bytes_be_slice()).to_string())
+        }
         CqlValue::List(values) | CqlValue::Set(values) | CqlValue::Vector(values) => {
             let mut items = Vec::with_capacity(values.len());
             for item in values {
                 items.push(cql_ref_to_owned_value(item));
             }
-            ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice()))
+            Value::Array(items)
         }
         CqlValue::Map(values) => {
             let mut map = IndexMap::with_capacity(values.len());
             for (k, v) in values {
                 map.insert(cql_ref_to_owned_value(k), cql_ref_to_owned_value(v));
             }
-            ValueRef::Map(MapRef::Owned(Box::new(map)))
+            Value::map(map)
         }
         CqlValue::UserDefinedType { fields, .. } => {
             let mut map = IndexMap::with_capacity(fields.len());
@@ -749,34 +718,21 @@ pub(crate) fn cql_to_value_ref<'a>(value: &'a CqlValue, fallback: Option<&'a str
                     val.as_ref().map_or(Value::Null, cql_ref_to_owned_value),
                 );
             }
-            ValueRef::Map(MapRef::Owned(Box::new(map)))
+            Value::map(map)
         }
-        CqlValue::SmallInt(v) => ValueRef::I16(*v),
-        CqlValue::TinyInt(v) => ValueRef::I8(*v),
-        CqlValue::Time(t) => cql_time_to_jiff(*t).map_or_else(
-            || ValueRef::Str(fallback.unwrap_or_default()),
-            ValueRef::Time,
-        ),
-        CqlValue::Timeuuid(v) => ValueRef::Uuid((*v).into()),
         CqlValue::Tuple(values) => {
             let mut items = Vec::with_capacity(values.len());
             for val in values {
                 items.push(val.as_ref().map_or(Value::Null, cql_ref_to_owned_value));
             }
-            ValueRef::Array(ArrayRef::Owned(items.into_boxed_slice()))
+            Value::Array(items)
         }
-        CqlValue::Uuid(v) => ValueRef::Uuid(*v),
-        CqlValue::Varint(v) => signed_be_bytes_to_i128(v.as_signed_bytes_be_slice()).map_or_else(
-            || ValueRef::Str(fallback.unwrap_or_default()),
-            ValueRef::I128,
-        ),
-        _ => ValueRef::Str(fallback.unwrap_or_default()),
+        other => Value::String(format!("{other:?}")),
     }
 }
 
 fn cql_ref_to_owned_value(value: &CqlValue) -> Value {
-    let fallback = cql_format_fallback(value);
-    cql_to_value_ref(value, fallback.as_deref()).into_owned()
+    cql_try_direct_value_ref(value).map_or_else(|| cql_fallback_value(value), ValueRef::into_owned)
 }
 
 #[cfg(test)]
@@ -1201,14 +1157,11 @@ mod tests {
     }
 
     #[test]
-    fn converts_cql_results() -> Result<()> {
-        let date = NaiveDate::parse_from_str("2024-01-02", "%Y-%m-%d")
-            .map_err(|error| ConversionError(error.to_string()))?;
-        let datetime = parse_datetime("2024-01-02T03:04:05.006")?;
-        let decimal =
-            BigDecimal::from_str("12.50").map_err(|error| ConversionError(error.to_string()))?;
-        let cql_decimal =
-            CqlDecimal::try_from(decimal).map_err(|error| ConversionError(error.to_string()))?;
+    fn converts_cql_results() {
+        let date = NaiveDate::parse_from_str("2024-01-02", "%Y-%m-%d").expect("date");
+        let datetime = parse_datetime("2024-01-02T03:04:05.006").expect("datetime");
+        let decimal = BigDecimal::from_str("12.50").expect("decimal");
+        let cql_decimal = CqlDecimal::try_from(decimal).expect("cql decimal");
 
         assert_eq!(
             cql_to_value(CqlValue::Ascii("a".to_string())),
@@ -1245,9 +1198,7 @@ mod tests {
             Value::DateTime(DateTime::constant(2024, 1, 2, 3, 4, 5, 6_000_000))
         );
         assert_eq!(
-            cql_to_value(CqlValue::Inet("127.0.0.1".parse().map_err(|error| {
-                ConversionError(format!("invalid IP address: {error}"))
-            })?)),
+            cql_to_value(CqlValue::Inet("127.0.0.1".parse().expect("ip"))),
             Value::String("127.0.0.1".to_string())
         );
         assert_eq!(
@@ -1269,20 +1220,16 @@ mod tests {
             )])),
             Value::map(std::iter::once((Value::String("a".to_string()), Value::I32(1))).collect())
         );
-        Ok(())
     }
 
     #[test]
-    fn converts_complex_cql_results() -> Result<()> {
+    fn converts_complex_cql_results() {
         let uuid = uuid::Uuid::from_u128(0x67e5_501c_a4aa_4262_8fb4_62e2_5b24_7b4f);
-        let time = NaiveTime::parse_from_str("03:04:05.006", "%H:%M:%S%.f")
-            .map_err(|error| ConversionError(error.to_string()))?;
+        let time = NaiveTime::parse_from_str("03:04:05.006", "%H:%M:%S%.f").expect("time");
         assert_eq!(cql_to_value(CqlValue::SmallInt(6)), Value::I16(6));
         assert_eq!(cql_to_value(CqlValue::TinyInt(7)), Value::I8(7));
         assert_eq!(
-            cql_to_value(CqlValue::Time(
-                CqlTime::try_from(time).map_err(|error| ConversionError(error.to_string()))?
-            )),
+            cql_to_value(CqlValue::Time(CqlTime::try_from(time).expect("cql time"))),
             Value::Time(Time::constant(3, 4, 5, 6_000_000))
         );
         assert_eq!(
@@ -1325,7 +1272,6 @@ mod tests {
             cql_to_value(CqlValue::Time(CqlTime(i64::MAX))),
             Value::String(_)
         ));
-        Ok(())
     }
 
     #[test]
@@ -1644,7 +1590,7 @@ mod tests {
 
         let huge_scale = CqlDecimal::from_signed_be_bytes_and_exponent(vec![5], 30);
         assert_eq!(cql_decimal_to_rust_decimal(&huge_scale), None);
-        assert!(cql_format_fallback(&CqlValue::Decimal(huge_scale.clone())).is_some());
+        assert!(cql_try_direct_value_ref(&CqlValue::Decimal(huge_scale.clone())).is_none());
         assert!(matches!(
             cql_to_value(CqlValue::Decimal(huge_scale)),
             Value::String(_)
@@ -1694,6 +1640,10 @@ mod tests {
                 &ColumnType::Native(NativeType::Timeuuid)
             )?,
             CqlValue::Timeuuid(uuid.into())
+        );
+        assert_eq!(
+            cql_fallback_value(&CqlValue::Int(7)),
+            Value::String("Int(7)".to_string())
         );
         Ok(())
     }

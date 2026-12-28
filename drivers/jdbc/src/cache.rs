@@ -10,7 +10,7 @@ pub(crate) async fn driver_classpath(dependencies: &[ArtifactCoordinate]) -> Res
         return Ok(Vec::new());
     }
     let cache = dirs::cache_dir()
-        .ok_or_else(|| Error::IoError("Cannot locate the user cache directory".into()))?
+        .ok_or_else(|| Error::io("Cannot locate the user cache directory"))?
         .join("rsql")
         .join("maven");
     let mut repository = RemoteRepository::central();
@@ -25,7 +25,7 @@ pub(crate) async fn driver_classpath(dependencies: &[ArtifactCoordinate]) -> Res
 }
 
 fn resolver_error(error: impl std::fmt::Display) -> Error {
-    Error::IoError(format!("JDBC Maven resolution: {error}"))
+    Error::io(format!("JDBC Maven resolution: {error}"))
 }
 
 async fn resolve_classpath(
@@ -95,7 +95,7 @@ async fn cached_artifact(path: &Path) -> Result<bool> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => {
             if !metadata.is_file() || tokio::fs::canonicalize(path).await? != path {
-                return Err(Error::IoError(format!(
+                return Err(Error::io(format!(
                     "Invalid JDBC cached artifact: {}",
                     path.display()
                 )));

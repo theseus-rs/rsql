@@ -29,8 +29,10 @@ mod value;
 
 pub use chunk::{ChunkCursor, ChunkRowView, ColumnBuffer, ColumnChunk, MixedColumn};
 pub use columnar::{
-    BoolColumn, BytesColumn, ColumnBatch, ColumnData, DynamicBytesColumn, DynamicColumn,
-    DynamicStrColumn, NullBuffer, StrColumn,
+    BoolColumn, BoolReader, BytesColumn, BytesReader, ColumnBatch, ColumnData, ColumnReader,
+    DynamicBytesColumn, DynamicColumn, DynamicStrColumn, F32Reader, F64Reader, FromBatch,
+    FromColumn, GenericColumnReader, I32Reader, I64Reader, NullBuffer, OptColumnReader, StrColumn,
+    StrReader, ValueColumnReader, ValueRefColumnReader,
 };
 pub use connection::{
     BoxFuture, CachedMetadataConnection, Connection, ConnectionExt, DynConnection,
@@ -42,35 +44,42 @@ pub use connection::{
 pub use connection::{default_match_statement, is_read_only_sql};
 pub use driver::{Driver, DynDriver, MockDriver, TypedDriver};
 pub use driver_manager::DriverManager;
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
 pub use metadata::{Catalog, Column, ForeignKey, Index, Metadata, PrimaryKey, Schema, Table, View};
 pub use pool::{DynPool, Pool, PoolConfig, PoolStats, PooledConnection};
 pub use result::{
-    BoxQueryResult, ChannelQueryResult, LimitQueryResult, MemoryQueryResult, QueryResult,
-    QueryResultExt, SingleChunkQueryResult,
+    BoxQueryResult, ChannelQueryResult, LimitQueryResult, MemoryQueryResult, MemoryRow,
+    QueryResult, QueryResultExt, SingleChunkQueryResult, TypedQueryResult,
 };
-pub use row::{FromRow, FromValueRef, OwnedRow, Row, RowExt, SliceRow};
+pub use row::{FromRow, FromSql, OwnedRow, Row, RowExt, SliceRow};
 pub use schema::{ColumnInfo, DataType, ResultSchema};
-pub use statement::{DEFAULT_STATEMENT_CACHE_CAPACITY, Statement, StatementCache};
-pub use to_sql::{ParamRefs, ToSql, collect_params, to_values};
+pub use statement::{
+    DEFAULT_STATEMENT_CACHE_CAPACITY, Statement, StatementCache, may_invalidate_schema,
+};
+pub use to_sql::{ParamRefs, Params, ToSql, collect_params, to_values};
 pub use url::UrlExtension;
 #[cfg(feature = "format")]
 pub use value::ValueFormatter;
-pub use value::{ArrayRef, MapRef, Value, ValueRef, write_base64};
+pub use value::{
+    Value, ValueRef, format_date, format_datetime, format_decimal, format_time, write_base64,
+    write_date, write_datetime, write_decimal, write_time,
+};
 
 #[cfg(feature = "file-type")]
 pub use file_type::FileType;
 #[cfg(feature = "derive")]
-pub use rsql_driver_macros::FromRow;
+pub use rsql_driver_macros::{FromBatch, FromRow};
 
 #[cfg(feature = "format")]
 rust_i18n::i18n!("locales", fallback = "en");
 
 #[cfg(all(test, feature = "derive"))]
 mod derive_tests {
-    use crate::{FromRow, OwnedRow, Result, ResultSchema, Row, Value};
+    use crate::{
+        ColumnChunk, FromBatch, FromRow, OwnedRow, Result, ResultSchema, Row, Value, ValueRef,
+    };
 
-    #[derive(Debug, PartialEq, FromRow)]
+    #[derive(Debug, PartialEq, FromRow, FromBatch)]
     #[rsql(crate = "crate")]
     struct OwnedUser {
         id: i64,
@@ -82,7 +91,7 @@ mod derive_tests {
         computed: usize,
     }
 
-    #[derive(Debug, PartialEq, FromRow)]
+    #[derive(Debug, PartialEq, FromRow, FromBatch)]
     #[rsql(crate = "crate")]
     struct BorrowedUser<'a> {
         #[rsql(column = 0)]
@@ -93,9 +102,75 @@ mod derive_tests {
         note: Option<&'a str>,
     }
 
-    #[derive(Debug, PartialEq, FromRow)]
+    #[derive(Debug, PartialEq, FromRow, FromBatch)]
     #[rsql(crate = "crate")]
     struct PairRow(i64, String);
+
+    #[test]
+    fn test_derive_from_batch_owned_borrowed_and_tuple() -> Result<()> {
+        let schema = ResultSchema::from_names(["id", "full_name", "note"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::I64(7));
+        chunk.push_cell(1, ValueRef::Str("Alice"));
+        chunk.push_cell(2, ValueRef::Null);
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(8));
+        chunk.push_cell(1, ValueRef::Str("Bob"));
+        chunk.push_cell(2, ValueRef::Str("vip"));
+        chunk.finish_row();
+
+        let mut owned = Vec::new();
+        OwnedUser::extend_from_batch(&chunk, &mut owned)?;
+        assert_eq!(
+            owned,
+            vec![
+                OwnedUser {
+                    id: 7,
+                    name: "Alice".to_string(),
+                    nickname: String::new(),
+                    computed: 0,
+                },
+                OwnedUser {
+                    id: 8,
+                    name: "Bob".to_string(),
+                    nickname: String::new(),
+                    computed: 0,
+                },
+            ]
+        );
+
+        let mut borrowed = Vec::new();
+        BorrowedUser::visit_batch(&chunk, |u| {
+            borrowed.push(u);
+            Ok(())
+        })?;
+        assert_eq!(
+            borrowed,
+            vec![
+                BorrowedUser {
+                    id: 7,
+                    name: "Alice",
+                    note: None,
+                },
+                BorrowedUser {
+                    id: 8,
+                    name: "Bob",
+                    note: Some("vip"),
+                },
+            ]
+        );
+
+        let mut pairs = Vec::new();
+        PairRow::extend_from_batch(&chunk, &mut pairs)?;
+        assert_eq!(
+            pairs,
+            vec![
+                PairRow(7, "Alice".to_string()),
+                PairRow(8, "Bob".to_string()),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_derive_from_row_owned_and_borrowed() -> Result<()> {
@@ -110,7 +185,10 @@ mod derive_tests {
         );
         let dyn_row: &dyn Row = &row;
 
+        // Concrete static decode AND dyn Row decode both work seamlessly.
+        let owned_static = OwnedUser::from_row(&row)?;
         let owned = OwnedUser::from_row(dyn_row)?;
+        assert_eq!(owned_static, owned);
         assert_eq!(
             owned,
             OwnedUser {
@@ -121,7 +199,9 @@ mod derive_tests {
             }
         );
 
+        let borrowed_static = BorrowedUser::from_row(&row)?;
         let borrowed = BorrowedUser::from_row(dyn_row)?;
+        assert_eq!(borrowed_static, borrowed);
         assert_eq!(
             borrowed,
             BorrowedUser {

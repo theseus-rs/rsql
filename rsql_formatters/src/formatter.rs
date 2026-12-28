@@ -259,6 +259,7 @@ mod tests {
         assert!(Results::Execute(42).is_execute());
     }
 
+    #[cfg(feature = "unicode")]
     #[test]
     fn test_format_manager() {
         let formatter = crate::unicode::Formatter;

@@ -3,7 +3,7 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 use jiff::{SignedDuration, Timestamp, ToSpan};
 use polars::datatypes::{AnyValue, DataType, TimeUnit};
-use rsql_driver::{ArrayRef, DataType as RsqlDataType, MapRef, Value, ValueRef};
+use rsql_driver::{DataType as RsqlDataType, Value};
 
 pub trait ToValue {
     fn to_value(&self) -> Value;
@@ -53,55 +53,6 @@ pub(crate) const fn polars_dtype_to_rsql(dtype: &DataType) -> RsqlDataType {
         DataType::List(_) => RsqlDataType::Array,
         DataType::Struct(_) => RsqlDataType::Map,
         _ => RsqlDataType::Str,
-    }
-}
-
-pub(crate) fn any_value_to_value_ref<'a>(value: &AnyValue<'a>) -> ValueRef<'a> {
-    match value {
-        AnyValue::Boolean(v) => ValueRef::Bool(*v),
-        AnyValue::Binary(v) => ValueRef::Bytes(v),
-        AnyValue::Date(days) => polars_date_to_jiff(*days).map_or(ValueRef::Null, ValueRef::Date),
-        AnyValue::Datetime(ts, unit, None) => {
-            polars_datetime_to_jiff(*ts, *unit).map_or(ValueRef::Null, ValueRef::DateTime)
-        }
-        AnyValue::Float32(v) => ValueRef::F32(*v),
-        AnyValue::Float64(v) => ValueRef::F64(*v),
-        AnyValue::Int8(v) => ValueRef::I8(*v),
-        AnyValue::Int16(v) => ValueRef::I16(*v),
-        AnyValue::Int32(v) => ValueRef::I32(*v),
-        AnyValue::Int64(v) => ValueRef::I64(*v),
-        AnyValue::UInt8(v) => ValueRef::U8(*v),
-        AnyValue::UInt16(v) => ValueRef::U16(*v),
-        AnyValue::UInt32(v) => ValueRef::U32(*v),
-        AnyValue::UInt64(v) => ValueRef::U64(*v),
-        AnyValue::String(v) => ValueRef::Str(v),
-        AnyValue::Time(nanos) => polars_time_to_jiff(*nanos).map_or(ValueRef::Null, ValueRef::Time),
-        AnyValue::List(series) => {
-            let mut values = Vec::with_capacity(series.len());
-            for item in series.iter() {
-                values.push(item.to_value());
-            }
-            ValueRef::Array(ArrayRef::Owned(values.into_boxed_slice()))
-        }
-        any_value @ AnyValue::Struct(_, _, fields) => {
-            let mut values = Vec::with_capacity(fields.len());
-            any_value._materialize_struct_av(&mut values);
-            let mut map = IndexMap::with_capacity(fields.len());
-            for (field, val) in fields.iter().zip(values.iter()) {
-                map.insert(Value::String(field.name().to_string()), val.to_value());
-            }
-            ValueRef::Map(MapRef::Owned(Box::new(map)))
-        }
-        AnyValue::StructOwned(tuple) => {
-            let values = &tuple.0;
-            let fields = &tuple.1;
-            let mut map = IndexMap::with_capacity(fields.len());
-            for (field, val) in fields.iter().zip(values.iter()) {
-                map.insert(Value::String(field.name().to_string()), val.to_value());
-            }
-            ValueRef::Map(MapRef::Owned(Box::new(map)))
-        }
-        _ => ValueRef::Null,
     }
 }
 
@@ -429,111 +380,5 @@ mod test {
             polars_dtype_to_rsql(&DataType::Duration(TimeUnit::Milliseconds)),
             RsqlDataType::Str
         );
-    }
-
-    #[test]
-    fn test_any_value_to_value_ref_all_variants() {
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Boolean(true)),
-            ValueRef::Bool(true)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Binary(&[1, 2])),
-            ValueRef::Bytes(&[1, 2])
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Date(18_628)),
-            ValueRef::Date(civil::date(2021, 1, 1))
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Date(7_000_000)),
-            ValueRef::Null
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Datetime(
-                1_704_067_200_000,
-                TimeUnit::Milliseconds,
-                None
-            )),
-            ValueRef::DateTime(civil::datetime(2024, 1, 1, 0, 0, 0, 0))
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Float32(1.5)),
-            ValueRef::F32(1.5)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Float64(2.5)),
-            ValueRef::F64(2.5)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Int8(-8)),
-            ValueRef::I8(-8)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Int16(-16)),
-            ValueRef::I16(-16)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Int32(-32)),
-            ValueRef::I32(-32)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Int64(-64)),
-            ValueRef::I64(-64)
-        );
-        assert_eq!(any_value_to_value_ref(&AnyValue::UInt8(8)), ValueRef::U8(8));
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::UInt16(16)),
-            ValueRef::U16(16)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::UInt32(32)),
-            ValueRef::U32(32)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::UInt64(64)),
-            ValueRef::U64(64)
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::String("hi")),
-            ValueRef::Str("hi")
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Time(3_600_000_000_000)),
-            ValueRef::Time(civil::time(1, 0, 0, 0))
-        );
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::Time(i64::MAX)),
-            ValueRef::Null
-        );
-
-        let list_series = Series::new("l".into(), &[1i32, 2i32]);
-        assert_eq!(
-            any_value_to_value_ref(&AnyValue::List(list_series)).into_owned(),
-            Value::Array(vec![Value::I32(1), Value::I32(2)])
-        );
-
-        let f1 = Series::new("k".into(), &[7i32]);
-        let sc = polars::prelude::StructChunked::from_series("s".into(), 1, [f1].iter())
-            .expect("struct");
-        let struct_series = polars::prelude::IntoSeries::into_series(sc);
-        let struct_av = struct_series.get(0).expect("av");
-        let mut expected_map = IndexMap::new();
-        expected_map.insert(Value::String("k".to_string()), Value::I32(7));
-        assert_eq!(
-            any_value_to_value_ref(&struct_av).into_owned(),
-            Value::map(expected_map.clone())
-        );
-
-        let owned_struct = AnyValue::StructOwned(Box::new((
-            vec![AnyValue::Int32(7)],
-            vec![Field::new(PlSmallStr::from("k"), DataType::Int32)],
-        )));
-        assert_eq!(
-            any_value_to_value_ref(&owned_struct).into_owned(),
-            Value::map(expected_map)
-        );
-
-        assert_eq!(any_value_to_value_ref(&AnyValue::Null), ValueRef::Null);
     }
 }

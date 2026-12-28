@@ -19,7 +19,7 @@ async fn retrieve_databases(
     metadata: &mut Metadata,
 ) -> Result<()> {
     let query = "SELECT name FROM system.databases ORDER BY name";
-    let mut result = connection.query(query, &[]).await?;
+    let mut result = connection.query(query, ()).await?;
 
     while let Some(row) = result.next().await? {
         if let Ok(ValueRef::Str(name)) = row.get_ref(0) {
@@ -39,7 +39,7 @@ async fn retrieve_tables_and_views(
     let query = "SELECT database, name, engine, primary_key \
         FROM system.tables \
         ORDER BY database, name";
-    let mut result = connection.query(query, &[]).await?;
+    let mut result = connection.query(query, ()).await?;
 
     while let Some(row) = result.next().await? {
         let (
@@ -94,7 +94,7 @@ async fn retrieve_columns(connection: &mut dyn Connection, metadata: &mut Metada
     let query = "SELECT database, table, name, type, default_expression \
         FROM system.columns \
         ORDER BY database, table, position";
-    let mut result = connection.query(query, &[]).await?;
+    let mut result = connection.query(query, ()).await?;
 
     while let Some(row) = result.next().await? {
         let (Ok(ValueRef::Str(database)), Ok(ValueRef::Str(table_name)), Ok(ValueRef::Str(name))) =
@@ -139,7 +139,7 @@ async fn retrieve_data_skipping_indexes(
     let query = "SELECT database, table, name, expr \
         FROM system.data_skipping_indices \
         ORDER BY database, table, name";
-    let mut result = connection.query(query, &[]).await?;
+    let mut result = connection.query(query, ()).await?;
 
     while let Some(row) = result.next().await? {
         let (
@@ -175,8 +175,7 @@ mod tests {
     use crate::results::test_helpers::{
         read_http_request, write_header, write_http_response, write_nullable_str,
     };
-    use rsql_driver::Error::IoError;
-    use rsql_driver::{Result, TypedConnection};
+    use rsql_driver::{Error, Result, TypedConnection};
     use tokio::net::TcpListener;
 
     fn databases_payload() -> Vec<u8> {
@@ -341,42 +340,30 @@ mod tests {
         let metadata = conn.metadata().await?;
 
         assert_eq!(metadata.catalogs().len(), 2);
-        let default_catalog = metadata
-            .current_catalog()
-            .ok_or_else(|| IoError("missing default catalog".to_string()))?;
+        let default_catalog = metadata.current_catalog().expect("missing default catalog");
         assert_eq!(default_catalog.name(), "default");
         assert!(default_catalog.current());
 
         let schema = default_catalog
             .current_schema()
-            .ok_or_else(|| IoError("missing default schema".to_string()))?;
+            .expect("missing default schema");
         assert_eq!(schema.name(), "default");
 
-        let users = schema
-            .get("users")
-            .ok_or_else(|| IoError("missing users table".to_string()))?;
-        let pk = users
-            .primary_key()
-            .ok_or_else(|| IoError("missing primary key".to_string()))?;
+        let users = schema.get("users").expect("missing users table");
+        let pk = users.primary_key().expect("missing primary key");
         assert_eq!(pk.name(), "PRIMARY");
         assert_eq!(pk.columns(), &["id", "tenant_id"]);
 
-        let id_col = users
-            .get_column("id")
-            .ok_or_else(|| IoError("missing id column".to_string()))?;
+        let id_col = users.get_column("id").expect("missing id column");
         assert_eq!(id_col.data_type(), "Int64");
         assert!(id_col.not_null());
         assert_eq!(id_col.default(), Some("0"));
 
-        let email_col = users
-            .get_column("email")
-            .ok_or_else(|| IoError("missing email column".to_string()))?;
+        let email_col = users.get_column("email").expect("missing email column");
         assert!(!email_col.not_null());
         assert_eq!(email_col.default(), None);
 
-        let raw_col = users
-            .get_column("raw_val")
-            .ok_or_else(|| IoError("missing raw_val column".to_string()))?;
+        let raw_col = users.get_column("raw_val").expect("missing raw_val column");
         assert_eq!(raw_col.data_type(), "String");
         assert!(raw_col.not_null());
 
@@ -384,19 +371,15 @@ mod tests {
         assert!(index_names.contains(&"PRIMARY"));
         assert!(index_names.contains(&"idx_email"));
 
-        let events = schema
-            .get("events")
-            .ok_or_else(|| IoError("missing events table".to_string()))?;
+        let events = schema.get("events").expect("missing events table");
         assert!(events.primary_key().is_none());
 
-        let view = schema
-            .get_view("active_users")
-            .ok_or_else(|| IoError("missing view".to_string()))?;
+        let view = schema.get_view("active_users").expect("missing view");
         assert_eq!(view.columns().len(), 1);
 
         let analytics = metadata
             .get("analytics")
-            .ok_or_else(|| IoError("missing analytics catalog".to_string()))?;
+            .expect("missing analytics catalog");
         assert!(!analytics.current());
         assert!(
             analytics
@@ -405,7 +388,7 @@ mod tests {
                 .is_some()
         );
 
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 
@@ -424,7 +407,7 @@ mod tests {
         let mut conn = Connection::new(&url)?;
         assert!(conn.metadata().await.is_err());
 
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 }

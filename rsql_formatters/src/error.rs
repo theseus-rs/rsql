@@ -78,7 +78,9 @@ impl From<std::string::FromUtf8Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "html", feature = "xml"))]
     use quick_xml::Error::IllFormed;
+    #[cfg(any(feature = "html", feature = "xml"))]
     use quick_xml::errors::IllFormedError::UnmatchedEndTag;
     use test_log::test;
 

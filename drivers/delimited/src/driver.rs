@@ -1,8 +1,7 @@
 use file_type::FileType;
 use polars::prelude::{LazyCsvReader, LazyFileListReader, PlRefPath};
 use polars_sql::SQLContext;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
 use std::fs::File;
@@ -51,7 +50,7 @@ impl TypedDriver for Driver {
             Some(infer_schema_length) => {
                 let length = infer_schema_length
                     .parse::<usize>()
-                    .map_err(|error| ConversionError(error.to_string()))?;
+                    .map_err(|error| Error::conversion(error.to_string()))?;
                 if length == 0 { None } else { Some(length) }
             }
             None => Some(100),
@@ -60,12 +59,12 @@ impl TypedDriver for Driver {
             .get("skip_rows")
             .map_or("0", String::as_str)
             .parse::<usize>()
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
         let skip_rows_after_header = query_parameters
             .get("skip_rows_after_header")
             .map_or("0", String::as_str)
             .parse::<usize>()
-            .map_err(|error| ConversionError(error.to_string()))?;
+            .map_err(|error| Error::conversion(error.to_string()))?;
         let truncate_ragged_lines = query_parameters
             .get("truncate_ragged_lines")
             .is_some_and(|value| value == "true");
@@ -98,7 +97,7 @@ impl TypedDriver for Driver {
             .with_low_memory(true)
             .with_glob(false)
             .finish()
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();
@@ -117,19 +116,19 @@ rsql_driver::impl_dyn_driver!(Driver);
 fn string_to_ascii_char(value: &str) -> Result<u8> {
     let mut chars = value.chars();
     let Some(ch) = chars.next() else {
-        return Err(ConversionError(format!(
+        return Err(Error::conversion(format!(
             "Invalid character length; expected 1 character: {value}"
         )));
     };
     if chars.next().is_some() {
-        return Err(ConversionError(format!(
+        return Err(Error::conversion(format!(
             "Invalid character length; expected 1 character: {value}"
         )));
     }
     if !ch.is_ascii() {
-        return Err(ConversionError(format!("Invalid character: {ch}")));
+        return Err(Error::conversion(format!("Invalid character: {ch}")));
     }
-    u8::try_from(ch).map_err(|error| ConversionError(error.to_string()))
+    u8::try_from(ch).map_err(|error| Error::conversion(error.to_string()))
 }
 
 #[cfg(test)]

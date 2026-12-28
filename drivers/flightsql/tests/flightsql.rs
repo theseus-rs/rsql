@@ -36,15 +36,15 @@ async fn test_driver() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
-        .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", &[])
+        .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", ())
         .await?;
 
     let rows = connection
-        .execute("INSERT INTO person (id, name) VALUES (1, 'foo')", &[])
+        .execute("INSERT INTO person (id, name) VALUES (1, 'foo')", ())
         .await?;
     assert_eq!(rows, 1);
 
-    let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
+    let mut query_result = connection.query("SELECT id, name FROM person", ()).await?;
     let columns: Vec<&str> = query_result.schema().column_names().collect();
     assert_eq!(columns, vec!["id", "name"]);
     let row = query_result
@@ -87,7 +87,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
             CAST('2001-12-31' AS DATE) AS date, \
             CAST('12:34:56' AS TIME) AS time, \
             CAST('2001-12-31 12:34:56' AS TIMESTAMP) AS timestamp",
-            &[],
+            (),
         )
         .await?;
 

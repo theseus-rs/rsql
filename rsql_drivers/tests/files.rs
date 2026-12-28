@@ -90,7 +90,7 @@ async fn test_file_driver(database_url: &str, sql: Option<&str>) -> Result<()> {
     let driver = rsql_driver_file::Driver;
     let mut connection = driver.connect(database_url).await?;
 
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
 
     assert_eq!(
         query_result.schema().column_names().collect::<Vec<_>>(),

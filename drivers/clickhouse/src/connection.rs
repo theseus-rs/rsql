@@ -1,8 +1,7 @@
 use crate::metadata;
 use crate::results::ClickHouseQueryResult;
 use clickhouse::Client;
-use rsql_driver::Error::{InvalidUrl, IoError};
-use rsql_driver::{DynConnectionRef, Metadata, Result, TypedConnection, ValueRef};
+use rsql_driver::{DynConnectionRef, Error, Metadata, Result, TypedConnection, ValueRef};
 use sqlparser::dialect::{ClickHouseDialect, Dialect};
 use std::collections::HashMap;
 use std::future::{Future, ready};
@@ -23,7 +22,7 @@ impl Connection {
     /// # Errors
     /// Returns an error if the URL or a connection parameter is invalid.
     pub fn new(url: &str) -> Result<Self> {
-        let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
+        let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         let parameters: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
 
         let host = parsed_url.host_str().unwrap_or("localhost");
@@ -87,7 +86,7 @@ impl TypedConnection for Connection {
         query
             .execute()
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         Ok(0)
     }
 
@@ -105,7 +104,7 @@ impl TypedConnection for Connection {
         }
         let cursor = query
             .fetch_bytes("RowBinaryWithNamesAndTypes")
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         ClickHouseQueryResult::from_cursor(cursor).await
     }
 
@@ -142,7 +141,7 @@ fn bind_clickhouse_value(
         ValueRef::U128(v) => query.bind(v.to_string()),
         ValueRef::F32(v) => query.bind(*v),
         ValueRef::F64(v) => query.bind(*v),
-        ValueRef::Str(v) => query.bind(*v),
+        ValueRef::Str(v) | ValueRef::Json(v) => query.bind(*v),
         ValueRef::Bytes(v) => query.bind(*v),
         _ => query.bind(value.to_string()),
     }
@@ -250,10 +249,10 @@ mod tests {
         let affected = connection.execute_refs(sql, &params).await?;
         assert_eq!(affected, 0);
 
-        let err = connection.execute("SELECT 1", &[]).await;
+        let err = connection.execute("SELECT 1", ()).await;
         assert!(err.is_err());
 
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 
@@ -285,16 +284,16 @@ mod tests {
         let row = result
             .next()
             .await?
-            .ok_or_else(|| IoError("expected row".to_string()))?;
+            .ok_or_else(|| Error::io("expected row"))?;
         assert_eq!(row.get::<i32>(0)?, 42);
         assert_eq!(row.get::<&str>(1)?, "ok");
         assert!(result.next().await?.is_none());
         drop(result);
 
-        let err = connection.query("SELECT 1", &[]).await;
+        let err = connection.query("SELECT 1", ()).await;
         assert!(err.is_err());
 
-        server.await.map_err(|error| IoError(error.to_string()))?;
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 }

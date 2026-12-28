@@ -60,9 +60,9 @@ impl DriverManager {
     /// Connect to a data source using the specified URL.
     ///
     /// # Errors
-    /// * [`crate::Error::InvalidUrl`] if `url` cannot be parsed as a valid URL
-    /// * [`crate::Error::DriverNotFound`] if no driver is registered for the URL scheme
-    /// * [`crate::Error::IoError`] if a lock for drivers cannot be acquired
+    /// * [`crate::ErrorKind::InvalidUrl`] if `url` cannot be parsed as a valid URL
+    /// * [`crate::ErrorKind::DriverNotFound`] if no driver is registered for the URL scheme
+    /// * [`crate::ErrorKind::IoError`] if a lock for drivers cannot be acquired
     /// * Any error returned by the underlying driver when establishing the connection
     #[instrument(name = "connect", level = "info", skip(url))]
     pub async fn connect<S: AsRef<str>>(url: S) -> Result<Box<dyn Connection>> {

@@ -16,19 +16,19 @@ async fn main() -> Result<()> {
     let _ = connection
         .execute(
             "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-            &[],
+            (),
         )
         .await?;
 
     let _ = connection
-        .execute("INSERT INTO users (id, name) VALUES (1, 'John Doe')", &[])
+        .execute("INSERT INTO users (id, name) VALUES (1, 'John Doe')", ())
         .await?;
     let _ = connection
-        .execute("INSERT INTO users (id, name) VALUES (2, 'Jane Smith')", &[])
+        .execute("INSERT INTO users (id, name) VALUES (2, 'Jane Smith')", ())
         .await?;
 
     let mut query_result = connection
-        .query("SELECT id, name FROM users ORDER BY id", &[])
+        .query("SELECT id, name FROM users ORDER BY id", ())
         .await?;
 
     let column_names = query_result

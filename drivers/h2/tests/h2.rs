@@ -16,7 +16,7 @@ async fn in_memory_database() -> Result<()> {
         connection
             .execute(
                 "CREATE TABLE person (id INTEGER PRIMARY KEY, name VARCHAR(100))",
-                &[]
+                ()
             )
             .await?
             == 0,
@@ -24,13 +24,13 @@ async fn in_memory_database() -> Result<()> {
     );
     ensure!(
         connection
-            .execute("INSERT INTO person VALUES (?, ?)", &[&1i32, &"O'Reilly 🦀"])
+            .execute("INSERT INTO person VALUES (?, ?)", (1i32, "O'Reilly 🦀"))
             .await?
             == 1,
         "inserting a person should affect one row"
     );
     let mut result = connection
-        .query("SELECT id, name FROM person WHERE id = ?", &[&1i32])
+        .query("SELECT id, name FROM person WHERE id = ?", (1i32,))
         .await?;
     ensure!(
         result.schema().column_names().eq(["ID", "NAME"]),
@@ -46,7 +46,7 @@ async fn in_memory_database() -> Result<()> {
         "unexpected extra person row"
     );
     drop(result);
-    let mut version = connection.query("SELECT H2VERSION()", &[]).await?;
+    let mut version = connection.query("SELECT H2VERSION()", ()).await?;
     ensure!(
         next_values(&mut version).await?
             == Some(vec![Value::String(rsql_driver_h2::H2_VERSION.into())]),
@@ -63,7 +63,7 @@ async fn in_memory_database() -> Result<()> {
     );
     ensure!(
         connection
-            .query("SELECT missing FROM person", &[])
+            .query("SELECT missing FROM person", ())
             .await
             .is_err(),
         "querying a missing column should fail"
@@ -71,12 +71,12 @@ async fn in_memory_database() -> Result<()> {
     connection.close().await?;
     connection.close().await?;
     ensure!(
-        connection.query("SELECT 1", &[]).await.is_err(),
+        connection.query("SELECT 1", ()).await.is_err(),
         "querying a closed connection should fail"
     );
     let mut fresh = rsql_driver_h2::Driver.connect("h2://").await?;
     ensure!(
-        fresh.query("SELECT * FROM person", &[]).await.is_err(),
+        fresh.query("SELECT * FROM person", ()).await.is_err(),
         "a fresh in-memory database should not contain the person table"
     );
     fresh.close().await?;
@@ -90,14 +90,14 @@ async fn persistent_database() -> Result<()> {
     let url = format!("h2:{};MODE=PostgreSQL", database.to_string_lossy());
     let mut connection = rsql_driver_h2::Driver.connect(&url).await?;
     connection
-        .execute("CREATE TABLE persisted(id INTEGER)", &[])
+        .execute("CREATE TABLE persisted(id INTEGER)", ())
         .await?;
     connection
-        .execute("INSERT INTO persisted VALUES (?)", &[&42i32])
+        .execute("INSERT INTO persisted VALUES (?)", (42i32,))
         .await?;
     connection.close().await?;
     let mut connection = rsql_driver_h2::Driver.connect(&url).await?;
-    let mut result = connection.query("SELECT id FROM persisted", &[]).await?;
+    let mut result = connection.query("SELECT id FROM persisted", ()).await?;
     ensure!(
         next_values(&mut result).await? == Some(vec![Value::I32(42)]),
         "the row should persist after reconnecting"
@@ -111,7 +111,7 @@ async fn persistent_database() -> Result<()> {
 async fn json_documents() -> Result<()> {
     let mut connection = rsql_driver_h2::Driver.connect("h2://").await?;
     connection
-        .execute("CREATE TABLE documents (doc JSON)", &[])
+        .execute("CREATE TABLE documents (doc JSON)", ())
         .await?;
     for document in [
         Value::map(std::iter::empty().collect()),
@@ -136,12 +136,12 @@ async fn json_documents() -> Result<()> {
             .collect(),
         ),
     ] {
-        connection.execute("DELETE FROM documents", &[]).await?;
+        connection.execute("DELETE FROM documents", ()).await?;
         connection
-            .execute("INSERT INTO documents VALUES (?)", &[&document])
+            .execute("INSERT INTO documents VALUES (?)", (&document,))
             .await?;
         let mut result = connection
-            .query("SELECT doc, doc IS JSON OBJECT FROM documents", &[])
+            .query("SELECT doc, doc IS JSON OBJECT FROM documents", ())
             .await?;
         let row = next_values(&mut result)
             .await?
@@ -151,6 +151,21 @@ async fn json_documents() -> Result<()> {
             "unexpected JSON document: {row:?}"
         );
     }
+    connection.execute("DELETE FROM documents", ()).await?;
+    connection
+        .execute_refs(
+            "INSERT INTO documents VALUES (?)",
+            &[rsql_driver::ValueRef::Json(r#"{"kind":"raw"}"#)],
+        )
+        .await?;
+    let mut raw_res = connection
+        .query("SELECT doc IS JSON OBJECT FROM documents", ())
+        .await?;
+    ensure!(
+        next_values(&mut raw_res).await? == Some(vec![Value::Bool(true)]),
+        "raw ValueRef::Json should bind as JSON document in H2"
+    );
+    drop(raw_res);
     connection.close().await?;
     Ok(())
 }
@@ -167,7 +182,7 @@ async fn time_arrays() -> Result<()> {
     for values in [vec![time.clone(), Value::Null], vec![], vec![Value::Null]] {
         let values = Value::Array(values);
         let mut result = connection
-            .query("SELECT CAST(? AS TIME(9) ARRAY)", &[&values])
+            .query("SELECT CAST(? AS TIME(9) ARRAY)", (&values,))
             .await?;
         let row = next_values(&mut result)
             .await?
@@ -176,7 +191,7 @@ async fn time_arrays() -> Result<()> {
     }
     let values = Value::Array(vec![Value::Array(vec![time, Value::Null])]);
     let mut result = connection
-        .query("SELECT CAST(? AS TIME(9) ARRAY ARRAY)", &[&values])
+        .query("SELECT CAST(? AS TIME(9) ARRAY ARRAY)", (&values,))
         .await?;
     let row = next_values(&mut result)
         .await?
@@ -191,7 +206,7 @@ async fn time_arrays() -> Result<()> {
 async fn show_and_call_queries() -> Result<()> {
     let mut connection = rsql_driver_h2::Driver.connect("h2://").await?;
     connection
-        .execute("CREATE TABLE person (id INTEGER)", &[])
+        .execute("CREATE TABLE person (id INTEGER)", ())
         .await?;
     for sql in [
         "SHOW TABLES",
@@ -203,7 +218,7 @@ async fn show_and_call_queries() -> Result<()> {
             matches!(connection.parse_sql(sql), StatementMetadata::Query),
             "not classified as a query: {sql}"
         );
-        let mut result = connection.query(sql, &[]).await?;
+        let mut result = connection.query(sql, ()).await?;
         let row = next_values(&mut result)
             .await?
             .context("missing SHOW/CALL result")?;

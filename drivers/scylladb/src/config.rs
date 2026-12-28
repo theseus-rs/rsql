@@ -1,6 +1,5 @@
 use percent_encoding::percent_decode_str;
-use rsql_driver::Error::InvalidUrl;
-use rsql_driver::Result;
+use rsql_driver::{Error, Result};
 use std::path::PathBuf;
 use url::{Host, Url};
 
@@ -32,9 +31,9 @@ impl Config {
         reason = "URL parsing validates the complete public option surface together"
     )]
     pub(crate) fn from_url(url: &str) -> Result<Self> {
-        let parsed = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
+        let parsed = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         if parsed.scheme() != "scylladb" {
-            return Err(InvalidUrl(format!(
+            return Err(Error::invalid_url(format!(
                 "expected scylladb URL scheme, found {}",
                 parsed.scheme()
             )));
@@ -42,7 +41,7 @@ impl Config {
 
         let host = parsed
             .host()
-            .ok_or_else(|| InvalidUrl("ScyllaDB URL requires a host".to_string()))?;
+            .ok_or_else(|| Error::invalid_url("ScyllaDB URL requires a host".to_string()))?;
         let primary_node = format_host(&host, parsed.port().unwrap_or(DEFAULT_PORT));
 
         let username = (!parsed.username().is_empty())
@@ -53,14 +52,14 @@ impl Config {
             .map(|password| decode_component(password, "password"))
             .transpose()?;
         if username.is_some() != password.is_some() {
-            return Err(InvalidUrl(
+            return Err(Error::invalid_url(
                 "ScyllaDB username and password must be provided together".to_string(),
             ));
         }
 
         let path = parsed.path().trim_matches('/');
         if path.contains('/') {
-            return Err(InvalidUrl(
+            return Err(Error::invalid_url(
                 "ScyllaDB URL path may contain only one keyspace".to_string(),
             ));
         }
@@ -81,7 +80,7 @@ impl Config {
             match name.as_ref() {
                 "node" => {
                     if value.is_empty() {
-                        return Err(InvalidUrl("node must not be empty".to_string()));
+                        return Err(Error::invalid_url("node must not be empty".to_string()));
                     }
                     nodes.push(with_default_port(&value));
                 }
@@ -91,7 +90,7 @@ impl Config {
                         "disable" => SslMode::Disable,
                         "verify-full" => SslMode::VerifyFull,
                         _ => {
-                            return Err(InvalidUrl(format!(
+                            return Err(Error::invalid_url(format!(
                                 "unsupported sslmode {value}; expected disable or verify-full"
                             )));
                         }
@@ -102,12 +101,14 @@ impl Config {
                 "ssl_key" => set_path_once(&mut ssl_key, value, "ssl_key")?,
                 "client_route" => {
                     if value.is_empty() {
-                        return Err(InvalidUrl("client_route must not be empty".to_string()));
+                        return Err(Error::invalid_url(
+                            "client_route must not be empty".to_string(),
+                        ));
                     }
                     client_routes.push(value);
                 }
                 unknown => {
-                    return Err(InvalidUrl(format!(
+                    return Err(Error::invalid_url(format!(
                         "unsupported ScyllaDB URL option: {unknown}"
                     )));
                 }
@@ -115,18 +116,18 @@ impl Config {
         }
 
         if ssl_cert.is_some() != ssl_key.is_some() {
-            return Err(InvalidUrl(
+            return Err(Error::invalid_url(
                 "ssl_cert and ssl_key must be provided together".to_string(),
             ));
         }
         let has_tls_files = ssl_ca.is_some() || ssl_cert.is_some() || ssl_key.is_some();
         if ssl_mode == SslMode::Disable && has_tls_files {
-            return Err(InvalidUrl(
+            return Err(Error::invalid_url(
                 "TLS certificate options require sslmode=verify-full".to_string(),
             ));
         }
         if !client_routes.is_empty() && (ssl_mode != SslMode::Disable || has_tls_files) {
-            return Err(InvalidUrl(
+            return Err(Error::invalid_url(
                 "Client Routes does not currently support TLS options".to_string(),
             ));
         }
@@ -164,17 +165,21 @@ fn with_default_port(node: &str) -> String {
 
 fn set_once(target: &mut Option<String>, value: String, name: &str) -> Result<()> {
     if target.replace(value).is_some() {
-        return Err(InvalidUrl(format!("{name} may only be specified once")));
+        return Err(Error::invalid_url(format!(
+            "{name} may only be specified once"
+        )));
     }
     Ok(())
 }
 
 fn set_path_once(target: &mut Option<PathBuf>, value: String, name: &str) -> Result<()> {
     if value.is_empty() {
-        return Err(InvalidUrl(format!("{name} must not be empty")));
+        return Err(Error::invalid_url(format!("{name} must not be empty")));
     }
     if target.replace(PathBuf::from(value)).is_some() {
-        return Err(InvalidUrl(format!("{name} may only be specified once")));
+        return Err(Error::invalid_url(format!(
+            "{name} may only be specified once"
+        )));
     }
     Ok(())
 }
@@ -183,7 +188,7 @@ fn decode_component(value: &str, name: &str) -> Result<String> {
     percent_decode_str(value)
         .decode_utf8()
         .map(String::from)
-        .map_err(|error| InvalidUrl(format!("invalid UTF-8 in ScyllaDB {name}: {error}")))
+        .map_err(|error| Error::invalid_url(format!("invalid UTF-8 in ScyllaDB {name}: {error}")))
 }
 
 #[cfg(test)]

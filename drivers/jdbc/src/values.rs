@@ -100,8 +100,8 @@ pub(crate) async fn boxed_value_ref(vm: &VM, value: &ValueRef<'_>) -> Result<Jav
                 Reference::from(bytes.to_vec()),
             ));
         }
-        ValueRef::Array(values) => return Box::pin(object_array(vm, values.as_slice())).await,
-        ValueRef::Str(text) => return java_string(vm, text).await,
+        ValueRef::Array(values) => return Box::pin(object_array(vm, values)).await,
+        ValueRef::Str(text) | ValueRef::Json(text) => return java_string(vm, text).await,
         ValueRef::Map(_) => {
             return java_string(vm, &serde_json::to_string(value).map_err(jdbc_error)?).await;
         }

@@ -45,6 +45,7 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "humantime: unmaintained" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus: dark-light 3.0 and keyring 4.2 require zbus 5" },
 ]
 
 # https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html

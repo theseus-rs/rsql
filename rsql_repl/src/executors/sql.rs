@@ -87,11 +87,11 @@ impl<'a> SqlExecutor<'a> {
         let results = if is_select {
             let query_results = match configuration.query_timeout {
                 Some(timeout) if !timeout.is_zero() => {
-                    tokio::time::timeout(timeout, connection.query(sql, &[]))
+                    tokio::time::timeout(timeout, connection.query(sql, ()))
                         .await
                         .map_err(|_elapsed| Error::QueryTimeout { timeout })??
                 }
-                _ => connection.query(sql, &[]).await?,
+                _ => connection.query(sql, ()).await?,
             };
 
             if limit == 0 {
@@ -103,11 +103,11 @@ impl<'a> SqlExecutor<'a> {
         } else {
             let rows_affected = match configuration.query_timeout {
                 Some(timeout) if !timeout.is_zero() => {
-                    tokio::time::timeout(timeout, connection.execute(sql, &[]))
+                    tokio::time::timeout(timeout, connection.execute(sql, ()))
                         .await
                         .map_err(|_elapsed| Error::QueryTimeout { timeout })??
                 }
-                _ => connection.execute(sql, &[]).await?,
+                _ => connection.execute(sql, ()).await?,
             };
             Results::Execute(rows_affected)
         };

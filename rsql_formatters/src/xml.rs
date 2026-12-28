@@ -76,7 +76,7 @@ async fn write_xml_body<W: Write>(
                 ValueRef::Null => {
                     writer.write_event(Event::Empty(BytesStart::new(column)))?;
                 }
-                ValueRef::Str(text) => {
+                ValueRef::Str(text) | ValueRef::Json(text) => {
                     let string_value = truncate_str(text, options.max_cell_bytes);
                     writer.write_event(Event::Start(BytesStart::new(column)))?;
                     writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;

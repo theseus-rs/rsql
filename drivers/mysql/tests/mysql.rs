@@ -44,15 +44,15 @@ async fn test_mysql_driver() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
-        .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", &[])
+        .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", ())
         .await?;
 
     let rows = connection
-        .execute("INSERT INTO person (id, name) VALUES (1, 'foo')", &[])
+        .execute("INSERT INTO person (id, name) VALUES (1, 'foo')", ())
         .await?;
     assert_eq!(rows, 1);
 
-    let mut query_result = connection.query("SELECT id, name FROM person", &[]).await?;
+    let mut query_result = connection.query("SELECT id, name FROM person", ()).await?;
     assert_eq!(
         query_result.schema().column_names().collect::<Vec<_>>(),
         vec!["id", "name"]
@@ -106,7 +106,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
                 json_type JSON
             )
         "};
-    let _ = connection.execute(sql, &[]).await?;
+    let _ = connection.execute(sql, ()).await?;
 
     let sql = indoc! {r#"
             INSERT INTO data_types (
@@ -121,7 +121,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
                  '2022-01-01 14:30:00', '{"key": "value"}'
              )
         "#};
-    let _ = connection.execute(sql, &[]).await?;
+    let _ = connection.execute(sql, ()).await?;
 
     let sql = indoc! {r"
             SELECT char_type, varchar_type, text_type, binary_type, varbinary_type, blob_type,
@@ -130,7 +130,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
                    time_type, datetime_type, timestamp_type, json_type
               FROM data_types
         "};
-    let mut query_result = connection.query(sql, &[]).await?;
+    let mut query_result = connection.query(sql, ()).await?;
     let row = query_result
         .next()
         .await?
@@ -161,7 +161,127 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
         ]
     );
     assert!(query_result.next().await?.is_none());
+    drop(query_result);
 
+    test_typed_getters_and_nulls(connection).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> anyhow::Result<()> {
+    let _ = connection
+        .execute(
+            "CREATE TABLE typed_vals (
+                b BOOLEAN,
+                i8_col TINYINT,
+                i16_col SMALLINT,
+                i32_col INT,
+                i64_col BIGINT,
+                u8_col TINYINT UNSIGNED,
+                u16_col SMALLINT UNSIGNED,
+                u32_col INT UNSIGNED,
+                f32_col FLOAT,
+                f64_col DOUBLE,
+                txt_col VARCHAR(20),
+                js_col JSON,
+                bin_col VARBINARY(20),
+                d_col DATE,
+                t_col TIME,
+                dt_col DATETIME,
+                ts_col TIMESTAMP
+            )",
+            (),
+        )
+        .await?;
+    let _ = connection
+        .execute(
+            "INSERT INTO typed_vals VALUES
+                (TRUE, 1, 2, 3, 4, 5, 6, 7, 1.5, 2.5, 'hi', '{\"a\":1}', X'6162', '2024-01-01', '01:02:03', '2024-01-01 01:02:03', '2024-01-01 01:02:03'),
+                (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            (),
+        )
+        .await?;
+
+    let mut qr = connection
+        .query(
+            "SELECT b, i8_col, i16_col, i32_col, i64_col, u8_col, u16_col, u32_col, \
+                    f32_col, f64_col, txt_col, js_col, bin_col, d_col, t_col, dt_col, ts_col, NULL AS n_col \
+             FROM typed_vals",
+            (),
+        )
+        .await?;
+    let r0 = qr.next().await?.ok_or_else(|| anyhow::anyhow!("r0"))?;
+    verify_mysql_typed_row_values(r0)?;
+
+    let r1 = qr.next().await?.ok_or_else(|| anyhow::anyhow!("r1"))?;
+    verify_mysql_typed_row_nulls(r1)?;
+    drop(qr);
+
+    let stmt = connection
+        .prepare("SELECT i32_col, txt_col FROM typed_vals WHERE i32_col = ?")
+        .await?;
+    let mut pqr = connection.query_prepared(&stmt, (3i32,)).await?;
+    let prow = pqr.next().await?.ok_or_else(|| anyhow::anyhow!("prow"))?;
+    assert_eq!(prow.get_i32(0)?, Some(3));
+    drop(pqr);
+    let _ = connection
+        .execute("ALTER TABLE typed_vals ADD COLUMN extra INT DEFAULT 0", ())
+        .await?;
+    let _ = connection.execute_batch("SELECT 1;").await?;
+    assert!(connection.execute("INVALID SQL SYNTAX", ()).await.is_err());
+    assert!(connection.execute_batch("INVALID BATCH SQL").await.is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_mysql_typed_row_values(r0: &dyn rsql_driver::Row) -> anyhow::Result<()> {
+    assert!(!r0.is_null(0)?);
+    assert!(r0.is_null(17)?);
+    assert!(r0.is_null(99).is_err());
+    assert_eq!(r0.get_bool(0)?, Some(true));
+    assert!(r0.get_bool(10).is_err());
+    for idx in [1, 2, 3, 5, 6] {
+        assert!(r0.get_i32(idx)?.is_some());
+    }
+    assert_eq!(r0.get_i32(4)?, Some(4));
+    for idx in [1, 2, 3, 4, 5, 6, 7] {
+        assert!(r0.get_i64(idx)?.is_some());
+    }
+    assert!(r0.get_i64(10).is_err());
+    assert_eq!(r0.get_f32(8)?.map(f32::to_bits), Some(1.5f32.to_bits()));
+    assert_eq!(r0.get_f32(1)?.map(f32::to_bits), Some(1.0f32.to_bits()));
+    assert_eq!(r0.get_f64(8)?.map(f64::to_bits), Some(1.5f64.to_bits()));
+    assert_eq!(r0.get_f64(9)?.map(f64::to_bits), Some(2.5f64.to_bits()));
+    assert_eq!(r0.get_f64(1)?.map(f64::to_bits), Some(1.0f64.to_bits()));
+    assert_eq!(r0.get_str(10)?, Some("hi"));
+    assert_eq!(r0.get_str(11)?, Some(r#"{"a": 1}"#));
+    assert!(r0.get_str(1).is_err());
+    assert_eq!(r0.get_bytes(12)?, Some(b"ab".as_slice()));
+    assert!(r0.get_bytes(1).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_mysql_typed_row_nulls(r1: &dyn rsql_driver::Row) -> anyhow::Result<()> {
+    assert!(r1.is_null(0)?);
+    assert_eq!(r1.get_bool(17)?, None);
+    assert_eq!(r1.get_i32(17)?, None);
+    assert_eq!(r1.get_i64(17)?, None);
+    assert_eq!(r1.get_f32(17)?, None);
+    assert_eq!(r1.get_f64(17)?, None);
+    assert_eq!(r1.get_str(17)?, None);
+    assert_eq!(r1.get_bytes(17)?, None);
+    // Fallback NULL arms on non-matching column kinds
+    assert_eq!(r1.get_bool(1)?, None);
+    assert_eq!(r1.get_i32(0)?, None);
+    assert_eq!(r1.get_i64(0)?, None);
+    assert_eq!(r1.get_f32(0)?, None);
+    assert_eq!(r1.get_f64(0)?, None);
+    assert_eq!(r1.get_str(0)?, None);
+    assert_eq!(r1.get_bytes(0)?, None);
+    for idx in 13..=16 {
+        assert_eq!(r1.get_ref(idx)?, rsql_driver::ValueRef::Null);
+    }
     Ok(())
 }
 
@@ -194,13 +314,13 @@ async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
     let _ = connection
         .execute(
             "CREATE TABLE contacts (id INT PRIMARY KEY, email VARCHAR(20))",
-            &[],
+            (),
         )
         .await?;
     let _ = connection
         .execute(
             "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(20))",
-            &[],
+            (),
         )
         .await?;
 

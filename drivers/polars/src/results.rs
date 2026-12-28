@@ -1,5 +1,5 @@
 use crate::value::{
-    any_value_to_value_ref, polars_date_to_jiff, polars_datetime_to_jiff, polars_dtype_to_rsql,
+    ToValue, polars_date_to_jiff, polars_datetime_to_jiff, polars_dtype_to_rsql,
     polars_time_to_jiff,
 };
 use polars::datatypes::{
@@ -12,8 +12,8 @@ use polars::prelude::{ChunkedArray, SchemaExt, StringChunkedBuilder};
 use polars::series::Series;
 use rsql_driver::{
     BoolColumn, BytesColumn, ColumnBatch, ColumnData, ColumnInfo, DynamicBytesColumn,
-    DynamicColumn, DynamicStrColumn, Error, NullBuffer, QueryResult, Result, ResultSchema, Row,
-    StrColumn, ValueRef,
+    DynamicColumn, DynamicStrColumn, Error, FromSql, NullBuffer, QueryResult, Result, ResultSchema,
+    Row, StrColumn, TypedQueryResult, Value, ValueRef,
 };
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -74,7 +74,7 @@ impl DynamicColumn for PolarsDateColumn {
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         if index >= self.0.len() {
-            return Err(Error::Decode(format!("row index {index} out of bounds")));
+            return Err(Error::decode(format!("row index {index} out of bounds")));
         }
         Ok(get_primitive(&self.0, index)
             .and_then(polars_date_to_jiff)
@@ -92,7 +92,7 @@ impl DynamicColumn for PolarsTimeColumn {
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         if index >= self.0.len() {
-            return Err(Error::Decode(format!("row index {index} out of bounds")));
+            return Err(Error::decode(format!("row index {index} out of bounds")));
         }
         Ok(get_primitive(&self.0, index)
             .and_then(polars_time_to_jiff)
@@ -113,7 +113,7 @@ impl DynamicColumn for PolarsDatetimeColumn {
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         if index >= self.values.len() {
-            return Err(Error::Decode(format!("row index {index} out of bounds")));
+            return Err(Error::decode(format!("row index {index} out of bounds")));
         }
         Ok(get_primitive(&self.values, index)
             .and_then(|ts| polars_datetime_to_jiff(ts, self.unit))
@@ -122,7 +122,17 @@ impl DynamicColumn for PolarsDatetimeColumn {
 }
 
 #[derive(Debug)]
-struct PolarsDynamicColumn(Series);
+struct PolarsDynamicColumn(Vec<Value>);
+
+impl PolarsDynamicColumn {
+    fn from_series(series: &Series) -> Self {
+        let mut values = Vec::with_capacity(series.len());
+        for value in series.iter() {
+            values.push(value.to_value());
+        }
+        Self(values)
+    }
+}
 
 impl DynamicColumn for PolarsDynamicColumn {
     fn len(&self) -> usize {
@@ -130,11 +140,10 @@ impl DynamicColumn for PolarsDynamicColumn {
     }
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let any_value = self
-            .0
+        self.0
             .get(index)
-            .map_err(|error| Error::Decode(error.to_string()))?;
-        Ok(any_value_to_value_ref(&any_value))
+            .map(Value::as_ref)
+            .ok_or_else(|| Error::decode(format!("row index {index} out of bounds")))
     }
 }
 
@@ -284,7 +293,9 @@ impl PolarsColumnAccessor {
                     },
                 )
             }
-            DataType::List(_) | DataType::Struct(_) => Self::Dynamic(PolarsDynamicColumn(series)),
+            DataType::List(_) | DataType::Struct(_) => {
+                Self::Dynamic(PolarsDynamicColumn::from_series(&series))
+            }
             _ => Self::fallback_to_string(&series),
         }
     }
@@ -309,9 +320,8 @@ impl PolarsColumnAccessor {
     fn as_column_data(&self) -> Result<ColumnData<'_>> {
         macro_rules! prim_col {
             ($ca:expr, $variant:ident) => {{
-                let (values, nulls) = primitive_slice_and_nulls($ca).ok_or_else(|| {
-                    Error::Decode("expected single-chunk primitive column".to_string())
-                })?;
+                let (values, nulls) = primitive_slice_and_nulls($ca)
+                    .ok_or_else(|| Error::decode("expected single-chunk primitive column"))?;
                 Ok(ColumnData::$variant { values, nulls })
             }};
         }
@@ -319,9 +329,9 @@ impl PolarsColumnAccessor {
         match self {
             Self::Null { len } => Ok(ColumnData::Null { len: *len }),
             Self::Bool(ca) => {
-                let arr = ca.downcast_get(0).ok_or_else(|| {
-                    Error::Decode("expected single-chunk boolean column".to_string())
-                })?;
+                let arr = ca
+                    .downcast_get(0)
+                    .ok_or_else(|| Error::decode("expected single-chunk boolean column"))?;
                 let (bytes, offset, len) = arr.values().as_slice();
                 let nulls = arr.validity().map(|bitmap| {
                     let (n_bytes, n_offset, n_len) = bitmap.as_slice();
@@ -361,7 +371,7 @@ impl PolarsColumnAccessor {
         macro_rules! prim_ref {
             ($ca:expr, $variant:ident) => {{
                 if row >= $ca.len() {
-                    return Err(Error::Decode(format!("row index {row} out of bounds")));
+                    return Err(Error::decode(format!("row index {row} out of bounds")));
                 }
                 Ok(get_primitive($ca, row).map_or(ValueRef::Null, ValueRef::$variant))
             }};
@@ -370,14 +380,14 @@ impl PolarsColumnAccessor {
         match self {
             Self::Null { len } => {
                 if row >= *len {
-                    Err(Error::Decode(format!("row index {row} out of bounds")))
+                    Err(Error::decode(format!("row index {row} out of bounds")))
                 } else {
                     Ok(ValueRef::Null)
                 }
             }
             Self::Bool(ca) => {
                 if row >= ca.len() {
-                    return Err(Error::Decode(format!("row index {row} out of bounds")));
+                    return Err(Error::decode(format!("row index {row} out of bounds")));
                 }
                 Ok(get_bool(ca, row).map_or(ValueRef::Null, ValueRef::Bool))
             }
@@ -393,13 +403,13 @@ impl PolarsColumnAccessor {
             Self::F64(ca) => prim_ref!(ca, F64),
             Self::Str(col) => {
                 if row >= col.len() {
-                    return Err(Error::Decode(format!("row index {row} out of bounds")));
+                    return Err(Error::decode(format!("row index {row} out of bounds")));
                 }
                 Ok(col.get(row).map_or(ValueRef::Null, ValueRef::Str))
             }
             Self::Bytes(col) => {
                 if row >= col.len() {
-                    return Err(Error::Decode(format!("row index {row} out of bounds")));
+                    return Err(Error::decode(format!("row index {row} out of bounds")));
                 }
                 Ok(col.get(row).map_or(ValueRef::Null, ValueRef::Bytes))
             }
@@ -407,6 +417,103 @@ impl PolarsColumnAccessor {
             Self::Time(col) => col.get_ref(row),
             Self::Datetime(col) => col.get_ref(row),
             Self::Dynamic(col) => col.get_ref(row),
+        }
+    }
+
+    #[inline]
+    fn get_bool_at(&self, row: usize) -> Result<Option<bool>> {
+        if let Self::Bool(ca) = self {
+            if row >= ca.len() {
+                return Err(Error::decode(format!("row index {row} out of bounds")));
+            }
+            return Ok(get_bool(ca, row));
+        }
+        match self.get_ref(row)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_i32_at(&self, row: usize) -> Result<Option<i32>> {
+        match self {
+            Self::I32(ca) if row < ca.len() => Ok(get_primitive(ca, row)),
+            Self::I16(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i32::from)),
+            Self::I8(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i32::from)),
+            Self::U16(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i32::from)),
+            Self::U8(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i32::from)),
+            _ => match self.get_ref(row)? {
+                ValueRef::Null => Ok(None),
+                value => i32::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_i64_at(&self, row: usize) -> Result<Option<i64>> {
+        match self {
+            Self::I64(ca) if row < ca.len() => Ok(get_primitive(ca, row)),
+            Self::I32(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i64::from)),
+            Self::I16(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i64::from)),
+            Self::I8(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i64::from)),
+            Self::U32(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i64::from)),
+            Self::U16(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i64::from)),
+            Self::U8(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(i64::from)),
+            _ => match self.get_ref(row)? {
+                ValueRef::Null => Ok(None),
+                value => i64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_f32_at(&self, row: usize) -> Result<Option<f32>> {
+        if let Self::F32(ca) = self
+            && row < ca.len()
+        {
+            return Ok(get_primitive(ca, row));
+        }
+        match self.get_ref(row)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_f64_at(&self, row: usize) -> Result<Option<f64>> {
+        match self {
+            Self::F64(ca) if row < ca.len() => Ok(get_primitive(ca, row)),
+            Self::F32(ca) if row < ca.len() => Ok(get_primitive(ca, row).map(f64::from)),
+            _ => match self.get_ref(row)? {
+                ValueRef::Null => Ok(None),
+                value => f64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_str_at(&self, row: usize) -> Result<Option<&str>> {
+        if let Self::Str(col) = self
+            && row < col.len()
+        {
+            return Ok(col.get(row));
+        }
+        match self.get_ref(row)? {
+            ValueRef::Null => Ok(None),
+            value => <&str>::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_bytes_at(&self, row: usize) -> Result<Option<&[u8]>> {
+        if let Self::Bytes(col) = self
+            && row < col.len()
+        {
+            return Ok(col.get(row));
+        }
+        match self.get_ref(row)? {
+            ValueRef::Null => Ok(None),
+            value => <&[u8]>::from_value_ref(value).map(Some),
         }
     }
 }
@@ -448,13 +555,14 @@ impl ColumnBatch for PolarsDataFrameBatch {
         let accessor = self
             .columns
             .get(index)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))?;
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
         accessor.as_column_data()
     }
 }
 
+/// Concrete zero-copy row cursor over a Polars `DataFrame` chunk.
 #[derive(Debug)]
-struct PolarsBatchCursor {
+pub struct PolarsBatchCursor {
     batch: PolarsDataFrameBatch,
     row_index: usize,
 }
@@ -470,24 +578,65 @@ impl PolarsBatchCursor {
     const fn batch(&self) -> &PolarsDataFrameBatch {
         &self.batch
     }
+
+    #[inline]
+    fn accessor(&self, index: usize) -> Result<&PolarsColumnAccessor> {
+        self.batch
+            .columns
+            .get(index)
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))
+    }
 }
 
 impl Row for PolarsBatchCursor {
+    #[inline]
     fn schema(&self) -> &ResultSchema {
         &self.batch.schema
     }
 
+    #[inline]
     fn len(&self) -> usize {
         self.batch.columns.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let accessor = self
-            .batch
-            .columns
-            .get(index)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))?;
-        accessor.get_ref(self.row_index)
+        self.accessor(index)?.get_ref(self.row_index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        self.accessor(index)?.get_bool_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        self.accessor(index)?.get_i32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        self.accessor(index)?.get_i64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        self.accessor(index)?.get_f32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        self.accessor(index)?.get_f64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        self.accessor(index)?.get_str_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        self.accessor(index)?.get_bytes_at(self.row_index)
     }
 }
 
@@ -616,6 +765,21 @@ impl QueryResult for PolarsQueryResult {
     }
 }
 
+impl TypedQueryResult for PolarsQueryResult {
+    type Row<'r>
+        = PolarsBatchCursor
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&PolarsBatchCursor> {
+        if !self.started {
+            return None;
+        }
+        self.active.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,7 +787,7 @@ mod tests {
     use rsql_driver::{QueryResultExt, RowExt};
 
     #[tokio::test]
-    async fn test_polars_query_result_row_and_batch_zero_copy() -> Result<()> {
+    async fn test_polars_query_result_row_and_batch_zero_copy() {
         let df1 = DataFrame::new_infer_height(vec![
             Column::from(Series::new("id".into(), &[Some(1i64), None, Some(3i64)])),
             Column::from(Series::new(
@@ -636,7 +800,7 @@ mod tests {
             )),
             Column::from(Series::new("score".into(), &[1.5f64, 2.5f64, 3.5f64])),
         ])
-        .map_err(|error| Error::IoError(error.to_string()))?;
+        .expect("df1");
 
         let df2 = DataFrame::new_infer_height(vec![
             Column::from(Series::new("id".into(), &[Some(4i64)])),
@@ -644,21 +808,19 @@ mod tests {
             Column::from(Series::new("active".into(), &[Some(true)])),
             Column::from(Series::new("score".into(), &[4.5f64])),
         ])
-        .map_err(|error| Error::IoError(error.to_string()))?;
+        .expect("df2");
 
         let mut combined = df1;
-        combined
-            .vstack_mut_owned(df2)
-            .map_err(|error| Error::IoError(error.to_string()))?;
+        combined.vstack_mut_owned(df2).expect("vstack");
 
         // Test row-by-row zero-copy access across multiple chunks
         let mut row_result = PolarsQueryResult::from_data_frame(combined.clone());
         let mut rows = Vec::new();
-        while let Some(row) = row_result.next().await? {
-            let id: Option<i64> = row.get(0)?;
-            let name: Option<&str> = row.get(1)?;
-            let active: Option<bool> = row.get(2)?;
-            let score: f64 = row.get(3)?;
+        while let Some(row) = row_result.next().await.expect("next") {
+            let id: Option<i64> = row.get(0).expect("id");
+            let name: Option<&str> = row.get(1).expect("name");
+            let active: Option<bool> = row.get(2).expect("active");
+            let score: f64 = row.get(3).expect("score");
             rows.push((id, name.map(ToString::to_string), active, score));
         }
         assert_eq!(
@@ -675,23 +837,28 @@ mod tests {
         let mut batch_result = PolarsQueryResult::from_data_frame(combined);
         let mut total_rows = 0;
         let mut batch_count = 0;
-        while let Some(batch) = batch_result.next_batch().await? {
+        while let Some(batch) = batch_result.next_batch().await.expect("batch") {
             batch_count += 1;
             total_rows += batch.num_rows();
-            assert!(matches!(batch.column(0)?, ColumnData::I64 { .. }));
             assert!(matches!(
-                batch.column(1)?,
+                batch.column(0).expect("c0"),
+                ColumnData::I64 { .. }
+            ));
+            assert!(matches!(
+                batch.column(1).expect("c1"),
                 ColumnData::Str(StrColumn::Dynamic(_))
             ));
             assert!(matches!(
-                batch.column(2)?,
+                batch.column(2).expect("c2"),
                 ColumnData::Bool(BoolColumn::Bitmap { .. })
             ));
-            assert!(matches!(batch.column(3)?, ColumnData::F64 { .. }));
+            assert!(matches!(
+                batch.column(3).expect("c3"),
+                ColumnData::F64 { .. }
+            ));
         }
         assert_eq!(batch_count, 2);
         assert_eq!(total_rows, 4);
-        Ok(())
     }
 
     fn build_all_types_df() -> DataFrame {
@@ -861,21 +1028,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_empty_df_and_multichunk_accessors() -> Result<()> {
+    async fn test_empty_df_and_multichunk_accessors() {
         let empty_df = DataFrame::new_infer_height(vec![Column::from(Series::new(
             "id".into(),
             Vec::<i64>::new(),
         ))])
-        .map_err(|error| Error::IoError(error.to_string()))?;
+        .expect("empty_df");
 
         let mut res = PolarsQueryResult::from_data_frame(empty_df.clone());
         assert_eq!(res.schema().len(), 1);
         assert!(res.current_row().is_none());
         assert!(res.current_batch().is_none());
-        assert!(res.next().await?.is_none());
+        assert!(res.next().await.expect("next").is_none());
 
         let mut res_b = PolarsQueryResult::from_data_frame(empty_df);
-        assert!(res_b.next_batch().await?.is_none());
+        assert!(res_b.next_batch().await.expect("batch").is_none());
 
         // Multi-chunk helpers directly
         let mut s_str = Series::new("s".into(), &[Some("a"), None]);
@@ -930,12 +1097,12 @@ mod tests {
 
         // Multi-chunk rechunk path inside PolarsColumnAccessor::from_series
         let rechunked = PolarsColumnAccessor::from_series(s_i32);
-        assert_eq!(rechunked.get_ref(2)?, ValueRef::I32(2));
+        assert_eq!(rechunked.get_ref(2).expect("ref"), ValueRef::I32(2));
         assert!(rechunked.get_ref(99).is_err());
 
         // Direct out-of-bounds checks on Null/Bool/Str/Bytes accessors
         let null_acc = PolarsColumnAccessor::Null { len: 1 };
-        assert_eq!(null_acc.get_ref(0)?, ValueRef::Null);
+        assert_eq!(null_acc.get_ref(0).expect("null"), ValueRef::Null);
         assert!(null_acc.get_ref(1).is_err());
 
         let bool_acc = PolarsColumnAccessor::from_series(single_bool);
@@ -945,6 +1112,76 @@ mod tests {
         let bytes_acc =
             PolarsColumnAccessor::from_series(Series::new("b".into(), &[b"a".as_slice()]));
         assert!(bytes_acc.get_ref(99).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_polars_typed_getters_and_widening() -> Result<()> {
+        use polars::prelude::NewChunkedArray;
+        let df = build_all_types_df();
+        let mut res = PolarsQueryResult::from_data_frame(df.clone());
+        assert!(res.current_typed_row().is_none());
+        let r0 = res.next().await?.expect("row 0");
+        assert_eq!(r0.get_i32(4)?, Some(3));
+        assert_eq!(r0.get_f32(8)?.map(f32::to_bits), Some(1.5f32.to_bits()));
+        assert_eq!(r0.get_bytes(11)?, Some(b"xyz".as_slice()));
+        assert!(res.current_typed_row().is_some());
+
+        // Direct accessor typed getters covering widening, fallback, NULL, and out-of-bounds
+        let batch = PolarsDataFrameBatch::from_chunk(
+            ResultSchema::from_names(df.get_column_names().iter().map(|s| s.as_str())),
+            &df,
+        );
+        assert!(batch.columns[1].get_bool_at(99).is_err());
+        assert_eq!(batch.columns[0].get_bool_at(0)?, None);
+        assert_eq!(batch.columns[2].get_bool_at(0)?, Some(true));
+        for idx in [2, 3, 4] {
+            assert!(batch.columns[idx].get_i32_at(0)?.is_some());
+            assert_eq!(batch.columns[idx].get_i32_at(1)?, None);
+        }
+        assert_eq!(batch.columns[0].get_i32_at(0)?, None);
+        assert_eq!(batch.columns[5].get_i32_at(0)?, Some(4));
+        for idx in [2, 3, 4, 5, 6] {
+            assert!(batch.columns[idx].get_i64_at(0)?.is_some());
+            assert_eq!(batch.columns[idx].get_i64_at(1)?, None);
+        }
+        assert_eq!(batch.columns[0].get_i64_at(0)?, None);
+        assert_eq!(batch.columns[7].get_i64_at(0)?, Some(8));
+        assert_eq!(
+            batch.columns[8].get_f32_at(0)?.map(f32::to_bits),
+            Some(1.5f32.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_f32_at(0)?, None);
+        assert_eq!(
+            batch.columns[2].get_f32_at(0)?.map(f32::to_bits),
+            Some(1.0f32.to_bits())
+        );
+        assert_eq!(
+            batch.columns[8].get_f64_at(0)?.map(f64::to_bits),
+            Some(1.5f64.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_f64_at(0)?, None);
+        assert_eq!(
+            batch.columns[2].get_f64_at(0)?.map(f64::to_bits),
+            Some(1.0f64.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_str_at(0)?, None);
+        assert!(batch.columns[1].get_str_at(0).is_err());
+        assert_eq!(batch.columns[11].get_bytes_at(0)?, Some(b"xyz".as_slice()));
+        assert_eq!(batch.columns[0].get_bytes_at(0)?, None);
+        assert!(batch.columns[1].get_bytes_at(0).is_err());
+
+        let u8_acc = PolarsColumnAccessor::U8(UInt8Chunked::from_iter_options(
+            "u8".into(),
+            [Some(5u8), None].into_iter(),
+        ));
+        assert_eq!(u8_acc.get_i32_at(0)?, Some(5));
+        assert_eq!(u8_acc.get_i64_at(0)?, Some(5));
+        let u16_acc = PolarsColumnAccessor::U16(UInt16Chunked::from_iter_options(
+            "u16".into(),
+            [Some(6u16), None].into_iter(),
+        ));
+        assert_eq!(u16_acc.get_i32_at(0)?, Some(6));
+        assert_eq!(u16_acc.get_i64_at(0)?, Some(6));
         Ok(())
     }
 }

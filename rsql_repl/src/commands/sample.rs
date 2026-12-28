@@ -78,7 +78,7 @@ impl ShellCommand for Command {
 
         let query_result = match configuration.query_timeout {
             Some(timeout) if !timeout.is_zero() => {
-                tokio::time::timeout(timeout, options.connection.query(&sql, &[]))
+                tokio::time::timeout(timeout, options.connection.query(&sql, ()))
                     .await
                     .map_err(|_elapsed| {
                         crate::commands::Error::IoError(anyhow::anyhow!(
@@ -86,7 +86,7 @@ impl ShellCommand for Command {
                         ))
                     })??
             }
-            _ => options.connection.query(&sql, &[]).await?,
+            _ => options.connection.query(&sql, ()).await?,
         };
 
         let limited = LimitQueryResult::new(query_result, limit);

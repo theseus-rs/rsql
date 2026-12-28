@@ -26,7 +26,7 @@ async fn test_cockroachdb_driver() -> anyhow::Result<()> {
         .await?;
     assert_eq!(database_url, connection.url());
 
-    let mut query_result = connection.query("SELECT 1", &[]).await?;
+    let mut query_result = connection.query("SELECT 1", ()).await?;
     let row = query_result
         .next()
         .await?

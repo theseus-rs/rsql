@@ -1,7 +1,7 @@
 [package]
 authors.workspace = true
 categories = ["database"]
-description = "Derive macros for rsql_driver (FromRow)"
+description = "Derive macros for rsql_driver (FromRow, FromBatch)"
 edition.workspace = true
 homepage = "https://theseus-rs.github.io/rsql/rsql_cli/"
 keywords = ["database", "driver", "macro", "rsql", "sql"]

@@ -1,7 +1,6 @@
 use crate::driver::{Connection as FlightSqlConnection, convert_flight_info_to_query_result};
 use arrow_flight::sql::CommandGetDbSchemas;
-use rsql_driver::Error::IoError;
-use rsql_driver::{Catalog, Metadata, QueryResultExt, Result, Schema, TypedConnection};
+use rsql_driver::{Catalog, Error, Metadata, QueryResultExt, Result, Row, Schema, TypedConnection};
 use std::collections::HashMap;
 
 pub(crate) async fn get_metadata(connection: &mut FlightSqlConnection) -> Result<Metadata> {
@@ -21,7 +20,7 @@ async fn retrieve_catalogs(
     let flight_info = client
         .get_catalogs()
         .await
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
     let mut query_result = convert_flight_info_to_query_result(client, flight_info).await?;
 
     let mut catalogs = Vec::new();
@@ -53,7 +52,7 @@ async fn retrieve_schemas(
     let flight_info = client
         .get_db_schemas(request)
         .await
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
     let mut query_result = convert_flight_info_to_query_result(client, flight_info).await?;
 
     let mut schema_map = HashMap::<String, Vec<Schema>>::new();

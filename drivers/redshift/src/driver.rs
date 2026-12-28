@@ -1,5 +1,4 @@
-use rsql_driver::Error::InvalidUrl;
-use rsql_driver::{Metadata, Result, Statement, TypedConnection, TypedDriver, ValueRef};
+use rsql_driver::{Error, Metadata, Result, Statement, TypedConnection, TypedDriver, ValueRef};
 use rsql_driver_postgresql::{Connection as PgConnection, PostgreSqlQueryResult};
 use sqlparser::dialect::{Dialect, RedshiftSqlDialect};
 use std::sync::Arc;
@@ -16,7 +15,7 @@ impl TypedDriver for Driver {
     }
 
     async fn connect(&self, url: &str) -> Result<Self::Connection> {
-        let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
+        let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         let password = parsed_url.password().map(ToString::to_string);
         Connection::new(url, password).await
     }
@@ -143,12 +142,16 @@ mod tests {
     async fn test_driver_connect_invalid_url() {
         let driver = Driver;
         assert!(matches!(
-            TypedDriver::connect(&driver, "not a valid url").await,
-            Err(InvalidUrl(_))
+            TypedDriver::connect(&driver, "not a valid url")
+                .await
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::InvalidUrl(_))
         ));
         assert!(matches!(
-            DynDriverTrait::connect(&driver, "not a valid url").await,
-            Err(InvalidUrl(_))
+            DynDriverTrait::connect(&driver, "not a valid url")
+                .await
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::InvalidUrl(_))
         ));
     }
 
@@ -156,7 +159,7 @@ mod tests {
     #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
     #[tokio::test]
     async fn test_embedded_connection_full_lifecycle() -> Result<()> {
-        use rsql_driver::{QueryResult, QueryResultExt, RowExt, Value};
+        use rsql_driver::{QueryResult, QueryResultExt, Row, RowExt, Value};
 
         let url = "redshift://?embedded=true";
         let driver = Driver;

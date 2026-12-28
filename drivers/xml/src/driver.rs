@@ -11,8 +11,7 @@ use polars::series::Series;
 use polars_sql::SQLContext;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use serde_json::{Map, Number, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -44,7 +43,7 @@ impl TypedDriver for Driver {
             Some(infer_schema_length) => {
                 let length = infer_schema_length
                     .parse::<usize>()
-                    .map_err(|error| ConversionError(error.to_string()))?;
+                    .map_err(|error| Error::conversion(error.to_string()))?;
                 if length == 0 {
                     None
                 } else {
@@ -60,7 +59,7 @@ impl TypedDriver for Driver {
             read_xml_dataframe(&file_name, infer_schema_length, ignore_errors)
         })
         .await
-        .map_err(|error| IoError(error.to_string()))??;
+        .map_err(|error| Error::io(error.to_string()))??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_xml_dataframe(&file_name, infer_schema_length, ignore_errors)?;
 
@@ -90,12 +89,12 @@ fn read_xml_dataframe(
         return Ok(df);
     }
 
-    let json_bytes = serde_json::to_vec(&value).map_err(|error| IoError(error.to_string()))?;
+    let json_bytes = serde_json::to_vec(&value).map_err(|error| Error::io(error.to_string()))?;
     JsonReader::new(Cursor::new(json_bytes))
         .infer_schema_len(infer_schema_length)
         .with_ignore_errors(ignore_errors)
         .finish()
-        .map_err(|error| IoError(error.to_string()))
+        .map_err(|error| Error::io(error.to_string()))
 }
 
 /// Convert XML to JSON so that it can be read by Polars
@@ -122,7 +121,7 @@ fn xml_reader_to_json<R: BufRead>(mut reader: Reader<R>) -> Result<Value> {
                             let value = infer_value(attribute.value.as_ref());
                             element.insert(format!("@{name}"), value);
                         }
-                        Err(error) => return Err(IoError(error.to_string())),
+                        Err(error) => return Err(Error::io(error.to_string())),
                     }
                 }
                 stack.push((name, element));
@@ -169,7 +168,7 @@ fn xml_reader_to_json<R: BufRead>(mut reader: Reader<R>) -> Result<Value> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(error) => return Err(IoError(error.to_string())),
+            Err(error) => return Err(Error::io(error.to_string())),
             _ => (),
         }
         buffer.clear();
@@ -458,7 +457,7 @@ mod tests {
         let mut conn = rsql_driver::Driver::connect(&driver, &unlimited_url)
             .await
             .expect("connect unlimited");
-        let mut res = conn.query("SELECT * FROM users", &[]).await.expect("q1");
+        let mut res = conn.query("SELECT * FROM users", ()).await.expect("q1");
         assert!(res.next().await.expect("row").is_some());
         drop(res);
         conn.close().await.expect("close");
@@ -497,7 +496,7 @@ mod tests {
             .expect("nested connect");
         let stem = tmp.file_stem().expect("stem").to_string_lossy();
         let mut res3 = conn3
-            .query(&format!("SELECT * FROM {stem}"), &[])
+            .query(&format!("SELECT * FROM {stem}"), ())
             .await
             .expect("nested query");
         assert!(res3.next().await.expect("nested row").is_some());

@@ -1,8 +1,10 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use futures_util::Stream;
 use jiff::civil::{Date, DateTime, Time};
-use rsql_driver::Error::{IoError, UnsupportedColumnType};
-use rsql_driver::{ColumnInfo, DataType, QueryResult, Result, ResultSchema, Row, Value, ValueRef};
+use rsql_driver::{
+    ColumnInfo, DataType, Error, FromSql, QueryResult, Result, ResultSchema, Row, TypedQueryResult,
+    ValueRef,
+};
 use sqlx::mysql::{MySqlColumn, MySqlRow};
 use sqlx::{Column, Decode, Row as SqlxRow, Type, TypeInfo, ValueRef as SqlxValueRef};
 use std::pin::Pin;
@@ -38,12 +40,6 @@ pub(crate) enum MySqlColKind {
     Fallback,
 }
 
-impl MySqlColKind {
-    const fn needs_extra_buffer(self) -> bool {
-        matches!(self, Self::Json)
-    }
-}
-
 pub(crate) fn classify_mysql_type(type_name: &str) -> (DataType, MySqlColKind) {
     match type_name {
         "NULL" => (DataType::Null, MySqlColKind::Null),
@@ -77,10 +73,9 @@ pub(crate) fn classify_mysql_type(type_name: &str) -> (DataType, MySqlColKind) {
 pub(crate) fn build_schema_and_decoders(
     columns: &[MySqlColumn],
     nullable: Option<&[Option<bool>]>,
-) -> (Arc<ResultSchema>, Arc<[MySqlColKind]>, bool) {
+) -> (Arc<ResultSchema>, Arc<[MySqlColKind]>) {
     let mut infos = Vec::with_capacity(columns.len());
     let mut decoders = Vec::with_capacity(columns.len());
-    let mut has_extras = false;
 
     for (idx, column) in columns.iter().enumerate() {
         let type_info = column.type_info();
@@ -90,9 +85,6 @@ pub(crate) fn build_schema_and_decoders(
         } else {
             classify_mysql_type(native_type)
         };
-        if kind.needs_extra_buffer() {
-            has_extras = true;
-        }
         let is_nullable = nullable.and_then(|slice| slice.get(idx).copied().flatten());
         infos.push(ColumnInfo::with_type(
             column.name(),
@@ -103,75 +95,57 @@ pub(crate) fn build_schema_and_decoders(
         decoders.push(kind);
     }
 
-    (ResultSchema::new(infos), decoders.into(), has_extras)
+    (ResultSchema::new(infos), decoders.into())
 }
 
+/// Concrete zero-copy row view over a `sqlx::mysql::MySqlRow`.
 #[derive(Debug)]
-struct MySqlRowView {
+pub struct MySqlRowView {
     row: MySqlRow,
     schema: Arc<ResultSchema>,
     decoders: Arc<[MySqlColKind]>,
-    extras: Vec<Option<Value>>,
 }
 
 impl MySqlRowView {
-    fn new(
-        row: MySqlRow,
-        schema: Arc<ResultSchema>,
-        decoders: Arc<[MySqlColKind]>,
-        has_extras: bool,
-    ) -> Result<Self> {
-        let mut view = Self {
+    const fn new(row: MySqlRow, schema: Arc<ResultSchema>, decoders: Arc<[MySqlColKind]>) -> Self {
+        Self {
             row,
             schema,
             decoders,
-            extras: Vec::new(),
-        };
-        if has_extras {
-            view.populate_extras()?;
         }
-        Ok(view)
     }
 
-    fn replace_row(&mut self, row: MySqlRow, has_extras: bool) -> Result<()> {
+    fn replace_row(&mut self, row: MySqlRow) {
         self.row = row;
-        if has_extras {
-            self.populate_extras()?;
-        }
-        Ok(())
     }
 
-    fn populate_extras(&mut self) -> Result<()> {
-        let len = self.decoders.len();
-        if self.extras.len() != len {
-            self.extras.resize_with(len, || None);
-        }
-        for (idx, kind) in self.decoders.iter().enumerate() {
-            if matches!(kind, MySqlColKind::Json) {
-                let val = decode_opt::<serde_json::Value>(&self.row, idx)?
-                    .map_or(Value::Null, Value::from);
-                if let Some(slot) = self.extras.get_mut(idx) {
-                    *slot = Some(val);
-                }
-            }
-        }
-        Ok(())
+    #[inline]
+    fn kind_at(&self, index: usize) -> Result<MySqlColKind> {
+        self.decoders
+            .get(index)
+            .copied()
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))
+    }
+
+    #[inline]
+    fn decode_raw_json(&self, index: usize) -> Result<Option<&str>> {
+        decode_opt::<&str>(&self.row, index)
     }
 }
 
 impl Row for MySqlRowView {
+    #[inline]
     fn schema(&self) -> &ResultSchema {
         &self.schema
     }
 
+    #[inline]
     fn len(&self) -> usize {
         self.decoders.len()
     }
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let kind = *self.decoders.get(index).ok_or_else(|| {
-            rsql_driver::Error::Decode(format!("column index {index} out of bounds"))
-        })?;
+        let kind = self.kind_at(index)?;
 
         match kind {
             MySqlColKind::Null => Ok(ValueRef::Null),
@@ -216,29 +190,133 @@ impl Row for MySqlRowView {
             MySqlColKind::RawText => Ok(self
                 .row
                 .try_get_unchecked::<Option<&str>, usize>(index)
-                .map_err(|error| IoError(error.to_string()))?
+                .map_err(|error| Error::decode(error.to_string()))?
                 .map_or(ValueRef::Null, ValueRef::Str)),
             MySqlColKind::Bytes => {
                 Ok(decode_opt::<&[u8]>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Bytes))
             }
-            MySqlColKind::Date => Ok(decode_opt::<NaiveDate>(&self.row, index)?
-                .and_then(naive_date_to_jiff)
-                .map_or(ValueRef::Null, ValueRef::Date)),
-            MySqlColKind::Time => Ok(decode_opt::<NaiveTime>(&self.row, index)?
-                .and_then(naive_time_to_jiff)
-                .map_or(ValueRef::Null, ValueRef::Time)),
-            MySqlColKind::DateTime => Ok(decode_opt::<NaiveDateTime>(&self.row, index)?
-                .and_then(naive_date_time_to_jiff)
-                .map_or(ValueRef::Null, ValueRef::DateTime)),
-            MySqlColKind::Timestamp => Ok(decode_opt::<chrono::DateTime<Utc>>(&self.row, index)?
-                .and_then(|dt| naive_date_time_to_jiff(dt.naive_utc()))
-                .map_or(ValueRef::Null, ValueRef::DateTime)),
+            MySqlColKind::Date => match decode_opt::<NaiveDate>(&self.row, index)? {
+                Some(d) => Ok(ValueRef::Date(naive_date_to_jiff(d)?)),
+                None => Ok(ValueRef::Null),
+            },
+            MySqlColKind::Time => match decode_opt::<NaiveTime>(&self.row, index)? {
+                Some(t) => Ok(ValueRef::Time(naive_time_to_jiff(t)?)),
+                None => Ok(ValueRef::Null),
+            },
+            MySqlColKind::DateTime => match decode_opt::<NaiveDateTime>(&self.row, index)? {
+                Some(dt) => Ok(ValueRef::DateTime(naive_date_time_to_jiff(dt)?)),
+                None => Ok(ValueRef::Null),
+            },
+            MySqlColKind::Timestamp => match decode_opt::<chrono::DateTime<Utc>>(&self.row, index)?
+            {
+                Some(dt) => Ok(ValueRef::DateTime(naive_date_time_to_jiff(dt.naive_utc())?)),
+                None => Ok(ValueRef::Null),
+            },
             MySqlColKind::Json => Ok(self
-                .extras
-                .get(index)
-                .and_then(Option::as_ref)
-                .map_or(ValueRef::Null, Value::as_ref)),
+                .decode_raw_json(index)?
+                .map_or(ValueRef::Null, ValueRef::Json)),
             MySqlColKind::Fallback => decode_fallback(&self.row, &self.schema, index),
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        if self.kind_at(index)? == MySqlColKind::Null {
+            return Ok(true);
+        }
+        let raw = self
+            .row
+            .try_get_raw(index)
+            .map_err(|error| Error::decode(error.to_string()))?;
+        Ok(raw.is_null())
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        if self.kind_at(index)? == MySqlColKind::Bool {
+            return decode_opt::<bool>(&self.row, index);
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        match self.kind_at(index)? {
+            MySqlColKind::I32 => decode_opt::<i32>(&self.row, index),
+            MySqlColKind::I16 => Ok(decode_opt::<i16>(&self.row, index)?.map(i32::from)),
+            MySqlColKind::I8 => Ok(decode_opt::<i8>(&self.row, index)?.map(i32::from)),
+            MySqlColKind::U16 => Ok(decode_opt::<u16>(&self.row, index)?.map(i32::from)),
+            MySqlColKind::U8 => Ok(decode_opt::<u8>(&self.row, index)?.map(i32::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => i32::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        match self.kind_at(index)? {
+            MySqlColKind::I64 => decode_opt::<i64>(&self.row, index),
+            MySqlColKind::I32 => Ok(decode_opt::<i32>(&self.row, index)?.map(i64::from)),
+            MySqlColKind::I16 => Ok(decode_opt::<i16>(&self.row, index)?.map(i64::from)),
+            MySqlColKind::I8 => Ok(decode_opt::<i8>(&self.row, index)?.map(i64::from)),
+            MySqlColKind::U32 => Ok(decode_opt::<u32>(&self.row, index)?.map(i64::from)),
+            MySqlColKind::U16 => Ok(decode_opt::<u16>(&self.row, index)?.map(i64::from)),
+            MySqlColKind::U8 => Ok(decode_opt::<u8>(&self.row, index)?.map(i64::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => i64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        if self.kind_at(index)? == MySqlColKind::F32 {
+            return decode_opt::<f32>(&self.row, index);
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        match self.kind_at(index)? {
+            MySqlColKind::F64 => decode_opt::<f64>(&self.row, index),
+            MySqlColKind::F32 => Ok(decode_opt::<f32>(&self.row, index)?.map(f64::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => f64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        match self.kind_at(index)? {
+            MySqlColKind::Text => decode_opt::<&str>(&self.row, index),
+            MySqlColKind::Json => self.decode_raw_json(index),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => <&str>::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        if self.kind_at(index)? == MySqlColKind::Bytes {
+            return decode_opt::<&[u8]>(&self.row, index);
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => <&[u8]>::from_value_ref(value).map(Some),
         }
     }
 }
@@ -247,7 +325,6 @@ impl Row for MySqlRowView {
 pub struct MySqlQueryResult<'c> {
     schema: Arc<ResultSchema>,
     decoders: Arc<[MySqlColKind]>,
-    has_extras: bool,
     stream: Option<MySqlRowStream<'c>>,
     prefetched: Option<MySqlRow>,
     active: Option<MySqlRowView>,
@@ -267,39 +344,35 @@ impl<'c> MySqlQueryResult<'c> {
     pub(crate) const fn new(
         schema: Arc<ResultSchema>,
         decoders: Arc<[MySqlColKind]>,
-        has_extras: bool,
         prefetched: Option<MySqlRow>,
         stream: Option<MySqlRowStream<'c>>,
     ) -> Self {
         Self {
             schema,
             decoders,
-            has_extras,
             stream,
             prefetched,
             active: None,
         }
     }
 
-    fn set_active_row(&mut self, row: MySqlRow) -> Result<()> {
-        if self.decoders.is_empty() && !row.columns().is_empty() {
-            let (schema, decoders, has_extras) = build_schema_and_decoders(row.columns(), None);
+    fn set_active_row(&mut self, row: MySqlRow) {
+        if self.active.is_none()
+            && !row.columns().is_empty()
+            && !schema_matches_mysql_columns(&self.schema, &self.decoders, row.columns())
+        {
+            let (schema, decoders) = build_schema_and_decoders(row.columns(), None);
             self.schema = schema;
             self.decoders = decoders;
-            self.has_extras = has_extras;
-            self.active = None;
         }
         if let Some(view) = &mut self.active {
-            view.replace_row(row, self.has_extras)
+            view.replace_row(row);
         } else {
-            let view = MySqlRowView::new(
+            self.active = Some(MySqlRowView::new(
                 row,
                 Arc::clone(&self.schema),
                 Arc::clone(&self.decoders),
-                self.has_extras,
-            )?;
-            self.active = Some(view);
-            Ok(())
+            ));
         }
     }
 }
@@ -312,14 +385,8 @@ impl QueryResult for MySqlQueryResult<'_> {
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
         if let Some(row) = this.prefetched.take() {
-            return match this.set_active_row(row) {
-                Ok(()) => Poll::Ready(Ok(true)),
-                Err(err) => {
-                    this.active = None;
-                    this.stream = None;
-                    Poll::Ready(Err(err))
-                }
-            };
+            this.set_active_row(row);
+            return Poll::Ready(Ok(true));
         }
 
         let Some(stream) = &mut this.stream else {
@@ -329,14 +396,10 @@ impl QueryResult for MySqlQueryResult<'_> {
 
         match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(row))) => match this.set_active_row(row) {
-                Ok(()) => Poll::Ready(Ok(true)),
-                Err(err) => {
-                    this.active = None;
-                    this.stream = None;
-                    Poll::Ready(Err(err))
-                }
-            },
+            Poll::Ready(Some(Ok(row))) => {
+                this.set_active_row(row);
+                Poll::Ready(Ok(true))
+            }
             Poll::Ready(Some(Err(err))) => {
                 this.active = None;
                 this.stream = None;
@@ -355,12 +418,45 @@ impl QueryResult for MySqlQueryResult<'_> {
     }
 }
 
+impl TypedQueryResult for MySqlQueryResult<'_> {
+    type Row<'r>
+        = MySqlRowView
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&MySqlRowView> {
+        self.active.as_ref()
+    }
+}
+
+fn schema_matches_mysql_columns(
+    schema: &ResultSchema,
+    decoders: &[MySqlColKind],
+    columns: &[MySqlColumn],
+) -> bool {
+    if decoders.len() != columns.len() || schema.len() != columns.len() {
+        return false;
+    }
+    schema.columns().iter().zip(columns).all(|(info, col)| {
+        info.name() == col.name() && info.native_type() == col.type_info().name()
+    })
+}
+
+#[inline]
 fn decode_opt<'r, T>(row: &'r MySqlRow, index: usize) -> Result<Option<T>>
 where
-    T: Decode<'r, sqlx::MySql> + Type<sqlx::MySql>,
+    T: Decode<'r, sqlx::MySql>,
 {
-    row.try_get::<Option<T>, usize>(index)
-        .map_err(|error| IoError(error.to_string()))
+    let raw = row
+        .try_get_raw(index)
+        .map_err(|error| Error::decode(error.to_string()))?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    T::decode(raw)
+        .map(Some)
+        .map_err(|error| Error::decode(error.to_string()))
 }
 
 fn decode_fallback<'r>(
@@ -370,7 +466,7 @@ fn decode_fallback<'r>(
 ) -> Result<ValueRef<'r>> {
     let raw = row
         .try_get_raw(index)
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::decode(error.to_string()))?;
     if raw.is_null() {
         return Ok(ValueRef::Null);
     }
@@ -391,32 +487,45 @@ fn decode_fallback<'r>(
         Ok(ValueRef::Bool(v))
     } else {
         let col = schema.column(index);
-        Err(UnsupportedColumnType {
-            column_name: col.map_or_else(String::new, |c| c.name().to_string()),
-            column_type: col.map_or_else(String::new, |c| c.native_type().to_string()),
-        })
+        Err(Error::unsupported_column_type(
+            col.map_or_else(String::new, |c| c.name().to_string()),
+            col.map_or_else(String::new, |c| c.native_type().to_string()),
+        ))
     }
 }
 
-fn naive_date_to_jiff(date: NaiveDate) -> Option<Date> {
-    let year = i16::try_from(date.year()).ok()?;
-    let month = i8::try_from(date.month()).ok()?;
-    let day = i8::try_from(date.day()).ok()?;
-    Date::new(year, month, day).ok()
+fn naive_date_to_jiff(date: NaiveDate) -> Result<Date> {
+    let year = i16::try_from(date.year())
+        .map_err(|error| Error::conversion(format!("MySQL date out of range ({date}): {error}")))?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NaiveDate month (1..=12) and day (1..=31) always fit in i8"
+    )]
+    let (month, day) = (date.month() as i8, date.day() as i8);
+    Date::new(year, month, day)
+        .map_err(|error| Error::conversion(format!("invalid MySQL date {date}: {error}")))
 }
 
-fn naive_time_to_jiff(time: NaiveTime) -> Option<Time> {
-    let hour = i8::try_from(time.hour()).ok()?;
-    let minute = i8::try_from(time.minute()).ok()?;
-    let second = i8::try_from(time.second()).ok()?;
-    let nanosecond = i32::try_from(time.nanosecond()).ok()?;
-    Time::new(hour, minute, second, nanosecond).ok()
+fn naive_time_to_jiff(time: NaiveTime) -> Result<Time> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "NaiveTime h/m/s (0..=59) fit in i8 and nanosecond (0..=1_999_999_999) fits in i32"
+    )]
+    let (hour, minute, second, nanosecond) = (
+        time.hour() as i8,
+        time.minute() as i8,
+        time.second() as i8,
+        time.nanosecond() as i32,
+    );
+    Time::new(hour, minute, second, nanosecond)
+        .map_err(|error| Error::conversion(format!("invalid MySQL time {time}: {error}")))
 }
 
-fn naive_date_time_to_jiff(date_time: NaiveDateTime) -> Option<DateTime> {
+fn naive_date_time_to_jiff(date_time: NaiveDateTime) -> Result<DateTime> {
     let date = naive_date_to_jiff(date_time.date())?;
     let time = naive_time_to_jiff(date_time.time())?;
-    Some(DateTime::from_parts(date, time))
+    Ok(DateTime::from_parts(date, time))
 }
 
 #[cfg(test)]
@@ -428,108 +537,87 @@ mod tests {
     #[test]
     fn test_classify_mysql_type_all_variants() {
         let cases = [
-            ("NULL", DataType::Null, MySqlColKind::Null, false),
-            ("BOOLEAN", DataType::Bool, MySqlColKind::Bool, false),
-            ("TINYINT", DataType::I8, MySqlColKind::I8, false),
-            ("SMALLINT", DataType::I16, MySqlColKind::I16, false),
-            ("MEDIUMINT", DataType::I32, MySqlColKind::I32, false),
-            ("INT", DataType::I32, MySqlColKind::I32, false),
-            ("BIGINT", DataType::I64, MySqlColKind::I64, false),
-            ("TINYINT UNSIGNED", DataType::U8, MySqlColKind::U8, false),
-            ("SMALLINT UNSIGNED", DataType::U16, MySqlColKind::U16, false),
-            ("YEAR", DataType::U16, MySqlColKind::U16, false),
-            (
-                "MEDIUMINT UNSIGNED",
-                DataType::U32,
-                MySqlColKind::U32,
-                false,
-            ),
-            ("INT UNSIGNED", DataType::U32, MySqlColKind::U32, false),
-            ("BIGINT UNSIGNED", DataType::U64, MySqlColKind::U64, false),
-            ("BIT", DataType::U64, MySqlColKind::U64, false),
-            ("FLOAT", DataType::F32, MySqlColKind::F32, false),
-            ("DOUBLE", DataType::F64, MySqlColKind::F64, false),
-            ("DECIMAL", DataType::Decimal, MySqlColKind::Decimal, false),
-            ("VARCHAR", DataType::Str, MySqlColKind::Text, false),
-            ("CHAR", DataType::Str, MySqlColKind::Text, false),
-            ("TEXT", DataType::Str, MySqlColKind::Text, false),
-            ("TINYTEXT", DataType::Str, MySqlColKind::Text, false),
-            ("MEDIUMTEXT", DataType::Str, MySqlColKind::Text, false),
-            ("LONGTEXT", DataType::Str, MySqlColKind::Text, false),
-            ("ENUM", DataType::Str, MySqlColKind::Text, false),
-            ("SET", DataType::Str, MySqlColKind::RawText, false),
-            ("VARBINARY", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("BINARY", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("BLOB", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("TINYBLOB", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("MEDIUMBLOB", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("LONGBLOB", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("GEOMETRY", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("VECTOR", DataType::Bytes, MySqlColKind::Bytes, false),
-            ("DATE", DataType::Date, MySqlColKind::Date, false),
-            ("TIME", DataType::Time, MySqlColKind::Time, false),
-            (
-                "DATETIME",
-                DataType::DateTime,
-                MySqlColKind::DateTime,
-                false,
-            ),
-            (
-                "TIMESTAMP",
-                DataType::DateTime,
-                MySqlColKind::Timestamp,
-                false,
-            ),
-            ("JSON", DataType::Map, MySqlColKind::Json, true),
-            ("CUSTOM", DataType::Unknown, MySqlColKind::Fallback, false),
+            ("NULL", DataType::Null, MySqlColKind::Null),
+            ("BOOLEAN", DataType::Bool, MySqlColKind::Bool),
+            ("TINYINT", DataType::I8, MySqlColKind::I8),
+            ("SMALLINT", DataType::I16, MySqlColKind::I16),
+            ("MEDIUMINT", DataType::I32, MySqlColKind::I32),
+            ("INT", DataType::I32, MySqlColKind::I32),
+            ("BIGINT", DataType::I64, MySqlColKind::I64),
+            ("TINYINT UNSIGNED", DataType::U8, MySqlColKind::U8),
+            ("SMALLINT UNSIGNED", DataType::U16, MySqlColKind::U16),
+            ("YEAR", DataType::U16, MySqlColKind::U16),
+            ("MEDIUMINT UNSIGNED", DataType::U32, MySqlColKind::U32),
+            ("INT UNSIGNED", DataType::U32, MySqlColKind::U32),
+            ("BIGINT UNSIGNED", DataType::U64, MySqlColKind::U64),
+            ("BIT", DataType::U64, MySqlColKind::U64),
+            ("FLOAT", DataType::F32, MySqlColKind::F32),
+            ("DOUBLE", DataType::F64, MySqlColKind::F64),
+            ("DECIMAL", DataType::Decimal, MySqlColKind::Decimal),
+            ("VARCHAR", DataType::Str, MySqlColKind::Text),
+            ("CHAR", DataType::Str, MySqlColKind::Text),
+            ("TEXT", DataType::Str, MySqlColKind::Text),
+            ("TINYTEXT", DataType::Str, MySqlColKind::Text),
+            ("MEDIUMTEXT", DataType::Str, MySqlColKind::Text),
+            ("LONGTEXT", DataType::Str, MySqlColKind::Text),
+            ("ENUM", DataType::Str, MySqlColKind::Text),
+            ("SET", DataType::Str, MySqlColKind::RawText),
+            ("VARBINARY", DataType::Bytes, MySqlColKind::Bytes),
+            ("BINARY", DataType::Bytes, MySqlColKind::Bytes),
+            ("BLOB", DataType::Bytes, MySqlColKind::Bytes),
+            ("TINYBLOB", DataType::Bytes, MySqlColKind::Bytes),
+            ("MEDIUMBLOB", DataType::Bytes, MySqlColKind::Bytes),
+            ("LONGBLOB", DataType::Bytes, MySqlColKind::Bytes),
+            ("GEOMETRY", DataType::Bytes, MySqlColKind::Bytes),
+            ("VECTOR", DataType::Bytes, MySqlColKind::Bytes),
+            ("DATE", DataType::Date, MySqlColKind::Date),
+            ("TIME", DataType::Time, MySqlColKind::Time),
+            ("DATETIME", DataType::DateTime, MySqlColKind::DateTime),
+            ("TIMESTAMP", DataType::DateTime, MySqlColKind::Timestamp),
+            ("JSON", DataType::Map, MySqlColKind::Json),
+            ("CUSTOM", DataType::Unknown, MySqlColKind::Fallback),
         ];
 
-        for (type_name, expected_dt, expected_kind, expected_extra) in cases {
+        for (type_name, expected_dt, expected_kind) in cases {
             let (dt, kind) = classify_mysql_type(type_name);
             assert_eq!(dt, expected_dt, "type {type_name}");
             assert_eq!(kind, expected_kind, "type {type_name}");
-            assert_eq!(kind.needs_extra_buffer(), expected_extra);
         }
     }
 
     #[test]
     fn test_build_schema_and_decoders_empty() {
-        let (schema, decoders, has_extras) = build_schema_and_decoders(&[], None);
+        let (schema, decoders) = build_schema_and_decoders(&[], None);
         assert!(schema.is_empty());
         assert!(decoders.is_empty());
-        assert!(!has_extras);
     }
 
     #[test]
     fn test_naive_temporal_conversions() {
-        let valid_date = NaiveDate::from_ymd_opt(2024, 3, 15);
+        let valid_date = NaiveDate::from_ymd_opt(2024, 3, 15).expect("valid date");
         assert_eq!(
-            valid_date.and_then(naive_date_to_jiff),
-            Some(Date::constant(2024, 3, 15))
+            naive_date_to_jiff(valid_date).expect("date"),
+            Date::constant(2024, 3, 15)
         );
-        let huge_date = NaiveDate::from_ymd_opt(40_000, 1, 1);
-        assert_eq!(huge_date.and_then(naive_date_to_jiff), None);
+        let huge_date = NaiveDate::from_ymd_opt(40_000, 1, 1).expect("huge date");
+        assert!(naive_date_to_jiff(huge_date).is_err());
+        let over_jiff_date = NaiveDate::from_ymd_opt(15_000, 1, 1).expect("over jiff date");
+        assert!(naive_date_to_jiff(over_jiff_date).is_err());
 
-        let valid_time = NaiveTime::from_hms_nano_opt(9, 8, 7, 123_456_789);
+        let valid_time = NaiveTime::from_hms_nano_opt(9, 8, 7, 123_456_789).expect("valid time");
         assert_eq!(
-            valid_time.and_then(naive_time_to_jiff),
-            Some(Time::constant(9, 8, 7, 123_456_789))
+            naive_time_to_jiff(valid_time).expect("time"),
+            Time::constant(9, 8, 7, 123_456_789)
         );
-        let leap_time = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000);
-        assert_eq!(leap_time.and_then(naive_time_to_jiff), None);
+        let leap_time = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).expect("leap time");
+        assert!(naive_time_to_jiff(leap_time).is_err());
 
-        if let (Some(d), Some(t)) = (valid_date, valid_time) {
-            assert_eq!(
-                naive_date_time_to_jiff(NaiveDateTime::new(d, t)),
-                Some(DateTime::constant(2024, 3, 15, 9, 8, 7, 123_456_789))
-            );
-        }
-        if let (Some(d), Some(t)) = (huge_date, valid_time) {
-            assert_eq!(naive_date_time_to_jiff(NaiveDateTime::new(d, t)), None);
-        }
-        if let (Some(d), Some(t)) = (valid_date, leap_time) {
-            assert_eq!(naive_date_time_to_jiff(NaiveDateTime::new(d, t)), None);
-        }
+        assert_eq!(
+            naive_date_time_to_jiff(NaiveDateTime::new(valid_date, valid_time)).expect("datetime"),
+            DateTime::constant(2024, 3, 15, 9, 8, 7, 123_456_789)
+        );
+        assert!(naive_date_time_to_jiff(NaiveDateTime::new(huge_date, valid_time)).is_err());
+        assert!(naive_date_time_to_jiff(NaiveDateTime::new(valid_date, leap_time)).is_err());
     }
 
     #[tokio::test]
@@ -537,25 +625,20 @@ mod tests {
         let mut empty = MySqlQueryResult::new(
             ResultSchema::from_names(["id"]),
             Arc::from([MySqlColKind::I32]),
-            false,
             None,
             None,
         );
         assert_eq!(empty.schema().len(), 1);
         assert!(empty.current_row().is_none());
+        assert!(empty.current_typed_row().is_none());
         assert!(format!("{empty:?}").contains("MySqlQueryResult"));
         assert!(empty.next().await?.is_none());
 
         let err_stream: MySqlRowStream<'static> = Box::pin(stream::iter([Err(
             sqlx::Error::Protocol("stream broken".to_string()),
         )]));
-        let mut failing = MySqlQueryResult::new(
-            ResultSchema::empty(),
-            Arc::from([]),
-            false,
-            None,
-            Some(err_stream),
-        );
+        let mut failing =
+            MySqlQueryResult::new(ResultSchema::empty(), Arc::from([]), None, Some(err_stream));
         assert!(failing.next().await.is_err());
         assert!(failing.next().await?.is_none());
 
@@ -563,7 +646,6 @@ mod tests {
         let mut drained = MySqlQueryResult::new(
             ResultSchema::empty(),
             Arc::from([]),
-            false,
             None,
             Some(finished_stream),
         );

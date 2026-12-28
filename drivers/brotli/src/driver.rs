@@ -1,7 +1,8 @@
 use brotli::Decompressor;
 use file_type::FileType;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{BoxFuture, Connection, DriverManager, Result, ScopedConnection, UrlExtension};
+use rsql_driver::{
+    BoxFuture, Connection, DriverManager, Error, Result, ScopedConnection, UrlExtension,
+};
 use std::fs::{File, create_dir_all};
 use std::io::{self, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -31,13 +32,13 @@ impl rsql_driver::Driver for Driver {
             let decompressed =
                 tokio::task::spawn_blocking(move || Self::decompress_file(&file, &target_dir))
                     .await
-                    .map_err(|error| IoError(error.to_string()))??;
+                    .map_err(|error| Error::io(error.to_string()))??;
             #[cfg(target_family = "wasm")]
             let decompressed = Self::decompress_file(&file, &target_dir)?;
 
             let file_path = decompressed.to_string_lossy().to_string();
-            let file_type =
-                FileType::try_from_file(&file_path).map_err(|error| IoError(error.to_string()))?;
+            let file_type = FileType::try_from_file(&file_path)
+                .map_err(|error| Error::io(error.to_string()))?;
             #[cfg(target_os = "windows")]
             let file_path = file_path.replace(':', "%3A").replace('\\', "/");
 
@@ -51,7 +52,7 @@ impl rsql_driver::Driver for Driver {
                     Ok(Box::new(ScopedConnection::new(connection, temp_dir))
                         as Box<dyn Connection>)
                 }
-                None => Err(IoError(format!(
+                None => Err(Error::io(format!(
                     "{file_path:?}: {:?}",
                     file_type.media_types()
                 ))),
@@ -67,7 +68,7 @@ impl rsql_driver::Driver for Driver {
 impl Driver {
     fn decompress_file(file: &Path, temp_dir: &Path) -> Result<PathBuf> {
         let Some(file_name) = file.file_name() else {
-            return Err(ConversionError(format!(
+            return Err(Error::conversion(format!(
                 "File name is not a valid path: {}",
                 file.display()
             )));
@@ -83,18 +84,18 @@ impl Driver {
         file_name = temp_dir.join(file_name);
 
         let file =
-            File::open(file).map_err(|error| IoError(format!("Failed to open file: {error}")))?;
+            File::open(file).map_err(|error| Error::io(format!("Failed to open file: {error}")))?;
         let reader = BufReader::with_capacity(IO_BUFFER_BYTES, file);
         let mut decoder = Decompressor::new(reader, IO_BUFFER_BYTES);
         let output_file = File::create(&file_name)
-            .map_err(|error| IoError(format!("Failed to create output file: {error}")))?;
+            .map_err(|error| Error::io(format!("Failed to create output file: {error}")))?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, output_file);
 
         io::copy(&mut decoder, &mut writer)
-            .map_err(|error| IoError(format!("Failed to decompress data: {error}")))?;
+            .map_err(|error| Error::io(format!("Failed to decompress data: {error}")))?;
         writer
             .flush()
-            .map_err(|error| IoError(format!("Failed to flush output file: {error}")))?;
+            .map_err(|error| Error::io(format!("Failed to flush output file: {error}")))?;
 
         Ok(file_name)
     }
@@ -118,10 +119,24 @@ mod tests {
         let corrupt = dir.path().join("corrupt.csv.br");
         std::fs::write(&corrupt, b"not valid brotli bytes").expect("write corrupt file");
         assert!(Driver::decompress_file(&corrupt, dir.path()).is_err());
+        let blocking_dir = TempDir::new().unwrap();
+        create_dir_all(blocking_dir.path().join("corrupt.csv")).expect("blocking dir");
+        assert!(Driver::decompress_file(&corrupt, blocking_dir.path()).is_err());
         let corrupt_url = Url::from_file_path(&corrupt)
             .expect("valid file path")
             .as_str()
             .replacen("file://", "brotli://", 1);
         assert!(driver.connect(&corrupt_url).await.is_err());
+
+        let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 1, 22);
+        encoder.write_all(b"\x00\x01\x02\x03").expect("compress");
+        let compressed = encoder.into_inner();
+        let unknown = dir.path().join("sample.unknown.br");
+        std::fs::write(&unknown, compressed).expect("write compressed");
+        let unknown_url = Url::from_file_path(&unknown)
+            .expect("valid file path")
+            .as_str()
+            .replacen("file://", "brotli://", 1);
+        assert!(driver.connect(&unknown_url).await.is_err());
     }
 }

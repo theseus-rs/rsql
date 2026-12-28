@@ -5,8 +5,7 @@ use aws_credential_types::Credentials;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::AttributeValue;
 use file_type::FileType;
-use rsql_driver::Error::IoError;
-use rsql_driver::{Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef};
+use rsql_driver::{Error, Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
@@ -44,7 +43,7 @@ impl TypedDriver for Driver {
         }
         if parameters.contains_key("scheme") {
             let Some(endpoint_url) = Self::endpoint_url(&parsed_url, &parameters) else {
-                return Err(IoError(
+                return Err(Error::io(
                     "Invalid DynamoDB URL; no endpoint url defined".to_string(),
                 ));
             };
@@ -155,12 +154,12 @@ impl TypedConnection for Connection {
             let result = builder
                 .send()
                 .await
-                .map_err(|error| IoError(format!("{error:?}")))?;
+                .map_err(|error| Error::io(format!("{error:?}")))?;
 
             let items_len = u64::try_from(result.items().len())?;
             rows = rows
                 .checked_add(items_len)
-                .ok_or_else(|| IoError("Integer overflow".to_string()))?;
+                .ok_or_else(|| Error::io("Integer overflow".to_string()))?;
             if let Some(token) = result.next_token {
                 next_token = Some(token);
             } else {
@@ -196,7 +195,7 @@ impl TypedConnection for Connection {
             let result = builder
                 .send()
                 .await
-                .map_err(|error| IoError(format!("{error:?}")))?;
+                .map_err(|error| Error::io(format!("{error:?}")))?;
 
             let page_items = result.items.unwrap_or_default();
             next_token = result.next_token;
@@ -270,8 +269,7 @@ fn to_dynamodb_params(values: &[ValueRef<'_>]) -> Vec<AttributeValue> {
 mod tests {
     use super::*;
     use rsql_driver::{
-        ArrayRef, Driver as DynDriver, QueryResult, QueryResultExt, RowExt, TypedConnectionExt,
-        Value,
+        Driver as DynDriver, QueryResult, QueryResultExt, RowExt, TypedConnectionExt, Value,
     };
     use wiremock::matchers::{body_string_contains, header, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -308,7 +306,7 @@ mod tests {
         )?;
         let params: HashMap<String, String> = url_with_auth.query_pairs().into_owned().collect();
         let creds = Driver::credentials(&url_with_auth, &params)
-            .ok_or_else(|| IoError("expected credentials".to_string()))?;
+            .ok_or_else(|| Error::io("expected credentials".to_string()))?;
         assert_eq!(creds.access_key_id(), "ak");
         assert_eq!(creds.secret_access_key(), "sk");
         assert_eq!(creds.session_token(), Some("tok"));
@@ -329,7 +327,7 @@ mod tests {
     #[test]
     fn test_to_dynamodb_params_all_variants() {
         let bytes = [0x01u8, 0x02];
-        let arr_items = [Value::I32(1)].into();
+        let arr_items = [Value::I32(1)];
         let values = [
             ValueRef::Null,
             ValueRef::Bool(true),
@@ -349,7 +347,7 @@ mod tests {
             ValueRef::Bytes(&bytes),
             ValueRef::Decimal(rust_decimal::Decimal::new(123, 2)),
             ValueRef::Date(jiff::civil::Date::constant(2024, 1, 2)),
-            ValueRef::Array(ArrayRef::Owned(arr_items)),
+            ValueRef::Array(&arr_items),
         ];
         let attrs = to_dynamodb_params(&values);
         assert_eq!(attrs.len(), values.len());
@@ -470,28 +468,22 @@ mod tests {
         assert_eq!(dyn_conn.url(), url);
 
         let mut conn = TypedDriver::connect(&Driver, &url).await?;
-        assert_eq!(conn.execute("EXEC_PAGED WHERE k = ?", &[&"v"]).await?, 2);
-        assert!(conn.execute("FAIL_SQL", &[]).await.is_err());
+        assert_eq!(conn.execute("EXEC_PAGED WHERE k = ?", ("v",)).await?, 2);
+        assert!(conn.execute("FAIL_SQL", ()).await.is_err());
 
-        let mut res = conn.query("QUERY_SKIP WHERE k = ?", &[&1i32]).await?;
-        let r1 = res
-            .next()
-            .await?
-            .ok_or_else(|| IoError("expected row 1".to_string()))?;
+        let mut res = conn.query("QUERY_SKIP WHERE k = ?", (1i32,)).await?;
+        let r1 = res.next().await?.expect("expected row 1");
         assert_eq!(r1.get::<i128>(0)?, 10);
-        let r2 = res
-            .next()
-            .await?
-            .ok_or_else(|| IoError("expected row 2".to_string()))?;
+        let r2 = res.next().await?.expect("expected row 2");
         assert_eq!(r2.get::<i128>(0)?, 20);
         assert!(res.next().await?.is_none());
         drop(res);
 
-        let mut empty_res = conn.query("QUERY_EMPTY", &[]).await?;
+        let mut empty_res = conn.query("QUERY_EMPTY", ()).await?;
         assert!(empty_res.schema().is_empty());
         assert!(empty_res.next().await?.is_none());
         drop(empty_res);
-        assert!(conn.query("FAIL_SQL", &[]).await.is_err());
+        assert!(conn.query("FAIL_SQL", ()).await.is_err());
         Ok(())
     }
 
@@ -537,10 +529,8 @@ mod tests {
         let schema = metadata
             .current_catalog()
             .and_then(|c| c.current_schema())
-            .ok_or_else(|| IoError("missing schema".to_string()))?;
-        let users = schema
-            .get("users")
-            .ok_or_else(|| IoError("missing users table".to_string()))?;
+            .expect("missing schema");
+        let users = schema.get("users").expect("missing users table");
         assert_eq!(users.columns().len(), 2);
         assert_eq!(users.indexes().count(), 2);
         assert!(schema.get("no_desc").is_none());

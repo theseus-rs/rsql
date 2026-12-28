@@ -35,7 +35,7 @@ async fn test_connection_interface() -> Result<()> {
                 )
                 SELECT "user".* FROM cte_user
             "#},
-            &[],
+            (),
         )
         .await?;
 

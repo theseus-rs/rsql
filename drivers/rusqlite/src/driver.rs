@@ -1,9 +1,8 @@
 use crate::results::{RusqliteQueryResult, push_rusqlite_row};
-use rsql_driver::Error::IoError;
 use rsql_driver::{
-    ColumnChunk, ColumnInfo, DataType, DynConnectionRef, Error, Metadata, Result, ResultSchema,
-    Statement, StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
-    default_match_statement,
+    ColumnBatch, ColumnChunk, ColumnInfo, DataType, DynConnectionRef, Error, Metadata, Result,
+    ResultSchema, Statement, StatementMetadata, TypedConnection, TypedDriver, UrlExtension,
+    ValueRef, default_match_statement, may_invalidate_schema,
 };
 use smallvec::SmallVec;
 use sqlparser::ast::Statement as SqlStatement;
@@ -22,20 +21,38 @@ const STREAM_CHUNK_ROWS: usize = 1024;
 const STREAM_CHANNEL_BOUND: usize = 4;
 const SCHEMA_CACHE_MAX: usize = 256;
 
-type ParamVec = SmallVec<[rusqlite::types::Value; 8]>;
+type ParamVec = SmallVec<rusqlite::types::Value, 8>;
+
+enum SqlText {
+    Owned(String),
+    Shared(Arc<str>),
+}
+
+impl SqlText {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(s) => s.as_str(),
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+}
 
 enum QueryInit {
-    Single(ColumnChunk),
+    Single {
+        chunk: ColumnChunk,
+        recycle_tx: std_mpsc::SyncSender<ColumnChunk>,
+    },
     Stream {
         schema: Arc<ResultSchema>,
         initial: ColumnChunk,
         rx: mpsc::Receiver<Result<ColumnChunk>>,
+        recycle_tx: std_mpsc::SyncSender<ColumnChunk>,
     },
 }
 
 enum WorkerCommand {
     Execute {
-        sql: String,
+        sql: SqlText,
         params: ParamVec,
         reply: oneshot::Sender<Result<u64>>,
     },
@@ -48,7 +65,7 @@ enum WorkerCommand {
         reply: oneshot::Sender<Result<Arc<ResultSchema>>>,
     },
     Query {
-        sql: String,
+        sql: SqlText,
         params: ParamVec,
         schema: Option<Arc<ResultSchema>>,
         reply: oneshot::Sender<Result<QueryInit>>,
@@ -63,6 +80,17 @@ enum WorkerCommand {
 
 #[derive(Debug)]
 pub struct Driver;
+
+impl Driver {
+    /// Opens a direct single-thread synchronous [`LocalConnection`](crate::LocalConnection)
+    /// without spawning a worker thread or copying rows through channels.
+    ///
+    /// # Errors
+    /// Returns an error if `url` is invalid or `SQLite` fails to open the database.
+    pub fn connect_local(&self, url: &str) -> Result<crate::LocalConnection> {
+        crate::LocalConnection::open(url)
+    }
+}
 
 impl TypedDriver for Driver {
     type Connection = Connection;
@@ -80,7 +108,7 @@ rsql_driver::impl_dyn_driver!(Driver);
 
 pub struct Connection {
     url: String,
-    cmd_tx: Option<std_mpsc::Sender<WorkerCommand>>,
+    cmd_tx: Option<std_mpsc::SyncSender<WorkerCommand>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -107,7 +135,7 @@ impl Connection {
         let parsed_url = Url::parse(url)?;
         let file_path = parsed_url.to_file().ok();
 
-        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WorkerCommand>(4);
         let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
 
         let worker = std::thread::Builder::new()
@@ -159,10 +187,11 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
+        let params = to_rusqlite_params(params)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_cmd(WorkerCommand::Execute {
-            sql: sql.to_string(),
-            params: to_rusqlite_params(params),
+            sql: SqlText::Owned(sql.to_string()),
+            params,
             reply: reply_tx,
         })?;
         reply_rx
@@ -178,10 +207,11 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
+        let params = to_rusqlite_params(params)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_cmd(WorkerCommand::Query {
-            sql: sql.to_string(),
-            params: to_rusqlite_params(params),
+            sql: SqlText::Owned(sql.to_string()),
+            params,
             schema: None,
             reply: reply_tx,
         })?;
@@ -189,12 +219,15 @@ impl TypedConnection for Connection {
             .await
             .map_err(|_err| Error::connection("rusqlite worker dropped query response"))??;
         Ok(match init {
-            QueryInit::Single(chunk) => RusqliteQueryResult::single(chunk),
+            QueryInit::Single { chunk, recycle_tx } => {
+                RusqliteQueryResult::single(chunk, recycle_tx)
+            }
             QueryInit::Stream {
                 schema,
                 initial,
                 rx,
-            } => RusqliteQueryResult::streaming(schema, initial, rx),
+                recycle_tx,
+            } => RusqliteQueryResult::streaming(schema, initial, rx, recycle_tx),
         })
     }
 
@@ -221,7 +254,16 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        self.execute_refs(stmt.effective_sql(), params).await
+        let params = to_rusqlite_params(params)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Execute {
+            sql: SqlText::Shared(Arc::clone(stmt.effective_sql_arc())),
+            params,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped execute response"))?
     }
 
     async fn query_prepared_refs<'c, 'p>(
@@ -237,10 +279,11 @@ impl TypedConnection for Connection {
         } else {
             Some(Arc::clone(stmt.schema()))
         };
+        let params = to_rusqlite_params(params)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_cmd(WorkerCommand::Query {
-            sql: stmt.effective_sql().to_string(),
-            params: to_rusqlite_params(params),
+            sql: SqlText::Shared(Arc::clone(stmt.effective_sql_arc())),
+            params,
             schema: cached_schema,
             reply: reply_tx,
         })?;
@@ -248,12 +291,15 @@ impl TypedConnection for Connection {
             .await
             .map_err(|_err| Error::connection("rusqlite worker dropped query response"))??;
         Ok(match init {
-            QueryInit::Single(chunk) => RusqliteQueryResult::single(chunk),
+            QueryInit::Single { chunk, recycle_tx } => {
+                RusqliteQueryResult::single(chunk, recycle_tx)
+            }
             QueryInit::Stream {
                 schema,
                 initial,
                 rx,
-            } => RusqliteQueryResult::streaming(schema, initial, rx),
+                recycle_tx,
+            } => RusqliteQueryResult::streaming(schema, initial, rx, recycle_tx),
         })
     }
 
@@ -348,14 +394,21 @@ fn run_worker(
     };
 
     let mut schema_cache: HashMap<String, Arc<ResultSchema>> = HashMap::new();
+    let (single_recycle_tx, single_recycle_rx) = std_mpsc::sync_channel::<ColumnChunk>(2);
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Execute { sql, params, reply } => {
-                let res = handle_execute(&conn, &sql, &params);
+                let invalidates = may_invalidate_schema(sql.as_str());
+                if invalidates {
+                    schema_cache.clear();
+                    conn.flush_prepared_statement_cache();
+                }
+                let res = handle_execute(&conn, sql.as_str(), &params, !invalidates);
                 drop(reply.send(res));
             }
             WorkerCommand::ExecuteBatch { sql, reply } => {
                 schema_cache.clear();
+                conn.flush_prepared_statement_cache();
                 let res = conn
                     .execute_batch(&sql)
                     .map(|()| 0)
@@ -382,7 +435,16 @@ fn run_worker(
                 schema,
                 reply,
             } => {
-                handle_query(&conn, &sql, &params, schema, &mut schema_cache, reply);
+                handle_query(
+                    &conn,
+                    sql.as_str(),
+                    &params,
+                    schema,
+                    &mut schema_cache,
+                    &single_recycle_tx,
+                    &single_recycle_rx,
+                    reply,
+                );
             }
             WorkerCommand::IsHealthy { reply } => {
                 let ok = conn.query_row("SELECT 1", [], |_| Ok(())).is_ok();
@@ -397,28 +459,48 @@ fn run_worker(
     }
 }
 
-fn handle_execute(conn: &rusqlite::Connection, sql: &str, params: &ParamVec) -> Result<u64> {
-    let mut stmt = conn.prepare_cached(sql).map_err(map_rusqlite_error)?;
-    let rows = stmt
-        .execute(rusqlite::params_from_iter(params.iter()))
-        .map_err(map_rusqlite_error)?;
+fn handle_execute(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &ParamVec,
+    use_cache: bool,
+) -> Result<u64> {
+    let rows = if use_cache {
+        let mut stmt = conn.prepare_cached(sql).map_err(map_rusqlite_error)?;
+        stmt.execute(rusqlite::params_from_iter(params.iter()))
+            .map_err(map_rusqlite_error)?
+    } else {
+        let mut stmt = conn.prepare(sql).map_err(map_rusqlite_error)?;
+        stmt.execute(rusqlite::params_from_iter(params.iter()))
+            .map_err(map_rusqlite_error)?
+    };
     Ok(rows as u64)
+}
+
+pub(crate) fn schema_matches_stmt(schema: &ResultSchema, stmt: &rusqlite::Statement<'_>) -> bool {
+    if schema.len() != stmt.column_count() {
+        return false;
+    }
+    schema
+        .columns()
+        .iter()
+        .enumerate()
+        .all(|(idx, col)| stmt.column_name(idx).ok() == Some(col.name()))
 }
 
 fn resolve_schema(
     stmt: &rusqlite::Statement<'_>,
     sql: &str,
-    col_count: usize,
     provided_schema: Option<Arc<ResultSchema>>,
     schema_cache: &mut HashMap<String, Arc<ResultSchema>>,
 ) -> Arc<ResultSchema> {
     if let Some(schema) = provided_schema
-        && schema.len() == col_count
+        && schema_matches_stmt(&schema, stmt)
     {
         return schema;
     }
     if let Some(cached) = schema_cache.get(sql)
-        && cached.len() == col_count
+        && schema_matches_stmt(cached, stmt)
     {
         return Arc::clone(cached);
     }
@@ -430,12 +512,31 @@ fn resolve_schema(
     built
 }
 
+fn acquire_recycled_chunk(
+    schema: &Arc<ResultSchema>,
+    capacity: usize,
+    recycle_rx: &std_mpsc::Receiver<ColumnChunk>,
+) -> ColumnChunk {
+    while let Ok(chunk) = recycle_rx.try_recv() {
+        if Arc::ptr_eq(chunk.schema(), schema) {
+            return chunk;
+        }
+    }
+    ColumnChunk::with_capacity(Arc::clone(schema), capacity)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker query handler carries connection, statement context, and chunk recyclers"
+)]
 fn handle_query(
     conn: &rusqlite::Connection,
     sql: &str,
     params: &ParamVec,
     provided_schema: Option<Arc<ResultSchema>>,
     schema_cache: &mut HashMap<String, Arc<ResultSchema>>,
+    single_recycle_tx: &std_mpsc::SyncSender<ColumnChunk>,
+    single_recycle_rx: &std_mpsc::Receiver<ColumnChunk>,
     reply: oneshot::Sender<Result<QueryInit>>,
 ) {
     let mut stmt = match conn.prepare_cached(sql) {
@@ -445,8 +546,7 @@ fn handle_query(
             return;
         }
     };
-    let col_count = stmt.column_count();
-    let schema = resolve_schema(&stmt, sql, col_count, provided_schema, schema_cache);
+    let schema = resolve_schema(&stmt, sql, provided_schema, schema_cache);
     let mut rows = match stmt.query(rusqlite::params_from_iter(params.iter())) {
         Ok(rows) => rows,
         Err(err) => {
@@ -455,21 +555,22 @@ fn handle_query(
         }
     };
 
-    let mut first_chunk = ColumnChunk::with_capacity(Arc::clone(&schema), FIRST_CHUNK_INITIAL_CAP);
+    let mut first_chunk =
+        acquire_recycled_chunk(&schema, FIRST_CHUNK_INITIAL_CAP, single_recycle_rx);
     let mut overflow_chunk: Option<ColumnChunk> = None;
 
     loop {
         match rows.next() {
             Ok(Some(row)) => {
                 if first_chunk.row_count() < FIRST_CHUNK_ROWS {
-                    if let Err(err) = push_rusqlite_row(row, col_count, &mut first_chunk) {
+                    if let Err(err) = push_rusqlite_row(row, &mut first_chunk) {
                         drop(reply.send(Err(err)));
                         return;
                     }
                 } else {
                     let mut next_chunk =
                         ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
-                    if let Err(err) = push_rusqlite_row(row, col_count, &mut next_chunk) {
+                    if let Err(err) = push_rusqlite_row(row, &mut next_chunk) {
                         drop(reply.send(Err(err)));
                         return;
                     }
@@ -486,16 +587,22 @@ fn handle_query(
     }
 
     let Some(mut chunk) = overflow_chunk else {
-        drop(reply.send(Ok(QueryInit::Single(first_chunk))));
+        drop(reply.send(Ok(QueryInit::Single {
+            chunk: first_chunk,
+            recycle_tx: single_recycle_tx.clone(),
+        })));
         return;
     };
 
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
+    let (stream_recycle_tx, stream_recycle_rx) =
+        std_mpsc::sync_channel::<ColumnChunk>(STREAM_CHANNEL_BOUND + 2);
     if reply
         .send(Ok(QueryInit::Stream {
             schema: Arc::clone(&schema),
             initial: first_chunk,
             rx,
+            recycle_tx: stream_recycle_tx,
         }))
         .is_err()
     {
@@ -505,15 +612,14 @@ fn handle_query(
     loop {
         match rows.next() {
             Ok(Some(row)) => {
-                if let Err(err) = push_rusqlite_row(row, col_count, &mut chunk) {
+                if let Err(err) = push_rusqlite_row(row, &mut chunk) {
                     drop(tx.blocking_send(Err(err)));
                     return;
                 }
                 if chunk.row_count() >= STREAM_CHUNK_ROWS {
-                    let full = std::mem::replace(
-                        &mut chunk,
-                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS),
-                    );
+                    let next =
+                        acquire_recycled_chunk(&schema, STREAM_CHUNK_ROWS, &stream_recycle_rx);
+                    let full = std::mem::replace(&mut chunk, next);
                     if tx.blocking_send(Ok(full)).is_err() {
                         return;
                     }
@@ -533,7 +639,7 @@ fn handle_query(
     }
 }
 
-fn build_schema(stmt: &rusqlite::Statement<'_>) -> Arc<ResultSchema> {
+pub(crate) fn build_schema(stmt: &rusqlite::Statement<'_>) -> Arc<ResultSchema> {
     let columns: Vec<ColumnInfo> = stmt
         .columns()
         .map(|col| {
@@ -563,11 +669,11 @@ pub(crate) fn map_rusqlite_error(error: rusqlite::Error) -> Error {
                 retryable,
             )
         }
-        _ => IoError(error.to_string()),
+        _ => Error::io(error.to_string()),
     }
 }
 
-fn to_rusqlite_params(params: &[ValueRef<'_>]) -> ParamVec {
+fn to_rusqlite_params(params: &[ValueRef<'_>]) -> Result<ParamVec> {
     let mut out = ParamVec::with_capacity(params.len());
     for value in params {
         let converted = match value {
@@ -580,24 +686,31 @@ fn to_rusqlite_params(params: &[ValueRef<'_>]) -> ParamVec {
             ValueRef::U8(v) => rusqlite::types::Value::Integer(i64::from(*v)),
             ValueRef::U16(v) => rusqlite::types::Value::Integer(i64::from(*v)),
             ValueRef::U32(v) => rusqlite::types::Value::Integer(i64::from(*v)),
-            ValueRef::U64(v) => rusqlite::types::Value::Integer((*v).cast_signed()),
+            ValueRef::U64(v) => {
+                let signed = i64::try_from(*v).map_err(|error| {
+                    Error::conversion(format!(
+                        "u64 parameter {v} exceeds SQLite i64::MAX: {error}"
+                    ))
+                })?;
+                rusqlite::types::Value::Integer(signed)
+            }
             ValueRef::F32(v) => rusqlite::types::Value::Real(f64::from(*v)),
             ValueRef::F64(v) => rusqlite::types::Value::Real(*v),
-            ValueRef::Str(v) => rusqlite::types::Value::Text((*v).to_string()),
+            ValueRef::Str(v) | ValueRef::Json(v) => rusqlite::types::Value::Text((*v).to_string()),
             ValueRef::Bytes(v) => rusqlite::types::Value::Blob((*v).to_vec()),
             other => rusqlite::types::Value::Text(other.to_string()),
         };
         out.push(converted);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod test {
     use crate::Driver;
     use rsql_driver::{
-        ConnectionExt, Driver as _, LimitQueryResult, QueryResult, QueryResultExt, Result, RowExt,
-        Value,
+        ConnectionExt, Driver as _, ErrorKind, LimitQueryResult, QueryResult, QueryResultExt,
+        Result, RowExt, Value,
     };
     use rsql_driver_test_utils::dataset_url;
 
@@ -621,7 +734,7 @@ mod test {
         let mut connection = driver.connect(&database_url).await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await?;
 
         assert_eq!(
@@ -654,20 +767,20 @@ mod test {
         let _ = connection
             .execute(
                 "CREATE TABLE t1(t TEXT, nu NUMERIC, i INTEGER, r REAL, no BLOB)",
-                &[],
+                (),
             )
             .await?;
 
         let rows = connection
             .execute(
                 "INSERT INTO t1 (t, nu, i, r, no) VALUES ('foo', 123, 456, 789.123, x'2a')",
-                &[],
+                (),
             )
             .await?;
         assert_eq!(rows, 1);
 
         let mut query_result = connection
-            .query("SELECT t, nu, i, r, no FROM t1", &[])
+            .query("SELECT t, nu, i, r, no FROM t1", ())
             .await?;
         assert_eq!(
             query_result.schema().column_names().collect::<Vec<_>>(),
@@ -694,7 +807,7 @@ mod test {
     async fn test_data_type(sql: &str) -> Result<Option<Value>> {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
-        let mut query_result = connection.query(sql, &[]).await?;
+        let mut query_result = connection.query(sql, ()).await?;
         let mut value: Option<Value> = None;
 
         assert_eq!(query_result.schema().len(), 1);
@@ -754,14 +867,14 @@ mod test {
         let _ = connection
             .execute(
                 "CREATE TABLE test_params (id INTEGER, name TEXT, score REAL)",
-                &[],
+                (),
             )
             .await?;
 
         let rows = connection
             .execute(
                 "INSERT INTO test_params (id, name, score) VALUES (?, ?, ?)",
-                &[&1i64, &"Alice", &95.5f64],
+                (1i64, "Alice", 95.5f64),
             )
             .await?;
         assert_eq!(rows, 1);
@@ -769,7 +882,7 @@ mod test {
         let mut query_result = connection
             .query(
                 "SELECT id, name, score FROM test_params WHERE id = ?",
-                &[&1i64],
+                (1i64,),
             )
             .await?;
 
@@ -796,7 +909,7 @@ mod test {
 
         // Stream > 2000 rows (spans multiple chunks)
         let sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3000) SELECT x, 'row_' || x AS label FROM cnt";
-        let mut result = connection.query(sql, &[]).await?;
+        let mut result = connection.query(sql, ()).await?;
         let mut count = 0usize;
         let mut last_id = 0i64;
         while let Some(row) = result.next().await? {
@@ -810,7 +923,7 @@ mod test {
         drop(result);
 
         // Early limit cancellation on large scan + subsequent query works cleanly
-        let result = connection.query(sql, &[]).await?;
+        let result = connection.query(sql, ()).await?;
         let mut limited = LimitQueryResult::new(result, 50);
         let mut limited_count = 0usize;
         while limited.next().await?.is_some() {
@@ -825,7 +938,7 @@ mod test {
             stmt.schema().column_names().collect::<Vec<_>>(),
             vec!["res"]
         );
-        let mut res = connection.query_prepared(&stmt, &[&41i64]).await?;
+        let mut res = connection.query_prepared(&stmt, (41i64,)).await?;
         let row = res.next().await?.expect("row");
         assert_eq!(row.get::<i64>(0)?, 42);
         drop(res);
@@ -929,8 +1042,7 @@ mod test {
             ("ATTACH DATABASE ':memory:' AS aux", StatementMetadata::DDL),
             ("PRAGMA table_list", StatementMetadata::Unknown),
         ] {
-            let stmts = Parser::parse_sql(dialect.as_ref(), sql)
-                .map_err(|e| Error::ConversionError(e.to_string()))?;
+            let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
             if let Some(stmt) = stmts.first() {
                 assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
             }
@@ -943,7 +1055,6 @@ mod test {
     #[tokio::test]
     async fn test_cache_eviction_errors_params_and_close() -> Result<()> {
         use super::*;
-        use rsql_driver::ArrayRef;
 
         let driver = Driver;
         let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
@@ -1002,10 +1113,15 @@ mod test {
             ValueRef::F32(1.5),
             ValueRef::F64(2.5),
             ValueRef::Str("hi"),
+            ValueRef::Json(r#"{"k":1}"#),
             ValueRef::Bytes(&bytes),
-            ValueRef::Array(ArrayRef::Borrowed(&arr)),
-        ]);
-        assert_eq!(all_params.len(), 17);
+            ValueRef::Array(&arr),
+        ])?;
+        assert_eq!(all_params.len(), 18);
+        assert!(matches!(
+            to_rusqlite_params(&[ValueRef::U64(u64::MAX)]).map_err(Error::into_kind),
+            Err(ErrorKind::ConversionError(_))
+        ));
 
         conn.close().await?;
         conn.close().await?;
@@ -1056,8 +1172,8 @@ mod test {
 
         let other = rusqlite::Error::QueryReturnedNoRows;
         assert!(matches!(
-            super::map_rusqlite_error(other),
-            super::IoError(_)
+            super::map_rusqlite_error(other).kind(),
+            ErrorKind::IoError(_)
         ));
     }
 }

@@ -2,7 +2,7 @@ use crate::columnar::{
     BoolColumn, BytesColumn, ColumnBatch, ColumnData, DynamicColumn, NullBuffer, StrColumn,
 };
 use crate::error::{Error, Result};
-use crate::row::Row;
+use crate::row::{FromSql, Row};
 use crate::schema::{DataType, ResultSchema};
 use crate::value::{Value, ValueRef};
 use jiff::civil::{Date, DateTime, Time};
@@ -17,10 +17,12 @@ use uuid::Uuid;
 /// views with strictly bounded memory.
 #[derive(Debug)]
 pub enum ColumnBuffer {
-    /// All-null / uninitialized column.
+    /// All-null / uninitialized column retaining its target chunk capacity for specialization.
     Null {
         /// Number of rows pushed so far.
         len: usize,
+        /// Target capacity to pre-allocate upon first non-null value.
+        capacity: usize,
     },
     /// Boolean column.
     Bool {
@@ -185,8 +187,25 @@ impl DynamicColumn for MixedColumn {
         self.values
             .get(index)
             .map(Value::as_ref)
-            .ok_or_else(|| Error::Decode(format!("row index {index} out of bounds")))
+            .ok_or_else(|| row_oob(index))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn row_oob(row: usize) -> Error {
+    Error::decode(format!("row index {row} out of bounds"))
+}
+
+#[cold]
+#[inline(never)]
+fn col_oob(index: usize) -> Error {
+    Error::decode(format!("column index {index} out of bounds"))
+}
+
+#[inline]
+fn is_mask_null(nulls: Option<&[bool]>, row: usize) -> bool {
+    nulls.is_some_and(|mask| !mask.get(row).copied().unwrap_or(false))
 }
 
 fn ensure_nulls(nulls: &mut Option<Vec<bool>>, current_len: usize) -> &mut Vec<bool> {
@@ -202,7 +221,7 @@ impl ColumnBuffer {
     #[must_use]
     pub fn with_type_and_capacity(data_type: DataType, capacity: usize) -> Self {
         match data_type {
-            DataType::Null | DataType::Unknown => Self::Null { len: 0 },
+            DataType::Null | DataType::Unknown => Self::Null { len: 0, capacity },
             DataType::Bool => Self::Bool {
                 values: Vec::with_capacity(capacity),
                 nulls: None,
@@ -259,7 +278,7 @@ impl ColumnBuffer {
                 let mut offsets = Vec::with_capacity(capacity + 1);
                 offsets.push(0);
                 Self::Str {
-                    data: String::with_capacity(capacity * 16),
+                    data: String::with_capacity(capacity.saturating_mul(16)),
                     offsets,
                     nulls: None,
                 }
@@ -268,7 +287,7 @@ impl ColumnBuffer {
                 let mut offsets = Vec::with_capacity(capacity + 1);
                 offsets.push(0);
                 Self::Bytes {
-                    data: Vec::with_capacity(capacity * 16),
+                    data: Vec::with_capacity(capacity.saturating_mul(16)),
                     offsets,
                     nulls: None,
                 }
@@ -303,7 +322,7 @@ impl ColumnBuffer {
     #[must_use]
     pub const fn len(&self) -> usize {
         match self {
-            Self::Null { len } => *len,
+            Self::Null { len, .. } => *len,
             Self::Bool { values, .. } => values.len(),
             Self::I8 { values, .. } => values.len(),
             Self::I16 { values, .. } => values.len(),
@@ -335,6 +354,167 @@ impl ColumnBuffer {
         self.len() == 0
     }
 
+    /// Resets row count to 0 while preserving allocated backing capacity for chunk recycling.
+    pub fn clear(&mut self) {
+        macro_rules! clear_prim {
+            ($values:expr, $nulls:expr) => {{
+                $values.clear();
+                if let Some(mask) = $nulls {
+                    mask.clear();
+                }
+            }};
+        }
+
+        match self {
+            Self::Null { len, .. } => *len = 0,
+            Self::Bool { values, nulls } => clear_prim!(values, nulls),
+            Self::I8 { values, nulls } => clear_prim!(values, nulls),
+            Self::I16 { values, nulls } => clear_prim!(values, nulls),
+            Self::I32 { values, nulls } => clear_prim!(values, nulls),
+            Self::I64 { values, nulls } => clear_prim!(values, nulls),
+            Self::I128 { values, nulls } => clear_prim!(values, nulls),
+            Self::U8 { values, nulls } => clear_prim!(values, nulls),
+            Self::U16 { values, nulls } => clear_prim!(values, nulls),
+            Self::U32 { values, nulls } => clear_prim!(values, nulls),
+            Self::U64 { values, nulls } => clear_prim!(values, nulls),
+            Self::U128 { values, nulls } => clear_prim!(values, nulls),
+            Self::F32 { values, nulls } => clear_prim!(values, nulls),
+            Self::F64 { values, nulls } => clear_prim!(values, nulls),
+            Self::Str {
+                data,
+                offsets,
+                nulls,
+            } => {
+                data.clear();
+                offsets.clear();
+                offsets.push(0);
+                if let Some(mask) = nulls {
+                    mask.clear();
+                }
+            }
+            Self::Bytes {
+                data,
+                offsets,
+                nulls,
+            } => {
+                data.clear();
+                offsets.clear();
+                offsets.push(0);
+                if let Some(mask) = nulls {
+                    mask.clear();
+                }
+            }
+            Self::Decimal { values, nulls } => clear_prim!(values, nulls),
+            Self::Date { values, nulls } => clear_prim!(values, nulls),
+            Self::Time { values, nulls } => clear_prim!(values, nulls),
+            Self::DateTime { values, nulls } => clear_prim!(values, nulls),
+            Self::Uuid { values, nulls } => clear_prim!(values, nulls),
+            Self::Mixed(col) => col.values.clear(),
+        }
+    }
+
+    /// Fast-path append of an `i64` cell without constructing a [`ValueRef`].
+    #[inline]
+    pub fn push_i64(&mut self, value: i64) {
+        if let Self::I64 { values, nulls } = self {
+            if let Some(mask) = nulls {
+                mask.push(true);
+            }
+            values.push(value);
+            return;
+        }
+        self.push_value_ref(ValueRef::I64(value));
+    }
+
+    /// Fast-path append of an `f64` cell without constructing a [`ValueRef`].
+    #[inline]
+    pub fn push_f64(&mut self, value: f64) {
+        if let Self::F64 { values, nulls } = self {
+            if let Some(mask) = nulls {
+                mask.push(true);
+            }
+            values.push(value);
+            return;
+        }
+        self.push_value_ref(ValueRef::F64(value));
+    }
+
+    /// Fast-path append of a `bool` cell without constructing a [`ValueRef`].
+    #[inline]
+    pub fn push_bool(&mut self, value: bool) {
+        if let Self::Bool { values, nulls } = self {
+            if let Some(mask) = nulls {
+                mask.push(true);
+            }
+            values.push(value);
+            return;
+        }
+        self.push_value_ref(ValueRef::Bool(value));
+    }
+
+    /// Fast-path append of a `&str` cell without constructing a [`ValueRef`].
+    #[inline]
+    pub fn push_str(&mut self, value: &str) {
+        if let Self::Str {
+            data,
+            offsets,
+            nulls,
+        } = self
+        {
+            if let Some(mask) = nulls {
+                mask.push(true);
+            }
+            data.push_str(value);
+            offsets.push(data.len());
+            return;
+        }
+        self.push_value_ref(ValueRef::Str(value));
+    }
+
+    /// Fast-path append of a `&[u8]` cell without constructing a [`ValueRef`].
+    #[inline]
+    pub fn push_bytes(&mut self, value: &[u8]) {
+        if let Self::Bytes {
+            data,
+            offsets,
+            nulls,
+        } = self
+        {
+            if let Some(mask) = nulls {
+                mask.push(true);
+            }
+            data.extend_from_slice(value);
+            offsets.push(data.len());
+            return;
+        }
+        self.push_value_ref(ValueRef::Bytes(value));
+    }
+
+    /// Appends an owned [`Value`] directly without cloning nested `Array`/`Map` payloads.
+    pub fn push_value(&mut self, value: Value) {
+        match value {
+            Value::Null => self.push_null(),
+            Value::Array(_) | Value::Map(_) => match self {
+                Self::Mixed(col) => col.values.push(value),
+                Self::Null { len, capacity } => {
+                    let existing_nulls = *len;
+                    let cap = (*capacity).max(existing_nulls + 1);
+                    let mut mixed = Vec::with_capacity(cap);
+                    mixed.resize(existing_nulls, Value::Null);
+                    mixed.push(value);
+                    *self = Self::Mixed(MixedColumn { values: mixed });
+                }
+                this => {
+                    this.promote_to_mixed();
+                    if let Self::Mixed(col) = this {
+                        col.values.push(value);
+                    }
+                }
+            },
+            other => self.push_value_ref(other.as_ref()),
+        }
+    }
+
     /// Appends a [`ValueRef`] to this column, automatically specializing from `Null` on the first
     /// non-null value or falling back to `Mixed` if a column contains heterogeneous runtime types
     /// (such as SQLite dynamic affinity).
@@ -345,9 +525,9 @@ impl ColumnBuffer {
             return;
         }
 
-        // Specialize Null buffer on first non-null value.
-        if let Self::Null { len } = *self {
-            let mut specialized = Self::specialize_for(&value, len);
+        // Specialize Null buffer on first non-null value using the preserved chunk capacity.
+        if let Self::Null { len, capacity } = *self {
+            let mut specialized = Self::specialize_for(&value, len, capacity);
             specialized.push_value_ref(value);
             *self = specialized;
             return;
@@ -383,7 +563,7 @@ impl ColumnBuffer {
                     offsets,
                     nulls,
                 },
-                ValueRef::Str(v),
+                ValueRef::Str(v) | ValueRef::Json(v),
             ) => {
                 if let Some(mask) = nulls {
                     mask.push(true);
@@ -415,13 +595,13 @@ impl ColumnBuffer {
             }
             (Self::Uuid { values, nulls }, ValueRef::Uuid(v)) => push_prim!(values, nulls, v),
             (Self::Mixed(col), other) => {
-                col.values.push(other.into_owned());
+                col.values.push(other.to_owned());
             }
             (this, other) => {
                 // Heterogeneous type in same column (e.g. SQLite mixed affinity): promote to Mixed.
                 this.promote_to_mixed();
                 if let Self::Mixed(col) = this {
-                    col.values.push(other.into_owned());
+                    col.values.push(other.to_owned());
                 }
             }
         }
@@ -438,7 +618,7 @@ impl ColumnBuffer {
         }
 
         match self {
-            Self::Null { len } => *len += 1,
+            Self::Null { len, .. } => *len += 1,
             Self::Bool { values, nulls } => push_prim_null!(values, nulls, false),
             Self::I8 { values, nulls } => push_prim_null!(values, nulls, 0),
             Self::I16 { values, nulls } => push_prim_null!(values, nulls, 0),
@@ -479,7 +659,7 @@ impl ColumnBuffer {
         }
     }
 
-    fn specialize_for(sample: &ValueRef<'_>, existing_nulls: usize) -> Self {
+    fn specialize_for(sample: &ValueRef<'_>, existing_nulls: usize, capacity: usize) -> Self {
         let dtype = match sample {
             ValueRef::Null => DataType::Null,
             ValueRef::Bool(_) => DataType::Bool,
@@ -503,9 +683,10 @@ impl ColumnBuffer {
             ValueRef::DateTime(_) => DataType::DateTime,
             ValueRef::Uuid(_) => DataType::Uuid,
             ValueRef::Array(_) => DataType::Array,
-            ValueRef::Map(_) => DataType::Map,
+            ValueRef::Map(_) | ValueRef::Json(_) => DataType::Map,
         };
-        let mut buf = Self::with_type_and_capacity(dtype, existing_nulls.max(64));
+        let target_cap = capacity.max(existing_nulls + 1);
+        let mut buf = Self::with_type_and_capacity(dtype, target_cap);
         for _ in 0..existing_nulls {
             buf.push_null();
         }
@@ -515,14 +696,242 @@ impl ColumnBuffer {
     fn promote_to_mixed(&mut self) {
         let len = self.len();
         let mut mixed = Vec::with_capacity(len + 1);
-        let view = self.as_column_data();
         for row in 0..len {
-            let val = view
+            let val = self
                 .get_value_ref(row)
                 .map_or(Value::Null, ValueRef::into_owned);
             mixed.push(val);
         }
         *self = Self::Mixed(MixedColumn { values: mixed });
+    }
+
+    /// Reads cell `row` directly as a [`ValueRef`] without constructing an intermediate
+    /// [`ColumnData`].
+    ///
+    /// # Errors
+    /// Returns an error if `row` is out of bounds.
+    #[inline]
+    pub fn get_value_ref(&self, row: usize) -> Result<ValueRef<'_>> {
+        macro_rules! read_prim {
+            ($values:expr, $nulls:expr, $variant:ident) => {{
+                let val = $values.get(row).copied().ok_or_else(|| row_oob(row))?;
+                if is_mask_null($nulls.as_deref(), row) {
+                    return Ok(ValueRef::Null);
+                }
+                Ok(ValueRef::$variant(val))
+            }};
+        }
+
+        match self {
+            Self::Null { len, .. } => {
+                if row >= *len {
+                    Err(row_oob(row))
+                } else {
+                    Ok(ValueRef::Null)
+                }
+            }
+            Self::Bool { values, nulls } => read_prim!(values, nulls, Bool),
+            Self::I8 { values, nulls } => read_prim!(values, nulls, I8),
+            Self::I16 { values, nulls } => read_prim!(values, nulls, I16),
+            Self::I32 { values, nulls } => read_prim!(values, nulls, I32),
+            Self::I64 { values, nulls } => read_prim!(values, nulls, I64),
+            Self::I128 { values, nulls } => read_prim!(values, nulls, I128),
+            Self::U8 { values, nulls } => read_prim!(values, nulls, U8),
+            Self::U16 { values, nulls } => read_prim!(values, nulls, U16),
+            Self::U32 { values, nulls } => read_prim!(values, nulls, U32),
+            Self::U64 { values, nulls } => read_prim!(values, nulls, U64),
+            Self::U128 { values, nulls } => read_prim!(values, nulls, U128),
+            Self::F32 { values, nulls } => read_prim!(values, nulls, F32),
+            Self::F64 { values, nulls } => read_prim!(values, nulls, F64),
+            Self::Str {
+                data,
+                offsets,
+                nulls,
+            } => {
+                let start = *offsets.get(row).ok_or_else(|| row_oob(row))?;
+                let end = *offsets.get(row + 1).ok_or_else(|| row_oob(row))?;
+                if is_mask_null(nulls.as_deref(), row) {
+                    return Ok(ValueRef::Null);
+                }
+                let text = data.get(start..end).ok_or_else(|| row_oob(row))?;
+                Ok(ValueRef::Str(text))
+            }
+            Self::Bytes {
+                data,
+                offsets,
+                nulls,
+            } => {
+                let start = *offsets.get(row).ok_or_else(|| row_oob(row))?;
+                let end = *offsets.get(row + 1).ok_or_else(|| row_oob(row))?;
+                if is_mask_null(nulls.as_deref(), row) {
+                    return Ok(ValueRef::Null);
+                }
+                let bytes = data.get(start..end).ok_or_else(|| row_oob(row))?;
+                Ok(ValueRef::Bytes(bytes))
+            }
+            Self::Decimal { values, nulls } => read_prim!(values, nulls, Decimal),
+            Self::Date { values, nulls } => read_prim!(values, nulls, Date),
+            Self::Time { values, nulls } => read_prim!(values, nulls, Time),
+            Self::DateTime { values, nulls } => read_prim!(values, nulls, DateTime),
+            Self::Uuid { values, nulls } => read_prim!(values, nulls, Uuid),
+            Self::Mixed(col) => col.get_ref(row),
+        }
+    }
+
+    /// Direct typed `is_null` check without constructing [`ValueRef`].
+    #[inline]
+    pub(crate) fn is_null_at(&self, row: usize) -> Result<bool> {
+        if row >= self.len() {
+            return Err(row_oob(row));
+        }
+        match self {
+            Self::Null { .. } => Ok(true),
+            Self::Bool { nulls, .. }
+            | Self::I8 { nulls, .. }
+            | Self::I16 { nulls, .. }
+            | Self::I32 { nulls, .. }
+            | Self::I64 { nulls, .. }
+            | Self::I128 { nulls, .. }
+            | Self::U8 { nulls, .. }
+            | Self::U16 { nulls, .. }
+            | Self::U32 { nulls, .. }
+            | Self::U64 { nulls, .. }
+            | Self::U128 { nulls, .. }
+            | Self::F32 { nulls, .. }
+            | Self::F64 { nulls, .. }
+            | Self::Str { nulls, .. }
+            | Self::Bytes { nulls, .. }
+            | Self::Decimal { nulls, .. }
+            | Self::Date { nulls, .. }
+            | Self::Time { nulls, .. }
+            | Self::DateTime { nulls, .. }
+            | Self::Uuid { nulls, .. } => Ok(is_mask_null(nulls.as_deref(), row)),
+            Self::Mixed(col) => Ok(col.values.get(row).is_none_or(Value::is_null)),
+        }
+    }
+
+    /// Direct typed `bool` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_bool_at(&self, row: usize) -> Result<Option<bool>> {
+        if let Self::Bool { values, nulls } = self {
+            let val = *values.get(row).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return Ok(Some(val));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => bool::from_value_ref(v).map(Some),
+        }
+    }
+
+    /// Direct typed `i32` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_i32_at(&self, row: usize) -> Result<Option<i32>> {
+        if let Self::I32 { values, nulls } = self {
+            let val = *values.get(row).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return Ok(Some(val));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => i32::from_value_ref(v).map(Some),
+        }
+    }
+
+    /// Direct typed `i64` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_i64_at(&self, row: usize) -> Result<Option<i64>> {
+        if let Self::I64 { values, nulls } = self {
+            let val = *values.get(row).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return Ok(Some(val));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => i64::from_value_ref(v).map(Some),
+        }
+    }
+
+    /// Direct typed `f32` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_f32_at(&self, row: usize) -> Result<Option<f32>> {
+        if let Self::F32 { values, nulls } = self {
+            let val = *values.get(row).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return Ok(Some(val));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => f32::from_value_ref(v).map(Some),
+        }
+    }
+
+    /// Direct typed `f64` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_f64_at(&self, row: usize) -> Result<Option<f64>> {
+        if let Self::F64 { values, nulls } = self {
+            let val = *values.get(row).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return Ok(Some(val));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => f64::from_value_ref(v).map(Some),
+        }
+    }
+
+    /// Direct zero-copy `&str` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_str_at(&self, row: usize) -> Result<Option<&str>> {
+        if let Self::Str {
+            data,
+            offsets,
+            nulls,
+        } = self
+        {
+            let start = *offsets.get(row).ok_or_else(|| row_oob(row))?;
+            let end = *offsets.get(row + 1).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return data.get(start..end).map(Some).ok_or_else(|| row_oob(row));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => <&str>::from_value_ref(v).map(Some),
+        }
+    }
+
+    /// Direct zero-copy `&[u8]` read bypassing [`ValueRef`] and [`ColumnData`].
+    #[inline]
+    pub(crate) fn get_bytes_at(&self, row: usize) -> Result<Option<&[u8]>> {
+        if let Self::Bytes {
+            data,
+            offsets,
+            nulls,
+        } = self
+        {
+            let start = *offsets.get(row).ok_or_else(|| row_oob(row))?;
+            let end = *offsets.get(row + 1).ok_or_else(|| row_oob(row))?;
+            if is_mask_null(nulls.as_deref(), row) {
+                return Ok(None);
+            }
+            return data.get(start..end).map(Some).ok_or_else(|| row_oob(row));
+        }
+        match self.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            v => <&[u8]>::from_value_ref(v).map(Some),
+        }
     }
 
     /// Projects this buffer as a zero-copy [`ColumnData`] slice view.
@@ -532,7 +941,7 @@ impl ColumnBuffer {
             nulls.map(NullBuffer::Bools)
         }
         match self {
-            Self::Null { len } => ColumnData::Null { len: *len },
+            Self::Null { len, .. } => ColumnData::Null { len: *len },
             Self::Bool { values, nulls } => ColumnData::Bool(BoolColumn::Slice {
                 values,
                 nulls: to_nulls(nulls.as_deref()),
@@ -658,10 +1067,10 @@ impl ColumnChunk {
     /// Creates a [`ColumnChunk`] from pre-built [`ColumnBuffer`]s.
     ///
     /// # Errors
-    /// Returns [`Error::Decode`] if column count or row counts do not match `schema`.
+    /// Returns an error if column count or row counts do not match `schema`.
     pub fn from_buffers(schema: Arc<ResultSchema>, columns: Vec<ColumnBuffer>) -> Result<Self> {
         if columns.len() != schema.len() {
-            return Err(Error::Decode(format!(
+            return Err(Error::decode(format!(
                 "column count mismatch: schema has {}, chunk has {}",
                 schema.len(),
                 columns.len()
@@ -670,7 +1079,7 @@ impl ColumnChunk {
         let num_rows = columns.first().map_or(0, ColumnBuffer::len);
         for (idx, col) in columns.iter().enumerate() {
             if col.len() != num_rows {
-                return Err(Error::Decode(format!(
+                return Err(Error::decode(format!(
                     "column {idx} has {} rows, expected {num_rows}",
                     col.len()
                 )));
@@ -683,21 +1092,45 @@ impl ColumnChunk {
         })
     }
 
+    /// Resets row count to 0 while retaining all column allocations so the chunk can be recycled.
+    pub fn clear(&mut self) {
+        for col in &mut self.columns {
+            col.clear();
+        }
+        self.num_rows = 0;
+    }
+
     /// Returns a mutable reference to column buffer `col_index` for building chunks directly.
     #[must_use]
     pub fn column_mut(&mut self, col_index: usize) -> Option<&mut ColumnBuffer> {
         self.columns.get_mut(col_index)
     }
 
+    /// Returns a mutable slice of all column buffers for zero-bounds-check row filling.
+    #[must_use]
+    pub fn columns_mut(&mut self) -> &mut [ColumnBuffer] {
+        &mut self.columns
+    }
+
     /// Marks one completed row after pushing a cell into every column buffer.
+    #[inline]
     pub const fn finish_row(&mut self) {
         self.num_rows += 1;
     }
 
     /// Appends a single cell into column `col_index`.
+    #[inline]
     pub fn push_cell(&mut self, col_index: usize, value: ValueRef<'_>) {
         if let Some(col) = self.columns.get_mut(col_index) {
             col.push_value_ref(value);
+        }
+    }
+
+    /// Appends an owned [`Value`] cell into column `col_index` without cloning nested payloads.
+    #[inline]
+    pub fn push_owned_cell(&mut self, col_index: usize, value: Value) {
+        if let Some(col) = self.columns.get_mut(col_index) {
+            col.push_value(value);
         }
     }
 
@@ -734,7 +1167,7 @@ impl ColumnBatch for ColumnChunk {
         self.columns
             .get(index)
             .map(ColumnBuffer::as_column_data)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))
+            .ok_or_else(|| col_oob(index))
     }
 }
 
@@ -754,19 +1187,91 @@ impl Row for ChunkRowView<'_> {
         self.chunk.columns.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let col = self
-            .chunk
+        self.chunk
             .columns
             .get(index)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))?;
-        col.as_column_data().get_value_ref(self.row_index)
+            .ok_or_else(|| col_oob(index))?
+            .get_value_ref(self.row_index)
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .is_null_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_bool_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_i32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_i64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_f32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_f64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_str_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_bytes_at(self.row_index)
     }
 }
 
 /// Cursor holding an owned [`ColumnChunk`] and a row index, implementing [`Row`] directly
-/// so streaming [`QueryResult`](crate::QueryResult) cursors can return `Option<&dyn Row>` with
-/// zero allocation per row.
+/// so streaming [`QueryResult`](crate::QueryResult) cursors can return `Option<&ChunkCursor>` (and
+/// `Option<&dyn Row>`) with zero allocation per row.
 #[derive(Debug)]
 pub struct ChunkCursor {
     chunk: ColumnChunk,
@@ -789,13 +1294,21 @@ impl ChunkCursor {
         &self.chunk
     }
 
+    /// Consumes this cursor and returns the underlying [`ColumnChunk`] (for chunk recycling).
+    #[must_use]
+    pub fn into_chunk(self) -> ColumnChunk {
+        self.chunk
+    }
+
     /// Sets the active row index.
+    #[inline]
     pub const fn set_row(&mut self, row_index: usize) {
         self.row_index = row_index;
     }
 
     /// Returns the active row index.
     #[must_use]
+    #[inline]
     pub const fn row_index(&self) -> usize {
         self.row_index
     }
@@ -810,19 +1323,92 @@ impl Row for ChunkCursor {
         self.chunk.columns.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let col = self
-            .chunk
+        self.chunk
             .columns
             .get(index)
-            .ok_or_else(|| Error::Decode(format!("column index {index} out of bounds")))?;
-        col.as_column_data().get_value_ref(self.row_index)
+            .ok_or_else(|| col_oob(index))?
+            .get_value_ref(self.row_index)
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .is_null_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_bool_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_i32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_i64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_f32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_f64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_str_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        self.chunk
+            .columns
+            .get(index)
+            .ok_or_else(|| col_oob(index))?
+            .get_bytes_at(self.row_index)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorKind;
     use crate::row::RowExt;
     use crate::schema::ColumnInfo;
 
@@ -855,6 +1441,8 @@ mod tests {
         assert_eq!(row0.get::<i64>(0)?, 1);
         assert_eq!(row0.get::<&str>(1)?, "Alice");
         assert_eq!(row0.get::<Option<i64>>(2)?, None);
+        assert!(row0.is_null(2)?);
+        assert!(!row0.is_null(0)?);
 
         let row1 = chunk.row_view(1).expect("row 1");
         assert_eq!(row1.get::<Option<&str>>(1)?, None);
@@ -870,6 +1458,16 @@ mod tests {
         };
         assert_eq!(values, &[1, 2, 3]);
         assert!(nulls.is_none());
+
+        // Clear and reuse chunk
+        chunk.clear();
+        assert_eq!(chunk.num_rows(), 0);
+        chunk.push_cell(0, ValueRef::I64(10));
+        chunk.push_cell(1, ValueRef::Str("reused"));
+        chunk.push_cell(2, ValueRef::Null);
+        chunk.finish_row();
+        assert_eq!(chunk.num_rows(), 1);
+        assert_eq!(chunk.row_view(0).expect("row 0").get::<&str>(1)?, "reused");
 
         Ok(())
     }
@@ -906,51 +1504,182 @@ mod tests {
             (DataType::Time, ValueRef::Time(time)),
             (DataType::DateTime, ValueRef::DateTime(dt)),
             (DataType::Uuid, ValueRef::Uuid(uuid)),
-            (
-                DataType::Array,
-                ValueRef::Array(crate::ArrayRef::Borrowed(&arr_vals)),
-            ),
-            (
-                DataType::Map,
-                ValueRef::Map(crate::MapRef::Borrowed(&map_vals)),
-            ),
+            (DataType::Array, ValueRef::Array(&arr_vals)),
+            (DataType::Map, ValueRef::Map(&map_vals)),
         ];
 
         for (dtype, sample) in cases {
-            // Typed buffer: value -> null -> value (exercises nulls mask allocation and push with existing mask)
             let mut buf = ColumnBuffer::with_type_and_capacity(dtype, 4);
             assert!(buf.is_empty());
-            buf.push_value_ref(sample.clone());
+            buf.push_value_ref(sample);
             buf.push_null();
-            buf.push_value_ref(sample.clone());
+            buf.push_value_ref(sample);
             assert_eq!(buf.len(), 3);
             assert!(!buf.is_empty());
+
+            assert_eq!(buf.get_value_ref(0)?, sample);
+            assert_eq!(buf.get_value_ref(1)?, ValueRef::Null);
+            assert_eq!(buf.get_value_ref(2)?, sample);
 
             let view = buf.as_column_data();
             assert_eq!(view.get_value_ref(0)?, sample);
             assert_eq!(view.get_value_ref(1)?, ValueRef::Null);
             assert_eq!(view.get_value_ref(2)?, sample);
 
+            buf.clear();
+            assert!(buf.is_empty());
+
             // Null buffer specializing on first non-null after existing nulls
             let mut null_buf = ColumnBuffer::with_type_and_capacity(DataType::Null, 2);
             null_buf.push_value_ref(ValueRef::Null);
-            null_buf.push_value_ref(sample.clone());
+            null_buf.push_value_ref(sample);
             assert_eq!(null_buf.len(), 2);
-            let null_view = null_buf.as_column_data();
-            assert_eq!(null_view.get_value_ref(0)?, ValueRef::Null);
-            assert_eq!(null_view.get_value_ref(1)?, sample);
+            assert_eq!(null_buf.get_value_ref(0)?, ValueRef::Null);
+            assert_eq!(null_buf.get_value_ref(1)?, sample);
         }
 
         // All-null buffer stays Null
         let mut pure_null = ColumnBuffer::with_type_and_capacity(DataType::Null, 2);
         pure_null.push_null();
         assert_eq!(pure_null.len(), 1);
-        assert_eq!(pure_null.as_column_data().get_value_ref(0)?, ValueRef::Null);
+        assert_eq!(pure_null.get_value_ref(0)?, ValueRef::Null);
 
-        // specialize_for(Null) path directly
-        let spec_null = ColumnBuffer::specialize_for(&ValueRef::Null, 2);
+        let spec_null = ColumnBuffer::specialize_for(&ValueRef::Null, 2, 4);
         assert_eq!(spec_null.len(), 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_buffer_typed_push_helpers() -> Result<()> {
+        let mut typed_buf = ColumnBuffer::with_type_and_capacity(DataType::Unknown, 4);
+        typed_buf.push_i64(7);
+        typed_buf.push_i64(8);
+        assert_eq!(typed_buf.get_i64_at(0)?, Some(7));
+        assert_eq!(typed_buf.get_i64_at(1)?, Some(8));
+
+        let mut str_buf = ColumnBuffer::with_type_and_capacity(DataType::Str, 4);
+        str_buf.push_str("hi");
+        assert_eq!(str_buf.get_str_at(0)?, Some("hi"));
+
+        let mut bytes_buf = ColumnBuffer::with_type_and_capacity(DataType::Bytes, 4);
+        bytes_buf.push_bytes(b"ab");
+        assert_eq!(bytes_buf.get_bytes_at(0)?, Some(&b"ab"[..]));
+
+        let mut f64_buf = ColumnBuffer::with_type_and_capacity(DataType::F64, 4);
+        f64_buf.push_f64(1.5);
+        assert_eq!(f64_buf.get_f64_at(0)?, Some(1.5));
+
+        let mut bool_buf = ColumnBuffer::with_type_and_capacity(DataType::Bool, 4);
+        bool_buf.push_bool(true);
+        assert_eq!(bool_buf.get_bool_at(0)?, Some(true));
+
+        let mut arr_buf = ColumnBuffer::with_type_and_capacity(DataType::Unknown, 2);
+        arr_buf.push_null();
+        arr_buf.push_value(Value::Array(vec![Value::I32(1)]));
+        assert_eq!(arr_buf.get_value_ref(0)?, ValueRef::Null);
+        assert_eq!(arr_buf.get_value_ref(1)?, ValueRef::Array(&[Value::I32(1)]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_buffer_push_with_null_mask_and_promote() -> Result<()> {
+        let mut i64_nulls = ColumnBuffer::with_type_and_capacity(DataType::I64, 4);
+        i64_nulls.push_null();
+        i64_nulls.push_i64(42);
+        assert_eq!(i64_nulls.get_i64_at(0)?, None);
+        assert_eq!(i64_nulls.get_i64_at(1)?, Some(42));
+        assert!(i64_nulls.get_value_ref(99).is_err());
+
+        let mut f64_nulls = ColumnBuffer::with_type_and_capacity(DataType::F64, 4);
+        f64_nulls.push_null();
+        f64_nulls.push_f64(2.5);
+        assert_eq!(f64_nulls.get_f64_at(0)?, None);
+        assert_eq!(
+            f64_nulls.get_f64_at(1)?.map(f64::to_bits),
+            Some(2.5f64.to_bits())
+        );
+
+        let mut bool_nulls = ColumnBuffer::with_type_and_capacity(DataType::Bool, 4);
+        bool_nulls.push_null();
+        bool_nulls.push_bool(true);
+        assert_eq!(bool_nulls.get_bool_at(0)?, None);
+        assert_eq!(bool_nulls.get_bool_at(1)?, Some(true));
+
+        let mut bool_fallback = ColumnBuffer::with_type_and_capacity(DataType::Unknown, 2);
+        bool_fallback.push_bool(false);
+        assert_eq!(bool_fallback.get_bool_at(0)?, Some(false));
+
+        let mut bytes_nulls = ColumnBuffer::with_type_and_capacity(DataType::Bytes, 4);
+        bytes_nulls.push_null();
+        bytes_nulls.push_bytes(b"xy");
+        assert_eq!(bytes_nulls.get_bytes_at(0)?, None);
+        assert_eq!(bytes_nulls.get_bytes_at(1)?, Some(&b"xy"[..]));
+
+        let mut mixed_promote = ColumnBuffer::with_type_and_capacity(DataType::I32, 4);
+        mixed_promote.push_value(Value::I32(1));
+        mixed_promote.push_value(Value::Null);
+        mixed_promote.push_value(Value::Array(vec![Value::I32(2)]));
+        assert_eq!(mixed_promote.get_i32_at(0)?, Some(1));
+        assert_eq!(mixed_promote.get_i32_at(1)?, None);
+        assert_eq!(
+            mixed_promote.get_value_ref(2)?,
+            ValueRef::Array(&[Value::I32(2)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_buffer_typed_getter_fallbacks() -> Result<()> {
+        let mut null_col = ColumnBuffer::with_type_and_capacity(DataType::Null, 2);
+        null_col.push_null();
+        assert!(null_col.is_null_at(0)?);
+        assert!(null_col.is_null_at(99).is_err());
+        assert!(null_col.get_value_ref(99).is_err());
+        assert_eq!(null_col.get_bool_at(0)?, None);
+        assert_eq!(null_col.get_i32_at(0)?, None);
+        assert_eq!(null_col.get_i64_at(0)?, None);
+        assert_eq!(null_col.get_f32_at(0)?, None);
+        assert_eq!(null_col.get_f64_at(0)?, None);
+        assert_eq!(null_col.get_str_at(0)?, None);
+        assert_eq!(null_col.get_bytes_at(0)?, None);
+
+        let mut i32_col = ColumnBuffer::with_type_and_capacity(DataType::I32, 2);
+        i32_col.push_null();
+        i32_col.push_value_ref(ValueRef::I32(5));
+        assert_eq!(i32_col.get_i32_at(0)?, None);
+        assert_eq!(i32_col.get_i32_at(1)?, Some(5));
+
+        let mut f32_col = ColumnBuffer::with_type_and_capacity(DataType::F32, 2);
+        f32_col.push_null();
+        f32_col.push_value_ref(ValueRef::F32(1.5));
+        assert_eq!(f32_col.get_f32_at(0)?, None);
+        assert_eq!(
+            f32_col.get_f32_at(1)?.map(f32::to_bits),
+            Some(1.5f32.to_bits())
+        );
+
+        let mut mixed_vals = ColumnBuffer::with_type_and_capacity(DataType::Array, 8);
+        mixed_vals.push_value_ref(ValueRef::Bool(true));
+        mixed_vals.push_value_ref(ValueRef::I32(7));
+        mixed_vals.push_value_ref(ValueRef::I64(9));
+        mixed_vals.push_value_ref(ValueRef::F32(1.25));
+        mixed_vals.push_value_ref(ValueRef::F64(3.5));
+        mixed_vals.push_value_ref(ValueRef::Str("s"));
+        mixed_vals.push_value_ref(ValueRef::Bytes(b"b"));
+        assert_eq!(mixed_vals.get_bool_at(0)?, Some(true));
+        assert_eq!(mixed_vals.get_i32_at(1)?, Some(7));
+        assert_eq!(mixed_vals.get_i64_at(2)?, Some(9));
+        assert_eq!(
+            mixed_vals.get_f32_at(3)?.map(f32::to_bits),
+            Some(1.25f32.to_bits())
+        );
+        assert_eq!(
+            mixed_vals.get_f64_at(4)?.map(f64::to_bits),
+            Some(3.5f64.to_bits())
+        );
+        assert_eq!(mixed_vals.get_str_at(5)?, Some("s"));
+        assert_eq!(mixed_vals.get_bytes_at(6)?, Some(&b"b"[..]));
         Ok(())
     }
 
@@ -958,12 +1687,10 @@ mod tests {
     fn test_chunk_from_buffers_cursor_mixed_and_errors() -> Result<()> {
         let schema = ResultSchema::from_names(["a", "b"]);
 
-        // Column count mismatch
         let err = ColumnChunk::from_buffers(Arc::clone(&schema), vec![])
             .expect_err("expected column count mismatch");
-        assert!(matches!(err, Error::Decode(_)));
+        assert!(matches!(err.kind(), ErrorKind::Decode(_)));
 
-        // Row count mismatch
         let mut c0 = ColumnBuffer::with_type_and_capacity(DataType::I64, 2);
         c0.push_value_ref(ValueRef::I64(10));
         c0.push_value_ref(ValueRef::I64(20));
@@ -971,9 +1698,8 @@ mod tests {
         c1.push_value_ref(ValueRef::Str("only_one"));
         let err = ColumnChunk::from_buffers(Arc::clone(&schema), vec![c0, c1])
             .expect_err("expected row count mismatch");
-        assert!(matches!(err, Error::Decode(_)));
+        assert!(matches!(err.kind(), ErrorKind::Decode(_)));
 
-        // Valid from_buffers
         let mut c0 = ColumnBuffer::with_type_and_capacity(DataType::I64, 2);
         c0.push_value_ref(ValueRef::I64(10));
         let mut c1 = ColumnBuffer::with_type_and_capacity(DataType::Str, 2);
@@ -984,32 +1710,87 @@ mod tests {
         assert_eq!(chunk.schema().len(), 2);
         assert!(chunk.column_mut(0).is_some());
         assert!(chunk.column_mut(99).is_none());
-        // Out-of-bounds push_cell is a no-op
         chunk.push_cell(99, ValueRef::I64(1));
         assert!(chunk.column(99).is_err());
 
-        // ChunkRowView bounds and access
         assert!(chunk.row_view(5).is_none());
         let row_view = chunk.row_view(0).expect("row 0");
         assert_eq!(row_view.schema().len(), 2);
         assert_eq!(row_view.len(), 2);
         assert!(row_view.get_ref(99).is_err());
 
-        // ChunkCursor
+        verify_chunk_cursor(chunk)?;
+
+        let mixed = MixedColumn::default();
+        assert_eq!(mixed.len(), 0);
+        assert!(mixed.get_ref(0).is_err());
+
+        Ok(())
+    }
+
+    fn verify_chunk_cursor(chunk: ColumnChunk) -> Result<()> {
         let mut cursor = ChunkCursor::new(chunk);
         assert_eq!(cursor.row_index(), 0);
         assert_eq!(cursor.schema().len(), 2);
         assert_eq!(cursor.len(), 2);
         assert_eq!(cursor.get_ref(0)?, ValueRef::I64(10));
+        assert_eq!(cursor.get::<i64>(0)?, 10);
+        assert_eq!(cursor.get::<&str>(1)?, "x");
         assert!(cursor.get_ref(99).is_err());
         cursor.set_row(0);
         assert_eq!(cursor.chunk().row_count(), 1);
+        let reclaimed = cursor.into_chunk();
+        assert_eq!(reclaimed.row_count(), 1);
+        Ok(())
+    }
 
-        // MixedColumn out-of-bounds and Default
-        let mixed = MixedColumn::default();
-        assert_eq!(mixed.len(), 0);
-        assert!(mixed.get_ref(0).is_err());
+    fn assert_typed_row_getters(row: &impl Row) -> Result<()> {
+        assert!(!row.is_null(0)?);
+        assert_eq!(row.get_bool(0)?, Some(true));
+        assert_eq!(row.get_i32(1)?, Some(32));
+        assert_eq!(row.get_i64(2)?, Some(64));
+        assert_eq!(row.get_f32(3)?.map(f32::to_bits), Some(1.5f32.to_bits()));
+        assert_eq!(row.get_f64(4)?.map(f64::to_bits), Some(2.5f64.to_bits()));
+        assert_eq!(row.get_str(5)?, Some("hi"));
+        assert_eq!(row.get_bytes(6)?, Some(&b"bin"[..]));
+        assert!(row.is_null(99).is_err());
+        assert!(row.get_bool(99).is_err());
+        assert!(row.get_i32(99).is_err());
+        assert!(row.get_i64(99).is_err());
+        assert!(row.get_f32(99).is_err());
+        assert!(row.get_f64(99).is_err());
+        assert!(row.get_str(99).is_err());
+        assert!(row.get_bytes(99).is_err());
+        Ok(())
+    }
 
+    #[test]
+    fn test_chunk_row_view_and_cursor_typed_getters() -> Result<()> {
+        let schema = ResultSchema::from_names(["b", "i32", "i64", "f32", "f64", "s", "bin"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::Bool(true));
+        chunk.push_cell(1, ValueRef::I32(32));
+        chunk.push_cell(2, ValueRef::I64(64));
+        chunk.push_cell(3, ValueRef::F32(1.5));
+        chunk.push_cell(4, ValueRef::F64(2.5));
+        chunk.push_cell(5, ValueRef::Str("hi"));
+        chunk.push_cell(6, ValueRef::Bytes(b"bin"));
+        chunk.finish_row();
+
+        chunk.push_owned_cell(0, Value::Bool(false));
+        chunk.push_owned_cell(1, Value::I32(1));
+        chunk.push_owned_cell(2, Value::I64(2));
+        chunk.push_owned_cell(3, Value::F32(0.5));
+        chunk.push_owned_cell(4, Value::F64(1.5));
+        chunk.push_owned_cell(5, Value::String("owned".to_string()));
+        chunk.push_owned_cell(6, Value::Bytes(vec![9]));
+        chunk.push_owned_cell(99, Value::Null);
+        chunk.finish_row();
+
+        let view = chunk.row_view(0).expect("row 0");
+        assert_typed_row_getters(&view)?;
+        let cursor = ChunkCursor::new(chunk);
+        assert_typed_row_getters(&cursor)?;
         Ok(())
     }
 }

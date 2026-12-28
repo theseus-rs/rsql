@@ -12,11 +12,10 @@ use duckdb::arrow::datatypes::{
 use duckdb::types::{TimeUnit, ValueRef as DuckValueRef};
 use jiff::civil::{Date, DateTime, Time};
 use jiff::{SignedDuration, ToSpan};
-use rsql_driver::Error::{Decode, IoError, UnsupportedColumnType};
 use rsql_driver::{
-    BoolColumn, BytesColumn, ChannelQueryResult, ColumnBatch, ColumnChunk, ColumnData, ColumnInfo,
-    DataType, DynamicBytesColumn, DynamicColumn, DynamicStrColumn, NullBuffer, QueryResult, Result,
-    ResultSchema, Row, SingleChunkQueryResult, StrColumn, ValueRef,
+    BoolColumn, BytesColumn, ChunkCursor, ColumnBatch, ColumnChunk, ColumnData, ColumnInfo,
+    DataType, DynamicBytesColumn, DynamicColumn, DynamicStrColumn, Error, FromSql, NullBuffer,
+    QueryResult, Result, ResultSchema, Row, StrColumn, TypedQueryResult, ValueRef,
 };
 use std::fmt::Write as _;
 use std::marker::PhantomData;
@@ -190,7 +189,7 @@ fn downcast_clone<T: Array + Clone + 'static>(column: &ArrayRef) -> Result<T> {
         .as_any()
         .downcast_ref::<T>()
         .cloned()
-        .ok_or_else(|| IoError(format!("Failed to downcast {type_name} array")))
+        .ok_or_else(|| Error::io(format!("Failed to downcast {type_name} array")))
 }
 
 impl DuckArrowColumn {
@@ -255,7 +254,7 @@ impl DuckArrowColumn {
                 }
                 Ok(Self::DecimalStrings(FormattedStringsCol(formatted)))
             }
-            _ => Err(IoError(format!("Unsupported Arrow type: {data_type:?}"))),
+            _ => Err(Error::io(format!("Unsupported Arrow type: {data_type:?}"))),
         }
     }
 
@@ -388,7 +387,9 @@ impl DuckArrowColumn {
 
     fn get_value_ref(&self, row_index: usize) -> Result<ValueRef<'_>> {
         if row_index >= self.row_len() {
-            return Err(Decode(format!("row index {row_index} out of bounds")));
+            return Err(Error::decode(format!(
+                "row index {row_index} out of bounds"
+            )));
         }
 
         macro_rules! read_arr {
@@ -511,6 +512,131 @@ impl DuckArrowColumn {
             _ => Ok(ValueRef::Null),
         }
     }
+
+    #[inline]
+    fn check_bounds(&self, row_index: usize) -> Result<()> {
+        if row_index >= self.row_len() {
+            Err(Error::decode(format!(
+                "row index {row_index} out of bounds"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn get_bool_at(&self, row_index: usize) -> Result<Option<bool>> {
+        self.check_bounds(row_index)?;
+        if let Self::Bool(arr) = self {
+            return Ok((!arr.is_null(row_index)).then(|| arr.value(row_index)));
+        }
+        match self.get_value_ref(row_index)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_i32_at(&self, row_index: usize) -> Result<Option<i32>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::I32(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::I16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index))))
+            }
+            Self::I8(arr) => Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index)))),
+            Self::U16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index))))
+            }
+            Self::U8(arr) => Ok((!arr.is_null(row_index)).then(|| i32::from(arr.value(row_index)))),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => i32::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_i64_at(&self, row_index: usize) -> Result<Option<i64>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::I64(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::I32(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::I16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::I8(arr) => Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index)))),
+            Self::U32(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::U16(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index))))
+            }
+            Self::U8(arr) => Ok((!arr.is_null(row_index)).then(|| i64::from(arr.value(row_index)))),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => i64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_f32_at(&self, row_index: usize) -> Result<Option<f32>> {
+        self.check_bounds(row_index)?;
+        if let Self::F32(arr) = self {
+            return Ok((!arr.is_null(row_index)).then(|| arr.value(row_index)));
+        }
+        match self.get_value_ref(row_index)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_f64_at(&self, row_index: usize) -> Result<Option<f64>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::F64(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::F32(arr) => {
+                Ok((!arr.is_null(row_index)).then(|| f64::from(arr.value(row_index))))
+            }
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => f64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_str_at(&self, row_index: usize) -> Result<Option<&str>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::Utf8(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::LargeUtf8(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::Utf8View(col) => Ok(col.get(row_index)),
+            Self::DecimalStrings(col) => Ok(col.get(row_index)),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => <&str>::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_bytes_at(&self, row_index: usize) -> Result<Option<&[u8]>> {
+        self.check_bounds(row_index)?;
+        match self {
+            Self::Binary(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::LargeBinary(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
+            Self::BinaryView(col) => Ok(col.get(row_index)),
+            _ => match self.get_value_ref(row_index)? {
+                ValueRef::Null => Ok(None),
+                value => <&[u8]>::from_value_ref(value).map(Some),
+            },
+        }
+    }
 }
 
 impl DynamicColumn for DuckArrowColumn {
@@ -561,7 +687,7 @@ impl ColumnBatch for DuckDbArrowBatch {
         let col = self
             .columns
             .get(index)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
         Ok(col.as_column_data())
     }
 }
@@ -579,170 +705,226 @@ impl DuckDbArrowCursor {
             row_index: 0,
         }
     }
+
+    #[inline]
+    fn col(&self, index: usize) -> Result<&DuckArrowColumn> {
+        self.batch
+            .columns
+            .get(index)
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))
+    }
 }
 
 impl Row for DuckDbArrowCursor {
+    #[inline]
     fn schema(&self) -> &ResultSchema {
         &self.batch.schema
     }
 
+    #[inline]
     fn len(&self) -> usize {
         self.batch.columns.len()
     }
 
+    #[inline]
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let col = self
-            .batch
-            .columns
-            .get(index)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
-        col.get_value_ref(self.row_index)
+        self.col(index)?.get_value_ref(self.row_index)
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        self.col(index)?.get_bool_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        self.col(index)?.get_i32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        self.col(index)?.get_i64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        self.col(index)?.get_f32_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        self.col(index)?.get_f64_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        self.col(index)?.get_str_at(self.row_index)
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        self.col(index)?.get_bytes_at(self.row_index)
     }
 }
 
 #[derive(Debug)]
-struct DuckDbArrowStreamResult {
-    schema: Arc<ResultSchema>,
-    initial: Option<DuckDbArrowBatch>,
-    rx: Option<mpsc::Receiver<Result<DuckDbArrowBatch>>>,
-    active: Option<DuckDbArrowCursor>,
-    started: bool,
+enum DuckDbRowInner {
+    Arrow(DuckDbArrowCursor),
+    Chunk(ChunkCursor),
 }
 
-impl DuckDbArrowStreamResult {
-    fn poll_next_batch(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<DuckDbArrowBatch>>> {
-        if let Some(batch) = self.initial.take() {
-            return Poll::Ready(Ok(Some(batch)));
-        }
-        let Some(rx) = &mut self.rx else {
-            return Poll::Ready(Ok(None));
-        };
-        match rx.poll_recv(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(batch))) => Poll::Ready(Ok(Some(batch))),
-            Poll::Ready(Some(Err(err))) => {
-                self.rx = None;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(None) => {
-                self.rx = None;
-                Poll::Ready(Ok(None))
-            }
-        }
-    }
-}
+/// Concrete zero-copy row view for [`DuckDbQueryResult`].
+#[derive(Debug)]
+pub struct DuckDbRow(DuckDbRowInner);
 
-impl QueryResult for DuckDbArrowStreamResult {
-    fn schema(&self) -> &Arc<ResultSchema> {
-        &self.schema
-    }
-
-    fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
-        let this = self.get_mut();
-        loop {
-            if let Some(cursor) = &mut this.active {
-                if this.started {
-                    let next = cursor.row_index + 1;
-                    if next < cursor.batch.num_rows {
-                        cursor.row_index = next;
-                        return Poll::Ready(Ok(true));
-                    }
-                } else if cursor.batch.num_rows > 0 {
-                    cursor.row_index = 0;
-                    this.started = true;
-                    return Poll::Ready(Ok(true));
-                }
-                this.active = None;
-                this.started = false;
-            }
-
-            match this.poll_next_batch(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(batch))) => {
-                    if batch.num_rows > 0 {
-                        this.active = Some(DuckDbArrowCursor::new(batch));
-                        this.started = true;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-            }
+impl Row for DuckDbRow {
+    #[inline]
+    fn schema(&self) -> &ResultSchema {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.schema(),
+            DuckDbRowInner::Chunk(c) => c.schema(),
         }
     }
 
-    fn current_row(&self) -> Option<&dyn Row> {
-        if !self.started {
-            return None;
-        }
-        self.active.as_ref().map(|cursor| cursor as &dyn Row)
-    }
-
-    fn poll_advance_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
-        let this = self.get_mut();
-        this.active = None;
-        this.started = false;
-
-        loop {
-            match this.poll_next_batch(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(batch))) => {
-                    if batch.num_rows > 0 {
-                        this.active = Some(DuckDbArrowCursor::new(batch));
-                        this.started = true;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-            }
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.len(),
+            DuckDbRowInner::Chunk(c) => c.len(),
         }
     }
 
-    fn current_batch(&self) -> Option<&dyn ColumnBatch> {
-        if !self.started {
-            return None;
+    #[inline]
+    fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_ref(index),
+            DuckDbRowInner::Chunk(c) => c.get_ref(index),
         }
-        self.active
-            .as_ref()
-            .map(|cursor| &cursor.batch as &dyn ColumnBatch)
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.is_null(index),
+            DuckDbRowInner::Chunk(c) => c.is_null(index),
+        }
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_bool(index),
+            DuckDbRowInner::Chunk(c) => c.get_bool(index),
+        }
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_i32(index),
+            DuckDbRowInner::Chunk(c) => c.get_i32(index),
+        }
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_i64(index),
+            DuckDbRowInner::Chunk(c) => c.get_i64(index),
+        }
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_f32(index),
+            DuckDbRowInner::Chunk(c) => c.get_f32(index),
+        }
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_f64(index),
+            DuckDbRowInner::Chunk(c) => c.get_f64(index),
+        }
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_str(index),
+            DuckDbRowInner::Chunk(c) => c.get_str(index),
+        }
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        match &self.0 {
+            DuckDbRowInner::Arrow(c) => c.get_bytes(index),
+            DuckDbRowInner::Chunk(c) => c.get_bytes(index),
+        }
     }
 }
 
 #[derive(Debug)]
-enum DuckDbQueryResultInner {
-    Single(SingleChunkQueryResult),
-    Stream(ChannelQueryResult),
-    Arrow(DuckDbArrowStreamResult),
+enum DuckDbSource {
+    Chunk {
+        initial: Option<ColumnChunk>,
+        rx: Option<mpsc::Receiver<Result<ColumnChunk>>>,
+    },
+    Arrow {
+        initial: Option<DuckDbArrowBatch>,
+        rx: Option<mpsc::Receiver<Result<DuckDbArrowBatch>>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DuckDbCursorState {
+    Unstarted,
+    Row,
+    Batch,
 }
 
 /// Streaming query result for the `DuckDB` driver backed by true C++ Arrow streaming
 /// (`stream_arrow`) for standard queries and packed [`ColumnChunk`]s for utility/exotic queries.
 #[derive(Debug)]
 pub struct DuckDbQueryResult<'c> {
-    inner: DuckDbQueryResultInner,
+    schema: Arc<ResultSchema>,
+    source: DuckDbSource,
+    active: Option<DuckDbRow>,
+    state: DuckDbCursorState,
     _borrow: PhantomData<&'c mut crate::driver::Connection>,
 }
 
 impl DuckDbQueryResult<'_> {
     pub(crate) fn single(chunk: ColumnChunk) -> Self {
+        let schema = Arc::clone(chunk.schema());
         Self {
-            inner: DuckDbQueryResultInner::Single(SingleChunkQueryResult::new(chunk)),
+            schema,
+            source: DuckDbSource::Chunk {
+                initial: Some(chunk),
+                rx: None,
+            },
+            active: None,
+            state: DuckDbCursorState::Unstarted,
             _borrow: PhantomData,
         }
     }
 
-    pub(crate) fn streaming(
+    pub(crate) const fn streaming(
         schema: Arc<ResultSchema>,
         initial: ColumnChunk,
         rx: mpsc::Receiver<Result<ColumnChunk>>,
     ) -> Self {
         Self {
-            inner: DuckDbQueryResultInner::Stream(ChannelQueryResult::with_initial_chunk(
-                schema,
-                Some(initial),
-                rx,
-            )),
+            schema,
+            source: DuckDbSource::Chunk {
+                initial: Some(initial),
+                rx: Some(rx),
+            },
+            active: None,
+            state: DuckDbCursorState::Unstarted,
             _borrow: PhantomData,
         }
     }
@@ -752,13 +934,13 @@ impl DuckDbQueryResult<'_> {
         batch: Option<DuckDbArrowBatch>,
     ) -> Self {
         Self {
-            inner: DuckDbQueryResultInner::Arrow(DuckDbArrowStreamResult {
-                schema,
+            schema,
+            source: DuckDbSource::Arrow {
                 initial: batch,
                 rx: None,
-                active: None,
-                started: false,
-            }),
+            },
+            active: None,
+            state: DuckDbCursorState::Unstarted,
             _borrow: PhantomData,
         }
     }
@@ -769,57 +951,196 @@ impl DuckDbQueryResult<'_> {
         rx: mpsc::Receiver<Result<DuckDbArrowBatch>>,
     ) -> Self {
         Self {
-            inner: DuckDbQueryResultInner::Arrow(DuckDbArrowStreamResult {
-                schema,
+            schema,
+            source: DuckDbSource::Arrow {
                 initial: Some(initial),
                 rx: Some(rx),
-                active: None,
-                started: false,
-            }),
+            },
+            active: None,
+            state: DuckDbCursorState::Unstarted,
             _borrow: PhantomData,
+        }
+    }
+
+    fn poll_next_active(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<DuckDbRow>>> {
+        match &mut self.source {
+            DuckDbSource::Chunk { initial, rx } => {
+                if let Some(chunk) = initial.take() {
+                    return Poll::Ready(Ok(Some(DuckDbRow(DuckDbRowInner::Chunk(
+                        ChunkCursor::new(chunk),
+                    )))));
+                }
+                let Some(receiver) = rx.as_mut() else {
+                    return Poll::Ready(Ok(None));
+                };
+                match receiver.poll_recv(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Ok(Some(DuckDbRow(
+                        DuckDbRowInner::Chunk(ChunkCursor::new(chunk)),
+                    )))),
+                    Poll::Ready(Some(Err(err))) => {
+                        *rx = None;
+                        Poll::Ready(Err(err))
+                    }
+                    Poll::Ready(None) => {
+                        *rx = None;
+                        Poll::Ready(Ok(None))
+                    }
+                }
+            }
+            DuckDbSource::Arrow { initial, rx } => {
+                if let Some(batch) = initial.take() {
+                    return Poll::Ready(Ok(Some(DuckDbRow(DuckDbRowInner::Arrow(
+                        DuckDbArrowCursor::new(batch),
+                    )))));
+                }
+                let Some(receiver) = rx.as_mut() else {
+                    return Poll::Ready(Ok(None));
+                };
+                match receiver.poll_recv(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Some(Ok(batch))) => Poll::Ready(Ok(Some(DuckDbRow(
+                        DuckDbRowInner::Arrow(DuckDbArrowCursor::new(batch)),
+                    )))),
+                    Poll::Ready(Some(Err(err))) => {
+                        *rx = None;
+                        Poll::Ready(Err(err))
+                    }
+                    Poll::Ready(None) => {
+                        *rx = None;
+                        Poll::Ready(Ok(None))
+                    }
+                }
+            }
         }
     }
 }
 
 impl QueryResult for DuckDbQueryResult<'_> {
     fn schema(&self) -> &Arc<ResultSchema> {
-        match &self.inner {
-            DuckDbQueryResultInner::Single(res) => res.schema(),
-            DuckDbQueryResultInner::Stream(res) => res.schema(),
-            DuckDbQueryResultInner::Arrow(res) => res.schema(),
-        }
+        &self.schema
     }
 
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
-        match &mut self.get_mut().inner {
-            DuckDbQueryResultInner::Single(res) => Pin::new(res).poll_advance(cx),
-            DuckDbQueryResultInner::Stream(res) => Pin::new(res).poll_advance(cx),
-            DuckDbQueryResultInner::Arrow(res) => Pin::new(res).poll_advance(cx),
+        let this = self.get_mut();
+        loop {
+            if this.state == DuckDbCursorState::Row
+                && let Some(active) = &mut this.active
+            {
+                let advanced = match &mut active.0 {
+                    DuckDbRowInner::Arrow(cursor) => {
+                        let next = cursor.row_index + 1;
+                        if next < cursor.batch.num_rows {
+                            cursor.row_index = next;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    DuckDbRowInner::Chunk(cursor) => {
+                        let next = cursor.row_index() + 1;
+                        if next < cursor.chunk().row_count() {
+                            cursor.set_row(next);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if advanced {
+                    return Poll::Ready(Ok(true));
+                }
+            }
+            this.active = None;
+            this.state = DuckDbCursorState::Unstarted;
+
+            match this.poll_next_active(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
+                Poll::Ready(Ok(Some(row))) => {
+                    let num_rows = match &row.0 {
+                        DuckDbRowInner::Arrow(c) => c.batch.num_rows,
+                        DuckDbRowInner::Chunk(c) => c.chunk().row_count(),
+                    };
+                    if num_rows > 0 {
+                        this.active = Some(row);
+                        this.state = DuckDbCursorState::Row;
+                        return Poll::Ready(Ok(true));
+                    }
+                }
+            }
         }
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
-        match &self.inner {
-            DuckDbQueryResultInner::Single(res) => res.current_row(),
-            DuckDbQueryResultInner::Stream(res) => res.current_row(),
-            DuckDbQueryResultInner::Arrow(res) => res.current_row(),
+        if self.state != DuckDbCursorState::Row {
+            return None;
         }
+        self.active.as_ref().map(|row| row as &dyn Row)
     }
 
     fn poll_advance_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
-        match &mut self.get_mut().inner {
-            DuckDbQueryResultInner::Single(res) => Pin::new(res).poll_advance_batch(cx),
-            DuckDbQueryResultInner::Stream(res) => Pin::new(res).poll_advance_batch(cx),
-            DuckDbQueryResultInner::Arrow(res) => Pin::new(res).poll_advance_batch(cx),
+        let this = self.get_mut();
+        if this.state == DuckDbCursorState::Row
+            && let Some(active) = &this.active
+        {
+            let has_unread = match &active.0 {
+                DuckDbRowInner::Arrow(c) => c.row_index + 1 < c.batch.num_rows,
+                DuckDbRowInner::Chunk(c) => c.row_index() + 1 < c.chunk().row_count(),
+            };
+            if has_unread {
+                return Poll::Ready(Err(Error::decode(
+                    "cannot switch from row iteration to batch iteration mid-batch",
+                )));
+            }
+        }
+        this.active = None;
+        this.state = DuckDbCursorState::Unstarted;
+
+        loop {
+            match this.poll_next_active(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
+                Poll::Ready(Ok(Some(row))) => {
+                    let num_rows = match &row.0 {
+                        DuckDbRowInner::Arrow(c) => c.batch.num_rows,
+                        DuckDbRowInner::Chunk(c) => c.chunk().row_count(),
+                    };
+                    if num_rows > 0 {
+                        this.active = Some(row);
+                        this.state = DuckDbCursorState::Batch;
+                        return Poll::Ready(Ok(true));
+                    }
+                }
+            }
         }
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
-        match &self.inner {
-            DuckDbQueryResultInner::Single(res) => res.current_batch(),
-            DuckDbQueryResultInner::Stream(res) => res.current_batch(),
-            DuckDbQueryResultInner::Arrow(res) => res.current_batch(),
+        if self.state != DuckDbCursorState::Batch {
+            return None;
         }
+        self.active.as_ref().map(|row| match &row.0 {
+            DuckDbRowInner::Arrow(c) => &c.batch as &dyn ColumnBatch,
+            DuckDbRowInner::Chunk(c) => c.chunk() as &dyn ColumnBatch,
+        })
+    }
+}
+
+impl TypedQueryResult for DuckDbQueryResult<'_> {
+    type Row<'r>
+        = DuckDbRow
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&DuckDbRow> {
+        if self.state != DuckDbCursorState::Row {
+            return None;
+        }
+        self.active.as_ref()
     }
 }
 
@@ -852,7 +1173,7 @@ pub(crate) fn push_duckdb_row(
             DuckValueRef::Double(v) => ValueRef::F64(v),
             DuckValueRef::Decimal(v) => {
                 scratch.clear();
-                write!(scratch, "{v}").map_err(|error| IoError(error.to_string()))?;
+                write!(scratch, "{v}").map_err(|error| Error::io(error.to_string()))?;
                 ValueRef::Str(scratch.as_str())
             }
             DuckValueRef::Text(bytes) => {
@@ -879,10 +1200,10 @@ pub(crate) fn push_duckdb_row(
                     .column(col_idx)
                     .map_or_else(String::new, |c| c.name().to_string());
                 let data_type = value_ref.data_type();
-                return Err(UnsupportedColumnType {
-                    column_name: col_name,
-                    column_type: data_type.to_string(),
-                });
+                return Err(Error::unsupported_column_type(
+                    col_name,
+                    data_type.to_string(),
+                ));
             }
         };
         chunk.push_cell(col_idx, cell);
@@ -905,7 +1226,7 @@ mod tests {
     use super::*;
     use duckdb::arrow::array::{DurationSecondArray, NullArray};
     use duckdb::arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema};
-    use rsql_driver::{QueryResultExt, RowExt};
+    use rsql_driver::{ErrorKind, QueryResultExt, RowExt};
 
     fn build_scalar_arrow_columns() -> Vec<(ArrowField, ArrayRef)> {
         vec![
@@ -1275,7 +1596,7 @@ mod tests {
         let b_init =
             DuckDbArrowBatch::from_record_batch(Arc::clone(&rsql_schema), &rb1).expect("init");
         tx_err
-            .send(Err(IoError("stream err".to_string())))
+            .send(Err(Error::io("stream err")))
             .await
             .expect("send err");
         drop(tx_err);
@@ -1288,7 +1609,7 @@ mod tests {
         let b_init2 =
             DuckDbArrowBatch::from_record_batch(Arc::clone(&rsql_schema), &rb1).expect("init2");
         tx_err2
-            .send(Err(IoError("batch err".to_string())))
+            .send(Err(Error::io("batch err")))
             .await
             .expect("send err2");
         drop(tx_err2);
@@ -1471,6 +1792,125 @@ mod tests {
         let mut bad_chunk = ColumnChunk::with_capacity(Arc::clone(&bad_schema), 1);
         let bad_row = bad_rows.next().expect("bad next").expect("bad row");
         let err = push_duckdb_row(bad_row, &bad_schema, &mut bad_chunk, &mut scratch);
-        assert!(matches!(err, Err(UnsupportedColumnType { .. })));
+        assert!(matches!(
+            err.map_err(Error::into_kind),
+            Err(ErrorKind::UnsupportedColumnType { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_duckdb_row_typed_getters_arrow_and_chunk() -> Result<()> {
+        let (arrow_schema, record_batch) = build_full_arrow_batch();
+        let rsql_schema = build_arrow_result_schema(&arrow_schema);
+        let batch = DuckDbArrowBatch::from_record_batch(Arc::clone(&rsql_schema), &record_batch)?;
+
+        // Exercise direct DuckArrowColumn typed getters across all scalar variants and bounds
+        for col in &batch.columns {
+            assert!(col.get_bool_at(99).is_err());
+        }
+        assert_eq!(batch.columns[0].get_bool_at(0)?, None);
+        assert_eq!(batch.columns[1].get_bool_at(0)?, Some(true));
+        assert_eq!(batch.columns[1].get_bool_at(1)?, None);
+        assert_eq!(batch.columns[2].get_bool_at(0)?, Some(true));
+        for idx in [2, 3, 4, 6, 7] {
+            assert!(batch.columns[idx].get_i32_at(0)?.is_some());
+            assert_eq!(batch.columns[idx].get_i32_at(1)?, None);
+        }
+        assert_eq!(batch.columns[0].get_i32_at(0)?, None);
+        assert_eq!(batch.columns[5].get_i32_at(0)?, Some(4));
+        for idx in [2, 3, 4, 5, 6, 7, 8] {
+            assert!(batch.columns[idx].get_i64_at(0)?.is_some());
+            assert_eq!(batch.columns[idx].get_i64_at(1)?, None);
+        }
+        assert_eq!(batch.columns[0].get_i64_at(0)?, None);
+        assert_eq!(batch.columns[9].get_i64_at(0)?, Some(8));
+        assert_eq!(
+            batch.columns[10].get_f32_at(0)?.map(f32::to_bits),
+            Some(1.5f32.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_f32_at(0)?, None);
+        assert_eq!(
+            batch.columns[2].get_f32_at(0)?.map(f32::to_bits),
+            Some(1.0f32.to_bits())
+        );
+        assert_eq!(
+            batch.columns[10].get_f64_at(0)?.map(f64::to_bits),
+            Some(1.5f64.to_bits())
+        );
+        assert_eq!(
+            batch.columns[11].get_f64_at(0)?.map(f64::to_bits),
+            Some(2.5f64.to_bits())
+        );
+        assert_eq!(batch.columns[0].get_f64_at(0)?, None);
+        assert_eq!(
+            batch.columns[2].get_f64_at(0)?.map(f64::to_bits),
+            Some(1.0f64.to_bits())
+        );
+        assert_eq!(batch.columns[12].get_str_at(0)?, Some("s1"));
+        assert_eq!(batch.columns[13].get_str_at(0)?, Some("s2"));
+        assert_eq!(batch.columns[14].get_str_at(0)?, Some("s3"));
+        assert_eq!(batch.columns[28].get_str_at(0)?, Some("123.45"));
+        assert_eq!(batch.columns[0].get_str_at(0)?, None);
+        assert!(batch.columns[1].get_str_at(0).is_err());
+        assert_eq!(batch.columns[15].get_bytes_at(0)?, Some(b"b1".as_slice()));
+        assert_eq!(batch.columns[16].get_bytes_at(0)?, Some(b"b2".as_slice()));
+        assert_eq!(batch.columns[17].get_bytes_at(0)?, Some(b"b3".as_slice()));
+        assert_eq!(batch.columns[0].get_bytes_at(0)?, None);
+        assert!(batch.columns[1].get_bytes_at(0).is_err());
+
+        verify_duckdb_arrow_row_wrapper(rsql_schema, batch).await?;
+        verify_duckdb_chunk_row_wrapper().await
+    }
+
+    async fn verify_duckdb_arrow_row_wrapper(
+        rsql_schema: Arc<ResultSchema>,
+        batch: DuckDbArrowBatch,
+    ) -> Result<()> {
+        let mut arrow_res = DuckDbQueryResult::arrow_single(rsql_schema, Some(batch));
+        assert!(arrow_res.current_typed_row().is_none());
+        let r0 = arrow_res.next().await?.expect("row 0");
+        assert!(r0.is_null(0)?);
+        assert!(!r0.is_null(1)?);
+        assert_eq!(r0.get_bool(1)?, Some(true));
+        assert_eq!(r0.get_i32(4)?, Some(3));
+        assert_eq!(r0.get_i64(5)?, Some(4));
+        assert_eq!(r0.get_f32(10)?.map(f32::to_bits), Some(1.5f32.to_bits()));
+        assert_eq!(r0.get_f64(11)?.map(f64::to_bits), Some(2.5f64.to_bits()));
+        assert_eq!(r0.get_str(12)?, Some("s1"));
+        assert_eq!(r0.get_bytes(15)?, Some(b"b1".as_slice()));
+        assert!(arrow_res.current_typed_row().is_some());
+        assert!(arrow_res.next_batch().await.is_err());
+        Ok(())
+    }
+
+    async fn verify_duckdb_chunk_row_wrapper() -> Result<()> {
+        let c_schema = ResultSchema::from_names(["b", "i32", "i64", "f32", "f64", "s", "bin"]);
+        let mut chunk = ColumnChunk::with_capacity(c_schema, 2);
+        for _ in 0..2 {
+            chunk.push_cell(0, ValueRef::Bool(true));
+            chunk.push_cell(1, ValueRef::I32(3));
+            chunk.push_cell(2, ValueRef::I64(4));
+            chunk.push_cell(3, ValueRef::F32(1.5));
+            chunk.push_cell(4, ValueRef::F64(2.5));
+            chunk.push_cell(5, ValueRef::Str("hi"));
+            chunk.push_cell(6, ValueRef::Bytes(b"bin"));
+            chunk.finish_row();
+        }
+        let mut chunk_res = DuckDbQueryResult::single(chunk);
+        assert!(chunk_res.current_typed_row().is_none());
+        let cr = chunk_res.next().await?.expect("chunk row 0");
+        assert_eq!(cr.schema().len(), 7);
+        assert_eq!(cr.len(), 7);
+        assert_eq!(cr.get_ref(0)?, ValueRef::Bool(true));
+        assert!(!cr.is_null(0)?);
+        assert_eq!(cr.get_bool(0)?, Some(true));
+        assert_eq!(cr.get_i32(1)?, Some(3));
+        assert_eq!(cr.get_i64(2)?, Some(4));
+        assert_eq!(cr.get_f32(3)?.map(f32::to_bits), Some(1.5f32.to_bits()));
+        assert_eq!(cr.get_f64(4)?.map(f64::to_bits), Some(2.5f64.to_bits()));
+        assert_eq!(cr.get_str(5)?, Some("hi"));
+        assert_eq!(cr.get_bytes(6)?, Some(b"bin".as_slice()));
+        assert!(chunk_res.next_batch().await.is_err());
+        Ok(())
     }
 }

@@ -6,7 +6,13 @@ use crate::formatter::FormatterOptions;
 use crate::truncate::truncate_str;
 use crate::writers::Output;
 use csv::QuoteStyle;
-use rsql_drivers::{QueryResultExt, ValueRef};
+use rsql_drivers::{
+    BoolColumn, ColumnData, Error as DriverError, QueryResultExt, StrColumn, ValueRef, format_date,
+    format_datetime, format_decimal, format_time,
+};
+use std::io::Write;
+
+const CSV_BUFFER_CAPACITY: usize = 64 * 1024;
 
 pub async fn format(
     options: &FormatterOptions,
@@ -17,6 +23,234 @@ pub async fn format(
 ) -> Result<()> {
     let rows = format_delimited(options, delimiter, quote_style, results, output).await?;
     write_footer(options, results, rows, output)
+}
+
+#[inline]
+fn write_field_truncated<W: Write>(
+    writer: &mut csv::Writer<W>,
+    text: &str,
+    max_cell_bytes: usize,
+) -> Result<()> {
+    if max_cell_bytes == 0 || text.len() <= max_cell_bytes {
+        writer.write_field(text)?;
+    } else {
+        let cell = truncate_str(text, max_cell_bytes);
+        writer.write_field(cell.as_ref())?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_int_field<W: Write, T: itoa::Integer>(
+    writer: &mut csv::Writer<W>,
+    value: T,
+    max_cell_bytes: usize,
+) -> Result<()> {
+    let mut ibuf = itoa::Buffer::new();
+    write_field_truncated(writer, ibuf.format(value), max_cell_bytes)
+}
+
+#[inline]
+fn write_f32_field<W: Write>(
+    writer: &mut csv::Writer<W>,
+    value: f32,
+    max_cell_bytes: usize,
+    scratch: &mut String,
+) -> Result<()> {
+    if value.is_finite() {
+        let mut rbuf = ryu::Buffer::new();
+        let formatted = rbuf.format_finite(value);
+        if !formatted.contains(['e', 'E']) {
+            let text = formatted.strip_suffix(".0").unwrap_or(formatted);
+            return write_field_truncated(writer, text, max_cell_bytes);
+        }
+    }
+    scratch.clear();
+    ValueRef::F32(value)
+        .write_display(scratch)
+        .unwrap_or_default();
+    write_field_truncated(writer, scratch, max_cell_bytes)
+}
+
+#[inline]
+fn write_f64_field<W: Write>(
+    writer: &mut csv::Writer<W>,
+    value: f64,
+    max_cell_bytes: usize,
+    scratch: &mut String,
+) -> Result<()> {
+    if value.is_finite() {
+        let mut rbuf = ryu::Buffer::new();
+        let formatted = rbuf.format_finite(value);
+        if !formatted.contains(['e', 'E']) {
+            let text = formatted.strip_suffix(".0").unwrap_or(formatted);
+            return write_field_truncated(writer, text, max_cell_bytes);
+        }
+    }
+    scratch.clear();
+    ValueRef::F64(value)
+        .write_display(scratch)
+        .unwrap_or_default();
+    write_field_truncated(writer, scratch, max_cell_bytes)
+}
+
+#[inline]
+fn write_delimited_value_ref<W: Write>(
+    writer: &mut csv::Writer<W>,
+    value: ValueRef<'_>,
+    max_cell_bytes: usize,
+    scratch: &mut String,
+) -> Result<()> {
+    match value {
+        ValueRef::Null => writer.write_field("")?,
+        ValueRef::Bool(v) => {
+            write_field_truncated(writer, if v { "true" } else { "false" }, max_cell_bytes)?;
+        }
+        ValueRef::I8(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::I16(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::I32(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::I64(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::I128(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::U8(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::U16(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::U32(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::U64(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::U128(v) => write_int_field(writer, v, max_cell_bytes)?,
+        ValueRef::F32(v) => write_f32_field(writer, v, max_cell_bytes, scratch)?,
+        ValueRef::F64(v) => write_f64_field(writer, v, max_cell_bytes, scratch)?,
+        ValueRef::Str(text) | ValueRef::Json(text) => {
+            write_field_truncated(writer, text, max_cell_bytes)?;
+        }
+        ValueRef::Decimal(v) => {
+            let mut dbuf = [0u8; 40];
+            write_field_truncated(writer, format_decimal(v, &mut dbuf), max_cell_bytes)?;
+        }
+        ValueRef::Date(v) => {
+            let mut dbuf = [0u8; 10];
+            if let Some(s) = format_date(v, &mut dbuf) {
+                write_field_truncated(writer, s, max_cell_bytes)?;
+            } else {
+                scratch.clear();
+                value.write_display(scratch).unwrap_or_default();
+                write_field_truncated(writer, scratch, max_cell_bytes)?;
+            }
+        }
+        ValueRef::Time(v) => {
+            let mut tbuf = [0u8; 18];
+            write_field_truncated(writer, format_time(v, &mut tbuf), max_cell_bytes)?;
+        }
+        ValueRef::DateTime(v) => {
+            let mut dtbuf = [0u8; 32];
+            if let Some(s) = format_datetime(v, &mut dtbuf) {
+                write_field_truncated(writer, s, max_cell_bytes)?;
+            } else {
+                scratch.clear();
+                value.write_display(scratch).unwrap_or_default();
+                write_field_truncated(writer, scratch, max_cell_bytes)?;
+            }
+        }
+        ValueRef::Uuid(v) => {
+            let mut ubuf = [0u8; 36];
+            write_field_truncated(
+                writer,
+                v.hyphenated().encode_lower(&mut ubuf),
+                max_cell_bytes,
+            )?;
+        }
+        other => {
+            scratch.clear();
+            other.write_display(scratch).unwrap_or_default();
+            write_field_truncated(writer, scratch, max_cell_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn cell_oob(row: usize) -> crate::Error {
+    DriverError::decode(format!("row index {row} out of bounds")).into()
+}
+
+#[inline]
+fn write_delimited_column_cell<W: Write>(
+    writer: &mut csv::Writer<W>,
+    col: &ColumnData<'_>,
+    row: usize,
+    max_cell_bytes: usize,
+    scratch: &mut String,
+) -> Result<()> {
+    match col {
+        ColumnData::Null { len } => {
+            if row >= *len {
+                return Err(cell_oob(row));
+            }
+            writer.write_field("")?;
+        }
+        ColumnData::I64 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                writer.write_field("")?;
+            } else {
+                write_int_field(writer, v, max_cell_bytes)?;
+            }
+        }
+        ColumnData::I32 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                writer.write_field("")?;
+            } else {
+                write_int_field(writer, v, max_cell_bytes)?;
+            }
+        }
+        ColumnData::F64 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                writer.write_field("")?;
+            } else {
+                write_f64_field(writer, v, max_cell_bytes, scratch)?;
+            }
+        }
+        ColumnData::F32 { values, nulls } => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                writer.write_field("")?;
+            } else {
+                write_f32_field(writer, v, max_cell_bytes, scratch)?;
+            }
+        }
+        ColumnData::Bool(BoolColumn::Slice { values, nulls }) => {
+            let &v = values.get(row).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                writer.write_field("")?;
+            } else {
+                write_field_truncated(writer, if v { "true" } else { "false" }, max_cell_bytes)?;
+            }
+        }
+        ColumnData::Str(StrColumn::Packed {
+            offsets,
+            data,
+            nulls,
+        }) => {
+            let &start = offsets.get(row).ok_or_else(|| cell_oob(row))?;
+            let &end = offsets.get(row + 1).ok_or_else(|| cell_oob(row))?;
+            if nulls.is_some_and(|n| n.is_null(row)) {
+                writer.write_field("")?;
+            } else {
+                let text = data.get(start..end).ok_or_else(|| cell_oob(row))?;
+                write_field_truncated(writer, text, max_cell_bytes)?;
+            }
+        }
+        ColumnData::Str(col) => match col.try_get(row)? {
+            Some(text) => write_field_truncated(writer, text, max_cell_bytes)?,
+            None => writer.write_field("")?,
+        },
+        other => {
+            let val = other.get_value_ref(row)?;
+            write_delimited_value_ref(writer, val, max_cell_bytes, scratch)?;
+        }
+    }
+    Ok(())
 }
 
 async fn format_delimited(
@@ -34,6 +268,7 @@ async fn format_delimited(
         let mut writer = csv::WriterBuilder::new()
             .delimiter(delimiter)
             .quote_style(quote_style)
+            .buffer_capacity(CSV_BUFFER_CAPACITY)
             .from_writer(output);
 
         if options.header {
@@ -41,24 +276,43 @@ async fn format_delimited(
         }
 
         let mut scratch = String::with_capacity(128);
-        while let Some(row) = query_result.next().await? {
-            for col in 0..num_cols {
-                match row.get_ref(col)? {
-                    ValueRef::Null => writer.write_field("")?,
-                    ValueRef::Str(text) => {
-                        let cell = truncate_str(text, options.max_cell_bytes);
-                        writer.write_field(cell.as_ref())?;
-                    }
-                    other => {
-                        scratch.clear();
-                        other.write_display(&mut scratch).unwrap_or_default();
-                        let cell = truncate_str(&scratch, options.max_cell_bytes);
-                        writer.write_field(cell.as_ref())?;
-                    }
-                }
+        let mut used_batches = false;
+
+        while let Some(batch) = query_result.next_batch().await? {
+            used_batches = true;
+            let mut cols: Vec<ColumnData<'_>> = Vec::with_capacity(num_cols);
+            for c in 0..num_cols {
+                cols.push(batch.column(c)?);
             }
-            writer.write_record(None::<&[u8]>)?;
-            rows += 1;
+            let num_rows = batch.num_rows();
+            for r in 0..num_rows {
+                for col in &cols {
+                    write_delimited_column_cell(
+                        &mut writer,
+                        col,
+                        r,
+                        options.max_cell_bytes,
+                        &mut scratch,
+                    )?;
+                }
+                writer.write_record(None::<&[u8]>)?;
+                rows += 1;
+            }
+        }
+
+        if !used_batches {
+            while let Some(row) = query_result.next().await? {
+                for col in 0..num_cols {
+                    write_delimited_value_ref(
+                        &mut writer,
+                        row.get_ref(col)?,
+                        options.max_cell_bytes,
+                        &mut scratch,
+                    )?;
+                }
+                writer.write_record(None::<&[u8]>)?;
+                rows += 1;
+            }
         }
         writer.flush()?;
     }
@@ -73,7 +327,9 @@ mod test {
     use crate::formatter::FormatterOptions;
     use crate::writers::Output;
     use indoc::indoc;
-    use rsql_drivers::{MemoryQueryResult, Value};
+    use rsql_drivers::{
+        ColumnChunk, MemoryQueryResult, ResultSchema, SingleChunkQueryResult, Value,
+    };
     use std::time::Duration;
 
     #[tokio::test]
@@ -170,6 +426,61 @@ mod test {
             3 rows (9ns)
         "#};
         assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_format_query_column_batch_path() -> anyhow::Result<()> {
+        let schema = ResultSchema::from_names(["id", "score", "name"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::I64(1));
+        chunk.push_cell(1, ValueRef::F64(1.0));
+        chunk.push_cell(2, ValueRef::Str("Alice"));
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(2));
+        chunk.push_cell(1, ValueRef::F64(2.5));
+        chunk.push_cell(2, ValueRef::Null);
+        chunk.finish_row();
+
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let mut results = Query(Box::pin(SingleChunkQueryResult::new(chunk)));
+        let output = &mut Output::default();
+        format(&options, b',', QuoteStyle::NonNumeric, &mut results, output).await?;
+
+        let output = output.to_string().replace("\r\n", "\n");
+        let expected = indoc! {r#"
+            "id","score","name"
+            1,1,"Alice"
+            2,2.5,""
+        "#};
+        assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_scientific_notation_floats_match_display() -> anyhow::Result<()> {
+        let schema = ResultSchema::from_names(["big", "small"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 1);
+        chunk.push_cell(0, ValueRef::F64(1e20));
+        chunk.push_cell(1, ValueRef::F32(1e-6));
+        chunk.finish_row();
+
+        let options = FormatterOptions {
+            color: false,
+            footer: false,
+            header: false,
+            ..Default::default()
+        };
+        let mut results = Query(Box::pin(SingleChunkQueryResult::new(chunk)));
+        let output = &mut Output::default();
+        format(&options, b',', QuoteStyle::NonNumeric, &mut results, output).await?;
+
+        let expected = format!("{},{}\n", 1e20f64, 1e-6f32);
+        assert_eq!(output.to_string().replace("\r\n", "\n"), expected);
         Ok(())
     }
 }

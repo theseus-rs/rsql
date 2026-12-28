@@ -37,13 +37,13 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Re
     let _ = connection
         .execute(
             "CREATE TABLE contacts (id INT PRIMARY KEY, email VARCHAR(20))",
-            &[],
+            (),
         )
         .await?;
     let _ = connection
         .execute(
             "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(20))",
-            &[],
+            (),
         )
         .await?;
 

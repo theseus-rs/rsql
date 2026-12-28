@@ -2,8 +2,7 @@ use file_type::FileType;
 use polars::io::HiveOptions;
 use polars::prelude::{LazyFrame, PlRefPath, ScanArgsParquet};
 use polars_sql::SQLContext;
-use rsql_driver::Error::IoError;
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::fs::File;
 use url::Url;
@@ -34,7 +33,7 @@ impl TypedDriver for Driver {
             ..ScanArgsParquet::default()
         };
         let lazy_frame = LazyFrame::scan_parquet(PlRefPath::new(file_name.as_str()), args)
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();

@@ -4,7 +4,6 @@ use crate::results::{
     push_duckdb_row,
 };
 use file_type::FileType;
-use rsql_driver::Error::IoError;
 use rsql_driver::{
     ColumnChunk, DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement,
     StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
@@ -25,7 +24,7 @@ const FIRST_CHUNK_INITIAL_CAP: usize = 16;
 const STREAM_CHUNK_ROWS: usize = 1024;
 const STREAM_CHANNEL_BOUND: usize = 4;
 
-type ParamVec = SmallVec<[duckdb::types::Value; 8]>;
+type ParamVec = SmallVec<duckdb::types::Value, 8>;
 
 enum QueryInit {
     Single(ColumnChunk),
@@ -496,9 +495,7 @@ fn handle_query_rows_fallback(
         }
     };
     let Some(columns) = rows.as_ref().map(duckdb::Statement::column_names) else {
-        drop(reply.send(Err(IoError(
-            "DuckDB query did not return row metadata".to_string(),
-        ))));
+        drop(reply.send(Err(Error::io("DuckDB query did not return row metadata"))));
         return;
     };
     let schema = ResultSchema::from_names(columns);
@@ -588,7 +585,7 @@ fn handle_query_rows_fallback(
 pub(crate) fn map_duckdb_error(error: duckdb::Error) -> Error {
     match &error {
         duckdb::Error::DuckDBFailure(_, _) => Error::query(error.to_string()),
-        _ => IoError(error.to_string()),
+        _ => Error::io(error.to_string()),
     }
 }
 
@@ -609,7 +606,7 @@ fn to_duckdb_params(params: &[ValueRef<'_>]) -> ParamVec {
             ValueRef::U64(v) => duckdb::types::Value::UBigInt(*v),
             ValueRef::F32(v) => duckdb::types::Value::Float(*v),
             ValueRef::F64(v) => duckdb::types::Value::Double(*v),
-            ValueRef::Str(v) => duckdb::types::Value::Text((*v).to_string()),
+            ValueRef::Str(v) | ValueRef::Json(v) => duckdb::types::Value::Text((*v).to_string()),
             ValueRef::Bytes(v) => duckdb::types::Value::Blob((*v).to_vec()),
             other => duckdb::types::Value::Text(other.to_string()),
         };
@@ -621,15 +618,15 @@ fn to_duckdb_params(params: &[ValueRef<'_>]) -> ParamVec {
 #[cfg(test)]
 mod test {
     use super::{
-        DuckDbQueryResult, FileType, IoError, ParamVec, QueryInit, ValueRef,
-        handle_query_rows_fallback, map_duckdb_error, oneshot, to_duckdb_params,
+        DuckDbQueryResult, FileType, ParamVec, QueryInit, ValueRef, handle_query_rows_fallback,
+        map_duckdb_error, oneshot, to_duckdb_params,
     };
     use crate::Driver;
     use indoc::indoc;
     use jiff::civil::DateTime;
     use rsql_driver::{
-        ConnectionExt, Driver as _, LimitQueryResult, QueryResult, QueryResultExt, Result, RowExt,
-        StatementMetadata, TypedConnection, TypedConnectionExt, Value,
+        ConnectionExt, Driver as _, ErrorKind, LimitQueryResult, QueryResult, QueryResultExt,
+        Result, RowExt, StatementMetadata, TypedConnection, TypedConnectionExt, Value,
     };
     use rsql_driver_test_utils::dataset_url;
 
@@ -652,7 +649,7 @@ mod test {
         let mut connection = driver.connect(&database_url).await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await?;
 
         assert_eq!(
@@ -703,7 +700,7 @@ mod test {
                 timestamp_type TIMESTAMP
             )
         "};
-        let _ = connection.execute(sql, &[]).await?;
+        let _ = connection.execute(sql, ()).await?;
 
         let sql = indoc! {r"
             INSERT INTO data_types (
@@ -720,7 +717,7 @@ mod test {
                  '2022-01-01', '14:30:00', '2022-01-01 14:30:00'
             )
         "};
-        let _ = connection.execute(sql, &[]).await?;
+        let _ = connection.execute(sql, ()).await?;
 
         let sql = indoc! {r"
             SELECT varchar_type, blob_type, bool_type, bit_type,
@@ -730,7 +727,7 @@ mod test {
                    date_type, time_type, timestamp_type
               FROM data_types
         "};
-        let mut query_result = connection.query(sql, &[]).await?;
+        let mut query_result = connection.query(sql, ()).await?;
 
         if let Some(row) = query_result.next().await? {
             assert_eq!(row.get_ref(0)?.into_owned(), Value::String("a".to_string()));
@@ -811,14 +808,14 @@ mod test {
         let _ = connection
             .execute(
                 "CREATE TABLE test_params (id INTEGER, name VARCHAR, score DOUBLE)",
-                &[],
+                (),
             )
             .await?;
 
         let rows = connection
             .execute(
                 "INSERT INTO test_params (id, name, score) VALUES (?, ?, ?)",
-                &[&1i32, &"Alice", &95.5f64],
+                (1i32, "Alice", 95.5f64),
             )
             .await?;
         assert_eq!(rows, 1);
@@ -826,7 +823,7 @@ mod test {
         let mut query_result = connection
             .query(
                 "SELECT id, name, score FROM test_params WHERE id = ?",
-                &[&1i32],
+                (1i32,),
             )
             .await?;
 
@@ -852,7 +849,7 @@ mod test {
         let mut connection = driver.connect(DATABASE_URL).await?;
 
         let sql = "SELECT range AS id, 'label_' || range AS label FROM range(1, 3001)";
-        let mut result = connection.query(sql, &[]).await?;
+        let mut result = connection.query(sql, ()).await?;
         let mut count = 0usize;
         let mut last_id = 0i64;
         while let Some(row) = result.next().await? {
@@ -865,7 +862,7 @@ mod test {
         assert_eq!(last_id, 3000);
         drop(result);
 
-        let result = connection.query(sql, &[]).await?;
+        let result = connection.query(sql, ()).await?;
         let mut limited = LimitQueryResult::new(result, 50);
         let mut limited_count = 0usize;
         while limited.next().await?.is_some() {
@@ -935,17 +932,17 @@ mod test {
 
         // Error paths: invalid prepare, execute, query, runtime cast error
         assert!(connection.prepare("SELECT FROM").await.is_err());
-        assert!(connection.execute("SELECT FROM", &[]).await.is_err());
-        assert!(connection.query("SELECT FROM", &[]).await.is_err());
+        assert!(connection.execute("SELECT FROM", ()).await.is_err());
+        assert!(connection.query("SELECT FROM", ()).await.is_err());
         assert!(
             connection
-                .query("SELECT CAST('not_a_number' AS INTEGER)", &[])
+                .query("SELECT CAST('not_a_number' AS INTEGER)", ())
                 .await
                 .is_err()
         );
 
         // Empty result (ArrowSingle { batch: None })
-        let mut empty = connection.query("SELECT 1 WHERE false", &[]).await?;
+        let mut empty = connection.query("SELECT 1 WHERE false", ()).await?;
         assert!(empty.next().await?.is_none());
         assert!(empty.next_batch().await?.is_none());
         drop(empty);
@@ -963,8 +960,8 @@ mod test {
         // Close, double-close, and operations after close
         connection.close().await?;
         assert!(!connection.is_healthy().await);
-        assert!(connection.execute("SELECT 1", &[]).await.is_err());
-        assert!(connection.query("SELECT 1", &[]).await.is_err());
+        assert!(connection.execute("SELECT 1", ()).await.is_err());
+        assert!(connection.query("SELECT 1", ()).await.is_err());
         assert!(connection.prepare("SELECT 1").await.is_err());
         assert!(connection.execute_batch("SELECT 1").await.is_err());
         connection.close().await?;
@@ -978,7 +975,7 @@ mod test {
 
         // Multi-batch ArrowStream via next_batch()
         let mut res = connection
-            .query("SELECT range AS id FROM range(0, 5000)", &[])
+            .query("SELECT range AS id FROM range(0, 5000)", ())
             .await?;
         let mut batches = 0usize;
         let mut rows = 0usize;
@@ -992,19 +989,19 @@ mod test {
 
         // Early drop during ArrowStream
         let mut early = connection
-            .query("SELECT range AS id FROM range(0, 50000)", &[])
+            .query("SELECT range AS id FROM range(0, 50000)", ())
             .await?;
         assert!(early.next_batch().await?.is_some());
         drop(early);
 
         // Runtime errors on 2nd Arrow batch and 3rd+ Arrow batch (single-threaded for deterministic order)
-        let _ = connection.execute("SET threads = 1", &[]).await?;
+        let _ = connection.execute("SET threads = 1", ()).await?;
         assert!(
             connection
                 .query(
                     "SELECT CAST(CASE WHEN range = 2500 THEN 'x' ELSE CAST(range AS VARCHAR) END AS INTEGER) \
                      FROM range(0, 3000)",
-                    &[]
+                    ()
                 )
                 .await
                 .is_err()
@@ -1013,7 +1010,7 @@ mod test {
             .query(
                 "SELECT CAST(CASE WHEN range = 50000 THEN 'x' ELSE CAST(range AS VARCHAR) END AS INTEGER) \
                  FROM range(0, 60000)",
-                &[],
+                (),
             )
             .await
         {
@@ -1032,14 +1029,9 @@ mod test {
         }
 
         // Natural fallback for unsupported Arrow types (LIST / STRUCT / MAP)
-        assert!(connection.query("SELECT [1, 2, 3]", &[]).await.is_err());
-        assert!(connection.query("SELECT {'a': 1}", &[]).await.is_err());
-        assert!(
-            connection
-                .query("SELECT MAP {'k': 'v'}", &[])
-                .await
-                .is_err()
-        );
+        assert!(connection.query("SELECT [1, 2, 3]", ()).await.is_err());
+        assert!(connection.query("SELECT {'a': 1}", ()).await.is_err());
+        assert!(connection.query("SELECT MAP {'k': 'v'}", ()).await.is_err());
 
         // Exercise to_duckdb_params for every ValueRef variant
         let date = jiff::civil::date(2024, 5, 6);
@@ -1070,7 +1062,7 @@ mod test {
 
         // map_duckdb_error both branches
         let non_failure = map_duckdb_error(duckdb::Error::QueryReturnedNoRows);
-        assert!(matches!(non_failure, IoError(_)));
+        assert!(matches!(non_failure.kind(), ErrorKind::IoError(_)));
 
         connection.close().await?;
         Ok(())
@@ -1246,7 +1238,7 @@ mod test {
                 "SELECT NULL, CAST(123456789012345678901234567890 AS HUGEINT), \
                  TIMESTAMP_S '2022-01-01 00:00:00', TIMESTAMP_MS '2022-01-01 00:00:00.123', \
                  TIMESTAMP_NS '2022-01-01 00:00:00.123456789'",
-                &[],
+                (),
             )
             .await?;
         let row = result.next().await?.expect("row");
@@ -1263,7 +1255,7 @@ mod test {
         drop(result);
 
         // Unsupported DuckDB type (INTERVAL) triggers UnsupportedColumnType error
-        assert!(conn.query("SELECT INTERVAL 1 DAY", &[]).await.is_err());
+        assert!(conn.query("SELECT INTERVAL 1 DAY", ()).await.is_err());
 
         conn.close().await?;
         Ok(())

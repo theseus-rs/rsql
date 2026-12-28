@@ -25,12 +25,10 @@ impl Options {
     fn parse_with_classpath(url: &str, default_classpath: Option<&OsStr>) -> Result<Self> {
         let (base, query) = url.split_once('?').unwrap_or((url, ""));
         let Some((protocol, _)) = base.strip_prefix("jdbc:").and_then(|s| s.split_once(':')) else {
-            return Err(Error::InvalidUrl(
-                "Expected jdbc:<subprotocol>:<database>".into(),
-            ));
+            return Err(Error::invalid_url("Expected jdbc:<subprotocol>:<database>"));
         };
         if protocol.is_empty() {
-            return Err(Error::InvalidUrl("Missing JDBC subprotocol".into()));
+            return Err(Error::invalid_url("Missing JDBC subprotocol"));
         }
         let mut options = Self {
             url: base.into(),
@@ -44,20 +42,20 @@ impl Options {
                 match key.as_ref() {
                     "driver" | "driver_class" => {
                         if value.is_empty() || options.driver.is_some() {
-                            return Err(Error::InvalidUrl(
-                                "Specify one nonempty JDBC driver class".into(),
+                            return Err(Error::invalid_url(
+                                "Specify one nonempty JDBC driver class",
                             ));
                         }
                         options.driver = Some(value.into_owned());
                     }
                     "dependency" => {
                         options.dependencies.push(value.parse().map_err(|error| {
-                            Error::InvalidUrl(format!("Invalid JDBC Maven dependency: {error}"))
+                            Error::invalid_url(format!("Invalid JDBC Maven dependency: {error}"))
                         })?);
                     }
                     "classpath" => {
                         if value.is_empty() {
-                            return Err(Error::InvalidUrl("JDBC classpath cannot be empty".into()));
+                            return Err(Error::invalid_url("JDBC classpath cannot be empty"));
                         }
                         options
                             .classpath

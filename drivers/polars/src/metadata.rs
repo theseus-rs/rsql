@@ -2,8 +2,7 @@ use crate::Connection as PolarsConnection;
 use polars::datatypes::{DataType, Field};
 use polars::prelude::SchemaExt;
 use polars_sql::SQLContext;
-use rsql_driver::Error::IoError;
-use rsql_driver::{Catalog, Column, Metadata, Result, Schema, Table};
+use rsql_driver::{Catalog, Column, Error, Metadata, Result, Schema, Table};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -13,7 +12,7 @@ pub(crate) async fn get_metadata(connection: &PolarsConnection) -> Result<Arc<Me
     #[cfg(not(target_family = "wasm"))]
     let metadata = tokio::task::spawn_blocking(move || build_metadata_blocking(&context))
         .await
-        .map_err(|error| IoError(error.to_string()))??;
+        .map_err(|error| Error::io(error.to_string()))??;
 
     #[cfg(target_family = "wasm")]
     let metadata = build_metadata_async(&context).await?;
@@ -48,7 +47,7 @@ fn extract_table_frames(
         let safe_table_name = table_name.replace('"', "\"\"");
         let lazy_frame = context
             .execute(&format!("SELECT * FROM \"{safe_table_name}\""))
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         frames.push((table_name, lazy_frame));
     }
     Ok(frames)
@@ -61,7 +60,7 @@ fn build_metadata_from_frames(
     for (table_name, mut lazy_frame) in lazy_frames {
         let data_frame_schema = lazy_frame
             .collect_schema()
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
 
         let mut table = Table::new(&table_name);
         for field in data_frame_schema.iter_fields() {
@@ -122,7 +121,7 @@ mod test {
             polars::prelude::Column::from(ids),
             polars::prelude::Column::from(names),
         ])
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
         let context = SQLContext::new();
         context.register("users", data_frame.lazy());
         let mut connection = PolarsConnection::new("polars://", context).await?;

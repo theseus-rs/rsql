@@ -12,4 +12,4 @@ pub(crate) mod metadata;
 mod results;
 
 pub use driver::{Connection, Driver};
-pub use results::MySqlQueryResult;
+pub use results::{MySqlQueryResult, MySqlRowView};

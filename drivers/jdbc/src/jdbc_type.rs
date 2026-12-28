@@ -89,9 +89,7 @@ impl TryFrom<i32> for JdbcType {
             2012 => Ok(Self::RefCursor),
             2013 => Ok(Self::TimeWithTimezone),
             2014 => Ok(Self::TimestampWithTimezone),
-            _ => Err(Error::ConversionError(format!(
-                "Unknown JDBC type code: {code}"
-            ))),
+            _ => Err(Error::conversion(format!("Unknown JDBC type code: {code}"))),
         }
     }
 }

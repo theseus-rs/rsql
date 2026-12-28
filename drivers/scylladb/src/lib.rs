@@ -14,3 +14,4 @@ mod metadata;
 mod results;
 
 pub use connection::{Connection, Driver};
+pub use results::{ScyllaQueryResult, ScyllaRow};

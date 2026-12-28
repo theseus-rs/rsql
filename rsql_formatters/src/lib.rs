@@ -27,8 +27,10 @@ mod formatter;
 mod highlighter;
 #[cfg(feature = "html")]
 mod html;
-#[cfg(feature = "json")]
+#[cfg(any(feature = "json", feature = "jsonl"))]
 mod json;
+#[cfg(any(feature = "json", feature = "jsonl", feature = "columnar"))]
+mod json_writer;
 #[cfg(feature = "jsonl")]
 mod jsonl;
 #[cfg(feature = "markdown")]

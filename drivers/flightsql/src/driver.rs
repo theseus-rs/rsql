@@ -9,10 +9,9 @@ use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use arrow_flight::{FlightInfo, Ticket};
 use file_type::FileType;
-use rsql_driver::Error::{InvalidUrl, IoError};
 use rsql_driver::{
-    ColumnInfo, Metadata, QueryResultExt, Result, ResultSchema, TypedConnection, TypedDriver,
-    ValueRef,
+    ColumnInfo, Error, Metadata, QueryResultExt, Result, ResultSchema, TypedConnection,
+    TypedDriver, ValueRef,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -52,19 +51,19 @@ impl Connection {
     /// # Errors
     /// if the connection to the database fails.
     pub async fn new(url: &str) -> Result<Self> {
-        let parsed_url = Url::parse(url).map_err(|error| InvalidUrl(error.to_string()))?;
+        let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         let parameters: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
         let scheme = parameters.get("scheme").map_or("https", String::as_str);
         let host = parsed_url
             .host_str()
-            .ok_or_else(|| InvalidUrl("Missing host".to_string()))?;
+            .ok_or_else(|| Error::invalid_url("Missing host"))?;
         let port = parsed_url.port().unwrap_or(31337);
         let connection_url = format!("{scheme}://{host}:{port}");
         let channel = Channel::from_shared(connection_url)
-            .map_err(|error| IoError(error.to_string()))?
+            .map_err(|error| Error::io(error.to_string()))?
             .connect()
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         let service_client = FlightServiceClient::new(channel);
         let mut client = FlightSqlServiceClient::new_from_inner(service_client);
         let username = parsed_url.username();
@@ -74,7 +73,7 @@ impl Connection {
             let _ = client
                 .handshake(username, &password)
                 .await
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
         }
 
         Ok(Self {
@@ -124,17 +123,17 @@ impl TypedConnection for Connection {
             .client
             .prepare(sql.to_string(), None)
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         if !params.is_empty() {
             let batch = value_refs_to_record_batch(params)?;
             statement
                 .set_parameters(batch)
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
         }
         let flight_info = statement
             .execute()
             .await
-            .map_err(|error| IoError(error.to_string()))?;
+            .map_err(|error| Error::io(error.to_string()))?;
         convert_flight_info_to_query_result(&mut self.client, flight_info).await
     }
 
@@ -163,7 +162,7 @@ fn value_refs_to_record_batch(values: &[ValueRef<'_>]) -> Result<RecordBatch> {
                 ValueRef::U64(v) => Arc::new(UInt64Array::from(vec![*v])),
                 ValueRef::F32(v) => Arc::new(Float32Array::from(vec![*v])),
                 ValueRef::F64(v) => Arc::new(Float64Array::from(vec![*v])),
-                ValueRef::Str(v) => Arc::new(StringArray::from(vec![*v])),
+                ValueRef::Str(v) | ValueRef::Json(v) => Arc::new(StringArray::from(vec![*v])),
                 ValueRef::Bytes(v) => Arc::new(BinaryArray::from_vec(vec![*v])),
                 _ => {
                     let s = value.to_string();
@@ -173,7 +172,7 @@ fn value_refs_to_record_batch(values: &[ValueRef<'_>]) -> Result<RecordBatch> {
             (name, array)
         })
         .collect();
-    RecordBatch::try_from_iter(columns).map_err(|error| IoError(error.to_string()))
+    RecordBatch::try_from_iter(columns).map_err(|error| Error::io(error.to_string()))
 }
 
 /// Converts a `FlightInfo` object to a streaming [`FlightSqlQueryResult`] that lazily streams
@@ -185,7 +184,7 @@ pub(crate) async fn convert_flight_info_to_query_result(
     let endpoints = std::mem::take(&mut flight_info.endpoint);
     let arrow_schema = flight_info
         .try_decode_schema()
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
 
     let columns: Vec<ColumnInfo> = arrow_schema
         .fields
@@ -211,7 +210,7 @@ pub(crate) async fn convert_flight_info_to_query_result(
             client
                 .do_get(ticket)
                 .await
-                .map_err(|error| IoError(error.to_string()))?,
+                .map_err(|error| Error::io(error.to_string()))?,
         )
     } else {
         None
@@ -601,11 +600,11 @@ mod tests {
         assert!(format!("{conn:?}").contains("Connection"));
 
         // Execute with parameters
-        let rows = conn.execute("SELECT 1", &[&42i32]).await?;
+        let rows = conn.execute("SELECT 1", (42i32,)).await?;
         assert_eq!(rows, 2);
 
         // Multi-endpoint row streaming (includes empty batch skipping + 2nd endpoint do_get)
-        let mut res = conn.query("MULTI_ENDPOINT", &[]).await?;
+        let mut res = conn.query("MULTI_ENDPOINT", ()).await?;
         assert!(format!("{res:?}").contains("FlightSqlQueryResult"));
         assert!(res.current_row().is_none());
         assert!(res.current_batch().is_none());
@@ -619,7 +618,7 @@ mod tests {
         drop(res);
 
         // Batch streaming via next_batch
-        let mut batch_res = conn.query("SELECT 1", &[]).await?;
+        let mut batch_res = conn.query("SELECT 1", ()).await?;
         let mut batch_rows = Vec::new();
         while let Some(batch) = batch_res.next_batch().await? {
             batch_rows.push(batch.num_rows());
@@ -628,20 +627,20 @@ mod tests {
         drop(batch_res);
 
         // Zero endpoints
-        let mut empty_res = conn.query("NO_ENDPOINTS", &[]).await?;
+        let mut empty_res = conn.query("NO_ENDPOINTS", ()).await?;
         assert!(empty_res.next().await?.is_none());
         drop(empty_res);
 
         // Error paths: prepare, execute, corrupt schema, stream error, second endpoint error
-        assert!(conn.query("FAIL_PREPARE", &[]).await.is_err());
-        assert!(conn.query("FAIL_EXEC", &[]).await.is_err());
-        assert!(conn.query("BAD_SCHEMA", &[]).await.is_err());
+        assert!(conn.query("FAIL_PREPARE", ()).await.is_err());
+        assert!(conn.query("FAIL_EXEC", ()).await.is_err());
+        assert!(conn.query("BAD_SCHEMA", ()).await.is_err());
 
-        let mut stream_err = conn.query("STREAM_ERROR", &[]).await?;
+        let mut stream_err = conn.query("STREAM_ERROR", ()).await?;
         assert!(stream_err.next().await.is_err());
         drop(stream_err);
 
-        let mut ep2_err = conn.query("SECOND_ENDPOINT_ERROR", &[]).await?;
+        let mut ep2_err = conn.query("SECOND_ENDPOINT_ERROR", ()).await?;
         assert!(ep2_err.next().await?.is_some());
         assert!(ep2_err.next().await.is_err());
         drop(ep2_err);
@@ -664,13 +663,11 @@ mod tests {
         assert_eq!(metadata.catalogs().len(), 2);
         let current = metadata
             .current_catalog()
-            .ok_or_else(|| IoError("expected current catalog".to_string()))?;
+            .expect("expected current catalog");
         assert_eq!(current.name(), "alpha");
         assert_eq!(current.schemas().len(), 1);
 
-        let zebra = metadata
-            .get("Zebra")
-            .ok_or_else(|| IoError("expected Zebra catalog".to_string()))?;
+        let zebra = metadata.get("Zebra").expect("expected Zebra catalog");
         let schema_names: Vec<&str> = zebra.schemas().map(rsql_driver::Schema::name).collect();
         assert_eq!(schema_names, vec!["s1", "s2"]);
 

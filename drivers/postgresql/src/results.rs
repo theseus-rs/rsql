@@ -2,15 +2,15 @@ use bit_vec::BitVec;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use futures_util::Stream;
 use jiff::civil::{Date, DateTime, Time};
-use rsql_driver::Error::{IoError, UnsupportedColumnType};
 use rsql_driver::{
-    ArrayRef, ColumnInfo, DataType, QueryResult, Result, ResultSchema, Row, Value, ValueRef,
+    ColumnInfo, DataType, Error, FromSql, QueryResult, Result, ResultSchema, Row, TypedQueryResult,
+    Value, ValueRef,
 };
-use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgColumn, PgRow};
-use sqlx::{Column, Decode, Row as SqlxRow, Type, TypeInfo, ValueRef as SqlxValueRef};
+use sqlx::postgres::types::{Oid, PgTimeTz};
+use sqlx::postgres::{PgColumn, PgRow, PgValueFormat};
+use sqlx::{Column, Decode, Row as SqlxRow, TypeInfo, ValueRef as SqlxValueRef};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use uuid::Uuid;
 
@@ -41,11 +41,14 @@ pub(crate) enum PgColKind {
     Numeric,
     NumericArray,
     Json,
+    Jsonb,
     JsonArray,
     Date,
     DateArray,
     Time,
+    Timetz,
     TimeArray,
+    TimetzArray,
     Timestamp,
     TimestampArray,
     Timestamptz,
@@ -60,7 +63,29 @@ pub(crate) enum PgColKind {
 
 impl PgColKind {
     const fn needs_extra_buffer(self) -> bool {
-        matches!(self, Self::Bit | Self::Json)
+        matches!(
+            self,
+            Self::Bit
+                | Self::InternalChar
+                | Self::BoolArray
+                | Self::TextArray
+                | Self::ByteaArray
+                | Self::Int2Array
+                | Self::Int4Array
+                | Self::Int8Array
+                | Self::OidArray
+                | Self::Float4Array
+                | Self::Float8Array
+                | Self::NumericArray
+                | Self::JsonArray
+                | Self::DateArray
+                | Self::TimeArray
+                | Self::TimetzArray
+                | Self::TimestampArray
+                | Self::TimestamptzArray
+                | Self::BitArray
+                | Self::UuidArray
+        )
     }
 }
 
@@ -89,12 +114,15 @@ pub(crate) fn classify_pg_type(type_name: &str) -> (DataType, PgColKind) {
         "FLOAT8[]" => (DataType::Array, PgColKind::Float8Array),
         "NUMERIC" => (DataType::Decimal, PgColKind::Numeric),
         "NUMERIC[]" => (DataType::Array, PgColKind::NumericArray),
-        "JSON" | "JSONB" => (DataType::Map, PgColKind::Json),
+        "JSON" => (DataType::Map, PgColKind::Json),
+        "JSONB" => (DataType::Map, PgColKind::Jsonb),
         "JSON[]" | "JSONB[]" => (DataType::Array, PgColKind::JsonArray),
         "DATE" => (DataType::Date, PgColKind::Date),
         "DATE[]" => (DataType::Array, PgColKind::DateArray),
-        "TIME" | "TIMETZ" => (DataType::Time, PgColKind::Time),
-        "TIME[]" | "TIMETZ[]" => (DataType::Array, PgColKind::TimeArray),
+        "TIME" => (DataType::Time, PgColKind::Time),
+        "TIMETZ" => (DataType::Time, PgColKind::Timetz),
+        "TIME[]" => (DataType::Array, PgColKind::TimeArray),
+        "TIMETZ[]" => (DataType::Array, PgColKind::TimetzArray),
         "TIMESTAMP" => (DataType::DateTime, PgColKind::Timestamp),
         "TIMESTAMP[]" => (DataType::Array, PgColKind::TimestampArray),
         "TIMESTAMPTZ" => (DataType::DateTime, PgColKind::Timestamptz),
@@ -135,179 +163,307 @@ pub(crate) fn build_schema_and_decoders(
     (ResultSchema::new(infos), decoders.into(), has_extras)
 }
 
+/// Concrete zero-copy row view over a `sqlx::postgres::PgRow`.
+///
+/// JSON/JSONB columns borrow raw UTF-8 JSON straight from the wire buffer as [`ValueRef::Json`]
+/// without heap allocation or parsing. Complex array/bit columns decode lazily per-column via
+/// [`OnceLock`].
 #[derive(Debug)]
-struct PgRowView {
+pub struct PgRowView {
     row: PgRow,
     schema: Arc<ResultSchema>,
     decoders: Arc<[PgColKind]>,
-    extras: Vec<Option<Value>>,
+    extras: Vec<OnceLock<Option<Value>>>,
 }
 
 impl PgRowView {
-    fn new(
+    pub(crate) fn new(
         row: PgRow,
         schema: Arc<ResultSchema>,
         decoders: Arc<[PgColKind]>,
         has_extras: bool,
-    ) -> Result<Self> {
-        let mut view = Self {
+    ) -> Self {
+        let mut extras = Vec::new();
+        if has_extras {
+            extras.resize_with(decoders.len(), OnceLock::new);
+        }
+        Self {
             row,
             schema,
             decoders,
-            extras: Vec::new(),
-        };
-        if has_extras {
-            view.populate_extras()?;
+            extras,
         }
-        Ok(view)
     }
 
-    fn replace_row(&mut self, row: PgRow, has_extras: bool) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) const fn raw_row(&self) -> &PgRow {
+        &self.row
+    }
+
+    pub(crate) fn replace_row(&mut self, row: PgRow, has_extras: bool) {
         self.row = row;
         if has_extras {
-            self.populate_extras()?;
-        }
-        Ok(())
-    }
-
-    fn populate_extras(&mut self) -> Result<()> {
-        let len = self.decoders.len();
-        if self.extras.len() != len {
-            self.extras.resize_with(len, || None);
-        }
-        for (idx, kind) in self.decoders.iter().enumerate() {
-            match kind {
-                PgColKind::Bit => {
-                    let val = decode_opt::<BitVec>(&self.row, idx)?
-                        .map_or(Value::Null, |bits| Value::String(bit_string(&bits)));
-                    if let Some(slot) = self.extras.get_mut(idx) {
-                        *slot = Some(val);
-                    }
-                }
-                PgColKind::Json => {
-                    let val = decode_opt::<serde_json::Value>(&self.row, idx)?
-                        .map_or(Value::Null, Value::from);
-                    if let Some(slot) = self.extras.get_mut(idx) {
-                        *slot = Some(val);
-                    }
-                }
-                _ => {}
+            if self.extras.len() != self.decoders.len() {
+                self.extras.resize_with(self.decoders.len(), OnceLock::new);
+            }
+            for slot in &mut self.extras {
+                drop(slot.take());
             }
         }
-        Ok(())
+    }
+
+    #[inline]
+    fn kind_at(&self, index: usize) -> Result<PgColKind> {
+        self.decoders
+            .get(index)
+            .copied()
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))
+    }
+
+    pub(crate) fn get_or_decode_extra(
+        &self,
+        index: usize,
+        kind: PgColKind,
+    ) -> Result<ValueRef<'_>> {
+        let slot = self
+            .extras
+            .get(index)
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
+        if let Some(cached) = slot.get() {
+            return Ok(cached.as_ref().map_or(ValueRef::Null, Value::as_ref));
+        }
+        let decoded = decode_extra_value(&self.row, index, kind)?;
+        let stored = slot.get_or_init(|| decoded);
+        Ok(stored.as_ref().map_or(ValueRef::Null, Value::as_ref))
+    }
+
+    #[inline]
+    pub(crate) fn decode_raw_json(&self, index: usize, is_jsonb: bool) -> Result<Option<&str>> {
+        let raw = self
+            .row
+            .try_get_raw(index)
+            .map_err(|error| Error::decode(error.to_string()))?;
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let bytes = raw
+            .as_bytes()
+            .map_err(|error| Error::decode(error.to_string()))?;
+        let json_bytes = if is_jsonb && matches!(raw.format(), PgValueFormat::Binary) {
+            bytes
+                .strip_prefix(&[1])
+                .ok_or_else(|| Error::decode("unsupported JSONB payload format"))?
+        } else {
+            bytes
+        };
+        let text = std::str::from_utf8(json_bytes)?;
+        Ok(Some(text))
     }
 }
 
 impl Row for PgRowView {
+    #[inline]
     fn schema(&self) -> &ResultSchema {
         &self.schema
     }
 
+    #[inline]
     fn len(&self) -> usize {
         self.decoders.len()
     }
 
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
-        let kind = *self.decoders.get(index).ok_or_else(|| {
-            rsql_driver::Error::Decode(format!("column index {index} out of bounds"))
-        })?;
+        let kind = self.kind_at(index)?;
 
         match kind {
             PgColKind::Bool => {
                 Ok(decode_opt::<bool>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Bool))
             }
-            PgColKind::BoolArray => decode_array(&self.row, index, Value::Bool),
             PgColKind::Text => {
                 Ok(decode_opt::<&str>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Str))
             }
-            PgColKind::InternalChar => {
-                let raw = self
-                    .row
-                    .try_get_raw(index)
-                    .map_err(|error| IoError(error.to_string()))?;
-                if raw.is_null() {
-                    Ok(ValueRef::Null)
-                } else {
-                    let text = raw.as_str().map_err(|error| IoError(error.to_string()))?;
-                    Ok(ValueRef::Str(text))
-                }
-            }
-            PgColKind::TextArray => decode_array(&self.row, index, Value::String),
             PgColKind::Bytea => {
                 Ok(decode_opt::<&[u8]>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Bytes))
             }
-            PgColKind::ByteaArray => decode_array(&self.row, index, Value::Bytes),
             PgColKind::Int2 => {
                 Ok(decode_opt::<i16>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::I16))
             }
-            PgColKind::Int2Array => decode_array(&self.row, index, Value::I16),
             PgColKind::Int4 => {
                 Ok(decode_opt::<i32>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::I32))
             }
-            PgColKind::Int4Array => decode_array(&self.row, index, Value::I32),
             PgColKind::Int8 => {
                 Ok(decode_opt::<i64>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::I64))
             }
-            PgColKind::Int8Array => decode_array(&self.row, index, Value::I64),
             PgColKind::Oid => {
                 Ok(decode_opt::<Oid>(&self.row, index)?
                     .map_or(ValueRef::Null, |v| ValueRef::U32(v.0)))
             }
-            PgColKind::OidArray => decode_array(&self.row, index, |v: Oid| Value::U32(v.0)),
             PgColKind::Float4 => {
                 Ok(decode_opt::<f32>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::F32))
             }
-            PgColKind::Float4Array => decode_array(&self.row, index, Value::F32),
             PgColKind::Float8 => {
                 Ok(decode_opt::<f64>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::F64))
             }
-            PgColKind::Float8Array => decode_array(&self.row, index, Value::F64),
             PgColKind::Numeric => Ok(decode_opt::<rust_decimal::Decimal>(&self.row, index)?
                 .map_or(ValueRef::Null, ValueRef::Decimal)),
-            PgColKind::NumericArray => decode_array(&self.row, index, Value::Decimal),
-            PgColKind::Json | PgColKind::Bit => Ok(self
-                .extras
-                .get(index)
-                .and_then(Option::as_ref)
-                .map_or(ValueRef::Null, Value::as_ref)),
-            PgColKind::JsonArray => {
-                decode_array::<serde_json::Value>(&self.row, index, Value::from)
+            PgColKind::Json => Ok(self
+                .decode_raw_json(index, false)?
+                .map_or(ValueRef::Null, ValueRef::Json)),
+            PgColKind::Jsonb => Ok(self
+                .decode_raw_json(index, true)?
+                .map_or(ValueRef::Null, ValueRef::Json)),
+            PgColKind::Bit
+            | PgColKind::InternalChar
+            | PgColKind::BoolArray
+            | PgColKind::TextArray
+            | PgColKind::ByteaArray
+            | PgColKind::Int2Array
+            | PgColKind::Int4Array
+            | PgColKind::Int8Array
+            | PgColKind::OidArray
+            | PgColKind::Float4Array
+            | PgColKind::Float8Array
+            | PgColKind::NumericArray
+            | PgColKind::JsonArray
+            | PgColKind::DateArray
+            | PgColKind::TimeArray
+            | PgColKind::TimetzArray
+            | PgColKind::TimestampArray
+            | PgColKind::TimestamptzArray
+            | PgColKind::BitArray
+            | PgColKind::UuidArray => self.get_or_decode_extra(index, kind),
+            PgColKind::Date => match decode_opt::<NaiveDate>(&self.row, index)? {
+                Some(d) => Ok(ValueRef::Date(naive_date_to_jiff(d)?)),
+                None => Ok(ValueRef::Null),
+            },
+            PgColKind::Time => match decode_opt::<NaiveTime>(&self.row, index)? {
+                Some(t) => Ok(ValueRef::Time(naive_time_to_jiff(t)?)),
+                None => Ok(ValueRef::Null),
+            },
+            PgColKind::Timetz => {
+                match decode_opt::<PgTimeTz<NaiveTime, chrono::FixedOffset>>(&self.row, index)? {
+                    Some(tz) => Ok(ValueRef::Time(naive_time_to_jiff(tz.time)?)),
+                    None => Ok(ValueRef::Null),
+                }
             }
-            PgColKind::Date => Ok(decode_opt::<NaiveDate>(&self.row, index)?
-                .and_then(naive_date_to_jiff)
-                .map_or(ValueRef::Null, ValueRef::Date)),
-            PgColKind::DateArray => decode_array(&self.row, index, naive_date_to_value),
-            PgColKind::Time => Ok(decode_opt::<NaiveTime>(&self.row, index)?
-                .and_then(naive_time_to_jiff)
-                .map_or(ValueRef::Null, ValueRef::Time)),
-            PgColKind::TimeArray => decode_array(&self.row, index, naive_time_to_value),
-            PgColKind::Timestamp => Ok(decode_opt::<NaiveDateTime>(&self.row, index)?
-                .and_then(naive_date_time_to_jiff)
-                .map_or(ValueRef::Null, ValueRef::DateTime)),
-            PgColKind::TimestampArray => decode_array(&self.row, index, naive_date_time_to_value),
-            PgColKind::Timestamptz => Ok(decode_opt::<chrono::DateTime<Utc>>(&self.row, index)?
-                .and_then(|dt| naive_date_time_to_jiff(dt.naive_utc()))
-                .map_or(ValueRef::Null, ValueRef::DateTime)),
-            PgColKind::TimestamptzArray => {
-                decode_array(&self.row, index, |v: chrono::DateTime<Utc>| {
-                    naive_date_time_to_value(v.naive_utc())
-                })
-            }
-            PgColKind::BitArray => {
-                decode_array(&self.row, index, |v: BitVec| Value::String(bit_string(&v)))
+            PgColKind::Timestamp => match decode_opt::<NaiveDateTime>(&self.row, index)? {
+                Some(dt) => Ok(ValueRef::DateTime(naive_date_time_to_jiff(dt)?)),
+                None => Ok(ValueRef::Null),
+            },
+            PgColKind::Timestamptz => {
+                match decode_opt::<chrono::DateTime<Utc>>(&self.row, index)? {
+                    Some(dt) => Ok(ValueRef::DateTime(naive_date_time_to_jiff(dt.naive_utc())?)),
+                    None => Ok(ValueRef::Null),
+                }
             }
             PgColKind::Uuid => {
                 Ok(decode_opt::<Uuid>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Uuid))
             }
-            PgColKind::UuidArray => decode_array(&self.row, index, Value::Uuid),
             PgColKind::Void => Ok(ValueRef::Null),
             PgColKind::Unsupported => {
                 let col = self.schema.column(index);
-                Err(UnsupportedColumnType {
-                    column_name: col.map_or_else(String::new, |c| c.name().to_string()),
-                    column_type: col.map_or_else(String::new, |c| c.native_type().to_string()),
-                })
+                Err(Error::unsupported_column_type(
+                    col.map_or_else(String::new, |c| c.name().to_string()),
+                    col.map_or_else(String::new, |c| c.native_type().to_string()),
+                ))
             }
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, index: usize) -> Result<bool> {
+        let kind = self.kind_at(index)?;
+        if kind == PgColKind::Void {
+            return Ok(true);
+        }
+        let raw = self
+            .row
+            .try_get_raw(index)
+            .map_err(|error| Error::decode(error.to_string()))?;
+        Ok(raw.is_null())
+    }
+
+    #[inline]
+    fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        if self.kind_at(index)? == PgColKind::Bool {
+            return decode_opt::<bool>(&self.row, index);
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => bool::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        match self.kind_at(index)? {
+            PgColKind::Int4 => decode_opt::<i32>(&self.row, index),
+            PgColKind::Int2 => Ok(decode_opt::<i16>(&self.row, index)?.map(i32::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => i32::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        match self.kind_at(index)? {
+            PgColKind::Int8 => decode_opt::<i64>(&self.row, index),
+            PgColKind::Int4 => Ok(decode_opt::<i32>(&self.row, index)?.map(i64::from)),
+            PgColKind::Int2 => Ok(decode_opt::<i16>(&self.row, index)?.map(i64::from)),
+            PgColKind::Oid => Ok(decode_opt::<Oid>(&self.row, index)?.map(|v| i64::from(v.0))),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => i64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        if self.kind_at(index)? == PgColKind::Float4 {
+            return decode_opt::<f32>(&self.row, index);
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => f32::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        match self.kind_at(index)? {
+            PgColKind::Float8 => decode_opt::<f64>(&self.row, index),
+            PgColKind::Float4 => Ok(decode_opt::<f32>(&self.row, index)?.map(f64::from)),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => f64::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        match self.kind_at(index)? {
+            PgColKind::Text => decode_opt::<&str>(&self.row, index),
+            PgColKind::Json => self.decode_raw_json(index, false),
+            PgColKind::Jsonb => self.decode_raw_json(index, true),
+            _ => match self.get_ref(index)? {
+                ValueRef::Null => Ok(None),
+                value => <&str>::from_value_ref(value).map(Some),
+            },
+        }
+    }
+
+    #[inline]
+    fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
+        if self.kind_at(index)? == PgColKind::Bytea {
+            return decode_opt::<&[u8]>(&self.row, index);
+        }
+        match self.get_ref(index)? {
+            ValueRef::Null => Ok(None),
+            value => <&[u8]>::from_value_ref(value).map(Some),
         }
     }
 }
@@ -350,25 +506,25 @@ impl<'c> PostgreSqlQueryResult<'c> {
         }
     }
 
-    fn set_active_row(&mut self, row: PgRow) -> Result<()> {
-        if self.decoders.is_empty() && !row.columns().is_empty() {
+    fn set_active_row(&mut self, row: PgRow) {
+        if self.active.is_none()
+            && !row.columns().is_empty()
+            && !schema_matches_pg_columns(&self.schema, &self.decoders, row.columns())
+        {
             let (schema, decoders, has_extras) = build_schema_and_decoders(row.columns(), None);
             self.schema = schema;
             self.decoders = decoders;
             self.has_extras = has_extras;
-            self.active = None;
         }
         if let Some(view) = &mut self.active {
-            view.replace_row(row, self.has_extras)
+            view.replace_row(row, self.has_extras);
         } else {
-            let view = PgRowView::new(
+            self.active = Some(PgRowView::new(
                 row,
                 Arc::clone(&self.schema),
                 Arc::clone(&self.decoders),
                 self.has_extras,
-            )?;
-            self.active = Some(view);
-            Ok(())
+            ));
         }
     }
 }
@@ -381,14 +537,8 @@ impl QueryResult for PostgreSqlQueryResult<'_> {
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
         if let Some(row) = this.prefetched.take() {
-            return match this.set_active_row(row) {
-                Ok(()) => Poll::Ready(Ok(true)),
-                Err(err) => {
-                    this.active = None;
-                    this.stream = None;
-                    Poll::Ready(Err(err))
-                }
-            };
+            this.set_active_row(row);
+            return Poll::Ready(Ok(true));
         }
 
         let Some(stream) = &mut this.stream else {
@@ -398,14 +548,10 @@ impl QueryResult for PostgreSqlQueryResult<'_> {
 
         match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(row))) => match this.set_active_row(row) {
-                Ok(()) => Poll::Ready(Ok(true)),
-                Err(err) => {
-                    this.active = None;
-                    this.stream = None;
-                    Poll::Ready(Err(err))
-                }
-            },
+            Poll::Ready(Some(Ok(row))) => {
+                this.set_active_row(row);
+                Poll::Ready(Ok(true))
+            }
             Poll::Ready(Some(Err(err))) => {
                 this.active = None;
                 this.stream = None;
@@ -424,31 +570,119 @@ impl QueryResult for PostgreSqlQueryResult<'_> {
     }
 }
 
-fn decode_opt<'r, T>(row: &'r PgRow, index: usize) -> Result<Option<T>>
-where
-    T: Decode<'r, sqlx::Postgres> + Type<sqlx::Postgres>,
-{
-    row.try_get::<Option<T>, usize>(index)
-        .map_err(|error| IoError(error.to_string()))
+impl TypedQueryResult for PostgreSqlQueryResult<'_> {
+    type Row<'r>
+        = PgRowView
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&PgRowView> {
+        self.active.as_ref()
+    }
 }
 
-fn decode_array<'r, T>(
+pub(crate) fn schema_matches_pg_columns(
+    schema: &ResultSchema,
+    decoders: &[PgColKind],
+    columns: &[PgColumn],
+) -> bool {
+    if decoders.len() != columns.len() || schema.len() != columns.len() {
+        return false;
+    }
+    schema.columns().iter().zip(columns).all(|(info, col)| {
+        info.name() == col.name() && info.native_type() == col.type_info().name()
+    })
+}
+
+pub(crate) fn decode_extra_value(
+    row: &PgRow,
+    idx: usize,
+    kind: PgColKind,
+) -> Result<Option<Value>> {
+    let val = match kind {
+        PgColKind::Bit => decode_opt::<BitVec>(row, idx)?
+            .map_or(Value::Null, |bits| Value::String(bit_string(&bits))),
+        PgColKind::InternalChar => decode_opt::<i8>(row, idx)?.map_or(Value::Null, |byte| {
+            Value::String(char::from(byte.cast_unsigned()).to_string())
+        }),
+        PgColKind::BoolArray => decode_array_value(row, idx, Value::Bool)?,
+        PgColKind::TextArray => decode_array_value(row, idx, Value::String)?,
+        PgColKind::ByteaArray => decode_array_value(row, idx, Value::Bytes)?,
+        PgColKind::Int2Array => decode_array_value(row, idx, Value::I16)?,
+        PgColKind::Int4Array => decode_array_value(row, idx, Value::I32)?,
+        PgColKind::Int8Array => decode_array_value(row, idx, Value::I64)?,
+        PgColKind::OidArray => decode_array_value(row, idx, |v: Oid| Value::U32(v.0))?,
+        PgColKind::Float4Array => decode_array_value(row, idx, Value::F32)?,
+        PgColKind::Float8Array => decode_array_value(row, idx, Value::F64)?,
+        PgColKind::NumericArray => decode_array_value(row, idx, Value::Decimal)?,
+        PgColKind::JsonArray => decode_array_value::<serde_json::Value>(row, idx, Value::from)?,
+        PgColKind::DateArray => decode_array_try_value(row, idx, naive_date_to_value)?,
+        PgColKind::TimeArray => decode_array_try_value(row, idx, naive_time_to_value)?,
+        PgColKind::TimetzArray => {
+            decode_array_try_value(row, idx, |v: PgTimeTz<NaiveTime, chrono::FixedOffset>| {
+                naive_time_to_value(v.time)
+            })?
+        }
+        PgColKind::TimestampArray => decode_array_try_value(row, idx, naive_date_time_to_value)?,
+        PgColKind::TimestamptzArray => {
+            decode_array_try_value(row, idx, |v: chrono::DateTime<Utc>| {
+                naive_date_time_to_value(v.naive_utc())
+            })?
+        }
+        PgColKind::BitArray => {
+            decode_array_value(row, idx, |v: BitVec| Value::String(bit_string(&v)))?
+        }
+        PgColKind::UuidArray => decode_array_value(row, idx, Value::Uuid)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(val))
+}
+
+#[inline]
+pub(crate) fn decode_opt<'r, T>(row: &'r PgRow, index: usize) -> Result<Option<T>>
+where
+    T: Decode<'r, sqlx::Postgres>,
+{
+    let raw = row
+        .try_get_raw(index)
+        .map_err(|error| Error::decode(error.to_string()))?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    T::decode(raw)
+        .map(Some)
+        .map_err(|error| Error::decode(error.to_string()))
+}
+
+fn decode_array_value<'r, T>(
     row: &'r PgRow,
     index: usize,
     to_value: impl Fn(T) -> Value,
-) -> Result<ValueRef<'r>>
+) -> Result<Value>
 where
-    Vec<T>: Decode<'r, sqlx::Postgres> + Type<sqlx::Postgres>,
+    Vec<T>: Decode<'r, sqlx::Postgres>,
+{
+    decode_array_try_value(row, index, |item| Ok(to_value(item)))
+}
+
+fn decode_array_try_value<'r, T>(
+    row: &'r PgRow,
+    index: usize,
+    to_value: impl Fn(T) -> Result<Value>,
+) -> Result<Value>
+where
+    Vec<T>: Decode<'r, sqlx::Postgres>,
 {
     match decode_opt::<Vec<T>>(row, index)? {
         Some(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(to_value(item));
+                out.push(to_value(item)?);
             }
-            Ok(ValueRef::Array(ArrayRef::Owned(out.into_boxed_slice())))
+            Ok(Value::Array(out))
         }
-        None => Ok(ValueRef::Null),
+        None => Ok(Value::Null),
     }
 }
 
@@ -460,37 +694,51 @@ fn bit_string(value: &BitVec) -> String {
     out
 }
 
-fn naive_date_to_jiff(date: NaiveDate) -> Option<Date> {
-    let year = i16::try_from(date.year()).ok()?;
-    let month = i8::try_from(date.month()).ok()?;
-    let day = i8::try_from(date.day()).ok()?;
-    Date::new(year, month, day).ok()
+fn naive_date_to_jiff(date: NaiveDate) -> Result<Date> {
+    let year = i16::try_from(date.year()).map_err(|error| {
+        Error::conversion(format!("PostgreSQL date out of range ({date}): {error}"))
+    })?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "NaiveDate month (1..=12) and day (1..=31) always fit in i8"
+    )]
+    let (month, day) = (date.month() as i8, date.day() as i8);
+    Date::new(year, month, day)
+        .map_err(|error| Error::conversion(format!("invalid PostgreSQL date {date}: {error}")))
 }
 
-fn naive_date_to_value(date: NaiveDate) -> Value {
-    naive_date_to_jiff(date).map_or(Value::Null, Value::Date)
+fn naive_date_to_value(date: NaiveDate) -> Result<Value> {
+    naive_date_to_jiff(date).map(Value::Date)
 }
 
-fn naive_time_to_jiff(time: NaiveTime) -> Option<Time> {
-    let hour = i8::try_from(time.hour()).ok()?;
-    let minute = i8::try_from(time.minute()).ok()?;
-    let second = i8::try_from(time.second()).ok()?;
-    let nanosecond = i32::try_from(time.nanosecond()).ok()?;
-    Time::new(hour, minute, second, nanosecond).ok()
+fn naive_time_to_jiff(time: NaiveTime) -> Result<Time> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "NaiveTime h/m/s (0..=59) fit in i8 and nanosecond (0..=1_999_999_999) fits in i32"
+    )]
+    let (hour, minute, second, nanosecond) = (
+        time.hour() as i8,
+        time.minute() as i8,
+        time.second() as i8,
+        time.nanosecond() as i32,
+    );
+    Time::new(hour, minute, second, nanosecond)
+        .map_err(|error| Error::conversion(format!("invalid PostgreSQL time {time}: {error}")))
 }
 
-fn naive_time_to_value(time: NaiveTime) -> Value {
-    naive_time_to_jiff(time).map_or(Value::Null, Value::Time)
+fn naive_time_to_value(time: NaiveTime) -> Result<Value> {
+    naive_time_to_jiff(time).map(Value::Time)
 }
 
-fn naive_date_time_to_jiff(date_time: NaiveDateTime) -> Option<DateTime> {
+fn naive_date_time_to_jiff(date_time: NaiveDateTime) -> Result<DateTime> {
     let date = naive_date_to_jiff(date_time.date())?;
     let time = naive_time_to_jiff(date_time.time())?;
-    Some(DateTime::from_parts(date, time))
+    Ok(DateTime::from_parts(date, time))
 }
 
-fn naive_date_time_to_value(date_time: NaiveDateTime) -> Value {
-    naive_date_time_to_jiff(date_time).map_or(Value::Null, Value::DateTime)
+fn naive_date_time_to_value(date_time: NaiveDateTime) -> Result<Value> {
+    naive_date_time_to_jiff(date_time).map(Value::DateTime)
 }
 
 #[cfg(test)]
@@ -503,51 +751,51 @@ mod tests {
     fn test_classify_pg_type_all_variants() {
         let cases = [
             ("BOOL", DataType::Bool, PgColKind::Bool, false),
-            ("BOOL[]", DataType::Array, PgColKind::BoolArray, false),
+            ("BOOL[]", DataType::Array, PgColKind::BoolArray, true),
             ("CHAR", DataType::Str, PgColKind::Text, false),
             ("BPCHAR", DataType::Str, PgColKind::Text, false),
             ("NAME", DataType::Str, PgColKind::Text, false),
             ("TEXT", DataType::Str, PgColKind::Text, false),
             ("VARCHAR", DataType::Str, PgColKind::Text, false),
-            ("\"CHAR\"", DataType::Str, PgColKind::InternalChar, false),
-            ("CHAR[]", DataType::Array, PgColKind::TextArray, false),
-            ("BPCHAR[]", DataType::Array, PgColKind::TextArray, false),
-            ("\"CHAR\"[]", DataType::Array, PgColKind::TextArray, false),
-            ("NAME[]", DataType::Array, PgColKind::TextArray, false),
-            ("TEXT[]", DataType::Array, PgColKind::TextArray, false),
-            ("VARCHAR[]", DataType::Array, PgColKind::TextArray, false),
+            ("\"CHAR\"", DataType::Str, PgColKind::InternalChar, true),
+            ("CHAR[]", DataType::Array, PgColKind::TextArray, true),
+            ("BPCHAR[]", DataType::Array, PgColKind::TextArray, true),
+            ("\"CHAR\"[]", DataType::Array, PgColKind::TextArray, true),
+            ("NAME[]", DataType::Array, PgColKind::TextArray, true),
+            ("TEXT[]", DataType::Array, PgColKind::TextArray, true),
+            ("VARCHAR[]", DataType::Array, PgColKind::TextArray, true),
             ("BYTEA", DataType::Bytes, PgColKind::Bytea, false),
-            ("BYTEA[]", DataType::Array, PgColKind::ByteaArray, false),
+            ("BYTEA[]", DataType::Array, PgColKind::ByteaArray, true),
             ("INT2", DataType::I16, PgColKind::Int2, false),
-            ("INT2[]", DataType::Array, PgColKind::Int2Array, false),
+            ("INT2[]", DataType::Array, PgColKind::Int2Array, true),
             ("INT4", DataType::I32, PgColKind::Int4, false),
-            ("INT4[]", DataType::Array, PgColKind::Int4Array, false),
+            ("INT4[]", DataType::Array, PgColKind::Int4Array, true),
             ("INT8", DataType::I64, PgColKind::Int8, false),
-            ("INT8[]", DataType::Array, PgColKind::Int8Array, false),
+            ("INT8[]", DataType::Array, PgColKind::Int8Array, true),
             ("OID", DataType::U32, PgColKind::Oid, false),
-            ("OID[]", DataType::Array, PgColKind::OidArray, false),
+            ("OID[]", DataType::Array, PgColKind::OidArray, true),
             ("FLOAT4", DataType::F32, PgColKind::Float4, false),
-            ("FLOAT4[]", DataType::Array, PgColKind::Float4Array, false),
+            ("FLOAT4[]", DataType::Array, PgColKind::Float4Array, true),
             ("FLOAT8", DataType::F64, PgColKind::Float8, false),
-            ("FLOAT8[]", DataType::Array, PgColKind::Float8Array, false),
+            ("FLOAT8[]", DataType::Array, PgColKind::Float8Array, true),
             ("NUMERIC", DataType::Decimal, PgColKind::Numeric, false),
-            ("NUMERIC[]", DataType::Array, PgColKind::NumericArray, false),
-            ("JSON", DataType::Map, PgColKind::Json, true),
-            ("JSONB", DataType::Map, PgColKind::Json, true),
-            ("JSON[]", DataType::Array, PgColKind::JsonArray, false),
-            ("JSONB[]", DataType::Array, PgColKind::JsonArray, false),
+            ("NUMERIC[]", DataType::Array, PgColKind::NumericArray, true),
+            ("JSON", DataType::Map, PgColKind::Json, false),
+            ("JSONB", DataType::Map, PgColKind::Jsonb, false),
+            ("JSON[]", DataType::Array, PgColKind::JsonArray, true),
+            ("JSONB[]", DataType::Array, PgColKind::JsonArray, true),
             ("DATE", DataType::Date, PgColKind::Date, false),
-            ("DATE[]", DataType::Array, PgColKind::DateArray, false),
+            ("DATE[]", DataType::Array, PgColKind::DateArray, true),
             ("TIME", DataType::Time, PgColKind::Time, false),
-            ("TIMETZ", DataType::Time, PgColKind::Time, false),
-            ("TIME[]", DataType::Array, PgColKind::TimeArray, false),
-            ("TIMETZ[]", DataType::Array, PgColKind::TimeArray, false),
+            ("TIMETZ", DataType::Time, PgColKind::Timetz, false),
+            ("TIME[]", DataType::Array, PgColKind::TimeArray, true),
+            ("TIMETZ[]", DataType::Array, PgColKind::TimetzArray, true),
             ("TIMESTAMP", DataType::DateTime, PgColKind::Timestamp, false),
             (
                 "TIMESTAMP[]",
                 DataType::Array,
                 PgColKind::TimestampArray,
-                false,
+                true,
             ),
             (
                 "TIMESTAMPTZ",
@@ -559,14 +807,14 @@ mod tests {
                 "TIMESTAMPTZ[]",
                 DataType::Array,
                 PgColKind::TimestamptzArray,
-                false,
+                true,
             ),
             ("BIT", DataType::Str, PgColKind::Bit, true),
             ("VARBIT", DataType::Str, PgColKind::Bit, true),
-            ("BIT[]", DataType::Array, PgColKind::BitArray, false),
-            ("VARBIT[]", DataType::Array, PgColKind::BitArray, false),
+            ("BIT[]", DataType::Array, PgColKind::BitArray, true),
+            ("VARBIT[]", DataType::Array, PgColKind::BitArray, true),
             ("UUID", DataType::Uuid, PgColKind::Uuid, false),
-            ("UUID[]", DataType::Array, PgColKind::UuidArray, false),
+            ("UUID[]", DataType::Array, PgColKind::UuidArray, true),
             ("VOID", DataType::Null, PgColKind::Void, false),
             ("XML", DataType::Unknown, PgColKind::Unsupported, false),
         ];
@@ -580,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn test_helpers_bit_string_and_temporals() {
+    fn test_helpers_bit_string_and_temporals() -> Result<()> {
         let (schema, decoders, has_extras) = build_schema_and_decoders(&[], None);
         assert!(schema.is_empty());
         assert!(decoders.is_empty());
@@ -593,28 +841,31 @@ mod tests {
 
         if let Some(d) = NaiveDate::from_ymd_opt(2024, 5, 6) {
             assert_eq!(
-                naive_date_to_value(d),
+                naive_date_to_value(d)?,
                 Value::Date(Date::constant(2024, 5, 6))
             );
         }
         if let Some(huge) = NaiveDate::from_ymd_opt(40_000, 1, 1) {
-            assert_eq!(naive_date_to_value(huge), Value::Null);
+            assert!(naive_date_to_value(huge).is_err());
+        }
+        if let Some(over_jiff) = NaiveDate::from_ymd_opt(15_000, 1, 1) {
+            assert!(naive_date_to_value(over_jiff).is_err());
         }
         if let Some(t) = NaiveTime::from_hms_nano_opt(7, 8, 9, 100) {
             assert_eq!(
-                naive_time_to_value(t),
+                naive_time_to_value(t)?,
                 Value::Time(Time::constant(7, 8, 9, 100))
             );
         }
         if let Some(leap) = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000) {
-            assert_eq!(naive_time_to_value(leap), Value::Null);
+            assert!(naive_time_to_value(leap).is_err());
         }
         if let (Some(d), Some(t)) = (
             NaiveDate::from_ymd_opt(2024, 5, 6),
             NaiveTime::from_hms_nano_opt(7, 8, 9, 100),
         ) {
             assert_eq!(
-                naive_date_time_to_value(NaiveDateTime::new(d, t)),
+                naive_date_time_to_value(NaiveDateTime::new(d, t))?,
                 Value::DateTime(DateTime::constant(2024, 5, 6, 7, 8, 9, 100))
             );
         }
@@ -622,11 +873,9 @@ mod tests {
             NaiveDate::from_ymd_opt(40_000, 1, 1),
             NaiveTime::from_hms_nano_opt(7, 8, 9, 100),
         ) {
-            assert_eq!(
-                naive_date_time_to_value(NaiveDateTime::new(d, t)),
-                Value::Null
-            );
+            assert!(naive_date_time_to_value(NaiveDateTime::new(d, t)).is_err());
         }
+        Ok(())
     }
 
     #[tokio::test]

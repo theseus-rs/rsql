@@ -3,8 +3,7 @@ use polars::datatypes::PlSmallStr;
 use polars::frame::DataFrame;
 use polars::prelude::{Column, IntoLazy, IntoSeries, StringChunkedBuilder};
 use polars_sql::SQLContext;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
 use std::fs::File;
@@ -29,11 +28,11 @@ impl TypedDriver for Driver {
         let file_name = parsed_url.to_file()?.to_string_lossy().to_string();
         let widths = query_parameters
             .get("widths")
-            .ok_or_else(|| IoError("widths parameter is required".to_string()))?
+            .ok_or_else(|| Error::io("widths parameter is required".to_string()))?
             .split(',')
             .map(|s| {
                 s.parse::<u16>()
-                    .map_err(|err| ConversionError(err.to_string()))
+                    .map_err(|err| Error::conversion(err.to_string()))
             })
             .collect::<Result<Vec<u16>>>()?;
         let headers = if let Some(headers) = query_parameters.get("headers") {
@@ -45,7 +44,7 @@ impl TypedDriver for Driver {
             (0..widths.len()).map(column_name).collect::<Vec<String>>()
         };
         if headers.len() != widths.len() {
-            return Err(IoError(
+            return Err(Error::io(
                 "Number of headers does not match number of columns".to_string(),
             ));
         }
@@ -56,7 +55,7 @@ impl TypedDriver for Driver {
         let data_frame =
             tokio::task::spawn_blocking(move || read_fwf(&file_name, &widths, headers))
                 .await
-                .map_err(|error| IoError(error.to_string()))??;
+                .map_err(|error| Error::io(error.to_string()))??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_fwf(&file_name, &widths, headers)?;
 
@@ -107,7 +106,7 @@ fn read_fwf(file_name: &str, widths: &[u16], headers: Vec<String>) -> Result<Dat
         for (builder, &width) in builders.iter_mut().zip(widths) {
             let end = start + usize::from(width);
             let value = trimmed_eol.get(start..end).ok_or_else(|| {
-                IoError(format!(
+                Error::io(format!(
                     "Fixed-width row is shorter than the configured widths: {trimmed_eol}"
                 ))
             })?;
@@ -121,7 +120,7 @@ fn read_fwf(file_name: &str, widths: &[u16], headers: Vec<String>) -> Result<Dat
         .map(|builder| Column::from(builder.finish().into_series()))
         .collect();
 
-    DataFrame::new_infer_height(columns).map_err(|error| IoError(error.to_string()))
+    DataFrame::new_infer_height(columns).map_err(|error| Error::io(error.to_string()))
 }
 
 #[expect(
@@ -155,11 +154,14 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(b"abc\n")?;
         let mut url = Url::from_file_path(file.path())
-            .map_err(|()| IoError("failed to create file URL".to_string()))?;
+            .map_err(|()| Error::io("failed to create file URL".to_string()))?;
         url.set_query(Some("widths=2,2"));
 
         let result = rsql_driver::Driver::connect(&Driver, url.as_str()).await;
-        assert!(matches!(result, Err(IoError(message)) if message.contains("shorter")));
+        assert!(matches!(
+            result.map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::IoError(message)) if message.contains("shorter")
+        ));
         Ok(())
     }
 

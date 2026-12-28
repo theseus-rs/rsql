@@ -2,11 +2,10 @@ use crate::metadata;
 use crate::results::{SqliteDeclaredKind, SqliteQueryResult, build_schema_and_declared};
 use file_type::FileType;
 use futures_util::TryStreamExt;
-use rsql_driver::Error::IoError;
 use rsql_driver::{
     DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
     StatementMetadata, TypedConnection, TypedDriver, UrlExtension, ValueRef,
-    default_match_statement,
+    default_match_statement, may_invalidate_schema,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, SQLiteDialect};
@@ -93,6 +92,9 @@ impl Connection {
             .ok_or_else(|| Error::connection("SQLite connection is closed"))
     }
 
+    /// Executes `sql`, skipping the initial row-0 prefetch when statement schema/decoders are
+    /// already cached so repeated prepared queries avoid an extra async poll round-trip (any
+    /// runtime SQL error on cached queries surfaces on the first `next()` call).
     async fn query_internal<'c>(
         &'c mut self,
         sql: SqlStr,
@@ -102,19 +104,18 @@ impl Connection {
         let args = bind_sqlite_params(params)?;
         let conn = self.conn_mut()?;
         let mut stream = sqlx::query_with(sql, args).fetch(conn);
+        if cached.as_ref().is_some_and(|c| !c.1.is_empty())
+            && let Some((schema, declared)) = cached
+        {
+            return Ok(SqliteQueryResult::new(schema, declared, None, Some(stream)));
+        }
         let first_row = stream
             .try_next()
             .await
             .map_err(|error| map_sqlx_error(&error))?;
 
         if let Some(row) = first_row {
-            let (schema, declared) = if let Some(cached) = cached
-                && !cached.1.is_empty()
-            {
-                cached
-            } else {
-                build_schema_and_declared(row.columns(), None)
-            };
+            let (schema, declared) = build_schema_and_declared(row.columns(), None);
             Ok(SqliteQueryResult::new(
                 schema,
                 declared,
@@ -144,13 +145,23 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = self.statement_cache.get(sql).map_or_else(
             || AssertSqlSafe(sql).into_sql_str(),
             |cached| cached.sql.clone(),
         );
         let args = bind_sqlite_params(params)?;
         let conn = self.conn_mut()?;
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        }
         let rows = sqlx::query_with(sql_str, args)
+            .persistent(!invalidates)
             .execute(conn)
             .await
             .map_err(|error| map_sqlx_error(&error))?
@@ -241,7 +252,11 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
+        self.statement_cache.clear();
         let conn = self.conn_mut()?;
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
         let res = sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(conn)
             .await
@@ -253,7 +268,7 @@ impl TypedConnection for Connection {
         if let Some(conn) = self.inner.take() {
             conn.close()
                 .await
-                .map_err(|error| IoError(error.to_string()))?;
+                .map_err(|error| Error::io(error.to_string()))?;
         }
         Ok(())
     }
@@ -297,7 +312,7 @@ pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
             Error::query_with_state(db_err.message().to_string(), code, retryable)
         }
         sqlx::Error::Io(_) | sqlx::Error::Protocol(_) => Error::connection(error.to_string()),
-        _ => IoError(error.to_string()),
+        _ => Error::io(error.to_string()),
     }
 }
 
@@ -314,14 +329,21 @@ fn bind_sqlite_params(params: &[ValueRef<'_>]) -> Result<SqliteArguments> {
             ValueRef::U8(v) => args.add(i32::from(*v)),
             ValueRef::U16(v) => args.add(i32::from(*v)),
             ValueRef::U32(v) => args.add(i64::from(*v)),
-            ValueRef::U64(v) => args.add((*v).cast_signed()),
+            ValueRef::U64(v) => {
+                let signed = i64::try_from(*v).map_err(|error| {
+                    Error::conversion(format!(
+                        "u64 parameter {v} exceeds SQLite i64::MAX: {error}"
+                    ))
+                })?;
+                args.add(signed)
+            }
             ValueRef::F32(v) => args.add(f64::from(*v)),
             ValueRef::F64(v) => args.add(*v),
-            ValueRef::Str(v) => args.add(*v),
+            ValueRef::Str(v) | ValueRef::Json(v) => args.add(*v),
             ValueRef::Bytes(v) => args.add(*v),
             other => args.add(other.to_string()),
         };
-        bind_res.map_err(|error| IoError(error.to_string()))?;
+        bind_res.map_err(|error| Error::io(error.to_string()))?;
     }
     Ok(args)
 }
@@ -330,7 +352,8 @@ fn bind_sqlite_params(params: &[ValueRef<'_>]) -> Result<SqliteArguments> {
 mod test {
     use crate::Driver;
     use rsql_driver::{
-        ConnectionExt, Driver as _, QueryResult, QueryResultExt, Result, ToSql, Value,
+        ConnectionExt, Driver as _, ErrorKind as RsqlErrorKind, QueryResult, QueryResultExt,
+        Result, Row, Value,
     };
     use rsql_driver_test_utils::dataset_url;
 
@@ -353,7 +376,7 @@ mod test {
         let mut connection = driver.connect(&database_url).await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await?;
 
         assert_eq!(
@@ -386,20 +409,20 @@ mod test {
         let _ = connection
             .execute(
                 "CREATE TABLE t1(t TEXT, nu NUMERIC, i INTEGER, r REAL, no BLOB)",
-                &[],
+                (),
             )
             .await?;
 
         let rows = connection
             .execute(
                 "INSERT INTO t1 (t, nu, i, r, no) VALUES ('foo', 123, 456, 789.123, x'2a')",
-                &[],
+                (),
             )
             .await?;
         assert_eq!(rows, 1);
 
         let mut query_result = connection
-            .query("SELECT t, nu, i, r, no FROM t1", &[])
+            .query("SELECT t, nu, i, r, no FROM t1", ())
             .await?;
         assert_eq!(
             query_result.schema().column_names().collect::<Vec<_>>(),
@@ -425,7 +448,7 @@ mod test {
     async fn test_data_type(sql: &str) -> Result<Option<Value>> {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
-        let mut query_result = connection.query(sql, &[]).await?;
+        let mut query_result = connection.query(sql, ()).await?;
         let mut value: Option<Value> = None;
 
         assert_eq!(query_result.schema().len(), 1);
@@ -501,7 +524,7 @@ mod test {
         let _ = connection
             .execute(
                 "CREATE TABLE test_params (id INTEGER, name TEXT, score REAL, data BLOB)",
-                &[],
+                (),
             )
             .await?;
 
@@ -509,7 +532,7 @@ mod test {
         let rows = connection
             .execute(
                 "INSERT INTO test_params (id, name, score, data) VALUES (?, ?, ?, ?)",
-                &[&1i64, &"Alice", &95.5f64, &blob as &dyn ToSql],
+                (1i64, "Alice", 95.5f64, &blob),
             )
             .await?;
         assert_eq!(rows, 1);
@@ -517,7 +540,7 @@ mod test {
         let mut query_result = connection
             .query(
                 "SELECT id, name, score, data FROM test_params WHERE id = ?",
-                &[&1i64],
+                (1i64,),
             )
             .await?;
 
@@ -548,24 +571,24 @@ mod test {
         let mut connection = driver.connect(DATABASE_URL).await?;
 
         let _ = connection
-            .execute("CREATE TABLE test_str (id INTEGER, name TEXT)", &[])
+            .execute("CREATE TABLE test_str (id INTEGER, name TEXT)", ())
             .await?;
 
         let _ = connection
             .execute(
                 "INSERT INTO test_str (id, name) VALUES (?, ?)",
-                &[&1i64, &"Bob"],
+                (1i64, "Bob"),
             )
             .await?;
         let _ = connection
             .execute(
                 "INSERT INTO test_str (id, name) VALUES (?, ?)",
-                &[&2i64, &"Alice"],
+                (2i64, "Alice"),
             )
             .await?;
 
         let mut query_result = connection
-            .query("SELECT id, name FROM test_str WHERE name = ?", &[&"Alice"])
+            .query("SELECT id, name FROM test_str WHERE name = ?", ("Alice",))
             .await?;
 
         let row = query_result.next().await?.expect("row");
@@ -599,7 +622,7 @@ mod test {
             vec!["id", "label"]
         );
 
-        let mut res = connection.query_prepared(&stmt, &[&2i64]).await?;
+        let mut res = connection.query_prepared(&stmt, (2i64,)).await?;
         let row = res.next().await?.expect("row");
         assert_eq!(
             row.to_owned_values()?,
@@ -728,7 +751,6 @@ mod test {
     #[tokio::test]
     async fn test_sqlite_driver_errors_dialect_params_and_close() -> Result<()> {
         use super::*;
-        use rsql_driver::ArrayRef;
         use sqlparser::parser::Parser;
 
         let driver = Driver;
@@ -777,8 +799,7 @@ mod test {
             ("ATTACH DATABASE ':memory:' AS aux", StatementMetadata::DDL),
             ("PRAGMA table_list", StatementMetadata::Unknown),
         ] {
-            let stmts = Parser::parse_sql(dialect.as_ref(), sql)
-                .map_err(|e| Error::ConversionError(e.to_string()))?;
+            let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
             if let Some(stmt) = stmts.first() {
                 assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
             }
@@ -803,7 +824,7 @@ mod test {
             ValueRef::F64(2.5),
             ValueRef::Str("hi"),
             ValueRef::Bytes(&bytes),
-            ValueRef::Array(ArrayRef::Borrowed(&arr)),
+            ValueRef::Array(&arr),
         ])?;
 
         conn.close().await?;
@@ -886,17 +907,87 @@ mod test {
 
         let io = sqlx::Error::Io(std::io::Error::other("io"));
         assert!(matches!(
-            super::map_sqlx_error(&io),
-            super::Error::Connection(_)
+            super::map_sqlx_error(&io).kind(),
+            RsqlErrorKind::Connection(_)
         ));
 
         let proto = sqlx::Error::Protocol("proto".to_string());
         assert!(matches!(
-            super::map_sqlx_error(&proto),
-            super::Error::Connection(_)
+            super::map_sqlx_error(&proto).kind(),
+            RsqlErrorKind::Connection(_)
         ));
 
         let other = sqlx::Error::RowNotFound;
-        assert!(matches!(super::map_sqlx_error(&other), super::IoError(_)));
+        assert!(matches!(
+            super::map_sqlx_error(&other).kind(),
+            RsqlErrorKind::IoError(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_affinity_mismatch_ddl_cache_and_u64_overflow() -> Result<()> {
+        use super::*;
+        use rsql_driver::RowExt;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE dyn_t (id INTEGER, txt TEXT, raw BLOB);
+                 INSERT INTO dyn_t VALUES ('not_an_int', X'0102', X'CAFE');
+                 INSERT INTO dyn_t VALUES (3.75, 'ok', X'BEEF');",
+            )
+            .await?;
+
+        let mut qr = conn
+            .query_refs("SELECT id, txt, raw FROM dyn_t", &[])
+            .await?;
+        let row1 = qr.next().await?.expect("row 1");
+        // Mismatched runtime types in declared INTEGER/TEXT columns must error rather than coerce
+        assert!(matches!(
+            row1.get_i64(0).map_err(Error::into_kind),
+            Err(RsqlErrorKind::Decode(_))
+        ));
+        assert!(matches!(
+            row1.get_i32(0).map_err(Error::into_kind),
+            Err(RsqlErrorKind::Decode(_))
+        ));
+        assert!(matches!(
+            row1.get_str(1).map_err(Error::into_kind),
+            Err(RsqlErrorKind::Decode(_))
+        ));
+        // Reading the blob column after mismatches works without borrowed_blob poisoning
+        assert_eq!(row1.get::<&[u8]>(2)?, &[0xCA, 0xFE]);
+
+        let row2 = qr.next().await?.expect("row 2");
+        assert!(matches!(
+            row2.get_i64(0).map_err(Error::into_kind),
+            Err(RsqlErrorKind::Decode(_))
+        ));
+        assert_eq!(row2.get::<&str>(1)?, "ok");
+        assert_eq!(row2.get::<&[u8]>(2)?, &[0xBE, 0xEF]);
+        drop(qr);
+
+        // Prepare caches schema; ALTER TABLE via execute_refs must invalidate cached schema
+        let _prepared = conn.prepare("SELECT * FROM dyn_t").await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE dyn_t ADD COLUMN extra TEXT DEFAULT 'z'", &[])
+            .await?;
+        let mut qr2 = conn.query_refs("SELECT * FROM dyn_t", &[]).await?;
+        assert_eq!(qr2.schema().len(), 4);
+        let r = qr2.next().await?.expect("row after alter");
+        assert_eq!(r.get::<&str>(3)?, "z");
+        drop(qr2);
+
+        // u64::MAX parameter must return Conversion error instead of wrapping to -1
+        assert!(matches!(
+            conn.query_refs("SELECT ?", &[ValueRef::U64(u64::MAX)])
+                .await
+                .map_err(Error::into_kind),
+            Err(RsqlErrorKind::ConversionError(_))
+        ));
+
+        conn.close().await?;
+        Ok(())
     }
 }

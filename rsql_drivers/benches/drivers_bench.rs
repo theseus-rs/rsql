@@ -12,7 +12,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use rsql_driver::ConnectionExt;
 #[cfg(feature = "driver-rusqlite")]
 use rsql_driver::{ColumnData, LimitQueryResult, ValueRef};
-use rsql_driver::{FromRow, MemoryQueryResult, QueryResultExt, Value};
+use rsql_driver::{FromRow, MemoryQueryResult, QueryResultExt, RowExt, Value};
 use std::hint::black_box;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -91,7 +91,7 @@ fn bench_memory_cursor(criterion: &mut Criterion) {
                     let mut result = MemoryQueryResult::new(cols, rows);
                     let mut checksum = 0u64;
                     while let Some(row) = result.next().await.expect("row") {
-                        let decoded: BenchRow<'_> = row.decode_as().expect("decode");
+                        let decoded: BenchRow<'_> = row.decode().expect("decode");
                         checksum = checksum
                             .wrapping_add(u64::try_from(decoded.id).unwrap_or(0))
                             .wrapping_add(u64::try_from(decoded.payload.len()).unwrap_or(0));
@@ -104,10 +104,24 @@ fn bench_memory_cursor(criterion: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(any(feature = "driver-rusqlite", feature = "driver-csv"))]
+fn path_url(scheme: &str, path: &std::path::Path) -> String {
+    let normalized = path
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    #[cfg(target_os = "windows")]
+    let normalized = if normalized.starts_with('/') {
+        normalized
+    } else {
+        format!("/{normalized}")
+    };
+    format!("{scheme}://{normalized}")
+}
+
 #[cfg(feature = "driver-rusqlite")]
 fn setup_sqlite_fixture(dir: &std::path::Path, tier: &str, count: usize) -> String {
     let db_path = dir.join(format!("bench_{tier}.sqlite3"));
-    let url = format!("rusqlite://{}", db_path.display());
+    let url = path_url("rusqlite", &db_path);
     let runtime = Runtime::new().expect("tokio runtime");
     runtime.block_on(async {
         use rsql_driver::{TypedConnection, TypedDriver};
@@ -219,7 +233,7 @@ fn bench_rusqlite_scans(
                     .expect("query");
                 let mut checksum = 0u64;
                 while let Some(row) = res.next().await.expect("row") {
-                    let parsed: BenchRow<'_> = row.decode_as().expect("decode");
+                    let parsed: BenchRow<'_> = row.decode().expect("decode");
                     checksum = checksum
                         .wrapping_add(u64::try_from(parsed.id).unwrap_or(0))
                         .wrapping_add(u64::try_from(parsed.payload.len()).unwrap_or(0));
@@ -320,7 +334,7 @@ fn bench_rusqlite_oltp(criterion: &mut Criterion, runtime: &Runtime, medium_url:
                 let params = [ValueRef::I64(key)];
                 let mut res = conn.query_prepared_refs(&stmt, &params).await.expect("query");
                 while let Some(row) = res.next().await.expect("row") {
-                    let parsed: BenchRow<'_> = row.decode_as().expect("decode");
+                    let parsed: BenchRow<'_> = row.decode().expect("decode");
                     checksum = checksum.wrapping_add(u64::try_from(parsed.id).unwrap_or(0));
                 }
             }
@@ -355,7 +369,7 @@ fn bench_rusqlite_oltp(criterion: &mut Criterion, runtime: &Runtime, medium_url:
                             .await
                             .expect("query");
                         while let Some(row) = res.next().await.expect("row") {
-                            let parsed: BenchRow<'_> = row.decode_as().expect("decode");
+                            let parsed: BenchRow<'_> = row.decode().expect("decode");
                             sum = sum.wrapping_add(u64::try_from(parsed.id).unwrap_or(0));
                         }
                         drop(res);
@@ -404,7 +418,7 @@ fn bench_csv_lazy_limit(criterion: &mut Criterion) {
     let csv_path = temp_dir.path().join("bench_large.csv");
     write_csv_fixture(&csv_path);
 
-    let url = format!("csv://{}", csv_path.display());
+    let url = path_url("csv", &csv_path);
     let runtime = Runtime::new().expect("tokio runtime");
     let mut group = criterion.benchmark_group("csv_lazy_scanner");
     group.throughput(Throughput::Elements(100));
@@ -417,7 +431,7 @@ fn bench_csv_lazy_limit(criterion: &mut Criterion) {
             let mut res = conn
                 .query(
                     "SELECT id, category, score, active, code, payload, note, amount FROM bench_large LIMIT 100",
-                    &[],
+                    (),
                 )
                 .await
                 .expect("query");

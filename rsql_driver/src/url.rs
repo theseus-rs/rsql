@@ -1,5 +1,4 @@
-use crate::Error::IoError;
-use crate::Result;
+use crate::{Error, Result};
 use std::path::{MAIN_SEPARATOR_STR, PathBuf};
 use url::Url;
 
@@ -33,7 +32,7 @@ impl UrlExtension for Url {
         let file_path = PathBuf::from(path);
         let path = file_path.to_string_lossy().to_string();
         if path.is_empty() || path == MAIN_SEPARATOR_STR {
-            return Err(IoError("No file provided".to_string()));
+            return Err(Error::io("No file provided"));
         }
         Ok(file_path)
     }

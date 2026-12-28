@@ -13,4 +13,4 @@ mod results;
 mod value;
 
 pub use driver::{Connection, get_table_name};
-pub use results::PolarsQueryResult;
+pub use results::{PolarsBatchCursor, PolarsQueryResult};

@@ -1,44 +1,41 @@
-use crate::convert::{cql_format_fallback, cql_to_value_ref};
+use crate::convert::{cql_fallback_value, cql_try_direct_value_ref};
 use futures_util::Stream;
-use rsql_driver::Error::{Decode, IoError};
-use rsql_driver::{QueryResult, Result, ResultSchema, Row, ValueRef};
+use rsql_driver::{
+    Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
+};
 use scylla::client::pager::TypedRowStream;
 use scylla::value::Row as ScyllaNativeRow;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 /// Active `ScyllaDB` row borrowing `Text`, `Ascii`, and `Blob` cells zero-copy directly from
 /// `scylla::value::Row`.
+///
+/// Complex collection/UDT/temporal-fallback cells are decoded lazily per column on first access
+/// via [`OnceLock`], avoiding wasted allocations for unread columns.
 #[derive(Debug)]
-pub(crate) struct ScyllaRow {
+pub struct ScyllaRow {
     schema: Arc<ResultSchema>,
     row: ScyllaNativeRow,
-    /// Sparse storage populated ONLY for rare cells requiring a formatted string (e.g. `Inet`,
-    /// `Duration`, or out-of-range temporal/decimal/varint). Remains completely empty (zero
-    /// allocations) for standard scalar/text/blob rows.
-    fallbacks: Vec<Option<String>>,
+    extras: OnceLock<Vec<OnceLock<Value>>>,
 }
 
 impl ScyllaRow {
-    pub(crate) fn new(schema: Arc<ResultSchema>, row: ScyllaNativeRow) -> Self {
-        let mut fallbacks: Vec<Option<String>> = Vec::new();
-        for (idx, cell) in row.columns.iter().enumerate() {
-            if let Some(value) = cell
-                && let Some(formatted) = cql_format_fallback(value)
-            {
-                if fallbacks.is_empty() {
-                    fallbacks.resize_with(row.columns.len(), || None);
-                }
-                if let Some(slot) = fallbacks.get_mut(idx) {
-                    *slot = Some(formatted);
-                }
-            }
-        }
+    pub(crate) const fn new(schema: Arc<ResultSchema>, row: ScyllaNativeRow) -> Self {
         Self {
             schema,
             row,
-            fallbacks,
+            extras: OnceLock::new(),
+        }
+    }
+
+    fn replace_row(&mut self, row: ScyllaNativeRow) {
+        self.row = row;
+        if let Some(slots) = self.extras.get_mut() {
+            for slot in slots {
+                drop(slot.take());
+            }
         }
     }
 }
@@ -57,12 +54,23 @@ impl Row for ScyllaRow {
             .row
             .columns
             .get(index)
-            .ok_or_else(|| Decode(format!("column index {index} out of bounds")))?;
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
         let Some(value) = cell else {
             return Ok(ValueRef::Null);
         };
-        let fallback = self.fallbacks.get(index).and_then(Option::as_deref);
-        Ok(cql_to_value_ref(value, fallback))
+        if let Some(direct) = cql_try_direct_value_ref(value) {
+            return Ok(direct);
+        }
+        let slots = self.extras.get_or_init(|| {
+            let mut vec = Vec::with_capacity(self.row.columns.len());
+            vec.resize_with(self.row.columns.len(), OnceLock::new);
+            vec
+        });
+        let slot = slots
+            .get(index)
+            .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
+        let stored = slot.get_or_init(|| cql_fallback_value(value));
+        Ok(stored.as_ref())
     }
 }
 
@@ -119,10 +127,14 @@ impl QueryResult for ScyllaQueryResult {
             Poll::Ready(Some(Err(error))) => {
                 this.current = None;
                 this.done = true;
-                Poll::Ready(Err(IoError(error.to_string())))
+                Poll::Ready(Err(Error::io(error.to_string())))
             }
             Poll::Ready(Some(Ok(row))) => {
-                this.current = Some(ScyllaRow::new(Arc::clone(&this.schema), row));
+                if let Some(active) = &mut this.current {
+                    active.replace_row(row);
+                } else {
+                    this.current = Some(ScyllaRow::new(Arc::clone(&this.schema), row));
+                }
                 Poll::Ready(Ok(true))
             }
         }
@@ -130,6 +142,18 @@ impl QueryResult for ScyllaQueryResult {
 
     fn current_row(&self) -> Option<&dyn Row> {
         self.current.as_ref().map(|row| row as &dyn Row)
+    }
+}
+
+impl TypedQueryResult for ScyllaQueryResult {
+    type Row<'r>
+        = ScyllaRow
+    where
+        Self: 'r;
+
+    #[inline]
+    fn current_typed_row(&self) -> Option<&ScyllaRow> {
+        self.current.as_ref()
     }
 }
 
@@ -179,7 +203,7 @@ mod tests {
             ],
         };
         let row = ScyllaRow::new(schema, native_row);
-        assert_eq!(row.fallbacks.capacity(), 0);
+        assert!(row.extras.get().is_none());
         assert_eq!(row.schema().len(), 3);
         assert_eq!(row.len(), 3);
         assert!(row.get_ref(99).is_err());
@@ -204,10 +228,22 @@ mod tests {
                 })),
             ],
         };
-        let row = ScyllaRow::new(schema, native_row);
+        let mut row = ScyllaRow::new(schema, native_row);
         assert_eq!(row.get::<&str>(0)?, "::1");
         assert_eq!(row.get::<&str>(1)?, "127.0.0.1");
         assert_eq!(row.get::<&str>(2)?, "months=0, days=5, nanoseconds=10");
+
+        row.replace_row(ScyllaNativeRow {
+            columns: vec![
+                Some(CqlValue::Inet(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::LOCALHOST,
+                ))),
+                None,
+                None,
+            ],
+        });
+        assert_eq!(row.get::<&str>(0)?, "127.0.0.1");
+        assert_eq!(row.get_ref(1)?, ValueRef::Null);
         Ok(())
     }
 }

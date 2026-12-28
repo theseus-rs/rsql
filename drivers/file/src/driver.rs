@@ -1,6 +1,5 @@
 use file_type::FileType;
-use rsql_driver::Error::IoError;
-use rsql_driver::{BoxFuture, Connection, DriverManager, Result, UrlExtension};
+use rsql_driver::{BoxFuture, Connection, DriverManager, Error, Result, UrlExtension};
 use url::Url;
 
 #[derive(Debug)]
@@ -15,8 +14,8 @@ impl rsql_driver::Driver for Driver {
         Box::pin(async move {
             let parsed_url = Url::parse(url)?;
             let file_name = parsed_url.to_file()?.to_string_lossy().to_string();
-            let file_type =
-                FileType::try_from_file(&file_name).map_err(|error| IoError(error.to_string()))?;
+            let file_type = FileType::try_from_file(&file_name)
+                .map_err(|error| Error::io(error.to_string()))?;
             let driver = DriverManager::get_by_file_type(file_type)?;
 
             match driver {
@@ -26,7 +25,7 @@ impl rsql_driver::Driver for Driver {
                     let target_url = format!("{}:{rest}", driver.identifier());
                     driver.connect(target_url.as_str()).await
                 }
-                None => Err(IoError(format!(
+                None => Err(Error::io(format!(
                     "{file_name}: {:?}",
                     file_type.media_types()
                 ))),

@@ -8,8 +8,7 @@ use polars::prelude::{
 };
 use polars::series::Series;
 use polars_sql::SQLContext;
-use rsql_driver::Error::{ConversionError, IoError};
-use rsql_driver::{Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
 use rsql_driver_polars::Connection;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -41,7 +40,7 @@ impl TypedDriver for Driver {
             Some(infer_schema_length) => {
                 let length = infer_schema_length
                     .parse::<usize>()
-                    .map_err(|error| ConversionError(error.to_string()))?;
+                    .map_err(|error| Error::conversion(error.to_string()))?;
                 if length == 0 {
                     None
                 } else {
@@ -57,7 +56,7 @@ impl TypedDriver for Driver {
             read_yaml_dataframe(&file_name, infer_schema_length, ignore_errors)
         })
         .await
-        .map_err(|error| IoError(error.to_string()))??;
+        .map_err(|error| Error::io(error.to_string()))??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_yaml_dataframe(&file_name, infer_schema_length, ignore_errors)?;
 
@@ -86,7 +85,7 @@ fn read_yaml_dataframe(
 ) -> Result<DataFrame> {
     let file = File::open(file_name)?;
     let yaml_value: Value = serde_saphyr::from_reader(BufReader::new(file))
-        .map_err(|error| IoError(error.to_string()))?;
+        .map_err(|error| Error::io(error.to_string()))?;
 
     // Fast path: directly build typed Polars columns for flat arrays of objects or single flat objects,
     // avoiding a full JSON string serialization + re-parse round-trip.
@@ -95,12 +94,13 @@ fn read_yaml_dataframe(
     }
 
     // Fallback for deeply nested YAML structures.
-    let json_bytes = serde_json::to_vec(&yaml_value).map_err(|error| IoError(error.to_string()))?;
+    let json_bytes =
+        serde_json::to_vec(&yaml_value).map_err(|error| Error::io(error.to_string()))?;
     JsonReader::new(Cursor::new(json_bytes))
         .infer_schema_len(infer_schema_length)
         .with_ignore_errors(ignore_errors)
         .finish()
-        .map_err(|error| IoError(error.to_string()))
+        .map_err(|error| Error::io(error.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,7 +306,7 @@ mod tests {
             .await
             .expect("connect unlimited");
         let mut res = conn
-            .query("SELECT id, name FROM users ORDER BY id", &[])
+            .query("SELECT id, name FROM users ORDER BY id", ())
             .await
             .expect("q1");
         let row = res
@@ -355,7 +355,7 @@ mod tests {
             .expect("flat connect");
         let fstem = flat.file_stem().expect("stem").to_string_lossy();
         let mut fres = fconn
-            .query(&format!("SELECT id, name, active FROM {fstem}"), &[])
+            .query(&format!("SELECT id, name, active FROM {fstem}"), ())
             .await
             .expect("flat query");
         let frow = fres
@@ -388,7 +388,7 @@ mod tests {
             .expect("nested connect");
         let nstem = nested.file_stem().expect("stem").to_string_lossy();
         let mut nres = nconn
-            .query(&format!("SELECT * FROM {nstem}"), &[])
+            .query(&format!("SELECT * FROM {nstem}"), ())
             .await
             .expect("nested query");
         assert!(nres.next().await.expect("nrow").is_some());
