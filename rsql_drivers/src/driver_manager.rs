@@ -114,6 +114,8 @@ impl DriverManager {
         Self::add(Arc::new(rsql_driver_cratedb::Driver))?;
         #[cfg(feature = "driver-csv")]
         Self::add(Arc::new(rsql_driver_csv::Driver))?;
+        #[cfg(feature = "driver-databricks")]
+        Self::add(Arc::new(rsql_driver_databricks::Driver))?;
         #[cfg(feature = "driver-delimited")]
         Self::add(Arc::new(rsql_driver_delimited::Driver))?;
         #[cfg(feature = "driver-duckdb")]
@@ -258,6 +260,8 @@ mod tests {
         #[cfg(feature = "driver-cockroachdb")]
         let driver_count = driver_count + 1;
         #[cfg(feature = "driver-csv")]
+        let driver_count = driver_count + 1;
+        #[cfg(feature = "driver-databricks")]
         let driver_count = driver_count + 1;
         #[cfg(feature = "driver-delimited")]
         let driver_count = driver_count + 1;

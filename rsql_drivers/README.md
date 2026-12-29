@@ -46,6 +46,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | `driver-cockroachdb`   | Connect to [CockroachDB][cockroachdb] through the PostgreSQL protocol.                                            | No                 | No                       |
 | `driver-cratedb`       | Connect to [CrateDB][cratedb] through the PostgreSQL protocol.                                                    | No                 | No                       |
 | `driver-csv`           | Query [CSV][csv] files.                                                                                           | No                 | Yes                      |
+| `driver-databricks`    | Connect to [Databricks][databricks] SQL warehouses through the Statement Execution REST API.                      | No                 | No                       |
 | `driver-delimited`     | Query [Delimited text][delimited] files with a configurable delimiter.                                            | No                 | Yes                      |
 | `driver-duckdb`        | Query local or in-memory [DuckDB][duckdb] databases.                                                              | No                 | No                       |
 | `driver-dynamodb`      | Query [DynamoDB][dynamodb] through PartiQL.                                                                       | No                 | No                       |
@@ -98,6 +99,7 @@ Default status follows this crate's `default` feature, including feature aliases
 [cockroachdb]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/cockroachdb.md
 [cratedb]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/cratedb.md
 [csv]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/csv.md
+[databricks]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/databricks.md
 [delimited]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/delimited.md
 [duckdb]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/duckdb.md
 [dynamodb]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/dynamodb.md

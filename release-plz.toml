@@ -22,6 +22,7 @@ changelog_include = [
     "rsql_driver_cockroachdb",
     "rsql_driver_cratedb",
     "rsql_driver_csv",
+    "rsql_driver_databricks",
     "rsql_driver_delimited",
     "rsql_driver_duckdb",
     "rsql_driver_dynamodb",

@@ -80,6 +80,12 @@ rsql --url "cockroachdb://<user>[:<password>]@<host>[:<port>]/<database>" -- "SE
 rsql --url "cratedb://<user>[:<password>]@<host>[:<port>]/<database>" -- "SELECT version();"
 ```
 
+## Databricks
+
+```shell
+rsql --url "databricks://:dapi_token@<host>/main/default?warehouse_id=<warehouse_id>" -- "SELECT 1;"
+```
+
 ## DuckDB (in-memory or file)
 
 ```shell

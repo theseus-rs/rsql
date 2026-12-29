@@ -29,6 +29,7 @@ drivers delegate to a detected format driver. Their pages describe which options
 | `clickhouse`  | [ClickHouse](clickhouse.md)               |
 | `cockroachdb` | [CockroachDB](cockroachdb.md)             |
 | `cratedb`     | [CrateDB](cratedb.md)                     |
+| `databricks`  | [Databricks](databricks.md)               |
 | `duckdb`      | [DuckDB](duckdb.md)                       |
 | `dynamodb`    | [DynamoDB](dynamodb.md)                   |
 | `flightsql`   | [FlightSQL](flightsql.md)                 |

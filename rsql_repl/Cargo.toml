@@ -72,6 +72,7 @@ all-drivers = [
     "driver-cockroachdb",
     "driver-cratedb",
     "driver-csv",
+    "driver-databricks",
     "driver-delimited",
     "driver-duckdb",
     "driver-dynamodb",
@@ -120,6 +121,7 @@ driver-clickhouse = ["rsql_drivers/driver-clickhouse"]
 driver-cockroachdb = ["rsql_drivers/driver-cockroachdb"]
 driver-cratedb = ["rsql_drivers/driver-cratedb"]
 driver-csv = ["rsql_drivers/driver-csv"]
+driver-databricks = ["rsql_drivers/driver-databricks"]
 driver-delimited = ["rsql_drivers/driver-delimited"]
 driver-duckdb = ["rsql_drivers/driver-duckdb"]
 driver-dynamodb = ["rsql_drivers/driver-dynamodb"]

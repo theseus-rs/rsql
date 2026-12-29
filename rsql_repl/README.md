@@ -53,6 +53,7 @@ let exit_code = shell.execute(&args).await?;
 | `driver-cockroachdb`   | Connect to CockroachDB through the PostgreSQL protocol.                              | No                 |
 | `driver-cratedb`       | Connect to CrateDB through the PostgreSQL protocol.                                  | No                 |
 | `driver-csv`           | Query CSV files.                                                                     | No                 |
+| `driver-databricks`    | Connect to Databricks SQL warehouses through the Statement Execution REST API.       | No                 |
 | `driver-delimited`     | Query delimited text files with a configurable delimiter.                            | No                 |
 | `driver-duckdb`        | Query local or in-memory DuckDB databases.                                           | No                 |
 | `driver-dynamodb`      | Query DynamoDB through PartiQL.                                                      | No                 |
