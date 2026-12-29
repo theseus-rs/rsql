@@ -80,6 +80,19 @@ impl<'c> MySqlTransaction<'c> {
             .ok_or_else(|| Error::connection("MySQL transaction is already finished"))
     }
 
+    fn conn_and_cache(
+        &mut self,
+    ) -> Result<(
+        &mut MySqlConnection,
+        &mut StatementCache<String, CachedMySqlStatement>,
+    )> {
+        let conn = self
+            .tx
+            .as_deref_mut()
+            .ok_or_else(|| Error::connection("MySQL transaction is already finished"))?;
+        Ok((conn, self.statement_cache))
+    }
+
     fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, sqlx::MySql>> {
         self.tx
             .take()
@@ -160,8 +173,8 @@ impl TypedTransaction for MySqlTransaction<'_> {
             }
             (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta, persistent).await
+        let (conn, cache) = self.conn_and_cache()?;
+        query_on_conn(conn, cache, Some(sql), sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
@@ -237,8 +250,17 @@ impl TypedTransaction for MySqlTransaction<'_> {
             };
             (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta, persistent).await
+        let (conn, cache) = self.conn_and_cache()?;
+        query_on_conn(
+            conn,
+            cache,
+            Some(effective),
+            sql_str,
+            params,
+            meta,
+            persistent,
+        )
+        .await
     }
 
     async fn savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
@@ -310,6 +332,8 @@ impl TypedTransaction for MySqlTransaction<'_> {
 
 async fn query_on_conn<'c>(
     conn: &'c mut MySqlConnection,
+    cache: &mut StatementCache<String, CachedMySqlStatement>,
+    cache_key: Option<&str>,
     sql: SqlStr,
     params: &[ValueRef<'_>],
     cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
@@ -321,10 +345,11 @@ async fn query_on_conn<'c>(
             .await
             .map_err(|error| map_sqlx_error(&error))?;
     }
-    let mut stream = sqlx::query_with(sql, args)
+    let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
         .fetch(conn);
-    if cached.as_ref().is_some_and(|c| !c.1.is_empty())
+    if persistent
+        && cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, decoders)) = cached
     {
         return Ok(MySqlQueryResult::new(schema, decoders, None, Some(stream)));
@@ -336,6 +361,19 @@ async fn query_on_conn<'c>(
 
     if let Some(row) = first_row {
         let (schema, decoders) = build_schema_and_decoders(row.columns(), None);
+        if persistent
+            && !decoders.is_empty()
+            && let Some(key) = cache_key
+        {
+            cache.insert(
+                key.to_string(),
+                CachedMySqlStatement {
+                    sql,
+                    schema: Arc::clone(&schema),
+                    decoders: Arc::clone(&decoders),
+                },
+            );
+        }
         Ok(MySqlQueryResult::new(
             schema,
             decoders,
@@ -399,13 +437,26 @@ impl Connection {
     /// on the first `QueryResult::poll_advance` / `next()` call rather than from `query*()`.
     async fn query_internal<'c>(
         &'c mut self,
+        cache_key: Option<&str>,
         sql: SqlStr,
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
         persistent: bool,
     ) -> Result<MySqlQueryResult<'c>> {
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql, params, cached, persistent).await
+        let conn = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("MySQL connection is closed"))?;
+        query_on_conn(
+            conn,
+            &mut self.statement_cache,
+            cache_key,
+            sql,
+            params,
+            cached,
+            persistent,
+        )
+        .await
     }
 }
 
@@ -474,7 +525,8 @@ impl TypedConnection for Connection {
             }
             (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
-        self.query_internal(sql_str, params, meta, persistent).await
+        self.query_internal(Some(sql), sql_str, params, meta, persistent)
+            .await
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -550,7 +602,8 @@ impl TypedConnection for Connection {
             };
             (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        self.query_internal(sql_str, params, meta, persistent).await
+        self.query_internal(Some(effective), sql_str, params, meta, persistent)
+            .await
     }
 
     async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>

@@ -87,6 +87,19 @@ impl<'c> SqliteTransaction<'c> {
             .ok_or_else(|| Error::connection("SQLite transaction is already finished"))
     }
 
+    fn conn_and_cache(
+        &mut self,
+    ) -> Result<(
+        &mut SqliteConnection,
+        &mut StatementCache<String, CachedSqliteStatement>,
+    )> {
+        let conn = self
+            .tx
+            .as_deref_mut()
+            .ok_or_else(|| Error::connection("SQLite transaction is already finished"))?;
+        Ok((conn, self.statement_cache))
+    }
+
     fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, sqlx::Sqlite>> {
         self.tx
             .take()
@@ -151,8 +164,8 @@ impl TypedTransaction for SqliteTransaction<'_> {
             }
             (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta, persistent).await
+        let (conn, cache) = self.conn_and_cache()?;
+        query_on_conn(conn, cache, Some(sql), sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
@@ -228,8 +241,17 @@ impl TypedTransaction for SqliteTransaction<'_> {
             };
             (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta, persistent).await
+        let (conn, cache) = self.conn_and_cache()?;
+        query_on_conn(
+            conn,
+            cache,
+            Some(effective),
+            sql_str,
+            params,
+            meta,
+            persistent,
+        )
+        .await
     }
 
     async fn commit(mut self) -> Result<()> {
@@ -267,6 +289,8 @@ impl TypedTransaction for SqliteTransaction<'_> {
 
 async fn query_on_conn<'c>(
     conn: &'c mut SqliteConnection,
+    cache: &mut StatementCache<String, CachedSqliteStatement>,
+    cache_key: Option<&str>,
     sql: SqlStr,
     params: &[ValueRef<'_>],
     cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
@@ -278,10 +302,11 @@ async fn query_on_conn<'c>(
             .await
             .map_err(|error| map_sqlx_error(&error))?;
     }
-    let mut stream = sqlx::query_with(sql, args)
+    let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
         .fetch(conn);
-    if cached.as_ref().is_some_and(|c| !c.1.is_empty())
+    if persistent
+        && cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, declared)) = cached
     {
         return Ok(SqliteQueryResult::new(schema, declared, None, Some(stream)));
@@ -293,6 +318,19 @@ async fn query_on_conn<'c>(
 
     if let Some(row) = first_row {
         let (schema, declared) = build_schema_and_declared(row.columns(), None);
+        if persistent
+            && !declared.is_empty()
+            && let Some(key) = cache_key
+        {
+            cache.insert(
+                key.to_string(),
+                CachedSqliteStatement {
+                    sql,
+                    schema: Arc::clone(&schema),
+                    declared: Arc::clone(&declared),
+                },
+            );
+        }
         Ok(SqliteQueryResult::new(
             schema,
             declared,
@@ -365,13 +403,26 @@ impl Connection {
     /// runtime SQL error on cached queries surfaces on the first `next()` call).
     async fn query_internal<'c>(
         &'c mut self,
+        cache_key: Option<&str>,
         sql: SqlStr,
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
         persistent: bool,
     ) -> Result<SqliteQueryResult<'c>> {
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql, params, cached, persistent).await
+        let conn = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("SQLite connection is closed"))?;
+        query_on_conn(
+            conn,
+            &mut self.statement_cache,
+            cache_key,
+            sql,
+            params,
+            cached,
+            persistent,
+        )
+        .await
     }
 }
 
@@ -433,7 +484,8 @@ impl TypedConnection for Connection {
             }
             (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
-        self.query_internal(sql_str, params, meta, persistent).await
+        self.query_internal(Some(sql), sql_str, params, meta, persistent)
+            .await
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -509,7 +561,8 @@ impl TypedConnection for Connection {
             };
             (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        self.query_internal(sql_str, params, meta, persistent).await
+        self.query_internal(Some(effective), sql_str, params, meta, persistent)
+            .await
     }
 
     async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
@@ -1692,6 +1745,75 @@ mod test {
         drop(qr4);
 
         conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_decoder_cache_populated_on_query_miss_and_cross_connection_prepared() -> Result<()>
+    {
+        use super::*;
+        use rsql_driver::{RowExt, TypedConnectionExt};
+
+        let driver = Driver;
+        let mut conn1 = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let mut conn2 = TypedDriver::connect(&driver, DATABASE_URL).await?;
+
+        let _ = conn1
+            .execute_batch("CREATE TABLE cache_t (id INTEGER, name TEXT); INSERT INTO cache_t VALUES (1, 'a'), (2, 'b');")
+            .await?;
+        let _ = conn2
+            .execute_batch("CREATE TABLE cache_t (id INTEGER, name TEXT); INSERT INTO cache_t VALUES (1, 'a'), (2, 'b');")
+            .await?;
+
+        // 1. Direct query_refs miss populates per-connection decoder cache.
+        let sql = "SELECT id, name FROM cache_t WHERE id = ?";
+        assert!(conn1.statement_cache.get(sql).is_none());
+        let mut qr = conn1.query(sql, (1i64,)).await?;
+        let row = qr.next().await?.expect("row 1");
+        assert_eq!(row.get::<i64>(0)?, 1);
+        assert_eq!(row.get::<&str>(1)?, "a");
+        drop(qr);
+        let cached = conn1.statement_cache.get(sql).expect("cache populated");
+        assert_eq!(cached.declared.len(), 2);
+
+        // Second execution hits cache (skips row-0 prefetch) and returns exact rows.
+        let mut qr2 = conn1.query(sql, (2i64,)).await?;
+        let row2 = qr2.next().await?.expect("row 2");
+        assert_eq!(row2.get::<i64>(0)?, 2);
+        assert_eq!(row2.get::<&str>(1)?, "b");
+        drop(qr2);
+
+        // 2. Statement prepared on conn1 populates conn2's cache on first execution.
+        let stmt = conn1
+            .prepare("SELECT name FROM cache_t WHERE id = ?")
+            .await?;
+        assert!(conn2.statement_cache.get(stmt.effective_sql()).is_none());
+        let mut c2_qr = conn2.query_prepared(&stmt, (1i64,)).await?;
+        assert_eq!(c2_qr.next().await?.expect("c2 row").get::<&str>(0)?, "a");
+        drop(c2_qr);
+        let c2_cached = conn2
+            .statement_cache
+            .get(stmt.effective_sql())
+            .expect("conn2 cache populated on miss");
+        assert_eq!(c2_cached.declared.len(), 1);
+
+        // 3. Zero-row miss does NOT populate empty decoders; DDL via query invalidates cache.
+        let empty_sql = "SELECT id FROM cache_t WHERE id = 999";
+        let mut empty_qr = conn1.query(empty_sql, ()).await?;
+        assert!(empty_qr.next().await?.is_none());
+        drop(empty_qr);
+        assert!(conn1.statement_cache.get(empty_sql).is_none());
+
+        let mut ddl_qr = conn1
+            .query("CREATE TABLE qddl_tbl (id INTEGER)", ())
+            .await?;
+        assert!(ddl_qr.next().await?.is_none());
+        drop(ddl_qr);
+        assert!(conn1.statement_cache.get(sql).is_none());
+
+        conn1.close().await?;
+        assert!(conn1.query("SELECT 1", ()).await.is_err());
+        conn2.close().await?;
         Ok(())
     }
 }

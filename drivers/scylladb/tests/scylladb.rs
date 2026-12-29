@@ -44,6 +44,14 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     DriverManager::add(Arc::new(rsql_driver_scylladb::Driver))?;
     let mut connection = DriverManager::connect(&url).await?;
     assert_eq!(connection.url(), url);
+    assert!(connection.is_healthy().await);
+
+    // Prepare before USE exercises the no-keyspace cache key branch.
+    let sys_stmt = connection.prepare("SELECT key FROM system.local").await?;
+    assert_eq!(
+        sys_stmt.schema().column_names().collect::<Vec<_>>(),
+        ["key"]
+    );
 
     connection
         .execute(
@@ -108,11 +116,13 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
         Some(vec![
             Value::String("Bob".to_string()),
             Value::Bool(false),
-            tags,
+            tags.clone(),
         ])
     );
     assert!(result.next().await?.is_none());
     drop(result);
+
+    exercise_scylladb_prepared_statements(&mut *connection, &tags).await?;
 
     let metadata = connection.metadata().await?;
     let catalog = metadata
@@ -180,7 +190,84 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     );
 
     connection.close().await?;
+    assert!(!connection.is_healthy().await);
+    assert!(
+        connection
+            .execute("SELECT key FROM system.local", ())
+            .await
+            .is_err()
+    );
+    assert!(
+        connection
+            .query("SELECT key FROM system.local", ())
+            .await
+            .is_err()
+    );
+    assert!(
+        connection
+            .prepare("SELECT key FROM system.local")
+            .await
+            .is_err()
+    );
     container.stop().await?;
     container.rm().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_scylladb_prepared_statements(
+    connection: &mut dyn rsql_driver::Connection,
+    tags: &Value,
+) -> anyhow::Result<()> {
+    let ins_stmt = connection
+        .prepare("INSERT INTO users (tenant, id, name, active, tags) VALUES (?, ?, ?, ?, ?)")
+        .await?;
+    assert_eq!(
+        connection
+            .execute_prepared(&ins_stmt, (1i32, 9i32, "Carol", true, tags))
+            .await?,
+        0
+    );
+
+    let sel_stmt = connection
+        .prepare("SELECT name, active, tags FROM users WHERE tenant = ?")
+        .await?;
+    assert_eq!(
+        sel_stmt.schema().column_names().collect::<Vec<_>>(),
+        ["name", "active", "tags"]
+    );
+    let mut pqr = connection.query_prepared(&sel_stmt, (1i32,)).await?;
+    let mut count = 0usize;
+    while pqr.next().await?.is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    drop(pqr);
+
+    let use_stmt = rsql_driver::Statement::new("USE rsql_test", rsql_driver::ResultSchema::empty());
+    assert_eq!(connection.execute_prepared_refs(&use_stmt, &[]).await?, 0);
+    assert!(
+        connection
+            .execute_prepared_refs(&use_stmt, &[rsql_driver::ValueRef::I32(1)])
+            .await
+            .is_err()
+    );
+    // Partition key columns cannot be NULL on INSERT in CQL, exercising prepared execution error
+    // mapping without poisoning the Scylla session's keyspace state.
+    assert!(
+        connection
+            .execute_prepared_refs(
+                &ins_stmt,
+                &[
+                    rsql_driver::ValueRef::Null,
+                    rsql_driver::ValueRef::I32(10),
+                    rsql_driver::ValueRef::Str("NullTenant"),
+                    rsql_driver::ValueRef::Bool(false),
+                    rsql_driver::ValueRef::Null,
+                ],
+            )
+            .await
+            .is_err()
+    );
     Ok(())
 }

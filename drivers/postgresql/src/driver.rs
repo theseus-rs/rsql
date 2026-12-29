@@ -91,6 +91,19 @@ impl<'c> PostgreSqlTransaction<'c> {
             .ok_or_else(|| Error::connection("PostgreSQL transaction is already finished"))
     }
 
+    fn conn_and_cache(
+        &mut self,
+    ) -> Result<(
+        &mut PgConnection,
+        &mut StatementCache<String, CachedPgStatement>,
+    )> {
+        let conn = self
+            .tx
+            .as_deref_mut()
+            .ok_or_else(|| Error::connection("PostgreSQL transaction is already finished"))?;
+        Ok((conn, self.statement_cache))
+    }
+
     fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, Postgres>> {
         self.tx
             .take()
@@ -169,8 +182,17 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
                 !invalidates,
             )
         };
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta, persistent).await
+        let (conn, cache) = self.conn_and_cache()?;
+        query_on_conn(
+            conn,
+            cache,
+            Some(rewritten.as_ref()),
+            sql_str,
+            params,
+            meta,
+            persistent,
+        )
+        .await
     }
 
     async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
@@ -284,8 +306,17 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
             };
             (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta, persistent).await
+        let (conn, cache) = self.conn_and_cache()?;
+        query_on_conn(
+            conn,
+            cache,
+            Some(effective),
+            sql_str,
+            params,
+            meta,
+            persistent,
+        )
+        .await
     }
 
     async fn commit(mut self) -> Result<()> {
@@ -323,6 +354,8 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
 
 async fn query_on_conn<'c>(
     conn: &'c mut PgConnection,
+    cache: &mut StatementCache<String, CachedPgStatement>,
+    cache_key: Option<&str>,
     sql: SqlStr,
     params: &[ValueRef<'_>],
     cached: Option<(Arc<ResultSchema>, Arc<[PgColKind]>, bool)>,
@@ -334,10 +367,11 @@ async fn query_on_conn<'c>(
             .await
             .map_err(|error| map_sqlx_error(&error))?;
     }
-    let mut stream = sqlx::query_with(sql, args)
+    let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
         .fetch(conn);
-    if cached.as_ref().is_some_and(|c| !c.1.is_empty())
+    if persistent
+        && cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, decoders, has_extras)) = cached
     {
         return Ok(PostgreSqlQueryResult::new(
@@ -355,6 +389,20 @@ async fn query_on_conn<'c>(
 
     if let Some(row) = first_row {
         let (schema, decoders, has_extras) = build_schema_and_decoders(row.columns(), None);
+        if persistent
+            && !decoders.is_empty()
+            && let Some(key) = cache_key
+        {
+            cache.insert(
+                key.to_string(),
+                CachedPgStatement {
+                    sql,
+                    schema: Arc::clone(&schema),
+                    decoders: Arc::clone(&decoders),
+                    has_extras,
+                },
+            );
+        }
         Ok(PostgreSqlQueryResult::new(
             schema,
             decoders,
@@ -471,13 +519,26 @@ impl Connection {
     /// on the first `QueryResult::poll_advance` / `next()` call rather than from `query*()`.
     async fn query_internal<'c>(
         &'c mut self,
+        cache_key: Option<&str>,
         sql: SqlStr,
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[PgColKind]>, bool)>,
         persistent: bool,
     ) -> Result<PostgreSqlQueryResult<'c>> {
-        let conn = self.conn_mut()?;
-        query_on_conn(conn, sql, params, cached, persistent).await
+        let conn = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| Error::connection("PostgreSQL connection is closed"))?;
+        query_on_conn(
+            conn,
+            &mut self.statement_cache,
+            cache_key,
+            sql,
+            params,
+            cached,
+            persistent,
+        )
+        .await
     }
 }
 
@@ -553,7 +614,8 @@ impl TypedConnection for Connection {
                 !invalidates,
             )
         };
-        self.query_internal(sql_str, params, meta, persistent).await
+        self.query_internal(Some(rewritten.as_ref()), sql_str, params, meta, persistent)
+            .await
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -669,7 +731,8 @@ impl TypedConnection for Connection {
             };
             (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        self.query_internal(sql_str, params, meta, persistent).await
+        self.query_internal(Some(effective), sql_str, params, meta, persistent)
+            .await
     }
 
     async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
@@ -2208,6 +2271,80 @@ mod test {
             .ok_or_else(|| Error::io("missing row"))?;
         assert_eq!(row.get_i32(0)?, Some(1));
         drop(ext_qr2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_embedded_decoder_cache_populated_on_query_miss() -> Result<()> {
+        use super::*;
+        use rsql_driver::{RowExt, TypedConnectionExt};
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE pg_cache_t (id INT4, label TEXT); INSERT INTO pg_cache_t VALUES (1, 'one'), (2, 'two');",
+            )
+            .await?;
+
+        let sql = "SELECT id, label FROM pg_cache_t WHERE id = ?";
+        let key = convert_to_numbered_placeholders(sql);
+        assert!(conn.statement_cache.get(key.as_ref()).is_none());
+
+        let mut qr1 = conn.query(sql, (1i32,)).await?;
+        let r1 = qr1.next().await?.expect("row 1");
+        assert_eq!(r1.get::<i32>(0)?, 1);
+        assert_eq!(r1.get::<&str>(1)?, "one");
+        drop(qr1);
+
+        let cached = conn
+            .statement_cache
+            .get(key.as_ref())
+            .expect("decoder cache populated on miss");
+        assert_eq!(cached.decoders.len(), 2);
+
+        // Second execution hits the cache (fast path without row-0 prefetch).
+        let mut qr2 = conn.query(sql, (2i32,)).await?;
+        let r2 = qr2.next().await?.expect("row 2");
+        assert_eq!(r2.get::<i32>(0)?, 2);
+        assert_eq!(r2.get::<&str>(1)?, "two");
+        drop(qr2);
+
+        // Cross-connection Statement (prepared elsewhere / not in this connection's cache)
+        // populates cache on first query_prepared execution.
+        let external_stmt = Statement::with_rewritten_sql(
+            "SELECT label FROM pg_cache_t WHERE id = ?",
+            "SELECT label FROM pg_cache_t WHERE id = $1",
+            ResultSchema::from_names(["label"]),
+        );
+        assert!(
+            conn.statement_cache
+                .get(external_stmt.effective_sql())
+                .is_none()
+        );
+        let mut qr3 = conn.query_prepared(&external_stmt, (1i32,)).await?;
+        assert_eq!(qr3.next().await?.expect("row 3").get::<&str>(0)?, "one");
+        drop(qr3);
+        assert!(
+            conn.statement_cache
+                .get(external_stmt.effective_sql())
+                .is_some_and(|entry| entry.decoders.len() == 1)
+        );
+
+        // Zero-row miss does not populate empty decoders; DDL via query invalidates cache.
+        let mut empty_qr = conn
+            .query("SELECT id FROM pg_cache_t WHERE id = 999", ())
+            .await?;
+        assert!(empty_qr.next().await?.is_none());
+        drop(empty_qr);
+
+        let mut ddl_qr = conn.query("CREATE TABLE pg_qddl (id INT)", ()).await?;
+        assert!(ddl_qr.next().await?.is_none());
+        drop(ddl_qr);
+        assert!(conn.statement_cache.get(key.as_ref()).is_none());
+
+        conn.close().await?;
+        assert!(conn.query("SELECT 1", ()).await.is_err());
         Ok(())
     }
 

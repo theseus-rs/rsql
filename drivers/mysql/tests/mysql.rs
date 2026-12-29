@@ -373,9 +373,43 @@ async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> anyhow
     let _ = connection
         .execute("ALTER TABLE typed_vals ADD COLUMN extra INT DEFAULT 0", ())
         .await?;
+    exercise_mysql_cache_and_ddl(connection).await?;
     let _ = connection.execute_batch("SELECT 1;").await?;
     assert!(connection.execute("INVALID SQL SYNTAX", ()).await.is_err());
     assert!(connection.execute_batch("INVALID BATCH SQL").await.is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_mysql_cache_and_ddl(connection: &mut dyn Connection) -> anyhow::Result<()> {
+    // First non-prepared query populates the decoder cache; second hits it.
+    let mut cached1 = connection
+        .query(
+            "SELECT i32_col, txt_col FROM typed_vals WHERE i32_col = ?",
+            (3i32,),
+        )
+        .await?;
+    assert!(cached1.next().await?.is_some());
+    drop(cached1);
+    let mut cached2 = connection
+        .query(
+            "SELECT i32_col, txt_col FROM typed_vals WHERE i32_col = ?",
+            (3i32,),
+        )
+        .await?;
+    assert!(cached2.next().await?.is_some());
+    drop(cached2);
+    // Zero-row query and DDL via query_refs exercise empty-result and invalidation paths.
+    let mut empty_qr = connection
+        .query("SELECT i32_col FROM typed_vals WHERE i32_col = 999", ())
+        .await?;
+    assert!(empty_qr.next().await?.is_none());
+    drop(empty_qr);
+    let mut ddl_qr = connection
+        .query("CREATE TABLE mysql_qddl (id INT)", ())
+        .await?;
+    assert!(ddl_qr.next().await?.is_none());
+    drop(ddl_qr);
     Ok(())
 }
 

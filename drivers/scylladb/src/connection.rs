@@ -3,8 +3,8 @@ use crate::convert::{cql_type_to_data_type, type_name, value_refs_to_cql};
 use crate::results::ScyllaQueryResult;
 use file_type::FileType;
 use rsql_driver::{
-    ColumnInfo, Error, Metadata, Result, ResultSchema, StatementMetadata, TypedConnection,
-    TypedDriver, ValueRef,
+    ColumnInfo, Error, Metadata, Result, ResultSchema, Statement, StatementMetadata,
+    TypedConnection, TypedDriver, ValueRef,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -14,10 +14,15 @@ use scylla::client::client_routes::{ClientRoutesConfig, ClientRoutesProxy};
 use scylla::client::pager::QueryPager;
 use scylla::client::session::Session;
 use scylla::client::session_builder::{ClientRoutesSessionBuilder, SessionBuilder};
+use scylla::errors::{
+    DbError, ExecutionError, NewSessionError, NextPageError, NextRowError, PagerExecutionError,
+    PrepareError, RequestAttemptError, RequestError, UseKeyspaceError,
+};
 use scylla::statement::prepared::PreparedStatement;
-use scylla::statement::unprepared::Statement;
+use scylla::statement::unprepared::Statement as CqlStatement;
 use scylla::value::Row;
 use std::borrow::Cow;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,7 +51,7 @@ rsql_driver::impl_dyn_driver!(Driver);
 
 pub struct Connection {
     url: String,
-    pub(crate) session: CachingSession,
+    pub(crate) session: Option<CachingSession>,
 }
 
 impl Connection {
@@ -60,8 +65,42 @@ impl Connection {
         let session = Box::pin(build_session(&config)).await?;
         Ok(Self {
             url: url.to_string(),
-            session: CachingSession::from(session, PREPARED_CACHE_CAPACITY),
+            session: Some(CachingSession::from(session, PREPARED_CACHE_CAPACITY)),
         })
+    }
+
+    pub(crate) fn session(&self) -> Result<&CachingSession> {
+        self.session
+            .as_ref()
+            .ok_or_else(|| Error::connection("ScyllaDB connection is closed"))
+    }
+
+    async fn use_keyspace(
+        &self,
+        keyspace: &str,
+        case_sensitive: bool,
+        params: &[ValueRef<'_>],
+    ) -> Result<u64> {
+        if !params.is_empty() {
+            return Err(Error::query("USE does not accept bound parameters"));
+        }
+        let session = self.session()?;
+        session
+            .get_session()
+            .use_keyspace(keyspace, case_sensitive)
+            .await
+            .map_err(|error| map_use_keyspace_error(&error))?;
+        Ok(0)
+    }
+
+    async fn prepare_statement(&self, sql: &str) -> Result<PreparedStatement> {
+        let session = self.session()?;
+        let cache_key = Self::keyspace_cache_key(session, sql);
+        let statement = CqlStatement::new(cache_key.as_ref());
+        session
+            .add_prepared_statement(&statement)
+            .await
+            .map_err(|error| map_prepare_error(&error))
     }
 
     async fn prepare_refs(
@@ -69,13 +108,7 @@ impl Connection {
         sql: &str,
         params: &[ValueRef<'_>],
     ) -> Result<(PreparedStatement, Vec<Option<scylla::value::CqlValue>>)> {
-        let cache_key = self.keyspace_cache_key(sql);
-        let statement = Statement::new(cache_key.as_ref());
-        let prepared = self
-            .session
-            .add_prepared_statement(&statement)
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let prepared = self.prepare_statement(sql).await?;
         let specs = prepared.get_variable_col_specs();
         let column_types = specs
             .iter()
@@ -85,8 +118,34 @@ impl Connection {
         Ok((prepared, values))
     }
 
-    fn keyspace_cache_key<'a>(&self, sql: &'a str) -> Cow<'a, str> {
-        match self.session.get_session().get_keyspace() {
+    async fn execute_prepared_cql(&self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
+        let session = self.session()?;
+        let (prepared, values) = self.prepare_refs(sql, params).await?;
+        session
+            .get_session()
+            .execute_unpaged(&prepared, &values)
+            .await
+            .map_err(|error| map_execution_error(&error))?;
+        Ok(0)
+    }
+
+    async fn query_prepared_cql(
+        &self,
+        sql: &str,
+        params: &[ValueRef<'_>],
+    ) -> Result<ScyllaQueryResult> {
+        let session = self.session()?;
+        let (prepared, values) = self.prepare_refs(sql, params).await?;
+        let pager = session
+            .get_session()
+            .execute_iter(prepared, &values)
+            .await
+            .map_err(|error| map_pager_execution_error(&error))?;
+        Self::pager_to_result(pager)
+    }
+
+    fn keyspace_cache_key<'a>(session: &CachingSession, sql: &'a str) -> Cow<'a, str> {
+        match session.get_session().get_keyspace() {
             Some(keyspace) => Cow::Owned(format!("/* rsql:keyspace={keyspace} */ {sql}")),
             None => Cow::Borrowed(sql),
         }
@@ -108,7 +167,7 @@ impl Connection {
         let schema = ResultSchema::new(columns);
         let stream = pager
             .rows_stream::<Row>()
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(|error| Error::decode(error.to_string()))?;
         Ok(ScyllaQueryResult::new(schema, stream))
     }
 }
@@ -129,34 +188,20 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
-            if !params.is_empty() {
-                return Err(Error::io(
-                    "USE does not accept bound parameters".to_string(),
-                ));
-            }
-            self.session
-                .get_session()
-                .use_keyspace(keyspace, case_sensitive)
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
-            return Ok(0);
+            return self.use_keyspace(&keyspace, case_sensitive, params).await;
         }
 
         if params.is_empty() {
-            self.session
+            let session = self.session()?;
+            session
                 .get_session()
                 .query_unpaged(sql, ())
                 .await
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(|error| map_execution_error(&error))?;
+            Ok(0)
         } else {
-            let (prepared, values) = self.prepare_refs(sql, params).await?;
-            self.session
-                .get_session()
-                .execute_unpaged(&prepared, &values)
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            self.execute_prepared_cql(sql, params).await
         }
-        Ok(0)
     }
 
     async fn query_refs<'c, 'p>(
@@ -167,21 +212,81 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let pager = if params.is_empty() {
-            self.session
+        if params.is_empty() {
+            let session = self.session()?;
+            let pager = session
                 .get_session()
                 .query_iter(sql, ())
                 .await
-                .map_err(|error| Error::io(error.to_string()))?
+                .map_err(|error| map_pager_execution_error(&error))?;
+            Self::pager_to_result(pager)
         } else {
-            let (prepared, values) = self.prepare_refs(sql, params).await?;
-            self.session
-                .get_session()
-                .execute_iter(prepared, &values)
-                .await
-                .map_err(|error| Error::io(error.to_string()))?
+            self.query_prepared_cql(sql, params).await
+        }
+    }
+
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        let prepared = self.prepare_statement(sql).await?;
+        let col_specs = prepared.get_current_result_set_col_specs();
+        let columns: Vec<ColumnInfo> = col_specs
+            .get()
+            .iter()
+            .map(|col| {
+                ColumnInfo::with_type(
+                    col.name(),
+                    cql_type_to_data_type(col.typ()),
+                    type_name(col.typ()),
+                    None,
+                )
+            })
+            .collect();
+        drop(col_specs);
+        Ok(Statement::new(sql, ResultSchema::new(columns)))
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        let sql = stmt.effective_sql();
+        if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
+            return self.use_keyspace(&keyspace, case_sensitive, params).await;
+        }
+        self.execute_prepared_cql(sql, params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.query_prepared_cql(stmt.effective_sql(), params).await
+    }
+
+    async fn is_healthy(&mut self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
         };
-        Self::pager_to_result(pager)
+        session
+            .get_session()
+            .query_unpaged("SELECT key FROM system.local", ())
+            .await
+            .is_ok()
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
+        drop(self.session.take());
+        std::future::ready(Ok(()))
     }
 
     async fn metadata(&mut self) -> Result<Arc<Metadata>> {
@@ -191,6 +296,130 @@ impl TypedConnection for Connection {
 
     fn parse_sql(&self, sql: &str) -> StatementMetadata {
         classify_cql(sql)
+    }
+}
+
+pub(crate) fn map_db_error(db_err: &DbError, reason: &str) -> Error {
+    let (code, retryable) = match db_err {
+        DbError::Overloaded => ("OVERLOADED", true),
+        DbError::IsBootstrapping => ("IS_BOOTSTRAPPING", true),
+        DbError::Unavailable { .. } => ("UNAVAILABLE", true),
+        DbError::WriteTimeout { .. } => ("WRITE_TIMEOUT", true),
+        DbError::ReadTimeout { .. } => ("READ_TIMEOUT", true),
+        DbError::RateLimitReached { .. } => ("RATE_LIMIT_REACHED", true),
+        DbError::ServerError => ("SERVER_ERROR", false),
+        DbError::ProtocolError => ("PROTOCOL_ERROR", false),
+        DbError::AuthenticationError => ("AUTHENTICATION_ERROR", false),
+        DbError::TruncateError => ("TRUNCATE_ERROR", false),
+        DbError::ReadFailure { .. } => ("READ_FAILURE", false),
+        DbError::FunctionFailure { .. } => ("FUNCTION_FAILURE", false),
+        DbError::WriteFailure { .. } => ("WRITE_FAILURE", false),
+        DbError::SyntaxError => ("SYNTAX_ERROR", false),
+        DbError::Unauthorized => ("UNAUTHORIZED", false),
+        DbError::Invalid => ("INVALID", false),
+        DbError::ConfigError => ("CONFIG_ERROR", false),
+        DbError::AlreadyExists { .. } => ("ALREADY_EXISTS", false),
+        DbError::Unprepared { .. } => ("UNPREPARED", false),
+        _ => ("DB_ERROR", false),
+    };
+    let message = if reason.is_empty() {
+        db_err.to_string()
+    } else {
+        format!("{db_err}: {reason}")
+    };
+    Error::query_with_state(message, Some(code.to_string()), retryable)
+}
+
+pub(crate) fn map_request_attempt_error(error: &RequestAttemptError) -> Error {
+    match error {
+        RequestAttemptError::DbError(db_err, reason) => map_db_error(db_err, reason),
+        RequestAttemptError::BrokenConnectionError(_)
+        | RequestAttemptError::UnableToAllocStreamId => Error::connection(error.to_string()),
+        RequestAttemptError::SerializationError(_)
+        | RequestAttemptError::CqlResultParseError(_)
+        | RequestAttemptError::CqlErrorParseError(_)
+        | RequestAttemptError::BodyExtensionsParseError(_) => Error::decode(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_request_error(error: &RequestError) -> Error {
+    match error {
+        RequestError::LastAttemptError(attempt) => map_request_attempt_error(attempt),
+        RequestError::ConnectionPoolError(_)
+        | RequestError::EmptyPlan
+        | RequestError::RequestTimeout(_) => Error::connection(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_prepare_error(error: &PrepareError) -> Error {
+    match error {
+        PrepareError::AllAttemptsFailed { first_attempt } => {
+            map_request_attempt_error(first_attempt)
+        }
+        PrepareError::ConnectionPoolError(_) => Error::connection(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_use_keyspace_error(error: &UseKeyspaceError) -> Error {
+    match error {
+        UseKeyspaceError::RequestError(attempt) => map_request_attempt_error(attempt),
+        UseKeyspaceError::RequestTimeout(_) => Error::connection(error.to_string()),
+        UseKeyspaceError::BadKeyspaceName(_) | UseKeyspaceError::KeyspaceNameMismatch { .. } => {
+            Error::query(error.to_string())
+        }
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_execution_error(error: &ExecutionError) -> Error {
+    match error {
+        ExecutionError::LastAttemptError(attempt) => map_request_attempt_error(attempt),
+        ExecutionError::PrepareError(prep) => map_prepare_error(prep),
+        ExecutionError::UseKeyspaceError(uk) => map_use_keyspace_error(uk),
+        ExecutionError::ConnectionPoolError(_)
+        | ExecutionError::EmptyPlan
+        | ExecutionError::RequestTimeout(_) => Error::connection(error.to_string()),
+        ExecutionError::BadQuery(_) => Error::query(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_next_page_error(error: &NextPageError) -> Error {
+    match error {
+        NextPageError::RequestFailure(req) => map_request_error(req),
+        NextPageError::PartitionKeyError(_)
+        | NextPageError::ResultMetadataParseError(_)
+        | NextPageError::TypeCheckError(_) => Error::decode(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_pager_execution_error(error: &PagerExecutionError) -> Error {
+    match error {
+        PagerExecutionError::PrepareError(prep) => map_prepare_error(prep),
+        PagerExecutionError::NextPageError(next) => map_next_page_error(next),
+        PagerExecutionError::UseKeyspaceError(uk) => map_use_keyspace_error(uk),
+        PagerExecutionError::SerializationError(_) => Error::decode(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_next_row_error(error: &NextRowError) -> Error {
+    match error {
+        NextRowError::NextPageError(page) => map_next_page_error(page),
+        NextRowError::RowDeserializationError(_) => Error::decode(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+pub(crate) fn map_new_session_error(error: &NewSessionError) -> Error {
+    match error {
+        NewSessionError::UseKeyspaceError(uk) => map_use_keyspace_error(uk),
+        NewSessionError::IllegalConfig(_) => Error::invalid_url(error.to_string()),
+        _ => Error::connection(error.to_string()),
     }
 }
 
@@ -220,7 +449,7 @@ async fn build_session(config: &Config) -> Result<Session> {
         }
         Box::pin(builder.build())
             .await
-            .map_err(|error| Error::io(error.to_string()))
+            .map_err(|error| map_new_session_error(&error))
     } else {
         let proxies = config
             .client_routes
@@ -242,7 +471,7 @@ async fn build_session(config: &Config) -> Result<Session> {
         }
         Box::pin(builder.build())
             .await
-            .map_err(|error| Error::io(error.to_string()))
+            .map_err(|error| map_new_session_error(&error))
     }
 }
 
@@ -596,5 +825,347 @@ mod tests {
         let bad_route_url = "scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1&client_route=bad";
         assert!(Connection::new(bad_route_url).await.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_closed_connection_lifecycle_and_errors() -> Result<()> {
+        let mut conn = Connection {
+            url: "scylladb://localhost:9042/ks".to_string(),
+            session: None,
+        };
+        assert_eq!(conn.url(), "scylladb://localhost:9042/ks");
+        assert!(format!("{conn:?}").contains("Connection"));
+        assert!(!conn.is_healthy().await);
+        conn.close().await?;
+
+        let stmt = Statement::new("SELECT * FROM ks.t WHERE id = ?", ResultSchema::empty());
+        assert!(matches!(
+            conn.prepare("SELECT 1").await.map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.execute_refs("INSERT INTO t (id) VALUES (1)", &[])
+                .await
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_refs("SELECT 1", &[])
+                .await
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.execute_prepared_refs(&stmt, &[])
+                .await
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_prepared_refs(&stmt, &[])
+                .await
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.metadata().await.map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Connection(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_scylla_db_errors() {
+        use scylla::errors::{OperationType, WriteType};
+        use scylla::statement::Consistency;
+
+        let retryable_cases = [
+            (DbError::Overloaded, "OVERLOADED"),
+            (DbError::IsBootstrapping, "IS_BOOTSTRAPPING"),
+            (
+                DbError::Unavailable {
+                    consistency: Consistency::Quorum,
+                    required: 2,
+                    alive: 1,
+                },
+                "UNAVAILABLE",
+            ),
+            (
+                DbError::WriteTimeout {
+                    consistency: Consistency::Quorum,
+                    received: 1,
+                    required: 2,
+                    write_type: WriteType::Simple,
+                },
+                "WRITE_TIMEOUT",
+            ),
+            (
+                DbError::ReadTimeout {
+                    consistency: Consistency::Quorum,
+                    received: 1,
+                    required: 2,
+                    data_present: false,
+                },
+                "READ_TIMEOUT",
+            ),
+            (
+                DbError::RateLimitReached {
+                    op_type: OperationType::Write,
+                    rejected_by_coordinator: true,
+                },
+                "RATE_LIMIT_REACHED",
+            ),
+        ];
+        for (db_err, expected_code) in retryable_cases {
+            let mapped = map_db_error(&db_err, "transient detail");
+            assert!(
+                mapped.is_retryable(),
+                "expected retryable for {expected_code}"
+            );
+            assert_eq!(mapped.sqlstate(), Some(expected_code));
+            assert!(mapped.to_string().contains("transient detail"));
+        }
+    }
+
+    #[test]
+    fn test_map_scylla_non_retryable_db_errors() {
+        use scylla::errors::WriteType;
+        use scylla::statement::Consistency;
+
+        let non_retryable_cases = [
+            (DbError::ServerError, "SERVER_ERROR"),
+            (DbError::ProtocolError, "PROTOCOL_ERROR"),
+            (DbError::AuthenticationError, "AUTHENTICATION_ERROR"),
+            (DbError::TruncateError, "TRUNCATE_ERROR"),
+            (DbError::SyntaxError, "SYNTAX_ERROR"),
+            (DbError::Unauthorized, "UNAUTHORIZED"),
+            (DbError::Invalid, "INVALID"),
+            (DbError::ConfigError, "CONFIG_ERROR"),
+            (
+                DbError::AlreadyExists {
+                    keyspace: "ks".to_string(),
+                    table: "t".to_string(),
+                },
+                "ALREADY_EXISTS",
+            ),
+            (
+                DbError::Unprepared {
+                    statement_id: vec![1].into(),
+                },
+                "UNPREPARED",
+            ),
+            (
+                DbError::FunctionFailure {
+                    keyspace: "ks".to_string(),
+                    function: "f".to_string(),
+                    arg_types: vec![],
+                },
+                "FUNCTION_FAILURE",
+            ),
+            (
+                DbError::ReadFailure {
+                    consistency: Consistency::One,
+                    received: 0,
+                    required: 1,
+                    numfailures: 1,
+                    data_present: false,
+                },
+                "READ_FAILURE",
+            ),
+            (
+                DbError::WriteFailure {
+                    consistency: Consistency::One,
+                    received: 0,
+                    required: 1,
+                    numfailures: 1,
+                    write_type: WriteType::Simple,
+                },
+                "WRITE_FAILURE",
+            ),
+            (DbError::Other(0x9999), "DB_ERROR"),
+        ];
+        for (db_err, expected_code) in non_retryable_cases {
+            let mapped = map_db_error(&db_err, "");
+            assert!(
+                !mapped.is_retryable(),
+                "expected non-retryable for {expected_code}"
+            );
+            assert_eq!(mapped.sqlstate(), Some(expected_code));
+        }
+    }
+
+    #[test]
+    fn test_map_scylla_wrapper_errors() {
+        use rsql_driver::ErrorKind;
+        use scylla::errors::{BadKeyspaceName, ConnectionPoolError};
+        use scylla::serialize::SerializationError;
+        use std::time::Duration;
+
+        let attempt_db = RequestAttemptError::DbError(DbError::SyntaxError, "bad cql".to_string());
+        assert_eq!(
+            map_request_attempt_error(&attempt_db).sqlstate(),
+            Some("SYNTAX_ERROR")
+        );
+        assert!(matches!(
+            map_request_attempt_error(&RequestAttemptError::UnableToAllocStreamId).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_request_attempt_error(&RequestAttemptError::SerializationError(
+                SerializationError::new(std::io::Error::other("ser"))
+            ))
+            .kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_request_attempt_error(&RequestAttemptError::NonfinishedPagingState).kind(),
+            ErrorKind::IoError(_)
+        ));
+        assert!(matches!(
+            map_request_error(&RequestError::EmptyPlan).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_request_error(&RequestError::RequestTimeout(Duration::from_secs(1))).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert_eq!(
+            map_prepare_error(&PrepareError::AllAttemptsFailed {
+                first_attempt: attempt_db
+            })
+            .sqlstate(),
+            Some("SYNTAX_ERROR")
+        );
+        assert!(matches!(
+            map_prepare_error(&PrepareError::ConnectionPoolError(
+                ConnectionPoolError::Initializing
+            ))
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_prepare_error(&PrepareError::PreparedStatementIdsMismatch).kind(),
+            ErrorKind::IoError(_)
+        ));
+        assert!(matches!(
+            map_use_keyspace_error(&UseKeyspaceError::BadKeyspaceName(BadKeyspaceName::Empty))
+                .kind(),
+            ErrorKind::Query { .. }
+        ));
+        assert!(matches!(
+            map_use_keyspace_error(&UseKeyspaceError::RequestError(
+                RequestAttemptError::UnableToAllocStreamId
+            ))
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_use_keyspace_error(&UseKeyspaceError::RequestTimeout(Duration::from_secs(1)))
+                .kind(),
+            ErrorKind::Connection(_)
+        ));
+    }
+
+    #[test]
+    fn test_map_scylla_execution_errors() {
+        use rsql_driver::ErrorKind;
+        use scylla::errors::{BadKeyspaceName, BadQuery};
+
+        assert!(matches!(
+            map_execution_error(&ExecutionError::EmptyPlan).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_execution_error(&ExecutionError::LastAttemptError(
+                RequestAttemptError::UnableToAllocStreamId
+            ))
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_execution_error(&ExecutionError::PrepareError(
+                PrepareError::PreparedStatementIdsMismatch
+            ))
+            .kind(),
+            ErrorKind::IoError(_)
+        ));
+        assert!(matches!(
+            map_execution_error(&ExecutionError::UseKeyspaceError(
+                UseKeyspaceError::BadKeyspaceName(BadKeyspaceName::Empty)
+            ))
+            .kind(),
+            ErrorKind::Query { .. }
+        ));
+        assert!(matches!(
+            map_execution_error(&ExecutionError::BadQuery(BadQuery::ValuesTooLongForKey(
+                1, 0
+            )))
+            .kind(),
+            ErrorKind::Query { .. }
+        ));
+    }
+
+    #[test]
+    fn test_map_scylla_pager_and_session_errors() {
+        use rsql_driver::ErrorKind;
+        use scylla::errors::BadKeyspaceName;
+        use scylla::serialize::SerializationError;
+        use std::time::Duration;
+
+        let attempt_db = RequestAttemptError::DbError(DbError::SyntaxError, "bad cql".to_string());
+        assert!(matches!(
+            map_next_page_error(&NextPageError::RequestFailure(RequestError::EmptyPlan)).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_pager_execution_error(&PagerExecutionError::NextPageError(
+                NextPageError::RequestFailure(RequestError::LastAttemptError(attempt_db))
+            ))
+            .sqlstate(),
+            Some("SYNTAX_ERROR")
+        ));
+        assert!(matches!(
+            map_pager_execution_error(&PagerExecutionError::PrepareError(
+                PrepareError::PreparedStatementIdsMismatch
+            ))
+            .kind(),
+            ErrorKind::IoError(_)
+        ));
+        assert!(matches!(
+            map_pager_execution_error(&PagerExecutionError::UseKeyspaceError(
+                UseKeyspaceError::RequestTimeout(Duration::from_secs(1))
+            ))
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_pager_execution_error(&PagerExecutionError::SerializationError(
+                SerializationError::new(std::io::Error::other("ser"))
+            ))
+            .kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_next_row_error(&NextRowError::NextPageError(NextPageError::RequestFailure(
+                RequestError::RequestTimeout(Duration::from_secs(2))
+            )))
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_new_session_error(&NewSessionError::EmptyKnownNodesList).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_new_session_error(&NewSessionError::UseKeyspaceError(
+                UseKeyspaceError::BadKeyspaceName(BadKeyspaceName::Empty)
+            ))
+            .kind(),
+            ErrorKind::Query { .. }
+        ));
+        assert!(matches!(
+            map_new_session_error(&NewSessionError::IllegalConfig("bad".into())).kind(),
+            ErrorKind::InvalidUrl(_)
+        ));
     }
 }

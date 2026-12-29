@@ -3,14 +3,15 @@ use crate::results::{SqlServerColKind, SqlServerQueryResult, tiberius_to_data_ty
 use file_type::FileType;
 use futures_util::TryStreamExt;
 use rsql_driver::{
-    BoxFuture, ColumnInfo, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema,
-    Statement, Transaction, TypedConnection, TypedDriver, TypedTransaction, ValueRef,
-    convert_to_at_placeholders, validate_savepoint_name,
+    BoxFuture, ColumnInfo, DataType, DynConnectionRef, DynTransaction, Error, Metadata, Result,
+    ResultSchema, Statement, StatementCache, Transaction, TypedConnection, TypedDriver,
+    TypedTransaction, ValueRef, convert_to_at_placeholders, may_invalidate_schema,
+    validate_savepoint_name,
 };
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query};
+use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Query, QueryItem};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use url::Url;
@@ -41,7 +42,8 @@ rsql_driver::impl_dyn_driver!(Driver);
 #[derive(Debug)]
 pub struct Connection {
     url: String,
-    client: Client<Compat<TcpStream>>,
+    client: Option<Client<Compat<TcpStream>>>,
+    statement_cache: StatementCache<String, Arc<ResultSchema>>,
     dirty: bool,
 }
 
@@ -150,6 +152,7 @@ impl TypedTransaction for SqlServerTransaction<'_> {
         't: 'p,
     {
         validate_savepoint_name(name)?;
+        self.connection.statement_cache.clear();
         self.connection
             .exec_simple(&format!("ROLLBACK TRANSACTION {name}"))
             .await
@@ -157,6 +160,7 @@ impl TypedTransaction for SqlServerTransaction<'_> {
 
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
+        self.connection.statement_cache.clear();
         if let Err(err) = self.connection.exec_simple("COMMIT TRANSACTION").await {
             self.connection.dirty = true;
             return Err(err);
@@ -166,6 +170,7 @@ impl TypedTransaction for SqlServerTransaction<'_> {
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
+        self.connection.statement_cache.clear();
         if let Err(err) = self
             .connection
             .exec_simple("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
@@ -273,31 +278,41 @@ impl Connection {
             config.application_name(name);
         }
 
-        let tcp = TcpStream::connect(config.get_addr()).await?;
-        tcp.set_nodelay(true)?;
+        let tcp = TcpStream::connect(config.get_addr())
+            .await
+            .map_err(|error| Error::connection(error.to_string()))?;
+        tcp.set_nodelay(true)
+            .map_err(|error| Error::connection(error.to_string()))?;
 
         let client = Client::connect(config, tcp.compat_write())
             .await
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(|error| map_tiberius_error(&error))?;
         let connection = Self {
             url: url.to_string(),
-            client,
+            client: Some(client),
+            statement_cache: StatementCache::default(),
             dirty: false,
         };
 
         Ok(connection)
     }
 
+    fn client_mut(&mut self) -> Result<&mut Client<Compat<TcpStream>>> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| Error::connection("SQL Server connection is closed"))
+    }
+
     async fn exec_simple(&mut self, sql: &str) -> Result<()> {
-        let mut stream = self
-            .client
+        let client = self.client_mut()?;
+        let mut stream = client
             .simple_query(sql)
             .await
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(|error| map_tiberius_error(&error))?;
         while stream
             .try_next()
             .await
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(|error| map_tiberius_error(&error))?
             .is_some()
         {}
         Ok(())
@@ -313,6 +328,110 @@ impl Connection {
             connection: self,
             finished: false,
         })
+    }
+
+    async fn execute_at_sql<'p>(
+        &mut self,
+        at_sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64> {
+        if may_invalidate_schema(at_sql) {
+            self.statement_cache.clear();
+        }
+        let mut query = Query::new(at_sql);
+        for value in params {
+            bind_tiberius_value(&mut query, value)?;
+        }
+        let client = self.client_mut()?;
+        let result = query
+            .execute(client)
+            .await
+            .map_err(|error| map_tiberius_error(&error))?;
+        Ok(result.rows_affected().first().copied().unwrap_or_default())
+    }
+
+    async fn query_at_sql<'c, 'p>(
+        &'c mut self,
+        at_sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<SqlServerQueryResult<'c>> {
+        let invalidates = may_invalidate_schema(at_sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
+        let mut query = Query::new(at_sql);
+        for value in params {
+            bind_tiberius_value(&mut query, value)?;
+        }
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| Error::connection("SQL Server connection is closed"))?;
+        let cache = &mut self.statement_cache;
+        let mut query_stream = query
+            .query(client)
+            .await
+            .map_err(|error| map_tiberius_error(&error))?;
+
+        let (schema, col_kinds) = match query_stream
+            .columns()
+            .await
+            .map_err(|error| map_tiberius_error(&error))?
+        {
+            Some(columns) => {
+                let mut col_infos = Vec::with_capacity(columns.len());
+                let mut kinds = Vec::with_capacity(columns.len());
+                for col in columns {
+                    let col_type = col.column_type();
+                    col_infos.push(ColumnInfo::with_type(
+                        col.name(),
+                        tiberius_to_data_type(col_type),
+                        format!("{col_type:?}"),
+                        None,
+                    ));
+                    kinds.push(SqlServerColKind::from_column_type(col_type));
+                }
+                let schema = ResultSchema::new(col_infos);
+                let kinds: Arc<[SqlServerColKind]> = Arc::from(kinds);
+                if !invalidates && !schema.is_empty() {
+                    cache.insert(at_sql.to_string(), Arc::clone(&schema));
+                }
+                (schema, kinds)
+            }
+            None => (ResultSchema::empty(), Arc::from([])),
+        };
+
+        Ok(SqlServerQueryResult::new(schema, col_kinds, query_stream))
+    }
+
+    async fn describe_first_result_set(&mut self, at_sql: &str) -> Result<Arc<ResultSchema>> {
+        let client = self.client_mut()?;
+        let mut query = Query::new("EXEC sp_describe_first_result_set @tsql = @P1");
+        query.bind(at_sql);
+        let mut stream = match query.query(client).await {
+            Ok(stream) => stream,
+            Err(tiberius::error::Error::Server(_)) => return Ok(ResultSchema::empty()),
+            Err(error) => return Err(map_tiberius_error(&error)),
+        };
+        let mut cols = Vec::new();
+        while let Some(item) = match stream.try_next().await {
+            Ok(item) => item,
+            Err(tiberius::error::Error::Server(_)) => return Ok(ResultSchema::empty()),
+            Err(error) => return Err(map_tiberius_error(&error)),
+        } {
+            if let QueryItem::Row(row) = item {
+                let is_hidden: bool = row.try_get("is_hidden").ok().flatten().unwrap_or(false);
+                if is_hidden {
+                    continue;
+                }
+                let name: &str = row.try_get("name").ok().flatten().unwrap_or("");
+                let nullable: Option<bool> = row.try_get("is_nullable").ok().flatten();
+                let type_name: &str = row.try_get("system_type_name").ok().flatten().unwrap_or("");
+                let data_type = sqlserver_type_name_to_data_type(type_name);
+                cols.push(ColumnInfo::with_type(name, data_type, type_name, nullable));
+            }
+        }
+        Ok(ResultSchema::new(cols))
     }
 }
 
@@ -386,17 +505,8 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let sql = convert_to_at_placeholders(sql);
-        let mut query = Query::new(sql);
-        for value in params {
-            bind_tiberius_value(&mut query, value)?;
-        }
-        let result = query
-            .execute(&mut self.client)
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
-        let rows = result.rows_affected().first().copied().unwrap_or_default();
-        Ok(rows)
+        let rewritten = convert_to_at_placeholders(sql);
+        self.execute_at_sql(rewritten.as_ref(), params).await
     }
 
     async fn query_refs<'c, 'p>(
@@ -407,40 +517,95 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let sql = convert_to_at_placeholders(sql);
-        let mut query = Query::new(sql);
-        for value in params {
-            bind_tiberius_value(&mut query, value)?;
+        let rewritten = convert_to_at_placeholders(sql);
+        self.query_at_sql(rewritten.as_ref(), params).await
+    }
+
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        let rewritten = convert_to_at_placeholders(sql);
+        if let Some(cached) = self.statement_cache.get(rewritten.as_ref()) {
+            return Ok(Statement::with_rewritten_sql(
+                sql,
+                rewritten.as_ref(),
+                Arc::clone(cached),
+            ));
         }
-        let mut query_stream = query
-            .query(&mut self.client)
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
 
-        let (schema, col_kinds) = match query_stream
-            .columns()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?
-        {
-            Some(columns) => {
-                let mut col_infos = Vec::with_capacity(columns.len());
-                let mut kinds = Vec::with_capacity(columns.len());
-                for col in columns {
-                    let col_type = col.column_type();
-                    col_infos.push(ColumnInfo::with_type(
-                        col.name(),
-                        tiberius_to_data_type(col_type),
-                        format!("{col_type:?}"),
-                        None,
-                    ));
-                    kinds.push(SqlServerColKind::from_column_type(col_type));
-                }
-                (ResultSchema::new(col_infos), Arc::from(kinds))
-            }
-            None => (ResultSchema::empty(), Arc::from([])),
+        let invalidates = may_invalidate_schema(rewritten.as_ref());
+        if invalidates {
+            self.statement_cache.clear();
+        }
+        let schema = self.describe_first_result_set(rewritten.as_ref()).await?;
+        if !schema.is_empty() && !invalidates {
+            self.statement_cache
+                .insert(rewritten.as_ref().to_string(), Arc::clone(&schema));
+        }
+        Ok(Statement::with_rewritten_sql(
+            sql,
+            rewritten.as_ref(),
+            schema,
+        ))
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.execute_at_sql(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.query_at_sql(stmt.effective_sql(), params).await
+    }
+
+    async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.statement_cache.clear();
+        self.exec_simple(sql).await?;
+        Ok(0)
+    }
+
+    async fn is_healthy(&mut self) -> bool {
+        let Some(client) = self.client.as_mut() else {
+            return false;
         };
+        let Ok(mut stream) = client.simple_query("SELECT 1").await else {
+            return false;
+        };
+        loop {
+            match stream.try_next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
 
-        Ok(SqlServerQueryResult::new(schema, col_kinds, query_stream))
+    async fn close(&mut self) -> Result<()> {
+        self.statement_cache.clear();
+        if let Some(client) = self.client.take() {
+            client
+                .close()
+                .await
+                .map_err(|error| map_tiberius_error(&error))?;
+        }
+        Ok(())
     }
 
     fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
@@ -459,6 +624,7 @@ impl TypedConnection for Connection {
     }
 
     async fn reset(&mut self) -> Result<()> {
+        self.statement_cache.clear();
         self.exec_simple("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
             .await?;
         self.dirty = false;
@@ -472,6 +638,68 @@ impl TypedConnection for Connection {
 
     fn dialect(&self) -> Box<dyn Dialect> {
         Box::new(MsSqlDialect {})
+    }
+}
+
+pub(crate) fn map_sqlserver_error_code(code: u32, message: &str) -> Error {
+    // SQL Server deadlock (1205), lock timeout (1222), and Azure SQL transient error codes.
+    let retryable = matches!(
+        code,
+        1205 | 1222 | 10928 | 10929 | 40197 | 40501 | 40613 | 49918 | 49919 | 49920
+    );
+    Error::query_with_state(message.to_string(), Some(code.to_string()), retryable)
+}
+
+#[cfg_attr(
+    not(windows),
+    expect(
+        clippy::match_wildcard_for_single_variants,
+        reason = "tiberius enables additional error variants on Windows with winauth"
+    )
+)]
+pub(crate) fn map_tiberius_error(error: &tiberius::error::Error) -> Error {
+    match error {
+        tiberius::error::Error::Server(token) => {
+            map_sqlserver_error_code(token.code(), token.message())
+        }
+        tiberius::error::Error::Io { .. }
+        | tiberius::error::Error::Tls(_)
+        | tiberius::error::Error::Protocol(_)
+        | tiberius::error::Error::Routing { .. } => Error::connection(error.to_string()),
+        tiberius::error::Error::Conversion(_)
+        | tiberius::error::Error::Utf8
+        | tiberius::error::Error::Utf16
+        | tiberius::error::Error::ParseInt(_)
+        | tiberius::error::Error::Encoding(_) => Error::decode(error.to_string()),
+        _ => Error::io(error.to_string()),
+    }
+}
+
+fn sqlserver_type_name_to_data_type(type_name: &str) -> DataType {
+    let base = type_name
+        .split('(')
+        .next()
+        .unwrap_or(type_name)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "bit" => DataType::Bool,
+        "tinyint" => DataType::U8,
+        "smallint" => DataType::I16,
+        "int" => DataType::I32,
+        "bigint" => DataType::I64,
+        "real" => DataType::F32,
+        "float" | "money" | "smallmoney" => DataType::F64,
+        "decimal" | "numeric" => DataType::Decimal,
+        "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext" | "xml" | "sysname" => {
+            DataType::Str
+        }
+        "binary" | "varbinary" | "image" | "timestamp" | "rowversion" => DataType::Bytes,
+        "uniqueidentifier" => DataType::Uuid,
+        "date" => DataType::Date,
+        "time" => DataType::Time,
+        "datetime" | "smalldatetime" | "datetime2" | "datetimeoffset" => DataType::DateTime,
+        _ => DataType::Unknown,
     }
 }
 
@@ -788,7 +1016,7 @@ mod tests {
             TypedDriver::connect(&driver, &url1)
                 .await
                 .map_err(Error::into_kind),
-            Err(ErrorKind::IoError(_))
+            Err(ErrorKind::Connection(_))
         ));
 
         let url2 = format!(
@@ -796,16 +1024,171 @@ mod tests {
         );
         assert!(matches!(
             Connection::new(&url2, None).await.map_err(Error::into_kind),
-            Err(ErrorKind::IoError(_))
+            Err(ErrorKind::Connection(_))
         ));
 
         let url3 = format!("sqlserver://127.0.0.1:{port}");
         assert!(matches!(
             Connection::new(&url3, None).await.map_err(Error::into_kind),
-            Err(ErrorKind::IoError(_))
+            Err(ErrorKind::Connection(_))
         ));
 
         drop(accept_task.await);
+        Ok(())
+    }
+
+    #[test]
+    fn test_map_tiberius_error_variants() {
+        for code in [
+            1205, 1222, 10928, 10929, 40197, 40501, 40613, 49918, 49919, 49920,
+        ] {
+            let err = map_sqlserver_error_code(code, "transient");
+            assert!(err.is_retryable(), "code {code} should be retryable");
+            assert_eq!(err.sqlstate(), Some(code.to_string()).as_deref());
+        }
+        let non_retryable = map_sqlserver_error_code(2627, "duplicate key");
+        assert!(!non_retryable.is_retryable());
+        assert_eq!(non_retryable.sqlstate(), Some("2627"));
+
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Io {
+                kind: std::io::ErrorKind::ConnectionReset,
+                message: "reset".to_string(),
+            })
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Tls("bad cert".to_string())).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Protocol("bad tds".into())).kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Routing {
+                host: "db2".to_string(),
+                port: 1433,
+            })
+            .kind(),
+            ErrorKind::Connection(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Conversion("bad conv".into())).kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Utf8).kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Utf16).kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::Encoding("bad enc".into())).kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_tiberius_error(&tiberius::error::Error::BulkInput("bad bulk".into())).kind(),
+            ErrorKind::IoError(_)
+        ));
+    }
+
+    #[test]
+    fn test_sqlserver_type_name_to_data_type() {
+        assert_eq!(sqlserver_type_name_to_data_type("bit"), DataType::Bool);
+        assert_eq!(sqlserver_type_name_to_data_type("tinyint"), DataType::U8);
+        assert_eq!(sqlserver_type_name_to_data_type("smallint"), DataType::I16);
+        assert_eq!(sqlserver_type_name_to_data_type("int"), DataType::I32);
+        assert_eq!(sqlserver_type_name_to_data_type("bigint"), DataType::I64);
+        assert_eq!(sqlserver_type_name_to_data_type("real"), DataType::F32);
+        assert_eq!(sqlserver_type_name_to_data_type("float"), DataType::F64);
+        assert_eq!(
+            sqlserver_type_name_to_data_type("decimal(18,2)"),
+            DataType::Decimal
+        );
+        assert_eq!(
+            sqlserver_type_name_to_data_type("nvarchar(100)"),
+            DataType::Str
+        );
+        assert_eq!(
+            sqlserver_type_name_to_data_type("varbinary(max)"),
+            DataType::Bytes
+        );
+        assert_eq!(
+            sqlserver_type_name_to_data_type("uniqueidentifier"),
+            DataType::Uuid
+        );
+        assert_eq!(sqlserver_type_name_to_data_type("date"), DataType::Date);
+        assert_eq!(sqlserver_type_name_to_data_type("time(7)"), DataType::Time);
+        assert_eq!(
+            sqlserver_type_name_to_data_type("datetimeoffset(7)"),
+            DataType::DateTime
+        );
+        assert_eq!(
+            sqlserver_type_name_to_data_type("sql_variant"),
+            DataType::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn test_closed_connection_and_cached_prepare() -> Result<()> {
+        let mut conn = Connection {
+            url: "sqlserver://localhost:1433/db".to_string(),
+            client: None,
+            statement_cache: StatementCache::default(),
+            dirty: false,
+        };
+        assert_eq!(conn.url(), "sqlserver://localhost:1433/db");
+        assert!(!conn.is_healthy().await);
+        conn.close().await?;
+
+        // Cached prepare returns schema without hitting server.
+        conn.statement_cache.insert(
+            "SELECT id FROM t WHERE id = @P1".to_string(),
+            ResultSchema::from_names(["id"]),
+        );
+        let stmt = conn.prepare("SELECT id FROM t WHERE id = ?").await?;
+        assert_eq!(stmt.effective_sql(), "SELECT id FROM t WHERE id = @P1");
+        assert_eq!(stmt.schema().len(), 1);
+
+        // Uncached prepare and execution on closed connection return Connection error.
+        assert!(matches!(
+            conn.prepare("SELECT 1").await.map_err(Error::into_kind),
+            Err(ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.execute_refs("INSERT INTO t VALUES (?)", &[ValueRef::I32(1)])
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_refs("SELECT 1", &[])
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.execute_prepared_refs(&stmt, &[ValueRef::I32(1)])
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.query_prepared_refs(&stmt, &[ValueRef::I32(1)])
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::Connection(_))
+        ));
+        assert!(matches!(
+            conn.execute_batch("SELECT 1")
+                .await
+                .map_err(Error::into_kind),
+            Err(ErrorKind::Connection(_))
+        ));
         Ok(())
     }
 }

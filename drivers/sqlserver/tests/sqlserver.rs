@@ -151,7 +151,11 @@ async fn test_sqlserver_tx_commit_and_savepoint(
 async fn test_typed_connection_and_params(database_url: &str) -> anyhow::Result<()> {
     use rsql_driver::{TypedConnection, TypedDriver, TypedQueryResult, ValueRef};
 
-    let mut typed_conn = TypedDriver::connect(&rsql_driver_sqlserver::Driver, database_url).await?;
+    let url_with_app = format!("{database_url}&application_name=rsql-test");
+    let mut typed_conn =
+        TypedDriver::connect(&rsql_driver_sqlserver::Driver, &url_with_app).await?;
+    assert!(typed_conn.is_healthy().await);
+
     let affected = typed_conn
         .execute_refs(
             "INSERT INTO person (id, name) VALUES (@P1, @P2)",
@@ -174,6 +178,17 @@ async fn test_typed_connection_and_params(database_url: &str) -> anyhow::Result<
     assert!(qr.next().await?.is_none());
     drop(qr);
 
+    exercise_sqlserver_prepared_and_batch(&mut typed_conn).await?;
+    exercise_sqlserver_error_and_close_paths(&mut typed_conn).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_sqlserver_error_and_close_paths(
+    typed_conn: &mut rsql_driver_sqlserver::Connection,
+) -> anyhow::Result<()> {
+    use rsql_driver::TypedConnection;
+
     assert!(
         typed_conn
             .execute_refs("INVALID SQL SYNTAX", &[])
@@ -187,6 +202,107 @@ async fn test_typed_connection_and_params(database_url: &str) -> anyhow::Result<
             .is_err()
     );
     typed_conn.close().await?;
+    assert!(!typed_conn.is_healthy().await);
+    assert!(typed_conn.execute_refs("SELECT 1", &[]).await.is_err());
+    assert!(typed_conn.query_refs("SELECT 1", &[]).await.is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_sqlserver_prepared_and_batch(
+    typed_conn: &mut rsql_driver_sqlserver::Connection,
+) -> anyhow::Result<()> {
+    use rsql_driver::{TypedConnection, ValueRef};
+
+    // First prepare on an uncached SQL string calls sp_describe_first_result_set;
+    // second hits statement_cache.
+    let sel_stmt = typed_conn
+        .prepare("SELECT name, id FROM person WHERE id = ?")
+        .await?;
+    assert_eq!(
+        sel_stmt.schema().column_names().collect::<Vec<_>>(),
+        ["name", "id"]
+    );
+    let sel_cached = typed_conn
+        .prepare("SELECT name, id FROM person WHERE id = ?")
+        .await?;
+    assert_eq!(sel_cached.schema().len(), 2);
+
+    let ins_stmt = typed_conn
+        .prepare("INSERT INTO person (id, name) VALUES (?, ?)")
+        .await?;
+    assert_eq!(
+        typed_conn
+            .execute_prepared_refs(&ins_stmt, &[ValueRef::I32(3), ValueRef::Str("baz")])
+            .await?,
+        1
+    );
+
+    let mut pqr = typed_conn
+        .query_prepared_refs(&sel_stmt, &[ValueRef::I32(3)])
+        .await?;
+    let prow = pqr.next().await?.ok_or_else(|| anyhow::anyhow!("prow"))?;
+    assert_eq!(prow.get_str(0)?, Some("baz"));
+    assert_eq!(prow.get_i32(1)?, Some(3));
+    assert!(pqr.next().await?.is_none());
+    drop(pqr);
+
+    exercise_sqlserver_stream_and_ddl(typed_conn).await
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_sqlserver_stream_and_ddl(
+    typed_conn: &mut rsql_driver_sqlserver::Connection,
+) -> anyhow::Result<()> {
+    use rsql_driver::{QueryResult, TypedConnection};
+
+    // Mid-stream runtime error exercises SqlServerQueryResult error mapping.
+    let mut saw_stream_err = false;
+    match typed_conn
+        .query_refs(
+            "SELECT CASE WHEN id = 3 THEN 1 / 0 ELSE id END FROM person",
+            &[],
+        )
+        .await
+    {
+        Ok(mut div0) => loop {
+            match div0.next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_stream_err = true;
+                    break;
+                }
+            }
+        },
+        Err(_) => saw_stream_err = true,
+    }
+    assert!(saw_stream_err);
+
+    // Server error during sp_describe_first_result_set falls back to an empty schema.
+    let missing_stmt = typed_conn
+        .prepare("SELECT * FROM nonexistent_sqlserver_tbl")
+        .await?;
+    assert!(missing_stmt.schema().is_empty());
+
+    // DDL via query_refs clears statement_cache and produces an empty schema.
+    let mut ddl_qr = typed_conn
+        .query_refs("CREATE TABLE sqlsrv_qddl (id INT)", &[])
+        .await?;
+    assert!(ddl_qr.schema().is_empty());
+    assert!(ddl_qr.next().await?.is_none());
+    drop(ddl_qr);
+
+    let _ = typed_conn
+        .execute_refs("DROP TABLE sqlsrv_qddl", &[])
+        .await?;
+    let _ = typed_conn.execute_batch("SELECT 1; SELECT 2;").await?;
+    assert!(
+        typed_conn
+            .execute_batch("INVALID SQL SYNTAX")
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
