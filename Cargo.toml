@@ -28,7 +28,7 @@ edition = "2024"
 keywords = ["database", "mysql", "postgresql", "sql", "sqlite"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/theseus-rs/rsql"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 version = "0.21.0"
 
 [workspace.dependencies]
@@ -192,6 +192,7 @@ missing_inline_in_public_items = "allow" # Adding `#[inline]` to every public fu
 missing_trait_methods = "allow" # Traits like `Connection` and `Driver` provide default methods so implementations need not repeat them
 module_name_repetitions = "allow" # Repeating module names in re-exported types (e.g. `driver::DriverManager`) is clearer at the crate root
 multiple_crate_versions = "allow" # Transitive dependencies pull in duplicate versions (allowed in `cargo-deny`), and this lint hangs on the workspace graph
+must_use_without_reason = "allow" # Standard `#[must_use]` annotations on getters and constructors are clear without redundant reason strings
 needless_raw_strings = "allow" # Raw strings (e.g. `indoc! { r"..." }`) are used consistently across multi-line SQL queries
 non_ascii_literal = "allow" # Non-ASCII literals are needed for Unicode table borders, box drawing, and i18n/Unicode tests
 option_if_let_else = "allow" # `if let ... else ...` is often more readable and borrow-checker friendly than `Option::map_or_else`

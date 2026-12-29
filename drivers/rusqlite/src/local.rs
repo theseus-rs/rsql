@@ -265,10 +265,25 @@ impl<'s> LocalQueryResult<'s> {
     }
 }
 
+enum LocalStmtInner<'c> {
+    Cached(rusqlite::CachedStatement<'c>),
+    Uncached(rusqlite::Statement<'c>),
+}
+
+impl<'c> LocalStmtInner<'c> {
+    #[inline]
+    fn as_stmt_mut(&mut self) -> &mut rusqlite::Statement<'c> {
+        match self {
+            Self::Cached(stmt) => stmt,
+            Self::Uncached(stmt) => stmt,
+        }
+    }
+}
+
 /// Prepared local `rusqlite` statement with cached [`ResultSchema`] for zero-overhead repeated
 /// synchronous execution.
 pub struct LocalStatement<'c> {
-    stmt: rusqlite::CachedStatement<'c>,
+    stmt: LocalStmtInner<'c>,
     schema: Arc<ResultSchema>,
 }
 
@@ -296,6 +311,7 @@ impl LocalStatement<'_> {
         let refs = params.as_value_refs();
         let rows = self
             .stmt
+            .as_stmt_mut()
             .execute(rusqlite::params_from_iter(
                 refs.as_ref().iter().copied().map(LocalParam),
             ))
@@ -312,6 +328,7 @@ impl LocalStatement<'_> {
         let refs = params.as_value_refs();
         let rows = self
             .stmt
+            .as_stmt_mut()
             .query(rusqlite::params_from_iter(
                 refs.as_ref().iter().copied().map(LocalParam),
             ))
@@ -399,7 +416,8 @@ impl LocalConnection {
     #[inline]
     pub fn execute<P: Params>(&mut self, sql: &str, params: P) -> Result<u64> {
         let refs = params.as_value_refs();
-        let rows = if may_invalidate_schema(sql) {
+        let invalidates = !self.schema_cache.contains_key(sql) && may_invalidate_schema(sql);
+        let rows = if invalidates {
             self.schema_cache.clear();
             self.inner.flush_prepared_statement_cache();
             let mut stmt = self.inner.prepare(sql).map_err(map_rusqlite_error)?;
@@ -417,27 +435,54 @@ impl LocalConnection {
         Ok(rows as u64)
     }
 
-    /// Prepares (or reuses from SQLite's statement cache) a [`LocalStatement`] with cached schema.
+    /// Prepares (or reuses from `SQLite`'s statement cache) a [`LocalStatement`] with cached
+    /// schema.
+    ///
+    /// Statements that may alter schema or session state (see [`may_invalidate_schema`]) clear the
+    /// connection's schema and statement caches and are prepared uncached.
     ///
     /// # Errors
-    /// Returns an error if SQLite fails to prepare `sql`.
+    /// Returns an error if `SQLite` fails to prepare `sql`.
     #[inline]
     pub fn prepare(&mut self, sql: &str) -> Result<LocalStatement<'_>> {
+        if let Some(cached) = self.schema_cache.get(sql) {
+            let stmt = self.inner.prepare_cached(sql).map_err(map_rusqlite_error)?;
+            let schema = if schema_matches_stmt(cached, &stmt) {
+                Arc::clone(cached)
+            } else {
+                let built = build_schema(&stmt);
+                self.schema_cache
+                    .insert(sql.to_string(), Arc::clone(&built));
+                built
+            };
+            return Ok(LocalStatement {
+                stmt: LocalStmtInner::Cached(stmt),
+                schema,
+            });
+        }
+
+        if may_invalidate_schema(sql) {
+            self.schema_cache.clear();
+            self.inner.flush_prepared_statement_cache();
+            let stmt = self.inner.prepare(sql).map_err(map_rusqlite_error)?;
+            let schema = build_schema(&stmt);
+            return Ok(LocalStatement {
+                stmt: LocalStmtInner::Uncached(stmt),
+                schema,
+            });
+        }
+
         let stmt = self.inner.prepare_cached(sql).map_err(map_rusqlite_error)?;
-        let schema = if let Some(cached) = self.schema_cache.get(sql)
-            && schema_matches_stmt(cached, &stmt)
-        {
-            Arc::clone(cached)
-        } else {
-            let built = build_schema(&stmt);
-            if self.schema_cache.len() >= LOCAL_SCHEMA_CACHE_MAX {
-                self.schema_cache.clear();
-            }
-            self.schema_cache
-                .insert(sql.to_string(), Arc::clone(&built));
-            built
-        };
-        Ok(LocalStatement { stmt, schema })
+        let schema = build_schema(&stmt);
+        if self.schema_cache.len() >= LOCAL_SCHEMA_CACHE_MAX {
+            self.schema_cache.clear();
+        }
+        self.schema_cache
+            .insert(sql.to_string(), Arc::clone(&schema));
+        Ok(LocalStatement {
+            stmt: LocalStmtInner::Cached(stmt),
+            schema,
+        })
     }
 
     /// Executes `sql` with zero-copy `params` and invokes `f` for each zero-copy
@@ -510,7 +555,10 @@ impl LocalConnection {
     /// Returns an error if starting the transaction fails.
     pub fn begin(&mut self) -> Result<LocalTransaction<'_>> {
         let tx = self.inner.transaction().map_err(map_rusqlite_error)?;
-        Ok(LocalTransaction { tx })
+        Ok(LocalTransaction {
+            tx: Some(tx),
+            schema_cache: &mut self.schema_cache,
+        })
     }
 
     /// Closes this connection cleanly, returning any SQLite close error.
@@ -527,7 +575,8 @@ impl LocalConnection {
 /// Synchronous `SQLite` transaction wrapping `rusqlite::Transaction` with automatic rollback on
 /// [`Drop`].
 pub struct LocalTransaction<'c> {
-    tx: rusqlite::Transaction<'c>,
+    tx: Option<rusqlite::Transaction<'c>>,
+    schema_cache: &'c mut HashMap<String, Arc<ResultSchema>>,
 }
 
 impl fmt::Debug for LocalTransaction<'_> {
@@ -536,7 +585,22 @@ impl fmt::Debug for LocalTransaction<'_> {
     }
 }
 
+impl Drop for LocalTransaction<'_> {
+    fn drop(&mut self) {
+        self.schema_cache.clear();
+        if let Some(tx) = &self.tx {
+            tx.flush_prepared_statement_cache();
+        }
+    }
+}
+
 impl LocalTransaction<'_> {
+    fn tx_ref(&self) -> Result<&rusqlite::Transaction<'_>> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| Error::connection("local rusqlite transaction is already finished"))
+    }
+
     /// Executes a SQL statement with zero-copy `params` inside this transaction.
     ///
     /// # Errors
@@ -544,12 +608,26 @@ impl LocalTransaction<'_> {
     #[inline]
     pub fn execute<P: Params>(&mut self, sql: &str, params: P) -> Result<u64> {
         let refs = params.as_value_refs();
-        let mut stmt = self.tx.prepare_cached(sql).map_err(map_rusqlite_error)?;
-        let rows = stmt
-            .execute(rusqlite::params_from_iter(
+        let invalidates = !self.schema_cache.contains_key(sql) && may_invalidate_schema(sql);
+        let rows = if invalidates {
+            self.schema_cache.clear();
+            let tx = self.tx_ref()?;
+            tx.flush_prepared_statement_cache();
+            let mut stmt = tx.prepare(sql).map_err(map_rusqlite_error)?;
+            stmt.execute(rusqlite::params_from_iter(
                 refs.as_ref().iter().copied().map(LocalParam),
             ))
-            .map_err(map_rusqlite_error)?;
+            .map_err(map_rusqlite_error)?
+        } else {
+            let mut stmt = self
+                .tx_ref()?
+                .prepare_cached(sql)
+                .map_err(map_rusqlite_error)?;
+            stmt.execute(rusqlite::params_from_iter(
+                refs.as_ref().iter().copied().map(LocalParam),
+            ))
+            .map_err(map_rusqlite_error)?
+        };
         Ok(rows as u64)
     }
 
@@ -564,8 +642,21 @@ impl LocalTransaction<'_> {
         P: Params,
         F: FnMut(&LocalRusqliteRow<'_>) -> Result<()>,
     {
-        let mut stmt = self.tx.prepare_cached(sql).map_err(map_rusqlite_error)?;
-        let schema = build_schema(&stmt);
+        let invalidates = !self.schema_cache.contains_key(sql) && may_invalidate_schema(sql);
+        let mut stmt_inner = if invalidates {
+            self.schema_cache.clear();
+            let tx = self.tx_ref()?;
+            tx.flush_prepared_statement_cache();
+            LocalStmtInner::Uncached(tx.prepare(sql).map_err(map_rusqlite_error)?)
+        } else {
+            LocalStmtInner::Cached(
+                self.tx_ref()?
+                    .prepare_cached(sql)
+                    .map_err(map_rusqlite_error)?,
+            )
+        };
+        let stmt = stmt_inner.as_stmt_mut();
+        let schema = build_schema(stmt);
         let refs = params.as_value_refs();
         let mut rows = stmt
             .query(rusqlite::params_from_iter(
@@ -586,16 +677,28 @@ impl LocalTransaction<'_> {
     ///
     /// # Errors
     /// Returns an error if committing fails.
-    pub fn commit(self) -> Result<()> {
-        self.tx.commit().map_err(map_rusqlite_error)
+    pub fn commit(mut self) -> Result<()> {
+        self.schema_cache.clear();
+        let tx = self
+            .tx
+            .take()
+            .ok_or_else(|| Error::connection("local rusqlite transaction is already finished"))?;
+        tx.flush_prepared_statement_cache();
+        tx.commit().map_err(map_rusqlite_error)
     }
 
     /// Explicitly rolls back this transaction.
     ///
     /// # Errors
     /// Returns an error if rolling back fails.
-    pub fn rollback(self) -> Result<()> {
-        self.tx.rollback().map_err(map_rusqlite_error)
+    pub fn rollback(mut self) -> Result<()> {
+        self.schema_cache.clear();
+        let tx = self
+            .tx
+            .take()
+            .ok_or_else(|| Error::connection("local rusqlite transaction is already finished"))?;
+        tx.flush_prepared_statement_cache();
+        tx.rollback().map_err(map_rusqlite_error)
     }
 }
 
@@ -881,6 +984,70 @@ mod tests {
 
         let ids: Vec<(i64,)> = conn.query_all_as("SELECT id FROM items ORDER BY id", ())?;
         assert_eq!(ids, vec![(1,), (2,), (3,)]);
+
+        conn.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_connection_rollback_and_query_ddl_invalidation() -> Result<()> {
+        let mut conn = Driver.connect_local("rusqlite://")?;
+        conn.execute("CREATE TABLE rb_local (id INTEGER)", ())?;
+        conn.execute("INSERT INTO rb_local VALUES (1)", ())?;
+
+        // 1. Transactional DDL + ROLLBACK clears cached schema.
+        conn.execute("BEGIN", ())?;
+        conn.execute("ALTER TABLE rb_local ADD COLUMN extra TEXT", ())?;
+        let in_tx = conn.prepare("SELECT * FROM rb_local")?;
+        assert_eq!(in_tx.schema().len(), 2);
+        drop(in_tx);
+        conn.execute("ROLLBACK", ())?;
+        assert!(conn.schema_cache.is_empty());
+
+        let after_rb = conn.prepare("SELECT * FROM rb_local")?;
+        assert_eq!(
+            after_rb.schema().column_names().collect::<Vec<_>>(),
+            vec!["id"]
+        );
+        drop(after_rb);
+        assert_eq!(conn.schema_cache.len(), 1);
+
+        // 2. DDL / PRAGMA executed via prepare / query_each clears caches and is never cached.
+        conn.query_each(
+            "ALTER TABLE rb_local ADD COLUMN b TEXT DEFAULT 'ok'",
+            (),
+            |_| Ok(()),
+        )?;
+        assert!(conn.schema_cache.is_empty());
+
+        let mut after_ddl = conn.prepare("SELECT * FROM rb_local")?;
+        assert_eq!(
+            after_ddl.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "b"]
+        );
+        let rows: Vec<(i64, String)> = after_ddl.query(())?.fetch_all_as()?;
+        assert_eq!(rows, vec![(1, "ok".to_string())]);
+        drop(after_ddl);
+
+        let mut pragma_rows = 0usize;
+        conn.query_each("PRAGMA table_info(rb_local)", (), |_| {
+            pragma_rows += 1;
+            Ok(())
+        })?;
+        assert_eq!(pragma_rows, 2);
+        assert!(conn.schema_cache.is_empty());
+
+        // Direct prepare + execute on an invalidating DDL statement exercises LocalStmtInner::Uncached::execute
+        let mut ddl_stmt = conn.prepare("ALTER TABLE rb_local ADD COLUMN c INTEGER DEFAULT 0")?;
+        let _ = ddl_stmt.execute(())?;
+        drop(ddl_stmt);
+        assert!(conn.schema_cache.is_empty());
+        let with_c = conn.prepare("SELECT * FROM rb_local")?;
+        assert_eq!(
+            with_c.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "b", "c"]
+        );
+        drop(with_c);
 
         conn.close()?;
         Ok(())

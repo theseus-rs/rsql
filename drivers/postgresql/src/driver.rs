@@ -79,6 +79,7 @@ impl Drop for PostgreSqlTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            self.statement_cache.clear();
         }
     }
 }
@@ -111,15 +112,20 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
     where
         't: 'p,
     {
-        let invalidates = may_invalidate_schema(sql);
-        if invalidates {
-            self.statement_cache.clear();
-        }
         let rewritten = convert_to_numbered_placeholders(sql);
-        let sql_str = self.statement_cache.get(rewritten.as_ref()).map_or_else(
-            || AssertSqlSafe(rewritten.as_ref()).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) =
+            if let Some(cached) = self.statement_cache.get(rewritten.as_ref()) {
+                (cached.sql.clone(), false)
+            } else {
+                let invalidates = may_invalidate_schema(rewritten.as_ref());
+                if invalidates {
+                    self.statement_cache.clear();
+                }
+                (
+                    AssertSqlSafe(rewritten.as_ref()).into_sql_str(),
+                    invalidates,
+                )
+            };
         let args = bind_pg_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -146,15 +152,25 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
     {
         let rewritten = convert_to_numbered_placeholders(sql);
         let cached = self.statement_cache.get(rewritten.as_ref()).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (
                 entry.sql,
                 Some((entry.schema, entry.decoders, entry.has_extras)),
-            ),
-            None => (AssertSqlSafe(rewritten.as_ref()).into_sql_str(), None),
+                true,
+            )
+        } else {
+            let invalidates = may_invalidate_schema(rewritten.as_ref());
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (
+                AssertSqlSafe(rewritten.as_ref()).into_sql_str(),
+                None,
+                !invalidates,
+            )
         };
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta).await
+        query_on_conn(conn, sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
@@ -170,6 +186,10 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
             ));
         }
 
+        let invalidates = may_invalidate_schema(rewritten.as_ref());
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = AssertSqlSafe(rewritten.as_ref()).into_sql_str();
         let conn = self.conn_mut()?;
         let desc = conn
@@ -179,15 +199,21 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
         let (schema, decoders, has_extras) =
             build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
-        self.statement_cache.insert(
-            rewritten.as_ref().to_string(),
-            CachedPgStatement {
-                sql: sql_str,
-                schema: Arc::clone(&schema),
-                decoders,
-                has_extras,
-            },
-        );
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        } else {
+            self.statement_cache.insert(
+                rewritten.as_ref().to_string(),
+                CachedPgStatement {
+                    sql: sql_str,
+                    schema: Arc::clone(&schema),
+                    decoders,
+                    has_extras,
+                },
+            );
+        }
 
         Ok(Statement::with_rewritten_sql(
             sql,
@@ -205,14 +231,15 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
         't: 'p,
     {
         let effective = stmt.effective_sql();
-        let invalidates = may_invalidate_schema(effective);
-        if invalidates {
-            self.statement_cache.clear();
-        }
-        let sql_str = self.statement_cache.get(effective).map_or_else(
-            || AssertSqlSafe(effective).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) = if let Some(cached) = self.statement_cache.get(effective) {
+            (cached.sql.clone(), false)
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(effective).into_sql_str(), invalidates)
+        };
         let args = bind_pg_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -239,26 +266,36 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
     {
         let effective = stmt.effective_sql();
         let cached = self.statement_cache.get(effective).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (
                 entry.sql,
                 Some((entry.schema, entry.decoders, entry.has_extras)),
-            ),
-            None => (
-                AssertSqlSafe(effective).into_sql_str(),
-                if stmt.schema().is_empty() {
-                    None
-                } else {
-                    Some((Arc::clone(stmt.schema()), Arc::from([]), false))
-                },
-            ),
+                true,
+            )
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            let meta = if invalidates || stmt.schema().is_empty() {
+                None
+            } else {
+                Some((Arc::clone(stmt.schema()), Arc::from([]), false))
+            };
+            (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta).await
+        query_on_conn(conn, sql_str, params, meta, persistent).await
     }
 
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
         let tx = self.take_tx()?;
         if let Err(error) = tx.commit().await {
             *self.dirty = true;
@@ -269,6 +306,12 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
         let tx = self.take_tx()?;
         if let Err(error) = tx.rollback().await {
             *self.dirty = true;
@@ -283,9 +326,17 @@ async fn query_on_conn<'c>(
     sql: SqlStr,
     params: &[ValueRef<'_>],
     cached: Option<(Arc<ResultSchema>, Arc<[PgColKind]>, bool)>,
+    persistent: bool,
 ) -> Result<PostgreSqlQueryResult<'c>> {
     let args = bind_pg_params(params)?;
-    let mut stream = sqlx::query_with(sql, args).fetch(conn);
+    if !persistent {
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+    }
+    let mut stream = sqlx::query_with(sql, args)
+        .persistent(persistent)
+        .fetch(conn);
     if cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, decoders, has_extras)) = cached
     {
@@ -423,9 +474,10 @@ impl Connection {
         sql: SqlStr,
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[PgColKind]>, bool)>,
+        persistent: bool,
     ) -> Result<PostgreSqlQueryResult<'c>> {
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql, params, cached).await
+        query_on_conn(conn, sql, params, cached, persistent).await
     }
 }
 
@@ -444,15 +496,20 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let invalidates = may_invalidate_schema(sql);
-        if invalidates {
-            self.statement_cache.clear();
-        }
         let rewritten = convert_to_numbered_placeholders(sql);
-        let sql_str = self.statement_cache.get(rewritten.as_ref()).map_or_else(
-            || AssertSqlSafe(rewritten.as_ref()).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) =
+            if let Some(cached) = self.statement_cache.get(rewritten.as_ref()) {
+                (cached.sql.clone(), false)
+            } else {
+                let invalidates = may_invalidate_schema(rewritten.as_ref());
+                if invalidates {
+                    self.statement_cache.clear();
+                }
+                (
+                    AssertSqlSafe(rewritten.as_ref()).into_sql_str(),
+                    invalidates,
+                )
+            };
         let args = bind_pg_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -479,14 +536,24 @@ impl TypedConnection for Connection {
     {
         let rewritten = convert_to_numbered_placeholders(sql);
         let cached = self.statement_cache.get(rewritten.as_ref()).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (
                 entry.sql,
                 Some((entry.schema, entry.decoders, entry.has_extras)),
-            ),
-            None => (AssertSqlSafe(rewritten.as_ref()).into_sql_str(), None),
+                true,
+            )
+        } else {
+            let invalidates = may_invalidate_schema(rewritten.as_ref());
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (
+                AssertSqlSafe(rewritten.as_ref()).into_sql_str(),
+                None,
+                !invalidates,
+            )
         };
-        self.query_internal(sql_str, params, meta).await
+        self.query_internal(sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -502,6 +569,10 @@ impl TypedConnection for Connection {
             ));
         }
 
+        let invalidates = may_invalidate_schema(rewritten.as_ref());
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = AssertSqlSafe(rewritten.as_ref()).into_sql_str();
         let conn = self.conn_mut()?;
         let desc = conn
@@ -511,15 +582,23 @@ impl TypedConnection for Connection {
         let (schema, decoders, has_extras) =
             build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
-        self.statement_cache.insert(
-            rewritten.as_ref().to_string(),
-            CachedPgStatement {
-                sql: sql_str,
-                schema: Arc::clone(&schema),
-                decoders,
-                has_extras,
-            },
-        );
+        if invalidates {
+            // `PgConnection::describe` caches the prepared statement inside `sqlx`; clear it so
+            // invalidating statements never persist in the driver statement cache.
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        } else {
+            self.statement_cache.insert(
+                rewritten.as_ref().to_string(),
+                CachedPgStatement {
+                    sql: sql_str,
+                    schema: Arc::clone(&schema),
+                    decoders,
+                    has_extras,
+                },
+            );
+        }
 
         Ok(Statement::with_rewritten_sql(
             sql,
@@ -537,14 +616,15 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let effective = stmt.effective_sql();
-        let invalidates = may_invalidate_schema(effective);
-        if invalidates {
-            self.statement_cache.clear();
-        }
-        let sql_str = self.statement_cache.get(effective).map_or_else(
-            || AssertSqlSafe(effective).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) = if let Some(cached) = self.statement_cache.get(effective) {
+            (cached.sql.clone(), false)
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(effective).into_sql_str(), invalidates)
+        };
         let args = bind_pg_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -571,21 +651,25 @@ impl TypedConnection for Connection {
     {
         let effective = stmt.effective_sql();
         let cached = self.statement_cache.get(effective).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (
                 entry.sql,
                 Some((entry.schema, entry.decoders, entry.has_extras)),
-            ),
-            None => (
-                AssertSqlSafe(effective).into_sql_str(),
-                if stmt.schema().is_empty() {
-                    None
-                } else {
-                    Some((Arc::clone(stmt.schema()), Arc::from([]), false))
-                },
-            ),
+                true,
+            )
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            let meta = if invalidates || stmt.schema().is_empty() {
+                None
+            } else {
+                Some((Arc::clone(stmt.schema()), Arc::from([]), false))
+            };
+            (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        self.query_internal(sql_str, params, meta).await
+        self.query_internal(sql_str, params, meta, persistent).await
     }
 
     async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
@@ -620,7 +704,11 @@ impl TypedConnection for Connection {
     }
 
     async fn reset(&mut self) -> Result<()> {
+        self.statement_cache.clear();
         let conn = self.conn_mut()?;
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
         conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
         self.dirty = false;
         Ok(())
@@ -2231,6 +2319,276 @@ mod test {
             let _args = bind_pg_params(&[ValueRef::Array(arr)])?;
         }
         assert!(bind_pg_params(&[ValueRef::Array(&[Value::U64(u64::MAX)])]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_embedded_rollback_and_query_ddl_cache_invalidation() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rb_pg (id INT4, label TEXT);
+                 INSERT INTO rb_pg VALUES (1, 'base');",
+            )
+            .await?;
+
+        // 1. Transactional ALTER TABLE + prepare + ROLLBACK must not trigger 0A000.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_pg ADD COLUMN extra TEXT DEFAULT 'tmp'", &[])
+            .await?;
+        let _ = conn.prepare("SELECT * FROM rb_pg").await?;
+        let mut in_tx = conn.query_refs("SELECT * FROM rb_pg", &[]).await?;
+        assert_eq!(in_tx.schema().len(), 3);
+        let _ = in_tx.next().await?;
+        drop(in_tx);
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        let mut after_rb = conn.query_refs("SELECT * FROM rb_pg", &[]).await?;
+        assert_eq!(
+            after_rb.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        let row = after_rb.next().await?.expect("row after rollback");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(1), Value::String("base".to_string())]
+        );
+        drop(after_rb);
+
+        // 2. ROLLBACK TO SAVEPOINT invalidates cached schema.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn.execute_refs("SAVEPOINT sp1", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_pg ADD COLUMN sp_col INT4 DEFAULT 7", &[])
+            .await?;
+        let _ = conn.prepare("SELECT * FROM rb_pg").await?;
+        let _ = conn.execute_refs("ROLLBACK TO SAVEPOINT sp1", &[]).await?;
+        let mut after_sp = conn.query_refs("SELECT * FROM rb_pg", &[]).await?;
+        assert_eq!(after_sp.schema().len(), 2);
+        let _ = after_sp.next().await?;
+        drop(after_sp);
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+
+        // 3. ROLLBACK after an aborted transaction recovers cleanly.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        assert!(conn.execute_refs("SELECT 1 / 0", &[]).await.is_err());
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        // 4. SELECT ... INTO TEMP executed via query_refs invalidates cached statement/plan.
+        let _ = conn.prepare("SELECT id, label FROM rb_pg").await?;
+        let mut before_into = conn.query_refs("SELECT id, label FROM rb_pg", &[]).await?;
+        assert_eq!(
+            before_into.next().await?.expect("row").get_ref(1)?,
+            ValueRef::Str("base")
+        );
+        drop(before_into);
+
+        let mut into_qr = conn
+            .query_refs(
+                "SELECT 9::INT4 AS id, 'shadow'::TEXT AS label INTO TEMP rb_pg",
+                &[],
+            )
+            .await?;
+        assert!(into_qr.next().await?.is_none());
+        drop(into_qr);
+
+        let mut after_into = conn.query_refs("SELECT id, label FROM rb_pg", &[]).await?;
+        let shadow_row = after_into.next().await?.expect("shadow row");
+        assert_eq!(shadow_row.get_ref(0)?, ValueRef::I32(9));
+        assert_eq!(shadow_row.get_ref(1)?, ValueRef::Str("shadow"));
+        drop(after_into);
+
+        // 5. Prepared SELECT ... INTO TEMP executed via query_prepared_refs also invalidates.
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rb_pg2 (id INT4, label TEXT);
+                 INSERT INTO rb_pg2 VALUES (1, 'orig');",
+            )
+            .await?;
+        let into_stmt = conn
+            .prepare("SELECT 10::INT4 AS id, 'prep'::TEXT AS label INTO TEMP rb_pg2")
+            .await?;
+        let _ = conn.prepare("SELECT id, label FROM rb_pg2").await?;
+        let mut prep_into_qr = conn.query_prepared_refs(&into_stmt, &[]).await?;
+        assert!(prep_into_qr.next().await?.is_none());
+        drop(prep_into_qr);
+        assert!(conn.statement_cache.is_empty());
+        let mut after_prep_into = conn.query_refs("SELECT id, label FROM rb_pg2", &[]).await?;
+        assert_eq!(
+            after_prep_into.next().await?.expect("row").get_ref(1)?,
+            ValueRef::Str("prep")
+        );
+        drop(after_prep_into);
+
+        // 6. EXPLAIN ANALYZE CREATE TABLE ... AS via query_refs is not cached and invalidates.
+        let mut explain_qr = conn
+            .query_refs(
+                "EXPLAIN ANALYZE CREATE TABLE explain_pg AS SELECT 1 AS v",
+                &[],
+            )
+            .await?;
+        assert!(explain_qr.next().await?.is_some());
+        drop(explain_qr);
+        assert!(conn.statement_cache.is_empty());
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    async fn assert_base_commit_pg(conn: &mut super::Connection) -> Result<()> {
+        use super::*;
+
+        assert!(conn.statement_cache.is_empty());
+        let prepared = conn.prepare("SELECT * FROM commit_pg").await?;
+        assert_eq!(
+            prepared.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        let mut qr = conn.query_refs("SELECT * FROM commit_pg", &[]).await?;
+        assert_eq!(
+            qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        let row = qr
+            .next()
+            .await?
+            .ok_or_else(|| Error::io("expected base row"))?;
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(1), Value::String("base".to_string())]
+        );
+        assert!(qr.next().await?.is_none());
+        drop(qr);
+        Ok(())
+    }
+
+    async fn run_on_commit_drop_via_sql_tx_pg(conn: &mut super::Connection) -> Result<()> {
+        use super::*;
+        use rsql_driver::SqlTransaction;
+
+        let mut dyn_conn = DynConnectionRef(conn);
+        let mut tx = SqlTransaction::begin(&mut dyn_conn).await?;
+        let _ = tx
+            .execute(
+                "CREATE TEMP TABLE commit_pg (id INT4, label TEXT, extra INT4) ON COMMIT DROP",
+                (),
+            )
+            .await?;
+        let _ = tx
+            .execute("INSERT INTO commit_pg VALUES (3, 'tx_temp', 100)", ())
+            .await?;
+        let mut tx_qr = tx.query("SELECT * FROM commit_pg", ()).await?;
+        assert_eq!(tx_qr.schema().len(), 3);
+        let row = tx_qr
+            .next()
+            .await?
+            .ok_or_else(|| Error::io("expected tx temp row"))?;
+        assert_eq!(row.get_ref(1)?, ValueRef::Str("tx_temp"));
+        drop(tx_qr);
+        tx.commit().await
+    }
+
+    #[tokio::test]
+    async fn test_embedded_commit_and_end_cache_invalidation() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE commit_pg (id INT4, label TEXT);
+                 INSERT INTO commit_pg VALUES (1, 'base');",
+            )
+            .await?;
+
+        // 1. CREATE TEMP TABLE ... ON COMMIT DROP + COMMIT invalidates cached schema/plan.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs(
+                "CREATE TEMP TABLE commit_pg (id INT4, label TEXT, extra INT4) ON COMMIT DROP",
+                &[],
+            )
+            .await?;
+        let _ = conn
+            .execute_refs("INSERT INTO commit_pg VALUES (2, 'temp', 99)", &[])
+            .await?;
+        let temp_stmt = conn.prepare("SELECT * FROM commit_pg").await?;
+        assert_eq!(temp_stmt.schema().len(), 3);
+        let mut temp_qr = conn.query_refs("SELECT * FROM commit_pg", &[]).await?;
+        assert_eq!(temp_qr.schema().len(), 3);
+        assert_eq!(
+            temp_qr.next().await?.expect("temp row").get_ref(1)?,
+            ValueRef::Str("temp")
+        );
+        drop(temp_qr);
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+        assert_base_commit_pg(&mut conn).await?;
+
+        // 2. Same ON COMMIT DROP workflow via SqlTransaction::commit without prior prepare.
+        run_on_commit_drop_via_sql_tx_pg(&mut conn).await?;
+        assert!(conn.statement_cache.is_empty());
+        let mut after_tx_qr = conn.query_refs("SELECT * FROM commit_pg", &[]).await?;
+        assert_eq!(
+            after_tx_qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        assert_eq!(
+            after_tx_qr.next().await?.expect("base row").get_ref(1)?,
+            ValueRef::Str("base")
+        );
+        drop(after_tx_qr);
+
+        // 3. Aborted-transaction DDL + COMMIT silently rolls back and invalidates caches.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs(
+                "ALTER TABLE commit_pg ADD COLUMN extra TEXT DEFAULT 'tmp'",
+                &[],
+            )
+            .await?;
+        assert_eq!(
+            conn.prepare("SELECT * FROM commit_pg")
+                .await?
+                .schema()
+                .len(),
+            3
+        );
+        let mut in_tx = conn.query_refs("SELECT * FROM commit_pg", &[]).await?;
+        assert_eq!(in_tx.schema().len(), 3);
+        let _ = in_tx.next().await?;
+        drop(in_tx);
+        assert!(conn.execute_refs("SELECT 1 / 0", &[]).await.is_err());
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+        assert_base_commit_pg(&mut conn).await?;
+
+        // 4. Aborted-transaction DDL + END silently rolls back and invalidates caches.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs(
+                "CREATE TEMP TABLE commit_pg (id INT4, label TEXT, extra INT4)",
+                &[],
+            )
+            .await?;
+        assert_eq!(
+            conn.prepare("SELECT * FROM commit_pg")
+                .await?
+                .schema()
+                .len(),
+            3
+        );
+        let mut in_tx_end = conn.query_refs("SELECT * FROM commit_pg", &[]).await?;
+        assert_eq!(in_tx_end.schema().len(), 3);
+        assert!(in_tx_end.next().await?.is_none());
+        drop(in_tx_end);
+        assert!(conn.execute_refs("SELECT 1 / 0", &[]).await.is_err());
+        let _ = conn.execute_refs("END", &[]).await?;
+        assert_base_commit_pg(&mut conn).await?;
+
+        conn.close().await?;
         Ok(())
     }
 }

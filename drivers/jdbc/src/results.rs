@@ -5,7 +5,7 @@ use crate::connection::{
 use crate::jdbc_type::JdbcType;
 use ristretto_vm::{VM, Value as JavaValue};
 use rsql_driver::{
-    BoxFuture, ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType,
+    BoxFuture, ChunkCursor, ColumnBatch, ColumnBuffer, ColumnChunk, ColumnInfo, DataType, Error,
     QueryResult, QueryResultExt, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
 use std::fmt;
@@ -366,12 +366,19 @@ enum FetchState {
     Exhausted,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CursorState {
+    Unstarted,
+    Row,
+    Batch,
+}
+
 /// Streaming JDBC [`QueryResult`] that lazily fetches bounded [`ColumnChunk`]s from a
 /// `java.sql.ResultSet` and closes its underlying JDBC statement/result set on exhaustion or drop.
 pub struct JdbcQueryResult<'c> {
     schema: Arc<ResultSchema>,
     active: Option<ChunkCursor>,
-    started_row_in_chunk: bool,
+    cursor_state: CursorState,
     state: FetchState,
     close_target: Option<JavaValue>,
     pending_close: Option<Arc<Mutex<Vec<JavaValue>>>>,
@@ -388,7 +395,7 @@ impl fmt::Debug for JdbcQueryResult<'_> {
         f.debug_struct("JdbcQueryResult")
             .field("schema", &self.schema)
             .field("active", &self.active)
-            .field("started_row_in_chunk", &self.started_row_in_chunk)
+            .field("cursor_state", &self.cursor_state)
             .field("state", &state_label)
             .finish_non_exhaustive()
     }
@@ -517,7 +524,7 @@ impl JdbcQueryResult<'_> {
         Ok(Self {
             schema,
             active: None,
-            started_row_in_chunk: false,
+            cursor_state: CursorState::Unstarted,
             state: FetchState::Idle(Box::new(cursor)),
             close_target: Some(close_target),
             pending_close,
@@ -572,19 +579,23 @@ impl QueryResult for JdbcQueryResult<'_> {
         let this = self.get_mut();
         loop {
             if let Some(cursor) = &mut this.active {
-                if this.started_row_in_chunk {
-                    let next = cursor.row_index() + 1;
-                    if next < cursor.chunk().row_count() {
-                        cursor.set_row(next);
+                match this.cursor_state {
+                    CursorState::Row => {
+                        let next = cursor.row_index() + 1;
+                        if next < cursor.chunk().row_count() {
+                            cursor.set_row(next);
+                            return Poll::Ready(Ok(true));
+                        }
+                    }
+                    CursorState::Unstarted if cursor.chunk().row_count() > 0 => {
+                        cursor.set_row(0);
+                        this.cursor_state = CursorState::Row;
                         return Poll::Ready(Ok(true));
                     }
-                } else if cursor.chunk().row_count() > 0 {
-                    cursor.set_row(0);
-                    this.started_row_in_chunk = true;
-                    return Poll::Ready(Ok(true));
+                    CursorState::Unstarted | CursorState::Batch => {}
                 }
                 this.active = None;
-                this.started_row_in_chunk = false;
+                this.cursor_state = CursorState::Unstarted;
             }
 
             match this.poll_next_chunk(cx) {
@@ -594,7 +605,8 @@ impl QueryResult for JdbcQueryResult<'_> {
                 Poll::Ready(Ok(Some(chunk))) => {
                     if chunk.row_count() > 0 {
                         this.active = Some(ChunkCursor::new(chunk));
-                        this.started_row_in_chunk = false;
+                        this.cursor_state = CursorState::Row;
+                        return Poll::Ready(Ok(true));
                     }
                 }
             }
@@ -602,7 +614,7 @@ impl QueryResult for JdbcQueryResult<'_> {
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
-        if !self.started_row_in_chunk {
+        if self.cursor_state != CursorState::Row {
             return None;
         }
         self.active.as_ref().map(|cursor| cursor as &dyn Row)
@@ -610,12 +622,22 @@ impl QueryResult for JdbcQueryResult<'_> {
 
     fn poll_advance_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        if this.active.is_some() && !this.started_row_in_chunk {
-            this.started_row_in_chunk = true;
-            return Poll::Ready(Ok(true));
+        if let Some(cursor) = &this.active {
+            match this.cursor_state {
+                CursorState::Unstarted if cursor.chunk().row_count() > 0 => {
+                    this.cursor_state = CursorState::Batch;
+                    return Poll::Ready(Ok(true));
+                }
+                CursorState::Row if cursor.row_index() + 1 < cursor.chunk().row_count() => {
+                    return Poll::Ready(Err(Error::decode(
+                        "cannot switch from row iteration to batch iteration mid-batch",
+                    )));
+                }
+                CursorState::Unstarted | CursorState::Row | CursorState::Batch => {}
+            }
         }
         this.active = None;
-        this.started_row_in_chunk = false;
+        this.cursor_state = CursorState::Unstarted;
 
         loop {
             match this.poll_next_chunk(cx) {
@@ -625,7 +647,7 @@ impl QueryResult for JdbcQueryResult<'_> {
                 Poll::Ready(Ok(Some(chunk))) => {
                     if chunk.row_count() > 0 {
                         this.active = Some(ChunkCursor::new(chunk));
-                        this.started_row_in_chunk = true;
+                        this.cursor_state = CursorState::Batch;
                         return Poll::Ready(Ok(true));
                     }
                 }
@@ -634,7 +656,7 @@ impl QueryResult for JdbcQueryResult<'_> {
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
-        if !self.started_row_in_chunk {
+        if self.cursor_state != CursorState::Batch {
             return None;
         }
         self.active
@@ -651,7 +673,7 @@ impl TypedQueryResult for JdbcQueryResult<'_> {
 
     #[inline]
     fn current_typed_row(&self) -> Option<&ChunkCursor> {
-        if !self.started_row_in_chunk {
+        if self.cursor_state != CursorState::Row {
             return None;
         }
         self.active.as_ref()
@@ -795,5 +817,77 @@ mod tests {
         assert_eq!(JdbcColDecoder::Bytes.getter_signature(), "getBytes(I)[B");
         assert_eq!(JdbcColDecoder::Uuid.data_type(), DataType::Uuid);
         assert_eq!(JdbcColDecoder::Json.data_type(), DataType::Unknown);
+    }
+
+    fn make_seeded_result(values: &[i64]) -> JdbcQueryResult<'static> {
+        let schema = ResultSchema::new(vec![ColumnInfo::with_type(
+            "id",
+            DataType::I64,
+            "BIGINT",
+            Some(false),
+        )]);
+        let mut chunk = ColumnChunk::with_capacity(Arc::clone(&schema), values.len());
+        for &v in values {
+            chunk.push_cell(0, ValueRef::I64(v));
+            chunk.finish_row();
+        }
+        JdbcQueryResult {
+            schema,
+            active: Some(ChunkCursor::new(chunk)),
+            cursor_state: CursorState::Unstarted,
+            state: FetchState::Exhausted,
+            close_target: None,
+            pending_close: None,
+            _connection: PhantomData,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_jdbc_cursor_state_transitions() -> Result<()> {
+        use rsql_driver::RowExt;
+
+        // 1. Batch -> Row transition must not duplicate rows 1..N from the yielded chunk
+        let mut res = make_seeded_result(&[10, 20, 30]);
+        assert!(format!("{res:?}").contains("Unstarted"));
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+
+        let batch = res.next_batch().await?.expect("batch");
+        assert_eq!(batch.num_rows(), 3);
+        assert!(res.current_batch().is_some());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+
+        // Calling next() after next_batch() advances past the yielded chunk (exhausted -> None)
+        assert!(res.next().await?.is_none());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+
+        // 2. Row -> mid-batch next_batch must return Decode error without dropping unread rows
+        let mut res2 = make_seeded_result(&[10, 20, 30]);
+        let r0 = res2.next().await?.expect("row 0");
+        assert_eq!(r0.get::<i64>(0)?, 10);
+        assert!(res2.current_row().is_some());
+        assert!(res2.current_typed_row().is_some());
+        assert!(res2.current_batch().is_none());
+
+        let err = res2
+            .next_batch()
+            .await
+            .expect_err("mid-batch switch must fail");
+        assert!(matches!(err.kind(), rsql_driver::ErrorKind::Decode(_)));
+
+        // Unread rows 1 and 2 remain readable
+        assert_eq!(res2.next().await?.expect("row 1").get::<i64>(0)?, 20);
+        assert_eq!(res2.next().await?.expect("row 2").get::<i64>(0)?, 30);
+
+        // At last row of chunk (0 unread rows), next_batch succeeds and reports exhaustion
+        assert!(res2.next_batch().await?.is_none());
+        assert!(res2.current_row().is_none());
+        assert!(res2.current_typed_row().is_none());
+        assert!(res2.current_batch().is_none());
+        Ok(())
     }
 }

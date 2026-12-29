@@ -75,6 +75,7 @@ impl Drop for SqliteTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            self.statement_cache.clear();
         }
     }
 }
@@ -107,14 +108,15 @@ impl TypedTransaction for SqliteTransaction<'_> {
     where
         't: 'p,
     {
-        let invalidates = may_invalidate_schema(sql);
-        if invalidates {
-            self.statement_cache.clear();
-        }
-        let sql_str = self.statement_cache.get(sql).map_or_else(
-            || AssertSqlSafe(sql).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) = if let Some(cached) = self.statement_cache.get(sql) {
+            (cached.sql.clone(), false)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), invalidates)
+        };
         let args = bind_sqlite_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -140,12 +142,17 @@ impl TypedTransaction for SqliteTransaction<'_> {
         't: 'p,
     {
         let cached = self.statement_cache.get(sql).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
-            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.declared)), true)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta).await
+        query_on_conn(conn, sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
@@ -156,6 +163,10 @@ impl TypedTransaction for SqliteTransaction<'_> {
             return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
         }
 
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = AssertSqlSafe(sql).into_sql_str();
         let conn = self.conn_mut()?;
         let desc = conn
@@ -164,14 +175,20 @@ impl TypedTransaction for SqliteTransaction<'_> {
             .map_err(|error| map_sqlx_error(&error))?;
         let (schema, declared) = build_schema_and_declared(desc.columns(), Some(&desc.nullable));
 
-        self.statement_cache.insert(
-            sql.to_string(),
-            CachedSqliteStatement {
-                sql: sql_str,
-                schema: Arc::clone(&schema),
-                declared,
-            },
-        );
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        } else {
+            self.statement_cache.insert(
+                sql.to_string(),
+                CachedSqliteStatement {
+                    sql: sql_str,
+                    schema: Arc::clone(&schema),
+                    declared,
+                },
+            );
+        }
 
         Ok(Statement::new(sql, schema))
     }
@@ -197,23 +214,32 @@ impl TypedTransaction for SqliteTransaction<'_> {
     {
         let effective = stmt.effective_sql();
         let cached = self.statement_cache.get(effective).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
-            None => (
-                AssertSqlSafe(effective).into_sql_str(),
-                if stmt.schema().is_empty() {
-                    None
-                } else {
-                    Some((Arc::clone(stmt.schema()), Arc::from([])))
-                },
-            ),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.declared)), true)
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            let meta = if invalidates || stmt.schema().is_empty() {
+                None
+            } else {
+                Some((Arc::clone(stmt.schema()), Arc::from([])))
+            };
+            (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta).await
+        query_on_conn(conn, sql_str, params, meta, persistent).await
     }
 
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
         let tx = self.take_tx()?;
         if let Err(error) = tx.commit().await {
             *self.dirty = true;
@@ -224,6 +250,12 @@ impl TypedTransaction for SqliteTransaction<'_> {
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
         let tx = self.take_tx()?;
         if let Err(error) = tx.rollback().await {
             *self.dirty = true;
@@ -238,9 +270,17 @@ async fn query_on_conn<'c>(
     sql: SqlStr,
     params: &[ValueRef<'_>],
     cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
+    persistent: bool,
 ) -> Result<SqliteQueryResult<'c>> {
     let args = bind_sqlite_params(params)?;
-    let mut stream = sqlx::query_with(sql, args).fetch(conn);
+    if !persistent {
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+    }
+    let mut stream = sqlx::query_with(sql, args)
+        .persistent(persistent)
+        .fetch(conn);
     if cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, declared)) = cached
     {
@@ -328,9 +368,10 @@ impl Connection {
         sql: SqlStr,
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[SqliteDeclaredKind]>)>,
+        persistent: bool,
     ) -> Result<SqliteQueryResult<'c>> {
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql, params, cached).await
+        query_on_conn(conn, sql, params, cached, persistent).await
     }
 }
 
@@ -349,14 +390,15 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let invalidates = may_invalidate_schema(sql);
-        if invalidates {
-            self.statement_cache.clear();
-        }
-        let sql_str = self.statement_cache.get(sql).map_or_else(
-            || AssertSqlSafe(sql).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) = if let Some(cached) = self.statement_cache.get(sql) {
+            (cached.sql.clone(), false)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), invalidates)
+        };
         let args = bind_sqlite_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -382,11 +424,16 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let cached = self.statement_cache.get(sql).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
-            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.declared)), true)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
-        self.query_internal(sql_str, params, meta).await
+        self.query_internal(sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -397,6 +444,10 @@ impl TypedConnection for Connection {
             return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
         }
 
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = AssertSqlSafe(sql).into_sql_str();
         let conn = self.conn_mut()?;
         let desc = conn
@@ -405,14 +456,20 @@ impl TypedConnection for Connection {
             .map_err(|error| map_sqlx_error(&error))?;
         let (schema, declared) = build_schema_and_declared(desc.columns(), Some(&desc.nullable));
 
-        self.statement_cache.insert(
-            sql.to_string(),
-            CachedSqliteStatement {
-                sql: sql_str,
-                schema: Arc::clone(&schema),
-                declared,
-            },
-        );
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        } else {
+            self.statement_cache.insert(
+                sql.to_string(),
+                CachedSqliteStatement {
+                    sql: sql_str,
+                    schema: Arc::clone(&schema),
+                    declared,
+                },
+            );
+        }
 
         Ok(Statement::new(sql, schema))
     }
@@ -438,18 +495,21 @@ impl TypedConnection for Connection {
     {
         let effective = stmt.effective_sql();
         let cached = self.statement_cache.get(effective).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.declared))),
-            None => (
-                AssertSqlSafe(effective).into_sql_str(),
-                if stmt.schema().is_empty() {
-                    None
-                } else {
-                    Some((Arc::clone(stmt.schema()), Arc::from([])))
-                },
-            ),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.declared)), true)
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            let meta = if invalidates || stmt.schema().is_empty() {
+                None
+            } else {
+                Some((Arc::clone(stmt.schema()), Arc::from([])))
+            };
+            (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        self.query_internal(sql_str, params, meta).await
+        self.query_internal(sql_str, params, meta, persistent).await
     }
 
     async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
@@ -484,7 +544,11 @@ impl TypedConnection for Connection {
     }
 
     async fn reset(&mut self) -> Result<()> {
+        self.statement_cache.clear();
         let conn = self.conn_mut()?;
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
         conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
         self.dirty = false;
         Ok(())
@@ -1205,6 +1269,42 @@ mod test {
         assert_eq!(r.get::<&str>(3)?, "z");
         drop(qr2);
 
+        // Multi-statement DDL starting with BEGIN must also invalidate cached schema
+        let _prepared2 = conn.prepare("SELECT * FROM dyn_t").await?;
+        let _ = conn
+            .execute_refs(
+                "BEGIN; ALTER TABLE dyn_t ADD COLUMN multi_col TEXT DEFAULT 'm'; COMMIT;",
+                &[],
+            )
+            .await?;
+        let mut qr3 = conn.query_refs("SELECT * FROM dyn_t", &[]).await?;
+        assert_eq!(qr3.schema().len(), 5);
+        assert_eq!(
+            qr3.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "txt", "raw", "extra", "multi_col"]
+        );
+        let r3 = qr3.next().await?.expect("row after multi-statement alter");
+        assert_eq!(r3.get::<&str>(4)?, "m");
+        drop(qr3);
+
+        // Multi-statement DROP + CREATE on empty table must invalidate cached schema
+        let _ = conn
+            .execute_refs("CREATE TABLE empty_ddl_t (a INT)", &[])
+            .await?;
+        let prep_before = conn.prepare("SELECT * FROM empty_ddl_t").await?;
+        assert_eq!(prep_before.schema().len(), 1);
+        let _ = conn
+            .execute_refs(
+                "BEGIN; DROP TABLE empty_ddl_t; CREATE TABLE empty_ddl_t (a INT, b TEXT); COMMIT;",
+                &[],
+            )
+            .await?;
+        let prep_after = conn.prepare("SELECT * FROM empty_ddl_t").await?;
+        assert_eq!(
+            prep_after.schema().column_names().collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+
         // u64::MAX parameter must return Conversion error instead of wrapping to -1
         assert!(matches!(
             conn.query_refs("SELECT ?", &[ValueRef::U64(u64::MAX)])
@@ -1362,6 +1462,236 @@ mod test {
             .ok_or_else(|| Error::io("missing row"))?;
         assert_eq!(erow.get_i64(0)?, Some(1));
         drop(ext_qr2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rollback_and_query_ddl_cache_invalidation() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rb_t (a INTEGER);
+                 INSERT INTO rb_t VALUES (1);
+                 CREATE TABLE rb_empty (a INTEGER);",
+            )
+            .await?;
+
+        // 1. Transactional ALTER TABLE + prepare + ROLLBACK invalidates cached 2-col schema.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_t ADD COLUMN extra TEXT DEFAULT 'tmp'", &[])
+            .await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_empty ADD COLUMN extra TEXT", &[])
+            .await?;
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 2);
+        assert_eq!(
+            conn.prepare("SELECT * FROM rb_empty").await?.schema().len(),
+            2
+        );
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        // Schema captured BEFORE next() must match the rolled-back 1-column table.
+        let mut qr = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(qr.schema().column_names().collect::<Vec<_>>(), vec!["a"]);
+        let row = qr.next().await?.expect("row after rollback");
+        assert_eq!(row.to_owned_values()?, vec![Value::I64(1)]);
+        drop(qr);
+
+        // Empty table must not retain the rolled-back 2-column schema either.
+        let mut empty_qr = conn.query_refs("SELECT * FROM rb_empty", &[]).await?;
+        assert!(empty_qr.schema().is_empty());
+        assert!(empty_qr.next().await?.is_none());
+        drop(empty_qr);
+        assert_eq!(
+            conn.prepare("SELECT * FROM rb_empty").await?.schema().len(),
+            1
+        );
+
+        // 2. ROLLBACK TO SAVEPOINT also invalidates cached schema.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn.execute_refs("SAVEPOINT sp1", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_t ADD COLUMN sp_col TEXT", &[])
+            .await?;
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 2);
+        let _ = conn.execute_refs("ROLLBACK TO SAVEPOINT sp1", &[]).await?;
+        let after_sp = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(after_sp.schema().len(), 1);
+        drop(after_sp);
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+
+        // 3. ALTER TABLE executed via query_refs invalidates cached schema.
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 1);
+        let mut ddl_qr = conn
+            .query_refs("ALTER TABLE rb_t ADD COLUMN b TEXT DEFAULT 'added'", &[])
+            .await?;
+        assert!(ddl_qr.next().await?.is_none());
+        drop(ddl_qr);
+
+        let mut after_ddl_q = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(
+            after_ddl_q.schema().column_names().collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let r = after_ddl_q.next().await?.expect("row after query ddl");
+        assert_eq!(
+            r.to_owned_values()?,
+            vec![Value::I64(1), Value::String("added".to_string())]
+        );
+        drop(after_ddl_q);
+
+        // 4. Prepared DDL executed via query_prepared_refs invalidates and is not cached.
+        let alter_stmt = conn
+            .prepare("ALTER TABLE rb_empty ADD COLUMN c TEXT")
+            .await?;
+        assert_eq!(
+            conn.prepare("SELECT * FROM rb_empty").await?.schema().len(),
+            1
+        );
+        let mut prep_ddl_qr = conn.query_prepared_refs(&alter_stmt, &[]).await?;
+        assert!(prep_ddl_qr.next().await?.is_none());
+        drop(prep_ddl_qr);
+        assert!(conn.statement_cache.is_empty());
+        assert_eq!(
+            conn.prepare("SELECT * FROM rb_empty").await?.schema().len(),
+            2
+        );
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dyn_transaction_rollback_invalidates_cached_schema() -> Result<()> {
+        use super::*;
+        use rsql_driver::TransactionExt;
+
+        let driver = Driver;
+        let mut dyn_conn = rsql_driver::Driver::connect(&driver, DATABASE_URL).await?;
+        let _ = dyn_conn.execute("CREATE TABLE tx_t (id INT)", ()).await?;
+        let _ = dyn_conn.execute("INSERT INTO tx_t VALUES (42)", ()).await?;
+        let mut tx = dyn_conn.begin().await?;
+        let _ = tx
+            .execute("ALTER TABLE tx_t ADD COLUMN extra TEXT", ())
+            .await?;
+        let tx_qr = tx.query("SELECT * FROM tx_t", ()).await?;
+        assert_eq!(tx_qr.schema().len(), 2);
+        drop(tx_qr);
+        tx.rollback().await?;
+        let mut post_tx = dyn_conn.query("SELECT * FROM tx_t", ()).await?;
+        assert_eq!(post_tx.schema().len(), 1);
+        assert_eq!(
+            post_tx.next().await?.expect("row").to_owned_values()?,
+            vec![Value::I64(42)]
+        );
+        drop(post_tx);
+        dyn_conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_dialect_lexing_cache_invalidation() -> Result<()> {
+        use super::*;
+        use rsql_driver::RowExt;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE dialect_t ([a'b] INTEGER);
+                 INSERT INTO dialect_t VALUES (1);",
+            )
+            .await?;
+
+        // 1. Non-nested `/* /* */` closes at the first `*/` in SQLite and executes ALTER TABLE.
+        assert_eq!(
+            conn.prepare("SELECT * FROM dialect_t")
+                .await?
+                .schema()
+                .len(),
+            1
+        );
+        let _ = conn
+            .execute_refs(
+                "SELECT 1 /* /* */; ALTER TABLE dialect_t ADD COLUMN c2 TEXT DEFAULT 'b'; -- */",
+                &[],
+            )
+            .await?;
+        let mut qr1 = conn.query_refs("SELECT * FROM dialect_t", &[]).await?;
+        assert_eq!(qr1.schema().len(), 2);
+        let r1 = qr1.next().await?.expect("row after block-comment alter");
+        assert_eq!(r1.get::<&str>(1)?, "b");
+        drop(qr1);
+
+        // 2. SQLite `[a'b]` delimited identifier containing an apostrophe must not swallow DDL.
+        assert_eq!(
+            conn.prepare("SELECT * FROM dialect_t")
+                .await?
+                .schema()
+                .len(),
+            2
+        );
+        let _ = conn
+            .execute_refs(
+                "SELECT [a'b] FROM dialect_t; ALTER TABLE dialect_t ADD COLUMN c3 TEXT DEFAULT 'c'; -- '",
+                &[],
+            )
+            .await?;
+        let mut qr2 = conn.query_refs("SELECT * FROM dialect_t", &[]).await?;
+        assert_eq!(qr2.schema().len(), 3);
+        let r2 = qr2.next().await?.expect("row after bracket-ident alter");
+        assert_eq!(r2.get::<&str>(2)?, "c");
+        drop(qr2);
+
+        // 3. SQLite identifier `a$x$` containing `$x$` must not be treated as a PostgreSQL
+        // dollar-quote and swallow trailing DDL.
+        assert_eq!(
+            conn.prepare("SELECT * FROM dialect_t")
+                .await?
+                .schema()
+                .len(),
+            3
+        );
+        let _ = conn
+            .execute_refs(
+                "SELECT 1 AS a$x$; ALTER TABLE dialect_t ADD COLUMN c4 TEXT DEFAULT 'd'; -- $x$",
+                &[],
+            )
+            .await?;
+        let mut qr3 = conn.query_refs("SELECT * FROM dialect_t", &[]).await?;
+        assert_eq!(qr3.schema().len(), 4);
+        let r3 = qr3.next().await?.expect("row after dollar-ident alter");
+        assert_eq!(r3.get::<&str>(3)?, "d");
+        drop(qr3);
+
+        // 4. SQLite `a$x$` paired with `'foo$x$'` must not desync single quotes and hide DDL.
+        assert_eq!(
+            conn.prepare("SELECT * FROM dialect_t")
+                .await?
+                .schema()
+                .len(),
+            4
+        );
+        let _ = conn
+            .execute_refs(
+                "SELECT 1 AS a$x$, 'foo$x$'; ALTER TABLE dialect_t ADD COLUMN c5 TEXT DEFAULT 'e'; -- '",
+                &[],
+            )
+            .await?;
+        let mut qr4 = conn.query_refs("SELECT * FROM dialect_t", &[]).await?;
+        assert_eq!(qr4.schema().len(), 5);
+        let r4 = qr4
+            .next()
+            .await?
+            .expect("row after dollar-quote desync alter");
+        assert_eq!(r4.get::<&str>(4)?, "e");
+        drop(qr4);
+
+        conn.close().await?;
         Ok(())
     }
 }

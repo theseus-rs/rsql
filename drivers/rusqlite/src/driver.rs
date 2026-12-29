@@ -547,6 +547,39 @@ impl TypedConnection for Connection {
     }
 }
 
+fn invalidate_worker_caches(
+    conn: &rusqlite::Connection,
+    schema_cache: &mut HashMap<String, Arc<ResultSchema>>,
+) {
+    schema_cache.clear();
+    conn.flush_prepared_statement_cache();
+}
+
+fn handle_prepare(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    schema_cache: &mut HashMap<String, Arc<ResultSchema>>,
+) -> Result<Arc<ResultSchema>> {
+    let invalidates = !schema_cache.contains_key(sql) && may_invalidate_schema(sql);
+    if invalidates {
+        invalidate_worker_caches(conn, schema_cache);
+        conn.prepare(sql)
+            .map(|stmt| build_schema(&stmt))
+            .map_err(map_rusqlite_error)
+    } else {
+        conn.prepare_cached(sql)
+            .map(|stmt| {
+                let schema = build_schema(&stmt);
+                if schema_cache.len() >= SCHEMA_CACHE_MAX {
+                    schema_cache.clear();
+                }
+                schema_cache.insert(sql.to_string(), Arc::clone(&schema));
+                schema
+            })
+            .map_err(map_rusqlite_error)
+    }
+}
+
 fn run_worker(
     file_path: Option<PathBuf>,
     init_tx: &std_mpsc::SyncSender<Result<()>>,
@@ -574,17 +607,16 @@ fn run_worker(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Execute { sql, params, reply } => {
-                let invalidates = may_invalidate_schema(sql.as_str());
+                let invalidates =
+                    !schema_cache.contains_key(sql.as_str()) && may_invalidate_schema(sql.as_str());
                 if invalidates {
-                    schema_cache.clear();
-                    conn.flush_prepared_statement_cache();
+                    invalidate_worker_caches(&conn, &mut schema_cache);
                 }
                 let res = handle_execute(&conn, sql.as_str(), &params, !invalidates);
                 drop(reply.send(res));
             }
             WorkerCommand::ExecuteBatch { sql, reply } => {
-                schema_cache.clear();
-                conn.flush_prepared_statement_cache();
+                invalidate_worker_caches(&conn, &mut schema_cache);
                 let res = conn
                     .execute_batch(&sql)
                     .map(|()| 0)
@@ -592,18 +624,7 @@ fn run_worker(
                 drop(reply.send(res));
             }
             WorkerCommand::Prepare { sql, reply } => {
-                let res = conn
-                    .prepare_cached(&sql)
-                    .map(|stmt| {
-                        let schema = build_schema(&stmt);
-                        if schema_cache.len() >= SCHEMA_CACHE_MAX {
-                            schema_cache.clear();
-                        }
-                        schema_cache.insert(sql.clone(), Arc::clone(&schema));
-                        schema
-                    })
-                    .map_err(map_rusqlite_error);
-                drop(reply.send(res));
+                drop(reply.send(handle_prepare(&conn, &sql, &mut schema_cache)));
             }
             WorkerCommand::Query {
                 sql,
@@ -626,15 +647,19 @@ fn run_worker(
                 drop(reply.send(conn.execute_batch("BEGIN").map_err(map_rusqlite_error)));
             }
             WorkerCommand::Commit { reply } => {
+                invalidate_worker_caches(&conn, &mut schema_cache);
                 drop(reply.send(conn.execute_batch("COMMIT").map_err(map_rusqlite_error)));
             }
             WorkerCommand::Rollback { reply } => {
+                invalidate_worker_caches(&conn, &mut schema_cache);
                 drop(reply.send(rollback_if_active(&conn)));
             }
             WorkerCommand::RollbackNoReply => {
+                invalidate_worker_caches(&conn, &mut schema_cache);
                 drop(rollback_if_active(&conn));
             }
             WorkerCommand::Reset { reply } => {
+                invalidate_worker_caches(&conn, &mut schema_cache);
                 drop(reply.send(handle_reset(&conn)));
             }
             WorkerCommand::IsHealthy { reply } => {
@@ -744,14 +769,54 @@ fn handle_query(
     single_recycle_rx: &std_mpsc::Receiver<ColumnChunk>,
     reply: oneshot::Sender<Result<QueryInit>>,
 ) {
-    let mut stmt = match conn.prepare_cached(sql) {
-        Ok(stmt) => stmt,
-        Err(err) => {
-            drop(reply.send(Err(map_rusqlite_error(err))));
-            return;
-        }
-    };
-    let schema = resolve_schema(&stmt, sql, provided_schema, schema_cache);
+    let invalidates = !schema_cache.contains_key(sql) && may_invalidate_schema(sql);
+    if invalidates {
+        schema_cache.clear();
+        conn.flush_prepared_statement_cache();
+        let mut stmt = match conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                drop(reply.send(Err(map_rusqlite_error(err))));
+                return;
+            }
+        };
+        let schema = build_schema(&stmt);
+        execute_query_stmt(
+            &mut stmt,
+            &schema,
+            params,
+            single_recycle_tx,
+            single_recycle_rx,
+            reply,
+        );
+    } else {
+        let mut stmt = match conn.prepare_cached(sql) {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                drop(reply.send(Err(map_rusqlite_error(err))));
+                return;
+            }
+        };
+        let schema = resolve_schema(&stmt, sql, provided_schema, schema_cache);
+        execute_query_stmt(
+            &mut stmt,
+            &schema,
+            params,
+            single_recycle_tx,
+            single_recycle_rx,
+            reply,
+        );
+    }
+}
+
+fn execute_query_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    schema: &Arc<ResultSchema>,
+    params: &ParamVec,
+    single_recycle_tx: &std_mpsc::SyncSender<ColumnChunk>,
+    single_recycle_rx: &std_mpsc::Receiver<ColumnChunk>,
+    reply: oneshot::Sender<Result<QueryInit>>,
+) {
     let mut rows = match stmt.query(rusqlite::params_from_iter(params.iter())) {
         Ok(rows) => rows,
         Err(err) => {
@@ -761,7 +826,7 @@ fn handle_query(
     };
 
     let mut first_chunk =
-        acquire_recycled_chunk(&schema, FIRST_CHUNK_INITIAL_CAP, single_recycle_rx);
+        acquire_recycled_chunk(schema, FIRST_CHUNK_INITIAL_CAP, single_recycle_rx);
     let mut overflow_chunk: Option<ColumnChunk> = None;
 
     loop {
@@ -774,7 +839,7 @@ fn handle_query(
                     }
                 } else {
                     let mut next_chunk =
-                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
+                        ColumnChunk::with_capacity(Arc::clone(schema), STREAM_CHUNK_ROWS);
                     if let Err(err) = push_rusqlite_row(row, &mut next_chunk) {
                         drop(reply.send(Err(err)));
                         return;
@@ -804,7 +869,7 @@ fn handle_query(
         std_mpsc::sync_channel::<ColumnChunk>(STREAM_CHANNEL_BOUND + 2);
     if reply
         .send(Ok(QueryInit::Stream {
-            schema: Arc::clone(&schema),
+            schema: Arc::clone(schema),
             initial: first_chunk,
             rx,
             recycle_tx: stream_recycle_tx,
@@ -823,7 +888,7 @@ fn handle_query(
                 }
                 if chunk.row_count() >= STREAM_CHUNK_ROWS {
                     let next =
-                        acquire_recycled_chunk(&schema, STREAM_CHUNK_ROWS, &stream_recycle_rx);
+                        acquire_recycled_chunk(schema, STREAM_CHUNK_ROWS, &stream_recycle_rx);
                     let full = std::mem::replace(&mut chunk, next);
                     if tx.blocking_send(Ok(full)).is_err() {
                         return;
@@ -1482,6 +1547,80 @@ mod test {
         assert_eq!(rows, vec![(1, "committed".to_string())]);
         drop(conn2);
         pool.close_idle().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rollback_and_query_ddl_cache_invalidation() -> Result<()> {
+        use super::*;
+        use rsql_driver::Row;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rb_t (a INTEGER);
+                 INSERT INTO rb_t VALUES (1);",
+            )
+            .await?;
+
+        // 1. Transactional ALTER TABLE + prepare + ROLLBACK invalidates cached schema.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_t ADD COLUMN extra TEXT DEFAULT 'tmp'", &[])
+            .await?;
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 2);
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        let mut qr = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(qr.schema().column_names().collect::<Vec<_>>(), vec!["a"]);
+        let row = qr.next().await?.expect("row after rollback");
+        assert_eq!(row.to_owned_values()?, vec![Value::I64(1)]);
+        drop(qr);
+
+        // 2. ROLLBACK TO SAVEPOINT invalidates cached schema.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn.execute_refs("SAVEPOINT sp1", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_t ADD COLUMN sp_col TEXT", &[])
+            .await?;
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 2);
+        let _ = conn.execute_refs("ROLLBACK TO SAVEPOINT sp1", &[]).await?;
+        let after_sp = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(after_sp.schema().len(), 1);
+        drop(after_sp);
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+
+        // 3. ALTER TABLE executed via query_refs invalidates cached schema.
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 1);
+        let mut ddl_qr = conn
+            .query_refs("ALTER TABLE rb_t ADD COLUMN b TEXT DEFAULT 'added'", &[])
+            .await?;
+        assert!(ddl_qr.next().await?.is_none());
+        drop(ddl_qr);
+
+        let mut after_ddl_q = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(
+            after_ddl_q.schema().column_names().collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let r = after_ddl_q.next().await?.expect("row after query ddl");
+        assert_eq!(
+            r.to_owned_values()?,
+            vec![Value::I64(1), Value::String("added".to_string())]
+        );
+        drop(after_ddl_q);
+
+        // 4. Prepared DDL executed via query_prepared_refs invalidates cache.
+        let alter_stmt = conn
+            .prepare("ALTER TABLE rb_t ADD COLUMN c TEXT DEFAULT 'prep'")
+            .await?;
+        let mut prep_ddl = conn.query_prepared_refs(&alter_stmt, &[]).await?;
+        assert!(prep_ddl.next().await?.is_none());
+        drop(prep_ddl);
+        assert_eq!(conn.prepare("SELECT * FROM rb_t").await?.schema().len(), 3);
+
+        conn.close().await?;
         Ok(())
     }
 }

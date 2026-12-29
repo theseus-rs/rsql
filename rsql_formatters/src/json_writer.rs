@@ -380,3 +380,248 @@ pub(crate) fn write_json_column_cell(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use jiff::Timestamp;
+    use jiff::civil::{Date, DateTime, Time};
+    use rsql_drivers::{NullBuffer, Value};
+    use serde_json::json;
+
+    #[test]
+    fn test_maybe_flush_and_json_string_escaping() -> anyhow::Result<()> {
+        let mut out = Vec::new();
+        let mut buf = vec![b'a'; 16];
+        maybe_flush(&mut buf, &mut out)?;
+        assert_eq!(out, [] as [u8; 0]);
+        assert_eq!(buf.len(), 16);
+
+        buf.resize(JSON_FLUSH_THRESHOLD, b'x');
+        maybe_flush(&mut buf, &mut out)?;
+        assert_eq!(out.len(), JSON_FLUSH_THRESHOLD);
+        assert_eq!(buf, [] as [u8; 0]);
+
+        let mut escaped = Vec::new();
+        push_json_str(&mut escaped, "a\"b\\c\x08d\x0ce\nf\rg\th\x00\x1fi");
+        assert_eq!(
+            String::from_utf8(escaped)?,
+            "\"a\\\"b\\\\c\\bd\\fe\\nf\\rg\\th\\u0000\\u001fi\""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_json_value_ref_all_variants() -> anyhow::Result<()> {
+        let ts: Timestamp = "2025-06-15T10:20:30Z".parse()?;
+        let neg_date = Date::constant(-44, 3, 15);
+        let neg_dt = DateTime::constant(-44, 3, 15, 10, 20, 30, 0);
+        let arr = vec![Value::I64(1), Value::String("ab".to_string())];
+        let map = Value::from(json!({"k": "val"}));
+
+        let cases: Vec<(ValueRef<'_>, usize, Option<&[u8]>, &str)> = vec![
+            (ValueRef::Null, 0, None, "null"),
+            (ValueRef::Bool(true), 0, None, "true"),
+            (ValueRef::Bool(false), 0, None, "false"),
+            (
+                ValueRef::Bytes(b"hello world"),
+                0,
+                None,
+                "\"aGVsbG8gd29ybGQ=\"",
+            ),
+            (
+                ValueRef::Bytes(b"hello world"),
+                4,
+                None,
+                "\"aGVs... [truncated 12 bytes]\"",
+            ),
+            (ValueRef::I8(-1), 0, None, "-1"),
+            (ValueRef::I16(-2), 0, None, "-2"),
+            (ValueRef::I32(-3), 0, None, "-3"),
+            (ValueRef::I64(-4), 0, None, "-4"),
+            (ValueRef::I128(-5), 0, None, "\"-5\""),
+            (ValueRef::U8(1), 0, None, "1"),
+            (ValueRef::U16(2), 0, None, "2"),
+            (ValueRef::U32(3), 0, None, "3"),
+            (ValueRef::U64(4), 0, None, "4"),
+            (ValueRef::U128(5), 0, None, "\"5\""),
+            (ValueRef::F32(1.5), 0, None, "1.5"),
+            (ValueRef::F32(f32::NAN), 0, None, "null"),
+            (ValueRef::F32(f32::INFINITY), 0, None, "null"),
+            (ValueRef::F64(2.5), 0, None, "2.5"),
+            (ValueRef::F64(f64::NAN), 0, None, "null"),
+            (ValueRef::F64(f64::NEG_INFINITY), 0, None, "null"),
+            (ValueRef::Str("abcdef"), 0, None, "\"abcdef\""),
+            (
+                ValueRef::Str("abcdef"),
+                3,
+                None,
+                "\"abc... [truncated 3 bytes]\"",
+            ),
+            (ValueRef::Json(" {\"a\":1} "), 0, None, "{\"a\":1}"),
+            (ValueRef::Json("{\n\"a\":1\n}"), 0, None, "{\"a\":1}"),
+            (
+                ValueRef::Date(Date::constant(2025, 1, 2)),
+                0,
+                None,
+                "\"2025-01-02\"",
+            ),
+            (ValueRef::Date(neg_date), 0, None, "\"-000044-03-15\""),
+            (
+                ValueRef::Time(Time::constant(12, 34, 56, 0)),
+                0,
+                None,
+                "\"12:34:56\"",
+            ),
+            (
+                ValueRef::DateTime(DateTime::constant(2025, 1, 2, 3, 4, 5, 0)),
+                0,
+                None,
+                "\"2025-01-02T03:04:05\"",
+            ),
+            (
+                ValueRef::DateTime(neg_dt),
+                0,
+                None,
+                "\"-000044-03-15T10:20:30\"",
+            ),
+            (ValueRef::Timestamp(ts), 0, None, "\"2025-06-15T10:20:30Z\""),
+            (ValueRef::Array(&arr), 0, None, "[1,\"ab\"]"),
+            (map.as_ref(), 0, None, "{\"k\":\"val\"}"),
+        ];
+
+        for (val, max_bytes, indent, expected) in cases {
+            let mut buf = Vec::new();
+            write_json_value_ref(&mut buf, val, max_bytes, indent)?;
+            assert_eq!(String::from_utf8(buf)?, expected, "val={val:?}");
+        }
+
+        // Pretty-printed nested JSON and array with indentation
+        let mut pretty_buf = Vec::new();
+        write_json_value_ref(
+            &mut pretty_buf,
+            ValueRef::Json(r#"{"a":1}"#),
+            0,
+            Some(b"    "),
+        )?;
+        assert_eq!(String::from_utf8(pretty_buf)?, "{\n      \"a\": 1\n    }");
+
+        let mut pretty_arr = Vec::new();
+        write_json_value_ref(&mut pretty_arr, ValueRef::Array(&arr), 0, Some(b"  "))?;
+        assert!(String::from_utf8(pretty_arr)?.contains("\n  "));
+
+        Ok(())
+    }
+
+    fn render_json_cell(col: &ColumnData<'_>, row: usize) -> Result<String> {
+        let mut buf = Vec::new();
+        write_json_column_cell(&mut buf, col, row, 0, None)?;
+        Ok(String::from_utf8(buf).unwrap_or_default())
+    }
+
+    #[test]
+    fn test_write_json_column_cell_primitives_and_bounds() -> anyhow::Result<()> {
+        let nulls = NullBuffer::Bools(&[true, false]);
+
+        let null_col = ColumnData::Null { len: 1 };
+        assert_eq!(render_json_cell(&null_col, 0)?, "null");
+        assert!(render_json_cell(&null_col, 1).is_err());
+
+        let prim_cols: Vec<(ColumnData<'_>, &str)> = vec![
+            (
+                ColumnData::I64 {
+                    values: &[10, 20],
+                    nulls: Some(nulls),
+                },
+                "10",
+            ),
+            (
+                ColumnData::I32 {
+                    values: &[3, 4],
+                    nulls: Some(nulls),
+                },
+                "3",
+            ),
+            (
+                ColumnData::F64 {
+                    values: &[1.25, 2.5],
+                    nulls: Some(nulls),
+                },
+                "1.25",
+            ),
+            (
+                ColumnData::F32 {
+                    values: &[0.5, 1.5],
+                    nulls: Some(nulls),
+                },
+                "0.5",
+            ),
+            (
+                ColumnData::Bool(BoolColumn::Slice {
+                    values: &[true, false],
+                    nulls: Some(nulls),
+                }),
+                "true",
+            ),
+        ];
+
+        for (col, expected_first) in prim_cols {
+            assert_eq!(render_json_cell(&col, 0)?, expected_first);
+            assert_eq!(render_json_cell(&col, 1)?, "null");
+            assert!(render_json_cell(&col, 2).is_err());
+        }
+
+        let bool_false = ColumnData::Bool(BoolColumn::Slice {
+            values: &[false],
+            nulls: None,
+        });
+        assert_eq!(render_json_cell(&bool_false, 0)?, "false");
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_json_column_cell_str_bytes_and_fallback() -> anyhow::Result<()> {
+        let nulls = NullBuffer::Bools(&[true, false]);
+
+        let packed_str = ColumnData::Str(StrColumn::Packed {
+            offsets: &[0, 2, 2],
+            data: "hi",
+            nulls: Some(nulls),
+        });
+        assert_eq!(render_json_cell(&packed_str, 0)?, "\"hi\"");
+        assert_eq!(render_json_cell(&packed_str, 1)?, "null");
+        assert!(render_json_cell(&packed_str, 2).is_err());
+
+        let off_str = ColumnData::Str(StrColumn::Offsets32 {
+            offsets: &[0, 2, 2],
+            data: b"ok",
+            nulls: Some(nulls),
+        });
+        assert_eq!(render_json_cell(&off_str, 0)?, "\"ok\"");
+        assert_eq!(render_json_cell(&off_str, 1)?, "null");
+
+        let packed_bytes = ColumnData::Bytes(BytesColumn::Packed {
+            offsets: &[0, 2, 2],
+            data: b"ab",
+            nulls: Some(nulls),
+        });
+        assert_eq!(render_json_cell(&packed_bytes, 0)?, "\"YWI=\"");
+        assert_eq!(render_json_cell(&packed_bytes, 1)?, "null");
+        assert!(render_json_cell(&packed_bytes, 2).is_err());
+
+        let off_bytes = ColumnData::Bytes(BytesColumn::Offsets32 {
+            offsets: &[0, 2, 2],
+            data: b"ab",
+            nulls: Some(nulls),
+        });
+        assert_eq!(render_json_cell(&off_bytes, 0)?, "\"YWI=\"");
+        assert_eq!(render_json_cell(&off_bytes, 1)?, "null");
+
+        let fallback = ColumnData::U16 {
+            values: &[7],
+            nulls: None,
+        };
+        assert_eq!(render_json_cell(&fallback, 0)?, "7");
+        Ok(())
+    }
+}

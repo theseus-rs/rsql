@@ -28,6 +28,8 @@ mod url;
 mod value;
 
 pub use chunk::{ChunkCursor, ChunkRowView, ColumnBuffer, ColumnChunk, MixedColumn};
+#[cfg(feature = "json")]
+pub use columnar::JsonValueColumnReader;
 pub use columnar::{
     BoolColumn, BoolReader, BytesColumn, BytesReader, ColumnBatch, ColumnData, ColumnReader,
     DynamicBytesColumn, DynamicColumn, DynamicStrColumn, F32Reader, F64Reader, FromBatch,
@@ -222,6 +224,50 @@ mod derive_tests {
         assert!(OwnedUser::from_row(bad_dyn).is_err());
         assert!(BorrowedUser::from_row(bad_dyn).is_err());
         assert!(PairRow::from_row(bad_dyn).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_derive_from_batch_serde_json_null_semantics() -> Result<()> {
+        #[derive(Debug, PartialEq, FromRow, FromBatch)]
+        #[rsql(crate = "crate")]
+        struct JsonDoc {
+            doc: serde_json::Value,
+            opt_doc: Option<serde_json::Value>,
+        }
+
+        let schema = ResultSchema::from_names(["doc", "opt_doc"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 3);
+        chunk.push_cell(0, ValueRef::Null);
+        chunk.push_cell(1, ValueRef::Null);
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::Json("null"));
+        chunk.push_cell(1, ValueRef::Json("null"));
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::Json(r#"{"k":1}"#));
+        chunk.push_cell(1, ValueRef::Json(r#"{"k":2}"#));
+        chunk.finish_row();
+
+        let mut rows = Vec::new();
+        JsonDoc::extend_from_batch(&chunk, &mut rows)?;
+        assert_eq!(
+            rows,
+            vec![
+                JsonDoc {
+                    doc: serde_json::Value::Null,
+                    opt_doc: None,
+                },
+                JsonDoc {
+                    doc: serde_json::Value::Null,
+                    opt_doc: Some(serde_json::Value::Null),
+                },
+                JsonDoc {
+                    doc: serde_json::json!({"k": 1}),
+                    opt_doc: Some(serde_json::json!({"k": 2})),
+                },
+            ]
+        );
         Ok(())
     }
 }

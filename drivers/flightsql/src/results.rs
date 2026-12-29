@@ -643,6 +643,13 @@ impl Row for ArrowBatchCursor {
 
 type EndpointFuture = Pin<Box<dyn Future<Output = Result<FlightRecordBatchStream>> + Send>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CursorState {
+    Unstarted,
+    Row,
+    Batch,
+}
+
 /// Streaming `FlightSQL` query result that pulls one Arrow [`RecordBatch`] at a time across all
 /// endpoints, exposing both zero-copy [`Row`] iteration and native zero-copy [`ColumnBatch`]es.
 pub struct FlightSqlQueryResult {
@@ -652,7 +659,7 @@ pub struct FlightSqlQueryResult {
     remaining_tickets: VecDeque<Ticket>,
     connecting_endpoint: Option<EndpointFuture>,
     active: Option<ArrowBatchCursor>,
-    started_row_in_batch: bool,
+    state: CursorState,
     done: bool,
 }
 
@@ -680,7 +687,7 @@ impl FlightSqlQueryResult {
             remaining_tickets,
             connecting_endpoint: None,
             active: None,
-            started_row_in_batch: false,
+            state: CursorState::Unstarted,
             done: false,
         }
     }
@@ -757,19 +764,15 @@ impl QueryResult for FlightSqlQueryResult {
         let this = self.get_mut();
         loop {
             if let Some(cursor) = &mut this.active {
-                if this.started_row_in_batch {
+                if this.state == CursorState::Row {
                     let next = cursor.row_index + 1;
                     if next < cursor.batch.num_rows() {
                         cursor.row_index = next;
                         return Poll::Ready(Ok(true));
                     }
-                } else if cursor.batch.num_rows() > 0 {
-                    cursor.row_index = 0;
-                    this.started_row_in_batch = true;
-                    return Poll::Ready(Ok(true));
                 }
                 this.active = None;
-                this.started_row_in_batch = false;
+                this.state = CursorState::Unstarted;
             }
 
             match this.poll_next_batch(cx) {
@@ -777,18 +780,21 @@ impl QueryResult for FlightSqlQueryResult {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
                 Poll::Ready(Ok(Some(batch))) => {
-                    this.active = Some(ArrowBatchCursor {
-                        batch,
-                        row_index: 0,
-                    });
-                    this.started_row_in_batch = false;
+                    if batch.num_rows() > 0 {
+                        this.active = Some(ArrowBatchCursor {
+                            batch,
+                            row_index: 0,
+                        });
+                        this.state = CursorState::Row;
+                        return Poll::Ready(Ok(true));
+                    }
                 }
             }
         }
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
-        if !self.started_row_in_batch {
+        if self.state != CursorState::Row {
             return None;
         }
         self.active.as_ref().map(|cursor| cursor as &dyn Row)
@@ -796,26 +802,38 @@ impl QueryResult for FlightSqlQueryResult {
 
     fn poll_advance_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
+        if let Some(cursor) = &this.active
+            && this.state == CursorState::Row
+            && cursor.row_index + 1 < cursor.batch.num_rows()
+        {
+            return Poll::Ready(Err(Error::decode(
+                "cannot switch from row iteration to batch iteration mid-batch",
+            )));
+        }
         this.active = None;
-        this.started_row_in_batch = false;
+        this.state = CursorState::Unstarted;
 
-        match this.poll_next_batch(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(None)) => Poll::Ready(Ok(false)),
-            Poll::Ready(Ok(Some(batch))) => {
-                this.active = Some(ArrowBatchCursor {
-                    batch,
-                    row_index: 0,
-                });
-                this.started_row_in_batch = true;
-                Poll::Ready(Ok(true))
+        loop {
+            match this.poll_next_batch(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
+                Poll::Ready(Ok(Some(batch))) => {
+                    if batch.num_rows() > 0 {
+                        this.active = Some(ArrowBatchCursor {
+                            batch,
+                            row_index: 0,
+                        });
+                        this.state = CursorState::Batch;
+                        return Poll::Ready(Ok(true));
+                    }
+                }
             }
         }
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
-        if !self.started_row_in_batch {
+        if self.state != CursorState::Batch {
             return None;
         }
         self.active
@@ -832,7 +850,7 @@ impl TypedQueryResult for FlightSqlQueryResult {
 
     #[inline]
     fn current_typed_row(&self) -> Option<&ArrowBatchCursor> {
-        if !self.started_row_in_batch {
+        if self.state != CursorState::Row {
             return None;
         }
         self.active.as_ref()

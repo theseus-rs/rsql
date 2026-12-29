@@ -483,4 +483,159 @@ mod test {
         assert_eq!(output.to_string().replace("\r\n", "\n"), expected);
         Ok(())
     }
+
+    fn render_delimited_value(val: ValueRef<'_>, max_bytes: usize) -> anyhow::Result<String> {
+        let mut out = Vec::new();
+        let mut w = csv::WriterBuilder::new()
+            .quote_style(QuoteStyle::Necessary)
+            .from_writer(&mut out);
+        let mut scratch = String::new();
+        write_delimited_value_ref(&mut w, val, max_bytes, &mut scratch)?;
+        w.write_record(None::<&[u8]>)?;
+        w.flush()?;
+        drop(w);
+        Ok(String::from_utf8(out)?.trim_end_matches('\n').to_string())
+    }
+
+    #[test]
+    fn test_write_delimited_value_ref_all_variants() -> anyhow::Result<()> {
+        use jiff::civil::{Date, DateTime, Time};
+
+        let neg_date = Date::constant(-44, 3, 15);
+        let neg_dt = DateTime::constant(-44, 3, 15, 10, 20, 30, 0);
+
+        let cases: Vec<(ValueRef<'_>, usize, &str)> = vec![
+            (ValueRef::Null, 0, "\"\""),
+            (ValueRef::Bool(true), 0, "true"),
+            (ValueRef::Bool(false), 0, "false"),
+            (ValueRef::I8(-1), 0, "-1"),
+            (ValueRef::I16(-2), 0, "-2"),
+            (ValueRef::I32(-3), 0, "-3"),
+            (ValueRef::I64(-4), 0, "-4"),
+            (ValueRef::I128(-5), 0, "-5"),
+            (ValueRef::U8(1), 0, "1"),
+            (ValueRef::U16(2), 0, "2"),
+            (ValueRef::U32(3), 0, "3"),
+            (ValueRef::U64(4), 0, "4"),
+            (ValueRef::U128(5), 0, "5"),
+            (ValueRef::F32(2.0), 0, "2"),
+            (ValueRef::F32(f32::NAN), 0, "NaN"),
+            (ValueRef::F64(3.0), 0, "3"),
+            (ValueRef::F64(f64::INFINITY), 0, "inf"),
+            (ValueRef::Str("abcdef"), 3, "abc... [truncated 3 bytes]"),
+            (ValueRef::Json(r#"{"a":1}"#), 0, "\"{\"\"a\"\":1}\""),
+            (ValueRef::Date(Date::constant(2025, 1, 2)), 0, "2025-01-02"),
+            (ValueRef::Date(neg_date), 0, "-000044-03-15"),
+            (ValueRef::Time(Time::constant(12, 34, 56, 0)), 0, "12:34:56"),
+            (
+                ValueRef::DateTime(DateTime::constant(2025, 1, 2, 3, 4, 5, 0)),
+                0,
+                "2025-01-02T03:04:05",
+            ),
+            (ValueRef::DateTime(neg_dt), 0, "-000044-03-15T10:20:30"),
+            (ValueRef::Bytes(b"hi"), 0, "aGk="),
+        ];
+
+        for (val, max_bytes, expected) in cases {
+            assert_eq!(render_delimited_value(val, max_bytes)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_delimited_column_cell_all_variants_and_bounds() -> anyhow::Result<()> {
+        use rsql_drivers::NullBuffer;
+
+        let nulls = NullBuffer::Bools(&[true, false]);
+
+        let render = |col: &ColumnData<'_>, row: usize| -> Result<String> {
+            let mut out = Vec::new();
+            let mut w = csv::WriterBuilder::new()
+                .quote_style(QuoteStyle::Necessary)
+                .from_writer(&mut out);
+            let mut scratch = String::new();
+            write_delimited_column_cell(&mut w, col, row, 0, &mut scratch)?;
+            w.write_record(None::<&[u8]>)?;
+            w.flush()?;
+            drop(w);
+            Ok(String::from_utf8(out)
+                .unwrap_or_default()
+                .trim_end_matches('\n')
+                .to_string())
+        };
+
+        let null_col = ColumnData::Null { len: 1 };
+        assert_eq!(render(&null_col, 0)?, "\"\"");
+        assert!(render(&null_col, 1).is_err());
+
+        let i64_col = ColumnData::I64 {
+            values: &[10, 20],
+            nulls: Some(nulls),
+        };
+        assert_eq!(render(&i64_col, 0)?, "10");
+        assert_eq!(render(&i64_col, 1)?, "\"\"");
+        assert!(render(&i64_col, 2).is_err());
+
+        let i32_col = ColumnData::I32 {
+            values: &[3, 4],
+            nulls: Some(nulls),
+        };
+        assert_eq!(render(&i32_col, 0)?, "3");
+        assert_eq!(render(&i32_col, 1)?, "\"\"");
+        assert!(render(&i32_col, 2).is_err());
+
+        let f64_col = ColumnData::F64 {
+            values: &[2.5, 3.5],
+            nulls: Some(nulls),
+        };
+        assert_eq!(render(&f64_col, 0)?, "2.5");
+        assert_eq!(render(&f64_col, 1)?, "\"\"");
+        assert!(render(&f64_col, 2).is_err());
+
+        let f32_col = ColumnData::F32 {
+            values: &[1.5, 2.5],
+            nulls: Some(nulls),
+        };
+        assert_eq!(render(&f32_col, 0)?, "1.5");
+        assert_eq!(render(&f32_col, 1)?, "\"\"");
+        assert!(render(&f32_col, 2).is_err());
+
+        let bool_col = ColumnData::Bool(BoolColumn::Slice {
+            values: &[true, false],
+            nulls: Some(nulls),
+        });
+        assert_eq!(render(&bool_col, 0)?, "true");
+        assert_eq!(render(&bool_col, 1)?, "\"\"");
+        assert!(render(&bool_col, 2).is_err());
+
+        let bool_false = ColumnData::Bool(BoolColumn::Slice {
+            values: &[false],
+            nulls: None,
+        });
+        assert_eq!(render(&bool_false, 0)?, "false");
+
+        let packed_str = ColumnData::Str(StrColumn::Packed {
+            offsets: &[0, 2, 2],
+            data: "hi",
+            nulls: Some(nulls),
+        });
+        assert_eq!(render(&packed_str, 0)?, "hi");
+        assert_eq!(render(&packed_str, 1)?, "\"\"");
+        assert!(render(&packed_str, 2).is_err());
+
+        let off_str = ColumnData::Str(StrColumn::Offsets32 {
+            offsets: &[0, 2, 2],
+            data: b"ok",
+            nulls: Some(nulls),
+        });
+        assert_eq!(render(&off_str, 0)?, "ok");
+        assert_eq!(render(&off_str, 1)?, "\"\"");
+
+        let fallback = ColumnData::U16 {
+            values: &[9],
+            nulls: None,
+        };
+        assert_eq!(render(&fallback, 0)?, "9");
+        Ok(())
+    }
 }
