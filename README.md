@@ -105,6 +105,7 @@ rsql --url "parquet://data.parquet" -- "SELECT column1, COUNT(*) FROM data GROUP
 - **Snowflake** (`snowflake://`)
 - **SQL Server** (`sqlserver://`)
 - **SQLite** (`sqlite://` / `rusqlite://`)
+- **Trino** (`trino://`)
 
 ### File Formats
 
@@ -273,7 +274,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 
 | Feature               | Description                                                                                                                                                                                                                                                  |
 |-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Data Sources          | Arrow, Avro, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, TSV, XML, YAML |
+| Data Sources          | Arrow, Avro, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
 | Compression           | Brotli, Bzip2, Gzip, LZ4, XZ, Zstd                                                                                                                                                                                                                           |
 | Syntax Highlighting   | ✅ Full SQL syntax highlighting                                                                                                                                                                                                                               |
 | Result Highlighting   | ✅ Color output for better readability                                                                                                                                                                                                                        |
@@ -329,6 +330,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 | snowflake          | `snowflake://<user>[:<oauth-token>]@<account>.snowflakecomputing.com/[?private_key_file=<path>&public_key_file=<path>]`                                                                                                                                                    |
 | sqlite (sqlx)      | `sqlite://[<file>][?<options>]`                                                                                                                                                                                                                                            |
 | sqlserver          | `sqlserver://[<user>[:<password>]@]<host>[:<port>][/<database>][?ApplicationName=<name>][&encrypt=(true\|false\|yes\|no\|DANGER_PLAINTEXT)][&TrustServerCertificate=(true\|false\|yes\|no)][&TrustServerCertificateCA=<path>][&IntegratedSecurity=(true\|false\|yes\|no)]` |
+| trino              | `trino://[<user>[:<password>]@]<host>[:<port>][/<catalog>[/<schema>]][?scheme=<http\|https>][&source=<source>][&time_zone=<tz>][&access_token=<token>]`                                                                                                                      |
 | tsv (polars)       | `tsv://<file>[?has_header=<true\|false>][&quote=<char>][&skip_rows=<n>]`                                                                                                                                                                                                   |
 | xml (polars)       | `xml://<file>[?ignore_errors=<true\|false>][&infer_schema_length=<n>]`                                                                                                                                                                                                     |
 | xz¹                | `xz://<file>`                                                                                                                                                                                                                                                              |

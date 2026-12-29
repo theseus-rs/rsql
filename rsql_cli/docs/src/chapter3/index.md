@@ -42,6 +42,7 @@ drivers delegate to a detected format driver. Their pages describe which options
 | `snowflake`   | [Snowflake](snowflake.md)                 |
 | `sqlite`      | [SQLite (SQLx)](sqlite.md)                |
 | `sqlserver`   | [SQL Server](sqlserver.md)                |
+| `trino`       | [Trino](trino.md)                         |
 
 ## Structured files
 

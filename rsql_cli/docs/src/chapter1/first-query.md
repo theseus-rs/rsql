@@ -191,6 +191,12 @@ rsql --url "sqlite://" -- "SELECT sqlite_version();"
 rsql --url "sqlite://example.sqlite?mode=ro" -- "SELECT name FROM sqlite_master WHERE type = 'table';"
 ```
 
+## Trino
+
+```shell
+rsql --url "trino://admin@localhost:8080/memory/default?scheme=http" -- "SELECT 1;"
+```
+
 ## Querying Data Files (CSV, Parquet, etc.)
 
 ```shell

@@ -56,6 +56,7 @@ rsql_driver_scylladb = { path = "../drivers/scylladb", default-features = false,
 rsql_driver_snowflake = { path = "../drivers/snowflake", optional = true, version = "0.21.0" }
 rsql_driver_sqlite = { path = "../drivers/sqlite", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_sqlserver = { path = "../drivers/sqlserver", optional = true, version = "0.21.0" }
+rsql_driver_trino = { path = "../drivers/trino", optional = true, version = "0.21.0" }
 rsql_driver_tsv = { path = "../drivers/tsv", optional = true, version = "0.21.0" }
 rsql_driver_xml = { path = "../drivers/xml", optional = true, version = "0.21.0" }
 rsql_driver_xz = { path = "../drivers/xz", optional = true, version = "0.21.0" }
@@ -122,6 +123,7 @@ all = [
     "driver-snowflake",
     "driver-sqlite",
     "driver-sqlserver",
+    "driver-trino",
     "driver-tsv",
     "driver-xml",
     "driver-xz",
@@ -166,6 +168,7 @@ all-wasm = [
     # "driver-snowflake",
     # "driver-sqlite",
     # "driver-sqlserver",
+    # "driver-trino",
     "driver-tsv",
     "driver-xml",
     "driver-xz",
@@ -211,6 +214,7 @@ driver-scylladb = ["dep:rsql_driver_scylladb"]
 driver-snowflake = ["dep:rsql_driver_snowflake"]
 driver-sqlite = ["dep:rsql_driver_sqlite"]
 driver-sqlserver = ["dep:rsql_driver_sqlserver"]
+driver-trino = ["dep:rsql_driver_trino"]
 driver-tsv = ["dep:rsql_driver_tsv"]
 driver-xml = ["dep:rsql_driver_xml"]
 driver-xz = ["dep:rsql_driver_xz"]

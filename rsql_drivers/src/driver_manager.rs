@@ -168,6 +168,8 @@ impl DriverManager {
         Self::add(Arc::new(rsql_driver_sqlite::Driver))?;
         #[cfg(feature = "driver-sqlserver")]
         Self::add(Arc::new(rsql_driver_sqlserver::Driver))?;
+        #[cfg(feature = "driver-trino")]
+        Self::add(Arc::new(rsql_driver_trino::Driver))?;
         #[cfg(feature = "driver-tsv")]
         Self::add(Arc::new(rsql_driver_tsv::Driver))?;
         #[cfg(feature = "driver-xml")]
@@ -304,6 +306,8 @@ mod tests {
         #[cfg(feature = "driver-sqlite")]
         let driver_count = driver_count + 1;
         #[cfg(feature = "driver-sqlserver")]
+        let driver_count = driver_count + 1;
+        #[cfg(feature = "driver-trino")]
         let driver_count = driver_count + 1;
         #[cfg(feature = "driver-tsv")]
         let driver_count = driver_count + 1;

@@ -85,6 +85,7 @@
     - [SQL Server](chapter3/sqlserver.md)
     - [SQLite (Rusqlite)](chapter3/rusqlite.md)
     - [SQLite (SQLx)](chapter3/sqlite.md)
+    - [Trino](chapter3/trino.md)
     - [TSV](chapter3/tsv.md)
     - [XML](chapter3/xml.md)
     - [XZ](chapter3/xz.md)

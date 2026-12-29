@@ -158,6 +158,8 @@ mod tests {
             "sqlite",
             #[cfg(feature = "driver-sqlserver")]
             "sqlserver",
+            #[cfg(feature = "driver-trino")]
+            "trino",
             #[cfg(feature = "driver-tsv")]
             "tsv",
             #[cfg(feature = "driver-xml")]
