@@ -62,6 +62,7 @@ expectrl = { workspace = true }
 all = ["all-drivers", "all-formats"]
 all-drivers = [
     "driver-arrow",
+    "driver-athena",
     "driver-avro",
     "driver-brotli",
     "driver-bzip2",
@@ -107,6 +108,7 @@ all-drivers = [
 ]
 default = ["tls-native-tls"]
 driver-arrow = ["rsql_drivers/driver-arrow"]
+driver-athena = ["rsql_drivers/driver-athena"]
 driver-avro = ["rsql_drivers/driver-avro"]
 driver-brotli = ["rsql_drivers/driver-brotli"]
 driver-bzip2 = ["rsql_drivers/driver-bzip2"]

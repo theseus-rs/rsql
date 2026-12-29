@@ -47,6 +47,7 @@
     - [views](chapter2/views/index.md)
 
 - [Drivers](chapter3/index.md)
+    - [Amazon Athena](chapter3/athena.md)
     - [Amazon Redshift](chapter3/redshift.md)
     - [Arrow IPC](chapter3/arrow.md)
     - [Avro](chapter3/avro.md)
