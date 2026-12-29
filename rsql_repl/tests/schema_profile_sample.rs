@@ -8,10 +8,11 @@
     reason = "test assertions intentionally panic when verification fails"
 )]
 
-use anyhow::Result;
 use rsql_core::Configuration;
 use rsql_repl::shell::{ShellArgs, ShellBuilder};
 use rsql_repl::writers::Output;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn run_commands(format: &str, commands: Vec<String>) -> Result<String> {
     let configuration = Configuration {

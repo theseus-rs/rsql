@@ -43,7 +43,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_format() -> anyhow::Result<()> {
+    async fn test_format() -> Result<()> {
         let mut results = query_result();
         let output = &mut Output::default();
         let options = FormatterOptions {

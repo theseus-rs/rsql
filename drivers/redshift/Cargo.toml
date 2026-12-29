@@ -20,7 +20,6 @@ sqlparser = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["postgres"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

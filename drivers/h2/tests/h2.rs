@@ -1,5 +1,11 @@
-use anyhow::{Context, Result, ensure};
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions intentionally panic when verification fails"
+)]
+
 use rsql_driver::{ConnectionExt, Driver, QueryResult, QueryResultExt, StatementMetadata, Value};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 async fn next_values(result: &mut rsql_driver::BoxQueryResult<'_>) -> Result<Option<Vec<Value>>> {
     match result.next().await? {
@@ -11,8 +17,8 @@ async fn next_values(result: &mut rsql_driver::BoxQueryResult<'_>) -> Result<Opt
 #[tokio::test(flavor = "multi_thread")]
 async fn in_memory_database() -> Result<()> {
     let mut connection = rsql_driver_h2::Driver.connect("h2://").await?;
-    ensure!(connection.url() == "h2://", "connection URL changed");
-    ensure!(
+    assert!(connection.url() == "h2://", "connection URL changed");
+    assert!(
         connection
             .execute(
                 "CREATE TABLE person (id INTEGER PRIMARY KEY, name VARCHAR(100))",
@@ -22,7 +28,7 @@ async fn in_memory_database() -> Result<()> {
             == 0,
         "creating a table should affect no rows"
     );
-    ensure!(
+    assert!(
         connection
             .execute("INSERT INTO person VALUES (?, ?)", (1i32, "O'Reilly 🦀"))
             .await?
@@ -32,22 +38,22 @@ async fn in_memory_database() -> Result<()> {
     let mut result = connection
         .query("SELECT id, name FROM person WHERE id = ?", (1i32,))
         .await?;
-    ensure!(
+    assert!(
         result.schema().column_names().eq(["ID", "NAME"]),
         "unexpected person columns"
     );
-    ensure!(
+    assert!(
         next_values(&mut result).await?
             == Some(vec![Value::I32(1), Value::String("O'Reilly 🦀".into())]),
         "unexpected person row"
     );
-    ensure!(
+    assert!(
         result.next().await?.is_none(),
         "unexpected extra person row"
     );
     drop(result);
     let mut version = connection.query("SELECT H2VERSION()", ()).await?;
-    ensure!(
+    assert!(
         next_values(&mut version).await?
             == Some(vec![Value::String(rsql_driver_h2::H2_VERSION.into())]),
         "unexpected H2 version"
@@ -56,12 +62,12 @@ async fn in_memory_database() -> Result<()> {
     let metadata = connection.metadata().await?;
     let schema = metadata
         .current_catalog_schema()
-        .context("Missing current schema")?;
-    ensure!(
+        .ok_or("Missing current schema")?;
+    assert!(
         schema.get("PERSON").is_some(),
         "missing PERSON table metadata"
     );
-    ensure!(
+    assert!(
         connection
             .query("SELECT missing FROM person", ())
             .await
@@ -70,12 +76,12 @@ async fn in_memory_database() -> Result<()> {
     );
     connection.close().await?;
     connection.close().await?;
-    ensure!(
+    assert!(
         connection.query("SELECT 1", ()).await.is_err(),
         "querying a closed connection should fail"
     );
     let mut fresh = rsql_driver_h2::Driver.connect("h2://").await?;
-    ensure!(
+    assert!(
         fresh.query("SELECT * FROM person", ()).await.is_err(),
         "a fresh in-memory database should not contain the person table"
     );
@@ -98,7 +104,7 @@ async fn persistent_database() -> Result<()> {
     connection.close().await?;
     let mut connection = rsql_driver_h2::Driver.connect(&url).await?;
     let mut result = connection.query("SELECT id FROM persisted", ()).await?;
-    ensure!(
+    assert!(
         next_values(&mut result).await? == Some(vec![Value::I32(42)]),
         "the row should persist after reconnecting"
     );
@@ -145,8 +151,8 @@ async fn json_documents() -> Result<()> {
             .await?;
         let row = next_values(&mut result)
             .await?
-            .context("missing JSON document")?;
-        ensure!(
+            .ok_or("missing JSON document")?;
+        assert!(
             row == vec![document, Value::Bool(true)],
             "unexpected JSON document: {row:?}"
         );
@@ -161,7 +167,7 @@ async fn json_documents() -> Result<()> {
     let mut raw_res = connection
         .query("SELECT doc IS JSON OBJECT FROM documents", ())
         .await?;
-    ensure!(
+    assert!(
         next_values(&mut raw_res).await? == Some(vec![Value::Bool(true)]),
         "raw ValueRef::Json should bind as JSON document in H2"
     );
@@ -186,8 +192,8 @@ async fn time_arrays() -> Result<()> {
             .await?;
         let row = next_values(&mut result)
             .await?
-            .context("missing time array")?;
-        ensure!(row == vec![values], "unexpected time array: {row:?}");
+            .ok_or("missing time array")?;
+        assert!(row == vec![values], "unexpected time array: {row:?}");
     }
     let values = Value::Array(vec![Value::Array(vec![time, Value::Null])]);
     let mut result = connection
@@ -195,8 +201,8 @@ async fn time_arrays() -> Result<()> {
         .await?;
     let row = next_values(&mut result)
         .await?
-        .context("missing nested time array")?;
-    ensure!(row == vec![values], "unexpected nested time array: {row:?}");
+        .ok_or("missing nested time array")?;
+    assert!(row == vec![values], "unexpected nested time array: {row:?}");
     drop(result);
     connection.close().await?;
     Ok(())
@@ -214,22 +220,22 @@ async fn show_and_call_queries() -> Result<()> {
         "/* columns */ SHOW COLUMNS FROM person",
         "-- version\nCALL H2VERSION()",
     ] {
-        ensure!(
+        assert!(
             matches!(connection.parse_sql(sql), StatementMetadata::Query),
             "not classified as a query: {sql}"
         );
         let mut result = connection.query(sql, ()).await?;
         let row = next_values(&mut result)
             .await?
-            .context("missing SHOW/CALL result")?;
+            .ok_or("missing SHOW/CALL result")?;
         if sql.contains("H2VERSION") {
-            ensure!(
+            assert!(
                 row == vec![Value::String(rsql_driver_h2::H2_VERSION.into())],
                 "unexpected H2 version: {row:?}"
             );
         }
     }
-    ensure!(matches!(
+    assert!(matches!(
         connection.parse_sql("INSERT INTO person VALUES (1)"),
         StatementMetadata::DML
     ));

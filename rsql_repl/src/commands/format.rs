@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let mut output = Output::default();
         let configuration = &mut Configuration {
             results_format: "unicode".to_string(),
@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_ascii() -> anyhow::Result<()> {
+    async fn test_execute_set_ascii() -> Result<()> {
         let configuration = &mut Configuration {
             results_format: "unicode".to_string(),
             ..Default::default()
@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_unicode() -> anyhow::Result<()> {
+    async fn test_execute_set_unicode() -> Result<()> {
         let configuration = &mut Configuration {
             results_format: "ascii".to_string(),
             ..Default::default()

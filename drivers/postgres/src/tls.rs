@@ -242,7 +242,9 @@ mod tests {
         ca_pem: String,
     }
 
-    fn generate_test_pki(server_sans: Vec<String>) -> anyhow::Result<TestPki> {
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn generate_test_pki(server_sans: Vec<String>) -> TestResult<TestPki> {
         let dir = tempfile::tempdir()?;
 
         let mut ca_params = CertificateParams::default();
@@ -303,10 +305,7 @@ mod tests {
         })
     }
 
-    fn build_server_acceptor(
-        pki: &TestPki,
-        require_client_cert: bool,
-    ) -> anyhow::Result<TlsAcceptor> {
+    fn build_server_acceptor(pki: &TestPki, require_client_cert: bool) -> TestResult<TlsAcceptor> {
         let provider = Arc::new(test_rustls::crypto::aws_lc_rs::default_provider());
         let cert = CertificateDer::from_pem_slice(pki.server_cert_pem.as_bytes())?;
         let key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes())?;
@@ -355,7 +354,7 @@ mod tests {
     async fn spawn_mock_pg_server(
         acceptor: Option<TlsAcceptor>,
         connections: usize,
-    ) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
+    ) -> TestResult<(u16, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let handle = tokio::spawn(async move {
@@ -461,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connect_disable_and_plaintext_server() -> anyhow::Result<()> {
+    async fn test_connect_disable_and_plaintext_server() -> TestResult<()> {
         let (port, server) = spawn_mock_pg_server(None, 3).await?;
 
         let disable_url = format!("postgres://postgres@127.0.0.1:{port}/db?sslmode=disable");
@@ -484,7 +483,7 @@ mod tests {
 
     #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[tokio::test]
-    async fn test_rustls_handshake_modes_and_mtls() -> anyhow::Result<()> {
+    async fn test_rustls_handshake_modes_and_mtls() -> TestResult<()> {
         let pki = generate_test_pki(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
         let acceptor = build_server_acceptor(&pki, false)?;
         let (port, server) = spawn_mock_pg_server(Some(acceptor), 6).await?;
@@ -556,7 +555,7 @@ mod tests {
 
     #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[tokio::test]
-    async fn test_rustls_hostname_mismatch_and_mtls() -> anyhow::Result<()> {
+    async fn test_rustls_hostname_mismatch_and_mtls() -> TestResult<()> {
         let pki = generate_test_pki(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
         let mismatch_pki = generate_test_pki(vec!["other.example.com".to_string()])?;
         let mismatch_acceptor = build_server_acceptor(&mismatch_pki, false)?;
@@ -629,7 +628,7 @@ mod tests {
 
     #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[test]
-    fn test_rustls_config_error_paths() -> anyhow::Result<()> {
+    fn test_rustls_config_error_paths() -> TestResult<()> {
         let dir = tempfile::tempdir()?;
         let empty = dir.path().join("empty.pem");
         std::fs::write(&empty, "")?;
@@ -696,7 +695,7 @@ mod tests {
 
     #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[tokio::test]
-    async fn test_rustls_tls12_require_and_verify_ca() -> anyhow::Result<()> {
+    async fn test_rustls_tls12_require_and_verify_ca() -> TestResult<()> {
         let pki = generate_test_pki(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
         let provider = Arc::new(test_rustls::crypto::aws_lc_rs::default_provider());
         let cert = CertificateDer::from_pem_slice(pki.server_cert_pem.as_bytes())?;
@@ -735,7 +734,7 @@ mod tests {
 
     #[cfg(feature = "tls-native-tls")]
     #[tokio::test]
-    async fn test_native_tls_handshake_modes_and_errors() -> anyhow::Result<()> {
+    async fn test_native_tls_handshake_modes_and_errors() -> TestResult<()> {
         let pki = generate_test_pki(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
         let acceptor = build_server_acceptor(&pki, false)?;
         let (port, server) = spawn_mock_pg_server(Some(acceptor), 3).await?;
@@ -780,7 +779,7 @@ mod tests {
 
     #[cfg(feature = "tls-native-tls")]
     #[test]
-    fn test_native_tls_config_errors() -> anyhow::Result<()> {
+    fn test_native_tls_config_errors() -> TestResult<()> {
         let pki = generate_test_pki(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
         let dir = tempfile::tempdir()?;
         let empty = dir.path().join("empty.pem");

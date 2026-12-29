@@ -70,7 +70,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn test_writer() -> anyhow::Result<()> {
+    fn test_writer() -> Result<()> {
         let mut writer = FileWriter::new(NamedTempFile::new()?.into_file());
         writer.write_all(b"Hello, world!")?;
         writer.flush()?;

@@ -17,6 +17,9 @@ use testcontainers::{ImageExt, core::IntoContainerPort, runners::AsyncRunner};
 const SCYLLADB_PORT: u16 = 9042;
 
 #[cfg(target_os = "linux")]
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_lines,
     reason = "integration test exercises keyspace setup, round-trip query, and metadata inspection"
@@ -24,7 +27,7 @@ const SCYLLADB_PORT: u16 = 9042;
 // Scylla advertises its CQL address during topology discovery. Keep the advertised address
 // aligned with the host mapping so the driver does not switch to a container-only endpoint.
 #[tokio::test]
-async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
+async fn scylladb_driver_round_trip_and_metadata() -> Result {
     let container = testcontainers_modules::scylladb::ScyllaDB::default()
         .with_cmd([
             "--smp",
@@ -127,21 +130,16 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
     let metadata = connection.metadata().await?;
     let catalog = metadata
         .current_catalog()
-        .ok_or_else(|| anyhow::anyhow!("missing ScyllaDB catalog"))?;
+        .ok_or("missing ScyllaDB catalog")?;
     let schema = catalog
         .current_schema()
-        .ok_or_else(|| anyhow::anyhow!("USE did not select rsql_test"))?;
+        .ok_or("USE did not select rsql_test")?;
     assert_eq!(schema.name(), "rsql_test");
     assert!(schema.get_view("users_by_name").is_some());
 
-    let users = schema
-        .get("users")
-        .ok_or_else(|| anyhow::anyhow!("missing users table"))?;
+    let users = schema.get("users").ok_or("missing users table")?;
     assert_eq!(
-        users
-            .primary_key()
-            .ok_or_else(|| anyhow::anyhow!("missing primary key"))?
-            .columns(),
+        users.primary_key().ok_or("missing primary key")?.columns(),
         ["tenant", "id"]
     );
     let indexes = users
@@ -218,7 +216,7 @@ async fn scylladb_driver_round_trip_and_metadata() -> anyhow::Result<()> {
 async fn exercise_scylladb_prepared_statements(
     connection: &mut dyn rsql_driver::Connection,
     tags: &Value,
-) -> anyhow::Result<()> {
+) -> Result {
     let ins_stmt = connection
         .prepare("INSERT INTO users (tenant, id, name, active, tags) VALUES (?, ?, ?, ?, ?)")
         .await?;

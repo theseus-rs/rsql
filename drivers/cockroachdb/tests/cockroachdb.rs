@@ -12,8 +12,11 @@ use rsql_driver::{ConnectionExt, Driver, QueryResultExt, Value};
 use testcontainers::runners::AsyncRunner;
 
 #[cfg(target_os = "linux")]
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn test_cockroachdb_driver() -> anyhow::Result<()> {
+async fn test_cockroachdb_driver() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::cockroach_db::CockroachDb::default(),
     );
@@ -27,10 +30,7 @@ async fn test_cockroachdb_driver() -> anyhow::Result<()> {
     assert_eq!(database_url, connection.url());
 
     let mut query_result = connection.query("SELECT 1", ()).await?;
-    let row = query_result
-        .next()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no row"))?;
+    let row = query_result.next().await?.ok_or("no row")?;
     let value = row.get_ref(0)?.into_owned();
 
     assert_eq!(value, Value::I64(1));

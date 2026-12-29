@@ -498,7 +498,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         let configuration = Configuration {
             bail_on_error: false,
             ..Default::default()
@@ -530,7 +530,7 @@ mod test {
         Ok(())
     }
 
-    async fn test_editor(color: bool) -> anyhow::Result<()> {
+    async fn test_editor(color: bool) -> Result<()> {
         let configuration = Configuration {
             bail_on_error: false,
             color,
@@ -551,17 +551,17 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_editor_color_true() -> anyhow::Result<()> {
+    async fn test_editor_color_true() -> Result<()> {
         test_editor(true).await
     }
 
     #[tokio::test]
-    async fn test_editor_color_false() -> anyhow::Result<()> {
+    async fn test_editor_color_false() -> Result<()> {
         test_editor(false).await
     }
 
     #[tokio::test]
-    async fn test_evaluate() -> anyhow::Result<()> {
+    async fn test_evaluate() -> Result<()> {
         let configuration = Configuration {
             bail_on_error: false,
             ..Default::default()
@@ -581,10 +581,7 @@ mod test {
         Ok(())
     }
 
-    async fn test_eval_invalid_command(
-        bail: bool,
-        command_manager: CommandManager,
-    ) -> anyhow::Result<()> {
+    async fn test_eval_invalid_command(bail: bool, command_manager: CommandManager) -> Result<()> {
         let configuration = Configuration {
             bail_on_error: bail,
             ..Default::default()
@@ -609,22 +606,22 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_evaluate_invalid_command() -> anyhow::Result<()> {
+    async fn test_evaluate_invalid_command() -> Result<()> {
         test_eval_invalid_command(false, CommandManager::default()).await
     }
 
     #[tokio::test]
-    async fn test_evaluate_invalid_command_help_not_available_no_bail() -> anyhow::Result<()> {
+    async fn test_evaluate_invalid_command_help_not_available_no_bail() -> Result<()> {
         test_eval_invalid_command(false, CommandManager::new()).await
     }
 
     #[tokio::test]
-    async fn test_evaluate_invalid_command_help_not_available_bail() -> anyhow::Result<()> {
+    async fn test_evaluate_invalid_command_help_not_available_bail() -> Result<()> {
         test_eval_invalid_command(true, CommandManager::new()).await
     }
 
     #[test]
-    fn test_invalid_command_help_available_returns_true() -> anyhow::Result<()> {
+    fn test_invalid_command_help_available_returns_true() -> Result<()> {
         let configuration = Configuration {
             color: true,
             locale: "en".to_string(),
@@ -644,7 +641,7 @@ mod test {
     }
 
     #[test]
-    fn test_invalid_command_help_available_returns_false() -> anyhow::Result<()> {
+    fn test_invalid_command_help_available_returns_false() -> Result<()> {
         let mut shell = ShellBuilder::default()
             .with_command_manager(CommandManager::new())
             .build();

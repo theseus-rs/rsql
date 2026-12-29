@@ -1324,9 +1324,10 @@ impl<'a> From<ValueRef<'a>> for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Result;
     use jiff::civil;
     use std::str::FromStr;
+
+    type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     #[test]
     fn test_value_and_value_ref_size() {
@@ -1849,9 +1850,7 @@ mod tests {
 
     #[test]
     fn test_value_and_value_ref_timestamp() -> Result<()> {
-        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
-            .parse()
-            .map_err(|e: jiff::Error| anyhow::anyhow!("{e}"))?;
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z".parse()?;
         let v = Value::from(ts);
         let vr = v.as_ref();
         assert_eq!(vr, ValueRef::Timestamp(ts));
@@ -1872,9 +1871,7 @@ mod tests {
     #[cfg(feature = "format")]
     #[test]
     fn test_value_timestamp_format() -> Result<()> {
-        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
-            .parse()
-            .map_err(|e: jiff::Error| anyhow::anyhow!("{e}"))?;
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z".parse()?;
         let fmt = ValueFormatter::new("en")?;
         assert_eq!(
             Value::from(ts).to_formatted_string(&fmt),
@@ -1886,9 +1883,7 @@ mod tests {
     #[cfg(feature = "json")]
     #[test]
     fn test_value_timestamp_serialize() -> Result<()> {
-        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
-            .parse()
-            .map_err(|e: jiff::Error| anyhow::anyhow!("{e}"))?;
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z".parse()?;
         assert_eq!(
             serde_json::to_string(&ValueRef::Timestamp(ts))?,
             r#""2025-06-15T12:34:56.789Z""#

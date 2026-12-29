@@ -65,7 +65,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_output() -> anyhow::Result<()> {
+    fn test_output() -> io::Result<()> {
         let mut output = Output::default();
         let writer = MemoryWriter::default();
         output.set(Box::new(writer));

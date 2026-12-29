@@ -39,18 +39,13 @@ pub(crate) fn with_value_formatter<R>(
 ) -> Result<R> {
     VALUE_FORMATTER_CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
-        let needs_init = guard
-            .as_ref()
-            .is_none_or(|(cached_locale, _)| cached_locale != locale);
-        if needs_init {
-            let formatter = ValueFormatter::new(locale)?;
-            *guard = Some((locale.to_string(), formatter));
+        if let Some((cached_locale, formatter)) = guard.as_ref()
+            && cached_locale == locale
+        {
+            return Ok(f(formatter));
         }
-        let Some((_, formatter)) = guard.as_ref() else {
-            return Err(crate::Error::IoError(anyhow::anyhow!(
-                "value formatter cache not initialized"
-            )));
-        };
+        let formatter = ValueFormatter::new(locale)?;
+        let (_, formatter) = guard.insert((locale.to_string(), formatter));
         Ok(f(formatter))
     })
 }
@@ -62,18 +57,13 @@ pub(crate) fn with_integer_formatter<R>(
 ) -> Result<R> {
     INTEGER_FORMATTER_CACHE.with(|cache| {
         let mut guard = cache.borrow_mut();
-        let needs_init = guard
-            .as_ref()
-            .is_none_or(|(cached_locale, _)| cached_locale != locale);
-        if needs_init {
-            let formatter = ValueFormatter::integer_only(locale)?;
-            *guard = Some((locale.to_string(), formatter));
+        if let Some((cached_locale, formatter)) = guard.as_ref()
+            && cached_locale == locale
+        {
+            return Ok(f(formatter));
         }
-        let Some((_, formatter)) = guard.as_ref() else {
-            return Err(crate::Error::IoError(anyhow::anyhow!(
-                "integer formatter cache not initialized"
-            )));
-        };
+        let formatter = ValueFormatter::integer_only(locale)?;
+        let (_, formatter) = guard.insert((locale.to_string(), formatter));
         Ok(f(formatter))
     })
 }

@@ -74,7 +74,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let mut output = Output::default();
         let configuration = &mut Configuration {
             results_limit: 1234,
@@ -99,7 +99,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_limit_500_millis() -> anyhow::Result<()> {
+    async fn test_execute_limit_500_millis() -> Result<()> {
         let configuration = &mut Configuration {
             results_limit: 0,
             ..Default::default()

@@ -30,7 +30,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 testcontainers = { workspace = true }

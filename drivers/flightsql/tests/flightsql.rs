@@ -12,8 +12,11 @@ use rsql_driver::{Connection, ConnectionExt, Driver, QueryResultExt, Row, Value}
 use testcontainers::runners::AsyncRunner;
 
 #[cfg(target_os = "linux")]
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn test_driver() -> anyhow::Result<()> {
+async fn test_driver() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::arrow_flightsql::ArrowFlightSQL::default(),
     );
@@ -34,7 +37,7 @@ async fn test_driver() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", ())
         .await?;
@@ -61,16 +64,14 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
 
     let metadata = connection.metadata().await?;
     assert_eq!(metadata.catalogs().len(), 3);
-    let catalog = metadata
-        .current_catalog()
-        .ok_or_else(|| anyhow::anyhow!("catalog"))?;
+    let catalog = metadata.current_catalog().ok_or("catalog")?;
     assert_eq!(catalog.schemas().len(), 3);
 
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn test_data_types(connection: &mut dyn Connection) -> Result {
     let mut query_result = connection
         .query(
             "SELECT \
@@ -114,7 +115,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
     let values = query_result
         .next()
         .await?
-        .ok_or_else(|| anyhow::anyhow!("no row"))?
+        .ok_or("no row")?
         .to_owned_values()?;
     assert_eq!(
         values,

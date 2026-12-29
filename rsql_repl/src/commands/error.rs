@@ -27,8 +27,8 @@ pub enum Error {
         option: String,
     },
     /// IO error.
-    #[error(transparent)]
-    IoError(anyhow::Error),
+    #[error("{0}")]
+    IoError(String),
     /// Error when a command is missing required arguments.
     #[error("{command_name} is missing a required argument: {arguments}")]
     MissingArguments {
@@ -42,21 +42,28 @@ pub enum Error {
 /// Converts a [`clearscreen::Error`] into an [`IoError`](Error::IoError).
 impl From<clearscreen::Error> for Error {
     fn from(error: clearscreen::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
+    }
+}
+
+/// Converts a [`serde_json::Error`] into an [`IoError`](Error::IoError).
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`std::num::ParseIntError`] into an [`IoError`](Error::IoError).
 impl From<std::num::ParseIntError> for Error {
     fn from(error: std::num::ParseIntError) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError).
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
@@ -81,6 +88,14 @@ mod tests {
         let io_error = Error::from(error);
 
         assert_eq!(io_error.to_string(), "invalid digit found in string");
+    }
+
+    #[test]
+    fn test_serde_json_error() {
+        let error = serde_json::from_str::<String>(">").expect_err("expected serde_json error");
+        let io_error = Error::from(error);
+
+        assert_eq!(io_error.to_string(), "expected value at line 1 column 1");
     }
 
     #[test]

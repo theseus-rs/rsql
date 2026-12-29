@@ -58,7 +58,7 @@ mod tests {
         assert_eq!(description, "Stop after an error occurs");
     }
 
-    async fn test_execute_no_args(bail: bool) -> anyhow::Result<()> {
+    async fn test_execute_no_args(bail: bool) -> crate::commands::Result<()> {
         let mut output = Output::default();
         let configuration = &mut Configuration {
             bail_on_error: bail,
@@ -88,17 +88,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_on() -> anyhow::Result<()> {
+    async fn test_execute_no_args_on() -> crate::commands::Result<()> {
         test_execute_no_args(true).await
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_off() -> anyhow::Result<()> {
+    async fn test_execute_no_args_off() -> crate::commands::Result<()> {
         test_execute_no_args(false).await
     }
 
     #[tokio::test]
-    async fn test_execute_set_on() -> anyhow::Result<()> {
+    async fn test_execute_set_on() -> crate::commands::Result<()> {
         let configuration = &mut Configuration {
             bail_on_error: false,
             ..Default::default()
@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_off() -> anyhow::Result<()> {
+    async fn test_execute_set_off() -> crate::commands::Result<()> {
         let configuration = &mut Configuration {
             bail_on_error: true,
             ..Default::default()

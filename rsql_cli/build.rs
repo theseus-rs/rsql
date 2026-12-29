@@ -1,10 +1,8 @@
 #[cfg(windows)]
 extern crate winres;
-#[cfg(windows)]
-use anyhow::Result;
 
 #[cfg(windows)]
-fn main() -> Result<()> {
+fn main() -> std::io::Result<()> {
     static_vcruntime::metabuild();
 
     let mut resource = winres::WindowsResource::new();

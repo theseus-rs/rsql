@@ -11,38 +11,38 @@ pub enum Error {
     #[error(transparent)]
     ExecutorError(#[from] crate::executors::Error),
     /// IO error.
-    #[error(transparent)]
-    IoError(anyhow::Error),
+    #[error("{0}")]
+    IoError(String),
     /// Unknown error.
-    #[error(transparent)]
-    UnknownError(anyhow::Error),
+    #[error("{0}")]
+    UnknownError(String),
 }
 
 /// Converts a [`clap_stdin::StdinError`] into an [`IoError`](Error::IoError).
 impl From<clap_stdin::StdinError> for Error {
     fn from(error: clap_stdin::StdinError) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`indicatif::style::TemplateError`] into an [`IoError`](Error::IoError).
 impl From<indicatif::style::TemplateError> for Error {
     fn from(error: indicatif::style::TemplateError) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`rustyline::error::ReadlineError`] into an [`IoError`](Error::IoError).
 impl From<rustyline::error::ReadlineError> for Error {
     fn from(error: rustyline::error::ReadlineError) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError).
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 

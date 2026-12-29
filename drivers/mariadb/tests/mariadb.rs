@@ -12,8 +12,11 @@ use rsql_driver::{ConnectionExt, Driver};
 use testcontainers::runners::AsyncRunner;
 
 #[cfg(target_os = "linux")]
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn test_mariadb_driver() -> anyhow::Result<()> {
+async fn test_mariadb_driver() -> Result {
     let image =
         testcontainers::ContainerRequest::from(testcontainers_modules::mariadb::Mariadb::default());
     let container = image.start().await?;
@@ -33,7 +36,7 @@ async fn test_mariadb_driver() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Result<()> {
+async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> Result {
     let _ = connection
         .execute(
             "CREATE TABLE contacts (id INT PRIMARY KEY, email VARCHAR(20))",
@@ -48,12 +51,8 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Re
         .await?;
 
     let metadata = connection.metadata().await?;
-    let catalog = metadata
-        .current_catalog()
-        .ok_or_else(|| anyhow::anyhow!("catalog"))?;
-    let schema = catalog
-        .current_schema()
-        .ok_or_else(|| anyhow::anyhow!("schema"))?;
+    let catalog = metadata.current_catalog().ok_or("catalog")?;
+    let schema = catalog.current_schema().ok_or("schema")?;
     let tables = schema
         .tables()
         .map(rsql_driver::Table::name)
@@ -61,18 +60,14 @@ async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> anyhow::Re
     assert!(tables.contains(&"contacts"));
     assert!(tables.contains(&"users"));
 
-    let contacts_table = schema
-        .get("contacts")
-        .ok_or_else(|| anyhow::anyhow!("contacts table"))?;
+    let contacts_table = schema.get("contacts").ok_or("contacts table")?;
     let contacts_indexes = contacts_table
         .indexes()
         .map(rsql_driver::Index::name)
         .collect::<Vec<_>>();
     assert_eq!(contacts_indexes, vec!["PRIMARY"]);
 
-    let user_table = schema
-        .get("users")
-        .ok_or_else(|| anyhow::anyhow!("users table"))?;
+    let user_table = schema.get("users").ok_or("users table")?;
     let user_indexes = user_table
         .indexes()
         .map(rsql_driver::Index::name)

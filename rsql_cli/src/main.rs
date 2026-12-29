@@ -10,13 +10,14 @@
 #[macro_use]
 extern crate rust_i18n;
 
+mod error;
 mod profile;
 mod update;
 mod version;
 
+use crate::error::{Error, Result};
 use crate::profile::{ProfileArgs, execute_profile_command};
 use crate::update::check_for_newer_version;
-use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use rsql_core::{
@@ -103,11 +104,23 @@ pub(crate) struct Args {
 
 const DEFAULT_AGENT_MAX_CELL_BYTES: usize = 4096;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    drop(dotenvy::dotenv());
-    let mut args = Args::try_parse()?;
+fn finish(result: Result<i32>, stderr: &mut dyn io::Write) -> i32 {
+    match result {
+        Ok(exit_code) => exit_code,
+        Err(error) => {
+            drop(writeln!(stderr, "Error: {error}"));
+            1
+        }
+    }
+}
 
+#[tokio::main]
+async fn main() {
+    drop(dotenvy::dotenv());
+    std::process::exit(finish(run(Args::parse()).await, &mut io::stderr()));
+}
+
+async fn run(mut args: Args) -> Result<i32> {
     let program_name = "rsql";
     let version = env!("CARGO_PKG_VERSION");
     let detected_agent = detect_agent();
@@ -129,9 +142,13 @@ async fn main() -> Result<()> {
         let store = ProfileStore::new(config_dir, program_name);
         let keystore = OsKeystore::new();
         let mut stdout = io::stdout();
-        let exit_code =
-            execute_profile_command(profile_args, &configuration, &store, &keystore, &mut stdout)?;
-        std::process::exit(exit_code);
+        return execute_profile_command(
+            profile_args,
+            &configuration,
+            &store,
+            &keystore,
+            &mut stdout,
+        );
     }
 
     let keystore = OsKeystore::new();
@@ -144,8 +161,7 @@ async fn main() -> Result<()> {
     )?;
     let output = Output::new(Box::<StdoutWriter>::default());
 
-    let exit_code = execute(args, configuration, output).await?;
-    std::process::exit(exit_code);
+    execute(args, configuration, output).await
 }
 
 fn configure_with_profile(
@@ -163,7 +179,9 @@ fn configure_with_profile(
             .unwrap_or_else(|| env::current_dir().unwrap_or_default());
         let store = ProfileStore::new(config_dir, &base_config.program_name);
         let Some(profile) = store.get(&profile_name)? else {
-            bail!("Profile '{profile_name}' not found");
+            return Err(Error::Message(format!(
+                "Profile '{profile_name}' not found"
+            )));
         };
         let resolved_url = store.resolve_url(&profile_name, &profile, keystore)?;
         args.shell_args.url = resolved_url;
@@ -795,5 +813,37 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(".help"));
+    }
+
+    #[test]
+    fn test_finish_exit_codes_and_error_output() {
+        let mut stderr = Vec::new();
+        assert_eq!(finish(Ok(0), &mut stderr), 0);
+        assert_eq!(String::from_utf8(stderr).unwrap(), "");
+
+        let mut stderr = Vec::new();
+        assert_eq!(
+            finish(Err(Error::Message("boom".to_string())), &mut stderr),
+            1
+        );
+        assert_eq!(String::from_utf8(stderr).unwrap(), "Error: boom\n");
+    }
+
+    #[tokio::test]
+    async fn test_run_version_and_profile_list() -> Result<()> {
+        let version_args = Args {
+            version: true,
+            ..Default::default()
+        };
+        assert_eq!(run(version_args).await?, 0);
+
+        let profile_args = Args {
+            command: Some(Command::Profile(ProfileArgs {
+                action: profile::ProfileAction::List,
+            })),
+            ..Default::default()
+        };
+        assert_eq!(run(profile_args).await?, 0);
+        Ok(())
     }
 }

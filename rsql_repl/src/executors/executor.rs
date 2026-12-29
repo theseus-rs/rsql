@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_parse_commands_default_command_identifier() -> anyhow::Result<()> {
+    async fn test_parse_commands_default_command_identifier() -> Result<()> {
         let mut configuration = Configuration::default();
         let command_manager = CommandManager::default();
         let formatter_manager = FormatterManager::default();
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_parse_commands_backslash_command_identifier() -> anyhow::Result<()> {
+    async fn test_parse_commands_backslash_command_identifier() -> Result<()> {
         let mut configuration = Configuration {
             command_identifier: "\\".to_string(),
             ..Default::default()
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         let mut configuration = Configuration {
             bail_on_error: false,
             results_timer: false,
@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_empty_input() -> anyhow::Result<()> {
+    async fn test_execute_empty_input() -> Result<()> {
         let mut configuration = Configuration::default();
         let command_manager = CommandManager::default();
         let formatter_manager = FormatterManager::default();
@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_loop_exit() -> anyhow::Result<()> {
+    async fn test_execute_loop_exit() -> Result<()> {
         let mut configuration = Configuration::default();
         let command_manager = CommandManager::default();
         let formatter_manager = FormatterManager::default();
@@ -343,7 +343,7 @@ mod tests {
         Ok(())
     }
 
-    async fn test_execute_command(command_identifier: &str, echo: EchoMode) -> anyhow::Result<()> {
+    async fn test_execute_command(command_identifier: &str, echo: EchoMode) -> Result<()> {
         let mut configuration = Configuration {
             bail_on_error: false,
             color: false,
@@ -389,21 +389,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_command_echo_on() -> anyhow::Result<()> {
+    async fn test_execute_command_echo_on() -> Result<()> {
         test_execute_command("!", EchoMode::On).await
     }
 
     #[tokio::test]
-    async fn test_execute_command_echo_prompt() -> anyhow::Result<()> {
+    async fn test_execute_command_echo_prompt() -> Result<()> {
         test_execute_command("!", EchoMode::Prompt).await
     }
 
     #[tokio::test]
-    async fn test_execute_command_echo_off() -> anyhow::Result<()> {
+    async fn test_execute_command_echo_off() -> Result<()> {
         test_execute_command("\\", EchoMode::Off).await
     }
 
-    async fn test_execute_command_sql(echo: EchoMode) -> anyhow::Result<()> {
+    async fn test_execute_command_sql(echo: EchoMode) -> Result<()> {
         let mut configuration = Configuration {
             color: false,
             echo: echo.clone(),
@@ -455,17 +455,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_sql_echo_on() -> anyhow::Result<()> {
+    async fn test_execute_sql_echo_on() -> Result<()> {
         test_execute_command_sql(EchoMode::On).await
     }
 
     #[tokio::test]
-    async fn test_execute_sql_echo_prompt() -> anyhow::Result<()> {
+    async fn test_execute_sql_echo_prompt() -> Result<()> {
         test_execute_command_sql(EchoMode::Prompt).await
     }
 
     #[tokio::test]
-    async fn test_execute_sql_echo_off() -> anyhow::Result<()> {
+    async fn test_execute_sql_echo_off() -> Result<()> {
         test_execute_command_sql(EchoMode::Off).await
     }
 

@@ -25,7 +25,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["clickhouse"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }

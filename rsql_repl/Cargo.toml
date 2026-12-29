@@ -16,7 +16,6 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 clap-stdin = { workspace = true, features = ["tokio"] }

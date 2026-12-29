@@ -67,7 +67,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_writer() -> anyhow::Result<()> {
+    fn test_writer() -> crate::Result<()> {
         let data = "Hello, world!";
         let mut writer = MemoryWriter::default();
         writer.write_all(data.as_bytes())?;

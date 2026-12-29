@@ -60,7 +60,7 @@ mod tests {
         reason = "verifies formatted output across all registered drivers"
     )]
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         rsql_drivers::DriverManager::initialize()?;
         let mut output = Output::default();
         let configuration = &mut Configuration {

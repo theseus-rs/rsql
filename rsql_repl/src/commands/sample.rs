@@ -2,7 +2,7 @@ use crate::commands::Error::{InvalidOption, MissingArguments};
 use crate::commands::schema::DialectStyle;
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
-use rsql_drivers::{ConnectionExt, LimitQueryResult};
+use rsql_drivers::LimitQueryResult;
 use rsql_formatters::Results;
 use rust_i18n::t;
 use std::time::Instant;
@@ -76,18 +76,13 @@ impl ShellCommand for Command {
             format!("SELECT * FROM {quoted_table} LIMIT {limit}")
         };
 
-        let query_result = match configuration.query_timeout {
-            Some(timeout) if !timeout.is_zero() => {
-                tokio::time::timeout(timeout, options.connection.query(&sql, ()))
-                    .await
-                    .map_err(|_elapsed| {
-                        crate::commands::Error::IoError(anyhow::anyhow!(
-                            "Sample query timed out after {timeout:?}"
-                        ))
-                    })??
-            }
-            _ => options.connection.query(&sql, ()).await?,
-        };
+        let query_result = crate::commands::command::query_with_timeout(
+            options.connection,
+            &sql,
+            configuration.query_timeout,
+            "Sample",
+        )
+        .await?;
 
         let limited = LimitQueryResult::new(query_result, limit);
         let mut results = Results::Query(Box::pin(limited));
@@ -95,11 +90,8 @@ impl ShellCommand for Command {
         formatter_options.elapsed = start.elapsed();
 
         let result_format = &configuration.results_format;
-        let formatter = options.formatter_manager.get(result_format).ok_or(
-            rsql_formatters::Error::UnknownFormat {
-                format: result_format.clone(),
-            },
-        )?;
+        let formatter =
+            crate::commands::command::get_formatter(options.formatter_manager, result_format)?;
         formatter
             .format(&formatter_options, &mut results, output)
             .await?;
@@ -138,7 +130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sample_queries_table_with_limit() -> anyhow::Result<()> {
+    async fn test_sample_queries_table_with_limit() -> Result<()> {
         let mut metadata = Metadata::default();
         let mut catalog = Catalog::new("main", true);
         let mut schema = Schema::new("public", true);

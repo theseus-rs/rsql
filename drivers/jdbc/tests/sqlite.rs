@@ -1,8 +1,14 @@
-use anyhow::{Context, Result, ensure};
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions intentionally panic when verification fails"
+)]
+
 use rsql_driver::{
     BoxQueryResult, Connection, ConnectionExt, Driver, QueryResult, QueryResultExt,
     StatementMetadata, Value,
 };
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const SQLITE_JDBC_VERSION: &str = "3.55.0.0";
 
@@ -30,51 +36,55 @@ fn sqlite_url(database: &str, include_driver: bool) -> String {
 async fn sqlite_jdbc() -> Result<()> {
     let url = sqlite_url(":memory:", true);
     let driver = rsql_driver_jdbc::Driver;
-    ensure!(
+    assert!(
         driver.identifier() == "jdbc",
         "unexpected driver identifier"
     );
     let mut connection = driver.connect(&url).await?;
-    ensure!(connection.url() == url, "connection URL changed");
+    assert!(connection.url() == url, "connection URL changed");
     let outcome = async {
         let version = scalar(connection.as_mut(), "SELECT sqlite_version()", None).await?;
-        ensure!(
+        assert!(
             matches!(&version, Value::String(text) if !text.is_empty()),
             "expected non-empty SQLite version, got {version:?}"
         );
         query_and_execute(connection.as_mut())
             .await
-            .context("query/execute")?;
+            .map_err(|error| format!("query/execute: {error}"))?;
         scalar_types(connection.as_mut())
             .await
-            .context("scalar results")?;
+            .map_err(|error| format!("scalar results: {error}"))?;
         parameter_types(connection.as_mut())
             .await
-            .context("parameters")?;
+            .map_err(|error| format!("parameters: {error}"))?;
         transactions(connection.as_mut())
             .await
-            .context("transactions")?;
-        metadata(connection.as_mut()).await.context("metadata")?;
-        errors(connection.as_mut()).await.context("errors")?;
+            .map_err(|error| format!("transactions: {error}"))?;
+        metadata(connection.as_mut())
+            .await
+            .map_err(|error| format!("metadata: {error}"))?;
+        errors(connection.as_mut())
+            .await
+            .map_err(|error| format!("errors: {error}"))?;
         Result::<()>::Ok(())
     }
     .await;
     connection.close().await?;
     outcome?;
     connection.close().await?;
-    ensure!(
+    assert!(
         connection.query("SELECT 1", ()).await.is_err(),
         "querying a closed connection should fail"
     );
-    ensure!(
+    assert!(
         connection.execute("SELECT 1", ()).await.is_err(),
         "executing on a closed connection should fail"
     );
-    ensure!(
+    assert!(
         connection.metadata().await.is_err(),
         "metadata on a closed connection should fail"
     );
-    ensure!(
+    assert!(
         driver
             .connect(&url.replace("org.sqlite.JDBC", "missing.Driver"))
             .await
@@ -111,18 +121,18 @@ async fn sqlite_jdbc_persistent_database() -> Result<()> {
     let mut reopened = driver
         .connect(&discovered_url)
         .await
-        .context("DriverManager discovery")?;
+        .map_err(|error| format!("DriverManager discovery: {error}"))?;
     let mut result = reopened
         .query(
             "SELECT id, name, payload FROM persisted WHERE id = ?",
             (42i32,),
         )
         .await?;
-    ensure!(
+    assert!(
         result.schema().column_names().eq(["id", "name", "payload"]),
         "unexpected persisted columns"
     );
-    ensure!(
+    assert!(
         next_values(&mut result).await?
             == Some(vec![
                 Value::I32(42),
@@ -131,7 +141,7 @@ async fn sqlite_jdbc_persistent_database() -> Result<()> {
             ]),
         "the row should persist after reconnecting"
     );
-    ensure!(result.next().await?.is_none(), "unexpected extra row");
+    assert!(result.next().await?.is_none(), "unexpected extra row");
     drop(result);
     reopened.close().await?;
     Ok(())
@@ -149,11 +159,11 @@ async fn scalar(
     let mut result = connection
         .query(sql, &parameters)
         .await
-        .with_context(|| sql.to_string())?;
+        .map_err(|error| format!("{sql}: {error}"))?;
     assert_eq!(result.columns().len(), 1, "{sql}");
-    let row = next_values(&mut result).await?.context("Missing row")?;
+    let row = next_values(&mut result).await?.ok_or("Missing row")?;
     assert_eq!(row.len(), 1, "{sql}");
-    let value = row.into_iter().next().context("Missing value")?;
+    let value = row.into_iter().next().ok_or("Missing value")?;
     assert!(result.next().await?.is_none(), "{sql}");
     Ok(value)
 }
@@ -511,15 +521,15 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
         .execute("CREATE TABLE patternA1 (two INTEGER)", ())
         .await?;
     let metadata = connection.metadata().await?;
-    let catalog = metadata.current_catalog().context("current catalog")?;
+    let catalog = metadata.current_catalog().ok_or("current catalog")?;
     assert!(catalog.current());
-    let schema = catalog.current_schema().context("current schema")?;
+    let schema = catalog.current_schema().ok_or("current schema")?;
     assert!(schema.current());
-    ensure!(
+    assert!(
         schema.get("sqlite_schema").is_none(),
         "system table sqlite_schema should not be exposed as a user table"
     );
-    ensure!(
+    assert!(
         schema.get("sqlite_autoindex_parent_1").is_none(),
         "autoindex should not be exposed as a user table"
     );
@@ -529,8 +539,8 @@ async fn metadata(connection: &mut dyn Connection) -> Result<()> {
 }
 
 fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
-    let parent = schema.get("parent").context("parent table")?;
-    ensure!(
+    let parent = schema.get("parent").ok_or("parent table")?;
+    assert!(
         parent
             .columns()
             .map(rsql_driver::Column::name)
@@ -538,41 +548,41 @@ fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
             == ["b", "a", "label"],
         "unexpected parent columns or column order"
     );
-    let b = parent.get_column("b").context("b column")?;
-    ensure!(b.data_type() == "INTEGER", "b should have type INTEGER");
-    ensure!(b.not_null(), "b should be NOT NULL");
-    ensure!(b.default().is_none(), "b should have no default");
-    let label = parent.get_column("label").context("label column")?;
-    ensure!(label.data_type() == "TEXT", "label should have type TEXT");
-    ensure!(!label.not_null(), "label should be nullable");
-    ensure!(
+    let b = parent.get_column("b").ok_or("b column")?;
+    assert!(b.data_type() == "INTEGER", "b should have type INTEGER");
+    assert!(b.not_null(), "b should be NOT NULL");
+    assert!(b.default().is_none(), "b should have no default");
+    let label = parent.get_column("label").ok_or("label column")?;
+    assert!(label.data_type() == "TEXT", "label should have type TEXT");
+    assert!(!label.not_null(), "label should be nullable");
+    assert!(
         label.default() == Some("'default'"),
         "unexpected label default: {:?}",
         label.default()
     );
-    let primary = parent.primary_key().context("primary key")?;
-    ensure!(
+    let primary = parent.primary_key().ok_or("primary key")?;
+    assert!(
         !primary.inferred(),
         "the primary key should not be inferred"
     );
-    ensure!(
+    assert!(
         primary.columns() == ["b", "a"],
         "unexpected primary key columns or column order"
     );
-    let unique_index = parent.get_index("parent_label").context("unique index")?;
-    ensure!(
+    let unique_index = parent.get_index("parent_label").ok_or("unique index")?;
+    assert!(
         unique_index.columns() == ["label"],
         "unexpected unique index columns"
     );
-    ensure!(unique_index.unique(), "parent_label should be unique");
+    assert!(unique_index.unique(), "parent_label should be unique");
     let composite_index = parent
         .get_index("parent_reverse")
-        .context("composite index")?;
-    ensure!(
+        .ok_or("composite index")?;
+    assert!(
         composite_index.columns() == ["a", "b"],
         "unexpected composite index columns or column order"
     );
-    ensure!(
+    assert!(
         !composite_index.unique(),
         "parent_reverse should not be unique"
     );
@@ -580,30 +590,30 @@ fn parent_metadata(schema: &rsql_driver::Schema) -> Result<()> {
 }
 
 fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
-    let child = schema.get("child").context("child table")?;
+    let child = schema.get("child").ok_or("child table")?;
     let foreign = child
         .foreign_keys()
         .find(|key| key.name() == "child_parent")
-        .context("foreign key")?;
-    ensure!(
+        .ok_or("foreign key")?;
+    assert!(
         foreign.columns() == ["b", "a"],
         "unexpected foreign key columns or column order"
     );
-    ensure!(
+    assert!(
         foreign.referenced_table() == "parent",
         "the foreign key should reference parent"
     );
-    ensure!(
+    assert!(
         foreign.referenced_columns() == ["b", "a"],
         "unexpected referenced columns or column order"
     );
-    ensure!(
+    assert!(
         !foreign.inferred(),
         "the foreign key should not be inferred"
     );
-    let view = schema.get_view("parent_view").context("view")?;
-    ensure!(view.name() == "parent_view", "unexpected view name");
-    ensure!(
+    let view = schema.get_view("parent_view").ok_or("view")?;
+    assert!(view.name() == "parent_view", "unexpected view name");
+    assert!(
         view.columns()
             .map(|column| (
                 column.name(),
@@ -619,29 +629,27 @@ fn child_and_view_metadata(schema: &rsql_driver::Schema) -> Result<()> {
             ],
         "unexpected view column metadata"
     );
-    ensure!(schema.get("parent_view").is_none(), "a view is not a table");
-    ensure!(schema.get_view("parent").is_none(), "a table is not a view");
-    let pattern = schema
-        .get("pattern_1")
-        .context("literal underscore table")?;
-    ensure!(
+    assert!(schema.get("parent_view").is_none(), "a view is not a table");
+    assert!(schema.get_view("parent").is_none(), "a table is not a view");
+    let pattern = schema.get("pattern_1").ok_or("literal underscore table")?;
+    assert!(
         pattern.columns().len() == 1,
         "pattern_1 should have one column"
     );
-    ensure!(
+    assert!(
         pattern.primary_key().is_none(),
         "pattern_1 should have no primary key"
     );
-    ensure!(
+    assert!(
         pattern.indexes().len() == 0,
         "pattern_1 should have no indexes"
     );
-    ensure!(
+    assert!(
         pattern.foreign_keys().len() == 0,
         "pattern_1 should have no foreign keys"
     );
-    ensure!(
-        pattern.columns().next().context("pattern column")?.name() == "one",
+    assert!(
+        pattern.columns().next().ok_or("pattern column")?.name() == "one",
         "the underscore in pattern_1 should match literally"
     );
     Ok(())

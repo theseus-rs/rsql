@@ -8,7 +8,7 @@ use rsql_core::configuration::Configuration;
 use rsql_repl::shell::{ShellArgs, ShellBuilder};
 
 #[tokio::test]
-async fn test_execute_command() -> anyhow::Result<()> {
+async fn test_execute_command() -> rsql_repl::shell::Result<()> {
     let configuration = Configuration::default();
     let commands = vec![".locale en".to_string(), ".locale".to_string()];
     let args = ShellArgs {

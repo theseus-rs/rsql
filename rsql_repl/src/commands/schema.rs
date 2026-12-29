@@ -381,13 +381,9 @@ impl ShellCommand for Command {
                     views: views.into_iter().map(ViewExport::from).collect(),
                 };
                 let json = if configuration.results_format == "columnar" {
-                    serde_json::to_string(&export).map_err(|error| {
-                        crate::commands::Error::IoError(anyhow::Error::from(error))
-                    })?
+                    serde_json::to_string(&export)?
                 } else {
-                    serde_json::to_string_pretty(&export).map_err(|error| {
-                        crate::commands::Error::IoError(anyhow::Error::from(error))
-                    })?
+                    serde_json::to_string_pretty(&export)?
                 };
                 let highlighter = Highlighter::new(&formatter_options, "json");
                 writeln!(output, "{}", highlighter.highlight(&json)?)?;
@@ -446,7 +442,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_schema_exports_json_when_json_format() -> anyhow::Result<()> {
+    async fn test_schema_exports_json_when_json_format() -> Result<()> {
         let metadata = sample_metadata();
         let mut connection = MockConnection::new();
         connection
@@ -486,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_schema_exports_ddl_by_default_in_table_format() -> anyhow::Result<()> {
+    async fn test_schema_exports_ddl_by_default_in_table_format() -> Result<()> {
         let metadata = sample_metadata();
         let mut connection = MockConnection::new();
         connection
@@ -521,7 +517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_schema_filter_single_table_and_flag_override() -> anyhow::Result<()> {
+    async fn test_schema_filter_single_table_and_flag_override() -> Result<()> {
         let metadata = sample_metadata();
         let mut connection = MockConnection::new();
         connection

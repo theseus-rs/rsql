@@ -26,7 +26,6 @@ sqlx = { workspace = true, features = ["bit-vec", "chrono", "json", "macros", "m
 url = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["mysql"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

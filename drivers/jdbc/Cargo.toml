@@ -30,7 +30,6 @@ tokio = { workspace = true, features = ["fs", "rt"] }
 send_wrapper = { workspace = true, features = ["futures"] }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 postgresql_embedded = { workspace = true, features = ["tls-rustls-ring"] }
 rustls = { workspace = true, features = ["ring"] }
 tempfile = { workspace = true }

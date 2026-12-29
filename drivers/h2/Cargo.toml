@@ -18,7 +18,6 @@ rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["fil
 rsql_driver_jdbc = { path = "../jdbc", version = "0.21.0", default-features = false }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

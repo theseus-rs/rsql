@@ -333,7 +333,7 @@ mod test {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_format_execute() -> anyhow::Result<()> {
+    async fn test_format_execute() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),
@@ -358,7 +358,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query_no_header_no_footer() -> anyhow::Result<()> {
+    async fn test_format_query_no_header_no_footer() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),
@@ -391,7 +391,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query() -> anyhow::Result<()> {
+    async fn test_format_query() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),
@@ -430,7 +430,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query_column_batch_path() -> anyhow::Result<()> {
+    async fn test_format_query_column_batch_path() -> Result<()> {
         let schema = ResultSchema::from_names(["id", "score", "name"]);
         let mut chunk = ColumnChunk::with_capacity(schema, 2);
         chunk.push_cell(0, ValueRef::I64(1));
@@ -462,7 +462,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_scientific_notation_floats_match_display() -> anyhow::Result<()> {
+    async fn test_scientific_notation_floats_match_display() -> Result<()> {
         let schema = ResultSchema::from_names(["big", "small"]);
         let mut chunk = ColumnChunk::with_capacity(schema, 1);
         chunk.push_cell(0, ValueRef::F64(1e20));
@@ -484,7 +484,7 @@ mod test {
         Ok(())
     }
 
-    fn render_delimited_value(val: ValueRef<'_>, max_bytes: usize) -> anyhow::Result<String> {
+    fn render_delimited_value(val: ValueRef<'_>, max_bytes: usize) -> Result<String> {
         let mut out = Vec::new();
         let mut w = csv::WriterBuilder::new()
             .quote_style(QuoteStyle::Necessary)
@@ -498,7 +498,7 @@ mod test {
     }
 
     #[test]
-    fn test_write_delimited_value_ref_all_variants() -> anyhow::Result<()> {
+    fn test_write_delimited_value_ref_all_variants() -> Result<()> {
         use jiff::civil::{Date, DateTime, Time};
 
         let neg_date = Date::constant(-44, 3, 15);
@@ -543,7 +543,7 @@ mod test {
     }
 
     #[test]
-    fn test_write_delimited_column_cell_all_variants_and_bounds() -> anyhow::Result<()> {
+    fn test_write_delimited_column_cell_all_variants_and_bounds() -> Result<()> {
         use rsql_drivers::NullBuffer;
 
         let nulls = NullBuffer::Bools(&[true, false]);

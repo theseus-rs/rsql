@@ -80,7 +80,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let options = CommandOptions {
             configuration: &mut Configuration::default(),
             command_manager: &CommandManager::default(),
@@ -97,7 +97,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_command_no_args() -> anyhow::Result<()> {
+    async fn test_command_no_args() -> Result<()> {
         let mut output = Output::default();
         let options = CommandOptions {
             configuration: &mut Configuration::default(),
@@ -117,7 +117,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_command_with_args() -> anyhow::Result<()> {
+    async fn test_command_with_args() -> Result<()> {
         let mut output = Output::default();
         let options = CommandOptions {
             configuration: &mut Configuration::default(),

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use axoupdater::AxoUpdater;
 use chrono::{DateTime, Duration, Utc};
 use inquire::Confirm;

@@ -2,11 +2,47 @@ use crate::commands::Error::InvalidOption;
 use crate::commands::error::Result;
 use async_trait::async_trait;
 use rsql_core::Configuration;
-use rsql_drivers::Connection;
-use rsql_formatters::FormatterManager;
+use rsql_drivers::{BoxQueryResult, Connection, ConnectionExt};
 use rsql_formatters::writers::Output;
+use rsql_formatters::{Formatter, FormatterManager};
 use rustyline::history::DefaultHistory;
 use std::fmt::Debug;
+use std::time::Duration;
+
+/// Looks up a formatter by name, returning [`rsql_formatters::Error::UnknownFormat`] if missing.
+pub(crate) fn get_formatter<'a>(
+    formatter_manager: &'a FormatterManager,
+    format: &str,
+) -> Result<&'a dyn Formatter> {
+    formatter_manager.get(format).ok_or_else(|| {
+        rsql_formatters::Error::UnknownFormat {
+            format: format.to_string(),
+        }
+        .into()
+    })
+}
+
+/// Executes a query with an optional timeout, formatting a descriptive timeout error if exceeded.
+pub(crate) async fn query_with_timeout<'c>(
+    connection: &'c mut dyn Connection,
+    sql: &str,
+    timeout: Option<Duration>,
+    label: &str,
+) -> Result<BoxQueryResult<'c>> {
+    match timeout {
+        Some(duration) if !duration.is_zero() => {
+            let result = tokio::time::timeout(duration, connection.query(sql, ()))
+                .await
+                .map_err(|_elapsed| {
+                    crate::commands::Error::IoError(format!(
+                        "{label} query timed out after {duration:?}"
+                    ))
+                })??;
+            Ok(result)
+        }
+        _ => Ok(connection.query(sql, ()).await?),
+    }
+}
 
 /// Loop condition for commands.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -341,5 +377,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_get_formatter_found_and_unknown() {
+        let manager = FormatterManager::default();
+        assert!(get_formatter(&manager, "psql").is_ok());
+
+        let err = get_formatter(&manager, "no_such_format").expect_err("expected unknown format");
+        assert!(err.to_string().contains("no_such_format"));
+    }
+
+    #[tokio::test]
+    async fn test_query_with_timeout_success_and_elapsed() -> Result<()> {
+        #[derive(Debug)]
+        struct PendingConnection(String);
+
+        impl Connection for PendingConnection {
+            fn url(&self) -> &str {
+                &self.0
+            }
+
+            fn execute_refs<'c, 'p>(
+                &'c mut self,
+                _sql: &'p str,
+                _params: &'p [rsql_drivers::ValueRef<'p>],
+            ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<u64>>
+            where
+                'c: 'p,
+            {
+                Box::pin(std::future::pending())
+            }
+
+            fn query_refs<'c, 'p>(
+                &'c mut self,
+                _sql: &'p str,
+                _params: &'p [rsql_drivers::ValueRef<'p>],
+            ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<BoxQueryResult<'c>>>
+            where
+                'c: 'p,
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let mut mock = MockConnection::new();
+        mock.expect_query()
+            .returning(|_, _| Ok(Box::pin(rsql_drivers::MemoryQueryResult::default())));
+        let _ = query_with_timeout(&mut mock, "SELECT 1", None, "Sample").await?;
+        let _ = query_with_timeout(
+            &mut mock,
+            "SELECT 1",
+            Some(Duration::from_secs(1)),
+            "Sample",
+        )
+        .await?;
+
+        let mut pending = PendingConnection("pending://".to_string());
+        assert_eq!(pending.url(), "pending://");
+        drop(pending.execute_refs("SELECT 1", &[]));
+        let err = query_with_timeout(
+            &mut pending,
+            "SELECT 1",
+            Some(Duration::from_millis(1)),
+            "Profile",
+        )
+        .await
+        .expect_err("expected query timeout");
+        assert!(err.to_string().contains("Profile query timed out after"));
+        Ok(())
     }
 }

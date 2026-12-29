@@ -94,7 +94,7 @@ mod tests {
         options: &mut FormatterOptions,
         results: &Results<'_>,
         query_rows: u64,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String> {
         let output = &mut Output::default();
         options.elapsed = Duration::from_nanos(9);
 
@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_disabled() -> anyhow::Result<()> {
+    fn test_write_footer_disabled() -> Result<()> {
         let mut options = FormatterOptions {
             footer: false,
             ..Default::default()
@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_execute() -> anyhow::Result<()> {
+    fn test_write_footer_execute() -> Result<()> {
         let mut options = FormatterOptions::default();
         let output = test_write_footer(&mut options, &Execute(42), 0)?;
         assert!(output.contains("42 rows"));
@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_execute_no_changes() -> anyhow::Result<()> {
+    fn test_write_footer_execute_no_changes() -> Result<()> {
         let mut options = FormatterOptions {
             changes: false,
             rows: true,
@@ -138,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_no_rows() -> anyhow::Result<()> {
+    fn test_write_footer_no_rows() -> Result<()> {
         let mut options = FormatterOptions::default();
         let output = test_write_footer(&mut options, &query_result(0), 0)?;
         assert!(output.contains("0 rows"));
@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_one_row() -> anyhow::Result<()> {
+    fn test_write_footer_one_row() -> Result<()> {
         let mut options = FormatterOptions {
             changes: false,
             ..Default::default()
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_one_row_no_rows_displayed() -> anyhow::Result<()> {
+    fn test_write_footer_one_row_no_rows_displayed() -> Result<()> {
         let mut options = FormatterOptions {
             changes: true,
             rows: false,
@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn test_write_footer_no_color_and_no_timer() -> anyhow::Result<()> {
+    fn test_write_footer_no_color_and_no_timer() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             timer: false,
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_write_footer_truncated() -> anyhow::Result<()> {
+    async fn test_write_footer_truncated() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             timer: false,

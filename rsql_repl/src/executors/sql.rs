@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_invalid_formatter() -> anyhow::Result<()> {
+    async fn test_execute_invalid_formatter() -> Result<()> {
         let configuration = Configuration {
             results_format: "invalid".to_string(),
             ..Default::default()
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         let configuration = Configuration::default();
         let formatter_manager = FormatterManager::default();
         let mut connection = MockConnection::new();
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_results_query() -> anyhow::Result<()> {
+    async fn test_execute_results_query() -> Result<()> {
         let configuration = Configuration::default();
         let mut connection = MockConnection::new();
         let sql = "SELECT * FROM foo";
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_results_execute() -> anyhow::Result<()> {
+    async fn test_execute_results_execute() -> Result<()> {
         let configuration = Configuration::default();
         let mut connection = MockConnection::new();
         let sql = "INSERT INTO foo";
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_only_allows_select() -> anyhow::Result<()> {
+    async fn test_read_only_allows_select() -> Result<()> {
         let configuration = Configuration {
             read_only: true,
             ..Default::default()

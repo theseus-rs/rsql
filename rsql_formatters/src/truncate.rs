@@ -265,7 +265,7 @@ mod tests {
         reason = "test assertions intentionally panic on mismatch"
     )]
     #[test]
-    fn test_truncated_value_ref_serialize() -> anyhow::Result<()> {
+    fn test_truncated_value_ref_serialize() -> crate::Result<()> {
         let bytes_json =
             serde_json::to_string(&TruncatedValueRef::new(ValueRef::Bytes(b"abcdefghij"), 4))?;
         assert_eq!(bytes_json, "\"YWJj... [truncated 12 bytes]\"");

@@ -57,7 +57,7 @@ mod tests {
         assert_eq!(description, "Enable or disable result footer");
     }
 
-    async fn test_execute_no_args(footer: bool) -> anyhow::Result<()> {
+    async fn test_execute_no_args(footer: bool) -> crate::commands::Result<()> {
         let mut output = Output::default();
         let configuration = &mut Configuration {
             results_footer: footer,
@@ -87,17 +87,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_on() -> anyhow::Result<()> {
+    async fn test_execute_no_args_on() -> crate::commands::Result<()> {
         test_execute_no_args(true).await
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_off() -> anyhow::Result<()> {
+    async fn test_execute_no_args_off() -> crate::commands::Result<()> {
         test_execute_no_args(false).await
     }
 
     #[tokio::test]
-    async fn test_execute_set_on() -> anyhow::Result<()> {
+    async fn test_execute_set_on() -> crate::commands::Result<()> {
         let configuration = &mut Configuration {
             results_footer: false,
             ..Default::default()
@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_off() -> anyhow::Result<()> {
+    async fn test_execute_set_off() -> crate::commands::Result<()> {
         let configuration = &mut Configuration {
             results_footer: true,
             ..Default::default()

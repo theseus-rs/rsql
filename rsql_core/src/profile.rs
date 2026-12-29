@@ -1,7 +1,7 @@
 //! Named connection profiles with OS keystore secret management.
 
 use crate::keystore::SecretStore;
-use anyhow::{Context, Result, bail};
+use crate::{Error, Result};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -114,15 +114,17 @@ struct ProfilesFile {
 /// `-`, `_`, or `.`.
 pub fn validate_profile_name(name: &str) -> Result<()> {
     if name.is_empty() {
-        bail!("Profile name cannot be empty");
+        return Err(Error::InvalidProfileName(
+            "Profile name cannot be empty".to_string(),
+        ));
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        bail!(
+        return Err(Error::InvalidProfileName(format!(
             "Invalid profile name '{name}': only ASCII letters, digits, '-', '_', and '.' are allowed"
-        );
+        )));
     }
     Ok(())
 }
@@ -414,7 +416,9 @@ impl ProfileStore {
     pub fn set_secret(&self, name: &str, secret: &str, keystore: &dyn SecretStore) -> Result<()> {
         validate_profile_name(name)?;
         let Some(mut profile) = self.get(name)? else {
-            bail!("Profile '{name}' does not exist");
+            return Err(Error::ProfileNotFound(format!(
+                "Profile '{name}' does not exist"
+            )));
         };
         keystore.set_secret(name, secret)?;
         profile.has_secret = true;
@@ -432,7 +436,9 @@ impl ProfileStore {
     pub fn delete_secret(&self, name: &str, keystore: &dyn SecretStore) -> Result<()> {
         validate_profile_name(name)?;
         let Some(mut profile) = self.get(name)? else {
-            bail!("Profile '{name}' does not exist");
+            return Err(Error::ProfileNotFound(format!(
+                "Profile '{name}' does not exist"
+            )));
         };
         keystore.delete_secret(name)?;
         profile.has_secret = false;
@@ -465,13 +471,11 @@ impl ProfileStore {
         let secret = keystore.get_secret(name)?;
         match secret {
             Some(secret) => Ok(inject_url_secret(&profile.url, &secret)),
-            None if needs_placeholder => {
-                bail!(
-                    "Profile '{name}' references '{SECRET_PLACEHOLDER}' in its URL, \
-                     but no secret was found in the OS keystore. \
-                     Run `rsql profile set-secret {name}` to store one."
-                );
-            }
+            None if needs_placeholder => Err(Error::MissingSecret(format!(
+                "Profile '{name}' references '{SECRET_PLACEHOLDER}' in its URL, \
+                 but no secret was found in the OS keystore. \
+                 Run `rsql profile set-secret {name}` to store one."
+            ))),
             None => Ok(profile.url.clone()),
         }
     }
@@ -486,31 +490,46 @@ impl ProfileStore {
     }
 
     fn write_managed_profiles(&self, profiles: &BTreeMap<String, Profile>) -> Result<()> {
-        create_dir_all(&self.config_dir).with_context(|| {
-            format!(
-                "Failed to create configuration directory '{}'",
+        create_dir_all(&self.config_dir).map_err(|error| {
+            Error::IoError(format!(
+                "Failed to create configuration directory '{}': {error}",
                 self.config_dir.display()
-            )
+            ))
         })?;
         let path = self.profiles_file_path();
         let file_data = ProfilesFile {
             profiles: profiles.clone(),
         };
-        let contents =
-            toml::to_string_pretty(&file_data).context("Failed to serialize profiles to TOML")?;
+        let contents = serialize_profiles_toml(&file_data)?;
 
         let mut open_options = OpenOptions::new();
         open_options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         set_restricted_permissions(&mut open_options);
 
-        let mut file = open_options
-            .open(&path)
-            .with_context(|| format!("Failed to open '{}' for writing", path.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("Failed to write profiles to '{}'", path.display()))?;
+        let mut file = open_options.open(&path).map_err(|error| {
+            Error::IoError(format!(
+                "Failed to open '{}' for writing: {error}",
+                path.display()
+            ))
+        })?;
+        write_profile_contents(&mut file, &path, contents.as_bytes())?;
         Ok(())
     }
+}
+
+fn serialize_profiles_toml<T: Serialize>(value: &T) -> Result<String> {
+    toml::to_string_pretty(value)
+        .map_err(|error| Error::IoError(format!("Failed to serialize profiles to TOML: {error}")))
+}
+
+fn write_profile_contents(writer: &mut dyn Write, path: &Path, contents: &[u8]) -> Result<()> {
+    writer.write_all(contents).map_err(|error| {
+        Error::IoError(format!(
+            "Failed to write profiles to '{}': {error}",
+            path.display()
+        ))
+    })
 }
 
 #[cfg(unix)]
@@ -520,10 +539,18 @@ fn set_restricted_permissions(open_options: &mut OpenOptions) {
 }
 
 fn read_profiles_from_file(path: &Path) -> Result<BTreeMap<String, Profile>> {
-    let contents = read_to_string(path)
-        .with_context(|| format!("Failed to read profiles from '{}'", path.display()))?;
-    let parsed: ProfilesFile = toml::from_str(&contents)
-        .with_context(|| format!("Failed to parse TOML in '{}'", path.display()))?;
+    let contents = read_to_string(path).map_err(|error| {
+        Error::IoError(format!(
+            "Failed to read profiles from '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let parsed: ProfilesFile = toml::from_str(&contents).map_err(|error| {
+        Error::IoError(format!(
+            "Failed to parse TOML in '{}': {error}",
+            path.display()
+        ))
+    })?;
     Ok(parsed.profiles)
 }
 
@@ -768,5 +795,84 @@ read_only = true
         );
         store.delete_secret("managed", &keystore).unwrap();
         assert_eq!(keystore.get_secret("managed").unwrap(), None);
+    }
+
+    #[test]
+    fn test_profile_store_io_and_parse_errors() -> Result<()> {
+        struct FailingWriter;
+
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("write failed"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new()?;
+        let keystore = MemoryKeystore::new();
+
+        // create_dir_all error when config_dir is a regular file
+        let file_as_dir = dir.path().join("not_a_dir");
+        std::fs::write(&file_as_dir, "blocking file")?;
+        let blocked_store = ProfileStore::new(&file_as_dir, "rsql");
+        let err = blocked_store
+            .write_managed_profiles(&BTreeMap::new())
+            .expect_err("expected create_dir_all error");
+        assert!(
+            err.to_string()
+                .contains("Failed to create configuration directory")
+        );
+
+        // open error and read error when profiles.toml is a directory
+        let store = ProfileStore::new(dir.path(), "rsql");
+        create_dir_all(store.profiles_file_path())?;
+        let open_err = store
+            .write_managed_profiles(&BTreeMap::new())
+            .expect_err("expected open error");
+        assert!(open_err.to_string().contains("Failed to open"));
+        let read_err = store.load_all().expect_err("expected read error");
+        assert!(read_err.to_string().contains("Failed to read profiles"));
+        std::fs::remove_dir(store.profiles_file_path())?;
+
+        // TOML parse error on malformed profiles.toml
+        std::fs::write(store.profiles_file_path(), "not = [valid toml")?;
+        let parse_err = store.load_all().expect_err("expected parse error");
+        assert!(parse_err.to_string().contains("Failed to parse TOML"));
+        std::fs::remove_file(store.profiles_file_path())?;
+
+        // TOML serialize error when serializing an unsupported value
+        let ser_err = serialize_profiles_toml(&()).expect_err("expected TOML serialize error");
+        assert!(
+            ser_err
+                .to_string()
+                .contains("Failed to serialize profiles to TOML")
+        );
+
+        // Write failure in write_profile_contents
+        let mut failing_writer = FailingWriter;
+        failing_writer.flush()?;
+        let write_err = write_profile_contents(
+            &mut failing_writer,
+            &store.profiles_file_path(),
+            b"profiles = {}",
+        )
+        .expect_err("expected write error");
+        assert!(write_err.to_string().contains("Failed to write profiles"));
+
+        // Verify store remains usable after error cases
+        store.save(
+            "ok",
+            Profile {
+                url: "sqlite://".to_string(),
+                ..Default::default()
+            },
+            None,
+            &keystore,
+        )?;
+        assert!(store.get("ok")?.is_some());
+        Ok(())
     }
 }

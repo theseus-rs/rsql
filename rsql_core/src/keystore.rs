@@ -1,6 +1,6 @@
 //! Secure secret storage backed by the operating system keystore.
 
-use anyhow::{Context, Result};
+use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Mutex;
@@ -61,59 +61,91 @@ impl OsKeystore {
     fn account_key(profile: &str) -> String {
         format!("profile:{profile}")
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn open_entry(&self, profile: &str) -> Result<keyring::v1::Entry> {
+        let account = Self::account_key(profile);
+        map_open_entry(profile, keyring::v1::Entry::new(&self.service, &account))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_keystore_error(action: &str, profile: &str, error: &keyring::v1::Error) -> Error {
+    Error::Keystore(format!(
+        "Failed to {action} for profile '{profile}': {error}"
+    ))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_open_entry<T>(profile: &str, result: keyring::v1::Result<T>) -> Result<T> {
+    result.map_err(|error| map_keystore_error("open OS keystore entry", profile, &error))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_set_secret(profile: &str, result: keyring::v1::Result<()>) -> Result<()> {
+    result.map_err(|error| map_keystore_error("store secret in OS keystore", profile, &error))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_get_secret(profile: &str, result: keyring::v1::Result<String>) -> Result<Option<String>> {
+    match result {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::v1::Error::NoEntry) => Ok(None),
+        Err(error) => Err(map_keystore_error(
+            "read secret from OS keystore",
+            profile,
+            &error,
+        )),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_delete_secret(profile: &str, result: keyring::v1::Result<()>) -> Result<()> {
+    match result {
+        Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
+        Err(error) => Err(map_keystore_error(
+            "delete secret from OS keystore",
+            profile,
+            &error,
+        )),
+    }
 }
 
 impl SecretStore for OsKeystore {
     #[cfg(not(target_family = "wasm"))]
     fn set_secret(&self, profile: &str, secret: &str) -> Result<()> {
-        let account = Self::account_key(profile);
-        let entry = keyring::v1::Entry::new(&self.service, &account)
-            .with_context(|| format!("Failed to open OS keystore entry for profile '{profile}'"))?;
-        entry.set_password(secret).with_context(|| {
-            format!("Failed to store secret in OS keystore for profile '{profile}'")
-        })
+        map_set_secret(profile, self.open_entry(profile)?.set_password(secret))
     }
 
     #[cfg(target_family = "wasm")]
     fn set_secret(&self, _profile: &str, _secret: &str) -> Result<()> {
-        anyhow::bail!("OS keystore is not supported on WebAssembly targets")
+        Err(Error::Keystore(
+            "OS keystore is not supported on WebAssembly targets".to_string(),
+        ))
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn get_secret(&self, profile: &str) -> Result<Option<String>> {
-        let account = Self::account_key(profile);
-        let entry = keyring::v1::Entry::new(&self.service, &account)
-            .with_context(|| format!("Failed to open OS keystore entry for profile '{profile}'"))?;
-        match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::v1::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error).with_context(|| {
-                format!("Failed to read secret from OS keystore for profile '{profile}'")
-            }),
-        }
+        map_get_secret(profile, self.open_entry(profile)?.get_password())
     }
 
     #[cfg(target_family = "wasm")]
     fn get_secret(&self, _profile: &str) -> Result<Option<String>> {
-        anyhow::bail!("OS keystore is not supported on WebAssembly targets")
+        Err(Error::Keystore(
+            "OS keystore is not supported on WebAssembly targets".to_string(),
+        ))
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn delete_secret(&self, profile: &str) -> Result<()> {
-        let account = Self::account_key(profile);
-        let entry = keyring::v1::Entry::new(&self.service, &account)
-            .with_context(|| format!("Failed to open OS keystore entry for profile '{profile}'"))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::v1::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error).with_context(|| {
-                format!("Failed to delete secret from OS keystore for profile '{profile}'")
-            }),
-        }
+        map_delete_secret(profile, self.open_entry(profile)?.delete_credential())
     }
 
     #[cfg(target_family = "wasm")]
     fn delete_secret(&self, _profile: &str) -> Result<()> {
-        anyhow::bail!("OS keystore is not supported on WebAssembly targets")
+        Err(Error::Keystore(
+            "OS keystore is not supported on WebAssembly targets".to_string(),
+        ))
     }
 }
 
@@ -187,5 +219,62 @@ mod tests {
         assert_eq!(OsKeystore::account_key("analytics"), "profile:analytics");
         let store = OsKeystore::default();
         assert_eq!(store.service, DEFAULT_KEYSTORE_SERVICE);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_os_keystore_open_entry_and_result_mapping() -> Result<()> {
+        let store = OsKeystore::with_service("rsql-unit-test");
+        if let Err(error) = store.open_entry("analytics") {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to open OS keystore entry for profile 'analytics'")
+            );
+        }
+
+        let open_err = map_open_entry::<()>("analytics", Err(keyring::v1::Error::NoDefaultStore))
+            .expect_err("expected open error");
+        assert!(
+            open_err
+                .to_string()
+                .contains("Failed to open OS keystore entry for profile 'analytics'")
+        );
+
+        map_set_secret("analytics", Ok(()))?;
+        let set_err = map_set_secret("analytics", Err(keyring::v1::Error::NoDefaultStore))
+            .expect_err("expected set error");
+        assert!(
+            set_err
+                .to_string()
+                .contains("Failed to store secret in OS keystore for profile 'analytics'")
+        );
+
+        assert_eq!(
+            map_get_secret("analytics", Ok("s3cr3t".to_string()))?,
+            Some("s3cr3t".to_string())
+        );
+        assert_eq!(
+            map_get_secret("analytics", Err(keyring::v1::Error::NoEntry))?,
+            None
+        );
+        let get_err = map_get_secret("analytics", Err(keyring::v1::Error::NoDefaultStore))
+            .expect_err("expected get error");
+        assert!(
+            get_err
+                .to_string()
+                .contains("Failed to read secret from OS keystore for profile 'analytics'")
+        );
+
+        map_delete_secret("analytics", Ok(()))?;
+        map_delete_secret("analytics", Err(keyring::v1::Error::NoEntry))?;
+        let del_err = map_delete_secret("analytics", Err(keyring::v1::Error::NoDefaultStore))
+            .expect_err("expected delete error");
+        assert!(
+            del_err
+                .to_string()
+                .contains("Failed to delete secret from OS keystore for profile 'analytics'")
+        );
+        Ok(())
     }
 }
