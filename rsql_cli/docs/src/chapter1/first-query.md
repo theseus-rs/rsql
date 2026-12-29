@@ -45,6 +45,15 @@ rsql --url "athena:///my_database?region=us-east-1&output_location=s3://my-bucke
 rsql --url "athena://test:test@127.0.0.1:5000/default?region=us-east-1&scheme=http&output_location=s3://test-bucket/results/" -- "SELECT 1;"
 ```
 
+## BigQuery
+
+```shell
+# Google Cloud BigQuery with service account key file
+rsql --url "bigquery:///my-project/my_dataset?credentials_file=/path/to/service-account.json" -- "SELECT 1;"
+# Local BigQuery emulator
+rsql --url "bigquery://127.0.0.1:9050/test-project/test_dataset?scheme=http" -- "SELECT 1;"
+```
+
 ## Cassandra
 
 ```shell

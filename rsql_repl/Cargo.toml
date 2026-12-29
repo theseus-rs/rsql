@@ -64,6 +64,7 @@ all-drivers = [
     "driver-arrow",
     "driver-athena",
     "driver-avro",
+    "driver-bigquery",
     "driver-brotli",
     "driver-bzip2",
     "driver-cassandra",
@@ -111,6 +112,7 @@ default = ["tls-native-tls"]
 driver-arrow = ["rsql_drivers/driver-arrow"]
 driver-athena = ["rsql_drivers/driver-athena"]
 driver-avro = ["rsql_drivers/driver-avro"]
+driver-bigquery = ["rsql_drivers/driver-bigquery"]
 driver-brotli = ["rsql_drivers/driver-brotli"]
 driver-bzip2 = ["rsql_drivers/driver-bzip2"]
 driver-cassandra = ["rsql_drivers/driver-cassandra"]
