@@ -39,6 +39,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | `driver-avro`          | Query [Avro][avro] files.                                                                                         | No                 | Yes                      |
 | `driver-brotli`        | Read [Brotli][brotli] compressed data.                                                                            | No                 | Yes                      |
 | `driver-bzip2`         | Read [Bzip2][bzip2] compressed data.                                                                              | No                 | Yes                      |
+| `driver-cassandra`     | Connect to [Apache Cassandra][cassandra] using native CQL.                                                        | No                 | No                       |
 | `driver-clickhouse`    | Connect to [ClickHouse][clickhouse] through its HTTP interface.                                                   | No                 | No                       |
 | `driver-cockroachdb`   | Connect to [CockroachDB][cockroachdb] through the PostgreSQL protocol.                                            | No                 | No                       |
 | `driver-cratedb`       | Connect to [CrateDB][cratedb] through the PostgreSQL protocol.                                                    | No                 | No                       |
@@ -87,6 +88,7 @@ Default status follows this crate's `default` feature, including feature aliases
 [avro]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/avro.md
 [brotli]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/brotli.md
 [bzip2]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/bzip2.md
+[cassandra]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/cassandra.md
 [clickhouse]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/clickhouse.md
 [cockroachdb]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/cockroachdb.md
 [cratedb]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/cratedb.md

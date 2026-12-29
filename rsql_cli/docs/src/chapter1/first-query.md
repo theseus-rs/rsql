@@ -36,6 +36,12 @@ The examples below show how to run a simple query against each supported databas
 format. Replace placeholders (such as `<user>`, `<host>`, and `<database>`) with your actual
 connection details.
 
+## Cassandra
+
+```shell
+rsql --url "cassandra://<user>:<password>@<host>:9042/<keyspace>" -- "SELECT release_version FROM system.local;"
+```
+
 ## ClickHouse
 
 ```shell

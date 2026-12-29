@@ -9281,6 +9281,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsql_driver_cassandra"
+version = "0.21.0"
+dependencies = [
+ "file_type",
+ "rsql_driver",
+ "rsql_driver_scylladb",
+ "testcontainers",
+ "testcontainers-modules",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "rsql_driver_clickhouse"
 version = "0.21.0"
 dependencies = [
@@ -9943,6 +9956,7 @@ dependencies = [
  "rsql_driver_avro",
  "rsql_driver_brotli",
  "rsql_driver_bzip2",
+ "rsql_driver_cassandra",
  "rsql_driver_clickhouse",
  "rsql_driver_cockroachdb",
  "rsql_driver_cratedb",

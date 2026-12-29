@@ -15,6 +15,7 @@ changelog_include = [
     "rsql_driver_avro",
     "rsql_driver_brotli",
     "rsql_driver_bzip2",
+    "rsql_driver_cassandra",
     "rsql_driver_clickhouse",
     "rsql_driver_cockroachdb",
     "rsql_driver_cratedb",

@@ -1,0 +1,35 @@
+[package]
+authors.workspace = true
+categories = ["database"]
+description = "rsql Apache Cassandra driver"
+edition.workspace = true
+keywords = ["cassandra", "cql", "database", "rsql", "sql"]
+license.workspace = true
+name = "rsql_driver_cassandra"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+file_type = { workspace = true }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rsql_driver_scylladb = { path = "../scylladb", version = "0.21.0", default-features = false }
+url = { workspace = true }
+
+[dev-dependencies]
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true, features = ["cassandra"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+default = ["tls-native-tls"]
+tls-native-tls = ["rsql_driver_scylladb/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["rsql_driver_scylladb/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["rsql_driver_scylladb/tls-rustls-ring"]
+
+[package.metadata.docs.rs]
+features = []
+targets = ["x86_64-unknown-linux-gnu"]
