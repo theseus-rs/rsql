@@ -1,5 +1,10 @@
-use rsql_driver::{Error, Metadata, Result, Statement, TypedConnection, TypedDriver, ValueRef};
-use rsql_driver_postgresql::{Connection as PgConnection, PostgreSqlQueryResult};
+use rsql_driver::{
+    BoxFuture, Error, Metadata, Result, Statement, Transaction, TypedConnection, TypedDriver,
+    ValueRef,
+};
+use rsql_driver_postgresql::{
+    Connection as PgConnection, PostgreSqlQueryResult, PostgreSqlTransaction,
+};
 use std::sync::Arc;
 use url::Url;
 
@@ -39,6 +44,13 @@ impl Connection {
             url: url.to_string(),
             inner,
         })
+    }
+    /// Starts a zero-boxing driver-native [`PostgreSqlTransaction`].
+    ///
+    /// # Errors
+    /// Returns an error if starting the transaction fails.
+    pub async fn begin_transaction(&mut self) -> Result<PostgreSqlTransaction<'_>> {
+        self.inner.begin_transaction().await
     }
 }
 
@@ -107,6 +119,22 @@ impl TypedConnection for Connection {
         self.inner.execute_batch(sql).await
     }
 
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        self.inner.begin()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.inner.is_dirty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.inner.mark_dirty();
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        self.inner.reset().await
+    }
+
     async fn close(&mut self) -> Result<()> {
         self.inner.close().await
     }
@@ -154,7 +182,7 @@ mod tests {
     #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
     #[tokio::test]
     async fn test_embedded_connection_full_lifecycle() -> Result<()> {
-        use rsql_driver::{QueryResult, QueryResultExt, Row, RowExt, Value};
+        use rsql_driver::{QueryResult, QueryResultExt, Row, RowExt, TypedTransaction, Value};
 
         let url = "cratedb://?embedded=true";
         let driver = Driver;
@@ -223,6 +251,17 @@ mod tests {
 
         let metadata = conn.metadata().await?;
         assert!(metadata.current_catalog().is_some());
+
+        // Exercise transaction and dirty/reset forwarding
+        let tx = conn.begin_transaction().await?;
+        tx.commit().await?;
+        let dtx = conn.begin().await?;
+        dtx.rollback().await?;
+        assert!(!conn.is_dirty());
+        conn.mark_dirty();
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
 
         conn.close().await?;
         assert!(!conn.is_healthy().await);

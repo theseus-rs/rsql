@@ -501,6 +501,18 @@ impl LocalConnection {
         cursor.fetch_optional_as()
     }
 
+    /// Starts a synchronous `SQLite` transaction wrapping `rusqlite::Transaction`.
+    ///
+    /// Dropping the returned [`LocalTransaction`] without calling
+    /// [`commit`](LocalTransaction::commit) automatically rolls back synchronously.
+    ///
+    /// # Errors
+    /// Returns an error if starting the transaction fails.
+    pub fn begin(&mut self) -> Result<LocalTransaction<'_>> {
+        let tx = self.inner.transaction().map_err(map_rusqlite_error)?;
+        Ok(LocalTransaction { tx })
+    }
+
     /// Closes this connection cleanly, returning any SQLite close error.
     ///
     /// # Errors
@@ -509,6 +521,81 @@ impl LocalConnection {
         self.inner
             .close()
             .map_err(|(_conn, err)| map_rusqlite_error(err))
+    }
+}
+
+/// Synchronous `SQLite` transaction wrapping `rusqlite::Transaction` with automatic rollback on
+/// [`Drop`].
+pub struct LocalTransaction<'c> {
+    tx: rusqlite::Transaction<'c>,
+}
+
+impl fmt::Debug for LocalTransaction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalTransaction").finish_non_exhaustive()
+    }
+}
+
+impl LocalTransaction<'_> {
+    /// Executes a SQL statement with zero-copy `params` inside this transaction.
+    ///
+    /// # Errors
+    /// Returns an error if preparing or executing the statement fails.
+    #[inline]
+    pub fn execute<P: Params>(&mut self, sql: &str, params: P) -> Result<u64> {
+        let refs = params.as_value_refs();
+        let mut stmt = self.tx.prepare_cached(sql).map_err(map_rusqlite_error)?;
+        let rows = stmt
+            .execute(rusqlite::params_from_iter(
+                refs.as_ref().iter().copied().map(LocalParam),
+            ))
+            .map_err(map_rusqlite_error)?;
+        Ok(rows as u64)
+    }
+
+    /// Executes `sql` with zero-copy `params` and invokes `f` for each zero-copy
+    /// [`LocalRusqliteRow`].
+    ///
+    /// # Errors
+    /// Returns an error if preparing, stepping, or `f` returns an error.
+    #[inline]
+    pub fn query_each<P, F>(&mut self, sql: &str, params: P, mut f: F) -> Result<()>
+    where
+        P: Params,
+        F: FnMut(&LocalRusqliteRow<'_>) -> Result<()>,
+    {
+        let mut stmt = self.tx.prepare_cached(sql).map_err(map_rusqlite_error)?;
+        let schema = build_schema(&stmt);
+        let refs = params.as_value_refs();
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(
+                refs.as_ref().iter().copied().map(LocalParam),
+            ))
+            .map_err(map_rusqlite_error)?;
+        while let Some(row) = rows.next().map_err(map_rusqlite_error)? {
+            let view = LocalRusqliteRow {
+                row,
+                schema: &schema,
+            };
+            f(&view)?;
+        }
+        Ok(())
+    }
+
+    /// Commits this transaction.
+    ///
+    /// # Errors
+    /// Returns an error if committing fails.
+    pub fn commit(self) -> Result<()> {
+        self.tx.commit().map_err(map_rusqlite_error)
+    }
+
+    /// Explicitly rolls back this transaction.
+    ///
+    /// # Errors
+    /// Returns an error if rolling back fails.
+    pub fn rollback(self) -> Result<()> {
+        self.tx.rollback().map_err(map_rusqlite_error)
     }
 }
 
@@ -750,6 +837,52 @@ mod tests {
 
         conn.close()?;
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_transaction_commit_rollback_and_drop() -> Result<()> {
+        let mut conn = setup_items_connection()?;
+
+        // Commit persists changes
+        let mut tx = conn.begin()?;
+        assert!(format!("{tx:?}").contains("LocalTransaction"));
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO items (id, flag, score, name, note, payload) VALUES (?, ?, ?, ?, ?, ?)",
+                (3i64, true, 1.0f64, "Carol", None::<&str>, &[1u8][..]),
+            )?,
+            1
+        );
+        let mut seen = 0usize;
+        tx.query_each("SELECT id FROM items WHERE id = ?", (3i64,), |row| {
+            assert_eq!(row.get::<i64>(0)?, 3);
+            seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(seen, 1);
+        tx.commit()?;
+
+        // Explicit rollback reverts changes
+        let mut tx = conn.begin()?;
+        let _ = tx.execute(
+            "INSERT INTO items (id, flag, score, name, note, payload) VALUES (?, ?, ?, ?, ?, ?)",
+            (4i64, false, 2.0f64, "Dave", None::<&str>, &[2u8][..]),
+        )?;
+        tx.rollback()?;
+
+        // Drop without commit rolls back automatically
+        let mut tx = conn.begin()?;
+        let _ = tx.execute(
+            "INSERT INTO items (id, flag, score, name, note, payload) VALUES (?, ?, ?, ?, ?, ?)",
+            (5i64, false, 3.0f64, "Eve", None::<&str>, &[3u8][..]),
+        )?;
+        drop(tx);
+
+        let ids: Vec<(i64,)> = conn.query_all_as("SELECT id FROM items ORDER BY id", ())?;
+        assert_eq!(ids, vec![(1,), (2,), (3,)]);
+
+        conn.close()?;
         Ok(())
     }
 }

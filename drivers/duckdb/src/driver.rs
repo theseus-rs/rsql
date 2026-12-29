@@ -63,6 +63,9 @@ enum WorkerCommand {
         params: ParamVec,
         reply: oneshot::Sender<Result<QueryInit>>,
     },
+    Reset {
+        reply: oneshot::Sender<Result<()>>,
+    },
     IsHealthy {
         reply: oneshot::Sender<bool>,
     },
@@ -96,6 +99,7 @@ pub struct Connection {
     url: String,
     cmd_tx: Option<std_mpsc::Sender<WorkerCommand>>,
     worker: Option<JoinHandle<()>>,
+    dirty: bool,
 }
 
 impl std::fmt::Debug for Connection {
@@ -134,6 +138,7 @@ impl Connection {
                 url: url.to_string(),
                 cmd_tx: Some(cmd_tx),
                 worker: Some(worker),
+                dirty: false,
             }),
             Ok(Err(err)) => {
                 drop(worker.join());
@@ -271,6 +276,24 @@ impl TypedConnection for Connection {
             .map_err(|_err| Error::connection("DuckDB worker dropped batch response"))?
     }
 
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Reset { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("DuckDB worker dropped reset response"))??;
+        self.dirty = false;
+        Ok(())
+    }
+
     async fn close(&mut self) -> Result<()> {
         if let Some(tx) = self.cmd_tx.take() {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -372,6 +395,14 @@ fn run_worker(
             }
             WorkerCommand::Query { sql, params, reply } => {
                 handle_query(&conn, &sql, &params, &mut scratch, reply);
+            }
+            WorkerCommand::Reset { reply } => {
+                // Best-effort rollback if a transaction was left open, then verify liveness.
+                drop(conn.execute_batch("ROLLBACK"));
+                let res = conn
+                    .query_row("SELECT 1", [], |_| Ok(()))
+                    .map_err(map_duckdb_error);
+                drop(reply.send(res));
             }
             WorkerCommand::IsHealthy { reply } => {
                 let ok = conn.query_row("SELECT 1", [], |_| Ok(())).is_ok();
@@ -1230,6 +1261,7 @@ mod test {
 
     #[tokio::test]
     async fn test_additional_data_types_and_interval_error() -> Result<()> {
+        use rsql_driver::TransactionExt;
         let driver = Driver;
         let mut conn = driver.connect(DATABASE_URL).await?;
 
@@ -1256,6 +1288,22 @@ mod test {
 
         // Unsupported DuckDB type (INTERVAL) triggers UnsupportedColumnType error
         assert!(conn.query("SELECT INTERVAL 1 DAY", ()).await.is_err());
+
+        // Exercise dirty/reset and SQL transaction rollback on drop
+        assert!(!conn.is_dirty());
+        let _ = conn
+            .execute("CREATE TABLE duck_tx (id INTEGER)", ())
+            .await?;
+        let mut tx = conn.begin().await?;
+        let _ = tx.execute("INSERT INTO duck_tx VALUES (1)", ()).await?;
+        drop(tx);
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+        let count: (i64,) = conn
+            .query_one_as("SELECT COUNT(*) FROM duck_tx", ())
+            .await?;
+        assert_eq!(count, (0,));
 
         conn.close().await?;
         Ok(())

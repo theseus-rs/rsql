@@ -1,9 +1,11 @@
 use crate::metadata;
 use crate::results::{SqlServerColKind, SqlServerQueryResult, tiberius_to_data_type};
 use file_type::FileType;
+use futures_util::TryStreamExt;
 use rsql_driver::{
-    ColumnInfo, DynConnectionRef, Error, Metadata, Result, ResultSchema, TypedConnection,
-    TypedDriver, ValueRef, convert_to_at_placeholders,
+    BoxFuture, ColumnInfo, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema,
+    Statement, Transaction, TypedConnection, TypedDriver, TypedTransaction, ValueRef,
+    convert_to_at_placeholders, validate_savepoint_name,
 };
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use std::collections::HashMap;
@@ -40,6 +42,140 @@ rsql_driver::impl_dyn_driver!(Driver);
 pub struct Connection {
     url: String,
     client: Client<Compat<TcpStream>>,
+    dirty: bool,
+}
+
+/// Driver-native SQL Server transaction using T-SQL `BEGIN TRANSACTION` / `COMMIT TRANSACTION` /
+/// `ROLLBACK TRANSACTION` / `SAVE TRANSACTION`.
+///
+/// Dropping a [`SqlServerTransaction`] without calling [`commit`](TypedTransaction::commit) or
+/// [`rollback`](TypedTransaction::rollback) marks the parent [`Connection`] dirty so
+/// [`TypedConnection::reset`] (and [`PooledConnection`](rsql_driver::PooledConnection)) rolls back
+/// via `IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION` before reuse.
+#[derive(Debug)]
+pub struct SqlServerTransaction<'c> {
+    connection: &'c mut Connection,
+    finished: bool,
+}
+
+impl Drop for SqlServerTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.dirty = true;
+        }
+    }
+}
+
+impl TypedTransaction for SqlServerTransaction<'_> {
+    type QueryResult<'t>
+        = SqlServerQueryResult<'t>
+    where
+        Self: 't;
+
+    async fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        self.connection.execute_refs(sql, params).await
+    }
+
+    async fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        self.connection.query_refs(sql, params).await
+    }
+
+    async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
+    where
+        't: 'p,
+    {
+        self.connection.prepare(sql).await
+    }
+
+    async fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        self.connection.execute_prepared_refs(stmt, params).await
+    }
+
+    async fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        self.connection.query_prepared_refs(stmt, params).await
+    }
+
+    async fn savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        self.connection
+            .exec_simple(&format!("SAVE TRANSACTION {name}"))
+            .await
+    }
+
+    fn release_savepoint<'t, 'p>(
+        &'t mut self,
+        name: &'p str,
+    ) -> impl Future<Output = Result<()>> + Send
+    where
+        't: 'p,
+    {
+        // T-SQL does not have a `RELEASE SAVEPOINT` statement; savepoints are released with the
+        // enclosing transaction.
+        std::future::ready(validate_savepoint_name(name))
+    }
+
+    async fn rollback_to_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        self.connection
+            .exec_simple(&format!("ROLLBACK TRANSACTION {name}"))
+            .await
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        if let Err(err) = self.connection.exec_simple("COMMIT TRANSACTION").await {
+            self.connection.dirty = true;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        if let Err(err) = self
+            .connection
+            .exec_simple("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+            .await
+        {
+            self.connection.dirty = true;
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 impl Connection {
@@ -146,9 +282,37 @@ impl Connection {
         let connection = Self {
             url: url.to_string(),
             client,
+            dirty: false,
         };
 
         Ok(connection)
+    }
+
+    async fn exec_simple(&mut self, sql: &str) -> Result<()> {
+        let mut stream = self
+            .client
+            .simple_query(sql)
+            .await
+            .map_err(|error| Error::io(error.to_string()))?;
+        while stream
+            .try_next()
+            .await
+            .map_err(|error| Error::io(error.to_string()))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    /// Starts a zero-boxing driver-native [`SqlServerTransaction`] (`BEGIN TRANSACTION`).
+    ///
+    /// # Errors
+    /// Returns an error if executing `BEGIN TRANSACTION` fails.
+    pub async fn begin_transaction(&mut self) -> Result<SqlServerTransaction<'_>> {
+        self.exec_simple("BEGIN TRANSACTION").await?;
+        Ok(SqlServerTransaction {
+            connection: self,
+            finished: false,
+        })
     }
 }
 
@@ -277,6 +441,28 @@ impl TypedConnection for Connection {
         };
 
         Ok(SqlServerQueryResult::new(schema, col_kinds, query_stream))
+    }
+
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = self.begin_transaction().await?;
+            Ok(Box::new(DynTransaction::new(tx)) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        self.exec_simple("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION")
+            .await?;
+        self.dirty = false;
+        Ok(())
     }
 
     async fn metadata(&mut self) -> Result<Arc<Metadata>> {

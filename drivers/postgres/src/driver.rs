@@ -1,9 +1,10 @@
 use crate::results::{PgColKind, PostgresQueryResult, build_schema_and_decoders};
 use postgresql_embedded::{PostgreSQL, Settings, Status, VersionReq};
 use rsql_driver::{
-    DynConnectionRef, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
-    StatementMetadata, TypedConnection, TypedDriver, ValueRef, convert_to_numbered_placeholders,
-    default_match_statement, may_invalidate_schema,
+    BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
+    StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver, TypedTransaction,
+    ValueRef, convert_to_numbered_placeholders, default_match_statement, may_invalidate_schema,
+    validate_savepoint_name,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
@@ -191,6 +192,249 @@ pub struct Connection {
     postgresql: Option<PostgreSQL>,
     client: Client,
     statement_cache: StatementCache<String, Arc<CachedPgStatement>>,
+    dirty: bool,
+}
+
+/// Driver-native `PostgreSQL` transaction wrapping `tokio_postgres::Transaction<'c>`.
+///
+/// Dropping a [`PgTransaction`] without calling [`commit`](TypedTransaction::commit) or
+/// [`rollback`](TypedTransaction::rollback) queues a `ROLLBACK` on the `tokio-postgres`
+/// connection task and synchronously marks the parent [`Connection`] dirty so
+/// [`PooledConnection`](rsql_driver::PooledConnection) verifies cleanup or evicts it on return.
+pub struct PgTransaction<'c> {
+    tx: Option<tokio_postgres::Transaction<'c>>,
+    statement_cache: &'c mut StatementCache<String, Arc<CachedPgStatement>>,
+    dirty: &'c mut bool,
+    finished: bool,
+}
+
+impl std::fmt::Debug for PgTransaction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgTransaction")
+            .field("active", &self.tx.is_some())
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PgTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            *self.dirty = true;
+        }
+    }
+}
+
+impl<'c> PgTransaction<'c> {
+    fn tx_ref(&self) -> Result<&tokio_postgres::Transaction<'c>> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| Error::connection("PostgreSQL transaction is already finished"))
+    }
+
+    fn take_tx(&mut self) -> Result<tokio_postgres::Transaction<'c>> {
+        self.tx
+            .take()
+            .ok_or_else(|| Error::connection("PostgreSQL transaction is already finished"))
+    }
+
+    async fn prepare_cached(&mut self, sql: &str) -> Result<(Arc<CachedPgStatement>, bool)> {
+        if let Some(cached) = self.statement_cache.get(sql) {
+            return Ok((Arc::clone(cached), true));
+        }
+
+        let statement = self
+            .tx_ref()?
+            .prepare(sql)
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
+        let cached = Arc::new(CachedPgStatement {
+            statement,
+            schema,
+            decoders,
+            has_extras,
+        });
+        self.statement_cache
+            .insert(sql.to_string(), Arc::clone(&cached));
+        Ok((cached, false))
+    }
+
+    async fn execute_sql(&mut self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
+        if may_invalidate_schema(sql) {
+            self.statement_cache.clear();
+            let tx = self.tx_ref()?;
+            let statement = tx
+                .prepare(sql)
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            return tx
+                .execute_raw(&statement, params.iter().copied().map(PgParam))
+                .await
+                .map_err(|error| map_pg_error(&error));
+        }
+
+        let (cached, was_cached) = self.prepare_cached(sql).await?;
+        match self
+            .tx_ref()?
+            .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
+            .await
+        {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                if was_cached && is_cached_plan_invalid(&error) {
+                    let _ = self.statement_cache.remove(sql);
+                }
+                Err(map_pg_error(&error))
+            }
+        }
+    }
+
+    async fn query_sql<'t>(
+        &'t mut self,
+        sql: &str,
+        params: &[ValueRef<'_>],
+    ) -> Result<PostgresQueryResult<'t>> {
+        let (cached, was_cached) = self.prepare_cached(sql).await?;
+        let row_stream = match self
+            .tx_ref()?
+            .query_raw(&cached.statement, params.iter().copied().map(PgParam))
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                if was_cached && is_cached_plan_invalid(&error) {
+                    let _ = self.statement_cache.remove(sql);
+                }
+                return Err(map_pg_error(&error));
+            }
+        };
+        Ok(PostgresQueryResult::new(
+            Arc::clone(&cached.schema),
+            Arc::clone(&cached.decoders),
+            cached.has_extras,
+            row_stream,
+        ))
+    }
+}
+
+impl TypedTransaction for PgTransaction<'_> {
+    type QueryResult<'t>
+        = PostgresQueryResult<'t>
+    where
+        Self: 't;
+
+    async fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        let rewritten = convert_to_numbered_placeholders(sql);
+        self.execute_sql(rewritten.as_ref(), params).await
+    }
+
+    async fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        let rewritten = convert_to_numbered_placeholders(sql);
+        self.query_sql(rewritten.as_ref(), params).await
+    }
+
+    async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
+    where
+        't: 'p,
+    {
+        let rewritten = convert_to_numbered_placeholders(sql);
+        let (cached, _) = self.prepare_cached(rewritten.as_ref()).await?;
+        Ok(Statement::with_rewritten_sql(
+            sql,
+            rewritten.as_ref(),
+            Arc::clone(&cached.schema),
+        ))
+    }
+
+    async fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        't: 'p,
+    {
+        self.execute_sql(stmt.effective_sql(), params).await
+    }
+
+    async fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'t>>
+    where
+        't: 'p,
+    {
+        self.query_sql(stmt.effective_sql(), params).await
+    }
+
+    async fn savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        self.tx_ref()?
+            .batch_execute(&format!("SAVEPOINT {name}"))
+            .await
+            .map_err(|error| map_pg_error(&error))
+    }
+
+    async fn release_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        self.tx_ref()?
+            .batch_execute(&format!("RELEASE SAVEPOINT {name}"))
+            .await
+            .map_err(|error| map_pg_error(&error))
+    }
+
+    async fn rollback_to_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
+    where
+        't: 'p,
+    {
+        validate_savepoint_name(name)?;
+        self.tx_ref()?
+            .batch_execute(&format!("ROLLBACK TO SAVEPOINT {name}"))
+            .await
+            .map_err(|error| map_pg_error(&error))
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.commit().await {
+            *self.dirty = true;
+            return Err(map_pg_error(&error));
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.rollback().await {
+            *self.dirty = true;
+            return Err(map_pg_error(&error));
+        }
+        Ok(())
+    }
 }
 
 impl Connection {
@@ -259,6 +503,25 @@ impl Connection {
             postgresql,
             client,
             statement_cache: StatementCache::default(),
+            dirty: false,
+        })
+    }
+
+    /// Starts a zero-boxing driver-native [`PgTransaction`] backed by `tokio_postgres::Transaction`.
+    ///
+    /// # Errors
+    /// Returns an error if starting the transaction fails.
+    pub async fn begin_transaction(&mut self) -> Result<PgTransaction<'_>> {
+        let tx = self
+            .client
+            .transaction()
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        Ok(PgTransaction {
+            tx: Some(tx),
+            statement_cache: &mut self.statement_cache,
+            dirty: &mut self.dirty,
+            finished: false,
         })
     }
 
@@ -427,6 +690,33 @@ impl TypedConnection for Connection {
             .await
             .map_err(|error| map_pg_error(&error))?;
         Ok(0)
+    }
+
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = self.begin_transaction().await?;
+            Ok(Box::new(DynTransaction::new(tx)) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty || self.client.is_closed()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        if self.client.is_closed() {
+            return Err(Error::connection("PostgreSQL connection is closed"));
+        }
+        self.client
+            .check_connection()
+            .await
+            .map_err(|error| map_pg_error(&error))?;
+        self.dirty = false;
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -1494,6 +1784,185 @@ mod test {
         drop(jqr);
 
         conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_transaction_drop_rollback_and_aborted_recovery() -> Result<()> {
+        use super::*;
+        use rsql_driver::{TransactionExt, TypedConnectionExt, TypedTransactionExt};
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute("CREATE TABLE pg_tx (id INT4 PRIMARY KEY, name TEXT)", ())
+            .await?;
+
+        // Commit + savepoint via TypedTransaction
+        let mut tx = conn.begin_transaction().await?;
+        assert!(format!("{tx:?}").contains("PgTransaction"));
+        let stmt = tx
+            .prepare("INSERT INTO pg_tx (id, name) VALUES (?, ?)")
+            .await?;
+        assert_eq!(tx.execute_prepared(&stmt, (1i32, "committed")).await?, 1);
+        let sel_stmt = tx.prepare("SELECT name FROM pg_tx WHERE id = ?").await?;
+        let mut pqr = tx.query_prepared(&sel_stmt, (1i32,)).await?;
+        assert_eq!(
+            pqr.next().await?.expect("row").get_str(0)?,
+            Some("committed")
+        );
+        drop(pqr);
+        // DDL inside transaction clears statement cache and runs uncached
+        let _ = tx
+            .execute("CREATE TEMP TABLE pg_tx_ddl (x INT4)", ())
+            .await?;
+        let _ = tx.execute("DROP TABLE pg_tx_ddl", ()).await?;
+        tx.savepoint("sp1").await?;
+        let _ = tx
+            .execute("INSERT INTO pg_tx (id, name) VALUES (?, ?)", (2i32, "sp"))
+            .await?;
+        tx.rollback_to_savepoint("sp1").await?;
+        tx.release_savepoint("sp1").await?;
+        let count: (i64,) = tx.query_one_as("SELECT COUNT(*) FROM pg_tx", ()).await?;
+        assert_eq!(count, (1,));
+        // Exercise invalid savepoint validation error paths
+        assert!(tx.savepoint("").await.is_err());
+        assert!(tx.rollback_to_savepoint("").await.is_err());
+        assert!(tx.release_savepoint("").await.is_err());
+        tx.commit().await?;
+        assert!(!conn.is_dirty());
+
+        // Exercise cached-plan invalidation retry and savepoint error paths inside PgTransaction
+        exercise_pg_tx_plan_retry_and_savepoint_errors(&mut conn).await?;
+
+        // Explicit mark_dirty + reset on clean connection
+        conn.mark_dirty();
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        // Explicit rollback via dyn Transaction
+        let mut dtx = conn.begin().await?;
+        let _ = dtx
+            .execute("INSERT INTO pg_tx (id, name) VALUES (?, ?)", (3i32, "rb"))
+            .await?;
+        dtx.rollback().await?;
+        assert!(!conn.is_dirty());
+
+        // Drop uncommitted transaction -> dirty -> reset confirms rollback
+        let mut tx = conn.begin_transaction().await?;
+        let _ = tx
+            .execute("INSERT INTO pg_tx (id, name) VALUES (?, ?)", (4i32, "drop"))
+            .await?;
+        drop(tx);
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        // Drop transaction in aborted (25P02) state -> reset recovers cleanly
+        let mut tx = conn.begin_transaction().await?;
+        assert!(
+            tx.execute("INSERT INTO pg_tx (id, name) VALUES (?, ?)", (1i32, "dup"))
+                .await
+                .is_err()
+        );
+        drop(tx);
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        let rows: Vec<(i32, String)> = conn
+            .query_as("SELECT id, name FROM pg_tx ORDER BY id", ())
+            .await?;
+        assert_eq!(rows, vec![(1, "committed".to_string())]);
+
+        conn.close().await?;
+        assert!(conn.reset().await.is_err());
+        Ok(())
+    }
+
+    async fn exercise_pg_tx_plan_retry_and_savepoint_errors(
+        conn: &mut super::Connection,
+    ) -> Result<()> {
+        exercise_pg_tx_savepoint_errors(conn).await?;
+        exercise_pg_tx_plan_retry(conn).await
+    }
+
+    async fn exercise_pg_tx_savepoint_errors(conn: &mut super::Connection) -> Result<()> {
+        use rsql_driver::{TypedTransaction, TypedTransactionExt};
+
+        let mut tx_sp1 = conn.begin_transaction().await?;
+        assert!(tx_sp1.rollback_to_savepoint("missing_sp").await.is_err());
+        tx_sp1.rollback().await?;
+
+        let mut tx_sp2 = conn.begin_transaction().await?;
+        assert!(tx_sp2.release_savepoint("missing_sp").await.is_err());
+        assert!(tx_sp2.savepoint("sp_aborted").await.is_err());
+        tx_sp2.rollback().await?;
+
+        let mut tx_ddl_err = conn.begin_transaction().await?;
+        assert!(
+            tx_ddl_err
+                .execute("DROP TABLE no_such_pg_tx_table", ())
+                .await
+                .is_err()
+        );
+        tx_ddl_err.rollback().await?;
+        Ok(())
+    }
+
+    async fn exercise_pg_tx_plan_retry(conn: &mut super::Connection) -> Result<()> {
+        use super::*;
+        use rsql_driver::{TypedConnectionExt, TypedTransactionExt};
+
+        let _ = conn
+            .execute("CREATE TABLE pg_tx_plan (id INT4, label TEXT)", ())
+            .await?;
+        let _ = conn
+            .execute("INSERT INTO pg_tx_plan VALUES (1, 'a')", ())
+            .await?;
+        // Pre-populate statement_cache, then alter schema via raw client so the next
+        // transaction hits SQLSTATE 0A000 (invalid cached plan) and evicts the stale entry.
+        let _ = conn
+            .prepare("SELECT * FROM pg_tx_plan WHERE id = ?")
+            .await?;
+        let _ = conn
+            .prepare("UPDATE pg_tx_plan SET label = ? WHERE id = ? RETURNING *")
+            .await?;
+        conn.client
+            .batch_execute("ALTER TABLE pg_tx_plan ADD COLUMN extra INT4 DEFAULT 0")
+            .await
+            .map_err(|e| map_pg_error(&e))?;
+
+        let mut tx_q = conn.begin_transaction().await?;
+        // Inside an explicit PG transaction, 0A000 triggers retry + cache eviction (PG aborts tx)
+        assert!(
+            tx_q.query("SELECT * FROM pg_tx_plan WHERE id = ?", (1i32,))
+                .await
+                .is_err()
+        );
+        tx_q.rollback().await?;
+
+        let mut tx_e = conn.begin_transaction().await?;
+        assert!(
+            tx_e.execute(
+                "UPDATE pg_tx_plan SET label = ? WHERE id = ? RETURNING *",
+                ("b", 1i32),
+            )
+            .await
+            .is_err()
+        );
+        tx_e.rollback().await?;
+
+        // Next transaction succeeds cleanly with refreshed 3-column cached plan
+        let mut tx_ok = conn.begin_transaction().await?;
+        let refreshed = tx_ok
+            .query("SELECT * FROM pg_tx_plan WHERE id = ?", (1i32,))
+            .await?;
+        assert_eq!(refreshed.schema().len(), 3);
+        drop(refreshed);
+        assert!(tx_ok.query("SELECT 1 / 0", ()).await.is_err());
+        tx_ok.rollback().await?;
         Ok(())
     }
 }

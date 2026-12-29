@@ -60,19 +60,41 @@ pub struct PoolStats {
     pub active: usize,
 }
 
-trait PoolConnection: Send + 'static {
-    type HookTarget: ?Sized;
+/// Lifecycle contract for connections managed by [`Pool`] and [`DynPool`].
+///
+/// Implemented for both concrete [`TypedConnection`]s and `Box<dyn Connection>` so
+/// [`PooledConnection::drop`] can detect dirty connections, attempt async rollback/cleanup, or
+/// evict unrecoverable connections before returning them to the pool.
+pub trait PoolableConnection: Debug + Send + 'static {
+    /// Returns `true` if the connection has uncommitted/aborted transaction state or unrecovered
+    /// transport/protocol errors.
+    fn pool_is_dirty(&self) -> bool;
 
-    fn as_hook_target(&mut self) -> &mut Self::HookTarget;
+    /// Synchronously marks this connection as dirty.
+    fn pool_mark_dirty(&mut self);
+
+    /// Attempts to reset/clean up a dirty connection (e.g., rolling back an uncommitted
+    /// transaction and verifying liveness).
+    fn pool_reset(&mut self) -> BoxFuture<'_, Result<()>>;
+
+    /// Lightweight liveness probe.
     fn pool_is_healthy(&mut self) -> BoxFuture<'_, bool>;
+
+    /// Closes the connection and releases resources.
     fn pool_close(&mut self) -> BoxFuture<'_, Result<()>>;
 }
 
-impl<C: TypedConnection + 'static> PoolConnection for C {
-    type HookTarget = Self;
+impl<C: TypedConnection + 'static> PoolableConnection for C {
+    fn pool_is_dirty(&self) -> bool {
+        TypedConnection::is_dirty(self)
+    }
 
-    fn as_hook_target(&mut self) -> &mut Self::HookTarget {
-        self
+    fn pool_mark_dirty(&mut self) {
+        TypedConnection::mark_dirty(self);
+    }
+
+    fn pool_reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(TypedConnection::reset(self))
     }
 
     fn pool_is_healthy(&mut self) -> BoxFuture<'_, bool> {
@@ -84,19 +106,47 @@ impl<C: TypedConnection + 'static> PoolConnection for C {
     }
 }
 
-impl PoolConnection for Box<dyn Connection> {
+impl PoolableConnection for Box<dyn Connection> {
+    fn pool_is_dirty(&self) -> bool {
+        Connection::is_dirty(self.as_ref())
+    }
+
+    fn pool_mark_dirty(&mut self) {
+        Connection::mark_dirty(self.as_mut());
+    }
+
+    fn pool_reset(&mut self) -> BoxFuture<'_, Result<()>> {
+        Connection::reset(self.as_mut())
+    }
+
+    fn pool_is_healthy(&mut self) -> BoxFuture<'_, bool> {
+        Connection::is_healthy(self.as_mut())
+    }
+
+    fn pool_close(&mut self) -> BoxFuture<'_, Result<()>> {
+        Connection::close(self.as_mut())
+    }
+}
+
+trait HookTargetConnection: PoolableConnection {
+    type HookTarget: ?Sized;
+
+    fn as_hook_target(&mut self) -> &mut Self::HookTarget;
+}
+
+impl<C: TypedConnection + 'static> HookTargetConnection for C {
+    type HookTarget = Self;
+
+    fn as_hook_target(&mut self) -> &mut Self::HookTarget {
+        self
+    }
+}
+
+impl HookTargetConnection for Box<dyn Connection> {
     type HookTarget = dyn Connection + 'static;
 
     fn as_hook_target(&mut self) -> &mut Self::HookTarget {
         &mut **self
-    }
-
-    fn pool_is_healthy(&mut self) -> BoxFuture<'_, bool> {
-        (**self).is_healthy()
-    }
-
-    fn pool_close(&mut self) -> BoxFuture<'_, Result<()>> {
-        (**self).close()
     }
 }
 
@@ -305,7 +355,7 @@ impl<C> PoolInner<C> {
     #[cfg(not(target_family = "wasm"))]
     fn ensure_reaper_started(self: &Arc<Self>)
     where
-        C: PoolConnection,
+        C: PoolableConnection,
     {
         let Some(interval) = self.config.reap_interval else {
             return;
@@ -347,13 +397,13 @@ impl<C> PoolInner<C> {
     #[cfg(target_family = "wasm")]
     fn ensure_reaper_started(self: &Arc<Self>)
     where
-        C: PoolConnection,
+        C: PoolableConnection,
     {
     }
 
     async fn reap_idle(&self) -> usize
     where
-        C: PoolConnection,
+        C: PoolableConnection,
     {
         let expired = self.drain_expired_idle();
         let count = expired.len();
@@ -365,7 +415,7 @@ impl<C> PoolInner<C> {
 
     async fn close_idle(&self)
     where
-        C: PoolConnection,
+        C: PoolableConnection,
     {
         let drained = self.drain_idle();
         for mut entry in drained {
@@ -375,7 +425,7 @@ impl<C> PoolInner<C> {
 
     async fn close(&self)
     where
-        C: PoolConnection,
+        C: PoolableConnection,
     {
         self.closed.store(true, Ordering::SeqCst);
         self.semaphore.close();
@@ -442,23 +492,36 @@ impl<C> Drop for ActivePermit<C> {
 
 /// Checked-out connection guard returned by [`Pool::get`] or [`DynPool::get`].
 ///
-/// Automatically returns the connection to the pool on [`Drop`] unless [`Self::discard`] is
-/// called. Preserves each connection's prepared statement cache across checkouts.
+/// Automatically returns clean connections to the pool on [`Drop`] unless [`Self::discard`] is
+/// called. If the connection is dirty (for example, an uncommitted [`Transaction`](crate::Transaction)
+/// was dropped or a query was cancelled mid-flight), [`Drop`] never puts it straight back into the
+/// idle queue: it spawns an async cleanup task (holding the pool permit until cleanup finishes)
+/// that runs [`pool_reset`](PoolableConnection::pool_reset) and evicts/closes the connection if
+/// cleanup fails, or evicts immediately when no Tokio runtime handle is available.
+///
+/// Preserves each connection's prepared statement cache across checkouts.
 #[derive(Debug)]
-pub struct PooledConnection<C> {
+pub struct PooledConnection<C: PoolableConnection> {
     entry: Option<IdleEntry<C>>,
     pool: Arc<PoolInner<C>>,
     active_permit: Option<ActivePermit<C>>,
 }
 
-impl<C> PooledConnection<C> {
+impl<C: PoolableConnection> PooledConnection<C> {
     /// Marks this connection as unhealthy and discards it instead of returning it to the pool.
     pub fn discard(mut self) {
         self.entry = None;
     }
+
+    /// Marks the underlying connection dirty so it will be reset or evicted when dropped.
+    pub fn mark_dirty(&mut self) {
+        if let Some(entry) = self.entry.as_mut() {
+            entry.conn.pool_mark_dirty();
+        }
+    }
 }
 
-impl<C> Deref for PooledConnection<C> {
+impl<C: PoolableConnection> Deref for PooledConnection<C> {
     type Target = C;
 
     #[expect(
@@ -474,7 +537,7 @@ impl<C> Deref for PooledConnection<C> {
     }
 }
 
-impl<C> DerefMut for PooledConnection<C> {
+impl<C: PoolableConnection> DerefMut for PooledConnection<C> {
     #[expect(
         clippy::expect_used,
         reason = "entry is only taken in Drop or discard(self)"
@@ -488,14 +551,47 @@ impl<C> DerefMut for PooledConnection<C> {
     }
 }
 
-impl<C> Drop for PooledConnection<C> {
+impl<C: PoolableConnection> Drop for PooledConnection<C> {
     fn drop(&mut self) {
-        if let Some(entry) = self.entry.take() {
+        let active_permit = self.active_permit.take();
+        let Some(mut entry) = self.entry.take() else {
+            drop(active_permit);
+            return;
+        };
+
+        if !entry.conn.pool_is_dirty() || self.pool.is_closed() {
             self.pool.return_entry(entry);
+            // Release active_count + semaphore permit after returning the entry so `close()` sees
+            // any returned entry before `active_count` drops to 0, and waking `get()` waiters
+            // reuse idle connections.
+            drop(active_permit);
+            return;
         }
-        // Release active_count + semaphore permit after returning the entry so `close()` sees any
-        // returned entry before `active_count` drops to 0, and waking `get()` waiters reuse idle.
-        drop(self.active_permit.take());
+
+        // Dirty connection: never return it directly to `idle`. Attempt async rollback/reset while
+        // holding `active_permit` so `max_connections` is respected, `close()` waits for cleanup,
+        // and subsequent checkouts observe clean state; evict and close on failure or when outside
+        // a Tokio runtime.
+        #[cfg(not(target_family = "wasm"))]
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pool = Arc::clone(&self.pool);
+            drop(handle.spawn(async move {
+                let cleaned = !pool.is_closed()
+                    && !entry.is_max_lifetime_expired(&pool.config)
+                    && entry.conn.pool_reset().await.is_ok()
+                    && !entry.conn.pool_is_dirty();
+                if cleaned {
+                    pool.return_entry(entry);
+                } else {
+                    drop(entry.conn.pool_close().await);
+                }
+                drop(active_permit);
+            }));
+            return;
+        }
+
+        drop(entry);
+        drop(active_permit);
     }
 }
 
@@ -752,13 +848,34 @@ async fn acquire_permit(
         .map_err(|_closed| Error::connection("connection pool closed"))
 }
 
+async fn validate_idle_entry<C: PoolableConnection>(
+    inner: &PoolInner<C>,
+    entry: &mut IdleEntry<C>,
+    deadline: Deadline,
+    timeout: Duration,
+) -> Result<bool> {
+    if entry.is_expired(&inner.config) {
+        return Ok(false);
+    }
+    if entry.conn.pool_is_dirty() {
+        let reset_ok = run_until_deadline(deadline, timeout, entry.conn.pool_reset())
+            .await?
+            .is_ok();
+        if !reset_ok || entry.conn.pool_is_dirty() {
+            return Ok(false);
+        }
+    }
+    Ok(!inner.config.test_before_acquire
+        || run_until_deadline(deadline, timeout, entry.conn.pool_is_healthy()).await?)
+}
+
 async fn acquire_connection<C, ConnectFut>(
     inner: &Arc<PoolInner<C>>,
     connect: impl FnOnce() -> ConnectFut,
     after_connect: Option<&AfterConnect<C::HookTarget>>,
 ) -> Result<PooledConnection<C>>
 where
-    C: PoolConnection,
+    C: HookTargetConnection,
     ConnectFut: Future<Output = Result<C>>,
 {
     if inner.is_closed() {
@@ -776,17 +893,9 @@ where
     }
 
     while let Some(mut entry) = inner.pop_idle() {
-        if entry.is_expired(&inner.config) {
+        if !validate_idle_entry(inner, &mut entry, deadline, timeout).await? {
             drop(run_until_deadline(deadline, timeout, entry.conn.pool_close()).await?);
             continue;
-        }
-        if inner.config.test_before_acquire {
-            let healthy =
-                run_until_deadline(deadline, timeout, entry.conn.pool_is_healthy()).await?;
-            if !healthy {
-                drop(run_until_deadline(deadline, timeout, entry.conn.pool_close()).await?);
-                continue;
-            }
         }
         if inner.is_closed() {
             drop(entry.conn.pool_close().await);
@@ -831,7 +940,7 @@ where
 }
 
 #[cfg(not(target_family = "wasm"))]
-async fn wait_for_reap_or_shutdown<C: PoolConnection>(
+async fn wait_for_reap_or_shutdown<C: PoolableConnection>(
     shutdown: &Notify,
     weak: &std::sync::Weak<PoolInner<C>>,
     interval: Duration,
@@ -905,6 +1014,9 @@ mod tests {
         id: usize,
         healthy: Arc<AtomicBool>,
         closed: Arc<AtomicUsize>,
+        dirty: bool,
+        reset_ok: Arc<AtomicBool>,
+        resets: Arc<AtomicUsize>,
     }
 
     impl TypedConnection for TestTypedConn {
@@ -936,6 +1048,24 @@ mod tests {
             std::future::ready(Ok(crate::result::MemoryQueryResult::default()))
         }
 
+        fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+
+        fn mark_dirty(&mut self) {
+            self.dirty = true;
+        }
+
+        fn reset(&mut self) -> impl Future<Output = Result<()>> + Send {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(if self.reset_ok.load(Ordering::SeqCst) {
+                self.dirty = false;
+                Ok(())
+            } else {
+                Err(Error::connection("reset failed"))
+            })
+        }
+
         fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
             self.closed.fetch_add(1, Ordering::SeqCst);
             async { Ok(()) }
@@ -952,6 +1082,24 @@ mod tests {
         next_id: Arc<AtomicUsize>,
         healthy: Arc<AtomicBool>,
         closed: Arc<AtomicUsize>,
+        reset_ok: Arc<AtomicBool>,
+        resets: Arc<AtomicUsize>,
+    }
+
+    impl TestTypedDriver {
+        fn new(
+            next_id: Arc<AtomicUsize>,
+            healthy: Arc<AtomicBool>,
+            closed: Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                next_id,
+                healthy,
+                closed,
+                reset_ok: Arc::new(AtomicBool::new(true)),
+                resets: Arc::new(AtomicUsize::new(0)),
+            }
+        }
     }
 
     impl TypedDriver for TestTypedDriver {
@@ -965,11 +1113,16 @@ mod tests {
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let healthy = Arc::clone(&self.healthy);
             let closed = Arc::clone(&self.closed);
+            let reset_ok = Arc::clone(&self.reset_ok);
+            let resets = Arc::clone(&self.resets);
             async move {
                 Ok(TestTypedConn {
                     id,
                     healthy,
                     closed,
+                    dirty: false,
+                    reset_ok,
+                    resets,
                 })
             }
         }
@@ -985,11 +1138,11 @@ mod tests {
         let next_id = Arc::new(AtomicUsize::new(1));
         let healthy = Arc::new(AtomicBool::new(true));
         let closed = Arc::new(AtomicUsize::new(0));
-        let driver = TestTypedDriver {
-            next_id: Arc::clone(&next_id),
-            healthy: Arc::clone(&healthy),
-            closed: Arc::clone(&closed),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::clone(&next_id),
+            Arc::clone(&healthy),
+            Arc::clone(&closed),
+        );
         assert_eq!(driver.identifier(), "typed_pool");
         let pool = Pool::new(
             driver,
@@ -1036,11 +1189,11 @@ mod tests {
     async fn test_pool_expiration() -> Result<()> {
         // Test idle_timeout and max_lifetime expiration
         let next_id = Arc::new(AtomicUsize::new(1));
-        let driver = TestTypedDriver {
-            next_id: Arc::clone(&next_id),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::new(AtomicUsize::new(0)),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::clone(&next_id),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let pool = Pool::new(
             driver,
             "typed_pool://",
@@ -1058,11 +1211,11 @@ mod tests {
         assert_eq!(pool.stats().idle, 0);
 
         // Also test expiration inside pop_valid_idle
-        let driver2 = TestTypedDriver {
-            next_id: Arc::new(AtomicUsize::new(1)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::new(AtomicUsize::new(0)),
-        };
+        let driver2 = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let pool2 = Pool::new(
             driver2,
             "typed_pool://",
@@ -1131,6 +1284,9 @@ mod tests {
                 id,
                 healthy: Arc::clone(&healthy_clone),
                 closed: Arc::clone(&closed_clone),
+                dirty: false,
+                reset_ok: Arc::new(AtomicBool::new(true)),
+                resets: Arc::new(AtomicUsize::new(0)),
             })))
         });
 
@@ -1156,11 +1312,11 @@ mod tests {
     #[tokio::test]
     async fn test_pool_long_active_checkout_not_idle_expired_and_zero_max_clamped() -> Result<()> {
         let next_id = Arc::new(AtomicUsize::new(1));
-        let driver = TestTypedDriver {
-            next_id: Arc::clone(&next_id),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::new(AtomicUsize::new(0)),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::clone(&next_id),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        );
         let pool = Pool::new(
             driver,
             "typed_pool://",
@@ -1281,11 +1437,11 @@ mod tests {
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let fail_first = Arc::new(AtomicBool::new(true));
 
-        let driver = TestTypedDriver {
-            next_id: Arc::new(AtomicUsize::new(1)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::clone(&closed),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&closed),
+        );
         let hook_calls_clone = Arc::clone(&hook_calls);
         let fail_first_clone = Arc::clone(&fail_first);
         let pool = Pool::new(
@@ -1350,6 +1506,9 @@ mod tests {
                 id,
                 healthy: Arc::new(AtomicBool::new(true)),
                 closed: Arc::clone(&closed_for_driver),
+                dirty: false,
+                reset_ok: Arc::new(AtomicBool::new(true)),
+                resets: Arc::new(AtomicUsize::new(0)),
             })))
         });
 
@@ -1474,11 +1633,11 @@ mod tests {
     #[tokio::test]
     async fn test_background_idle_reaper_and_lazy_start() -> Result<()> {
         let closed = Arc::new(AtomicUsize::new(0));
-        let driver = TestTypedDriver {
-            next_id: Arc::new(AtomicUsize::new(1)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::clone(&closed),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&closed),
+        );
         // Construct pool outside a Tokio runtime to verify lazy reaper startup on first get().
         let pool = std::thread::spawn(move || {
             Pool::new(
@@ -1520,11 +1679,11 @@ mod tests {
     #[tokio::test]
     async fn test_pool_close_drains_idle_waits_for_active_and_cancels_waiters() -> Result<()> {
         let closed = Arc::new(AtomicUsize::new(0));
-        let driver = TestTypedDriver {
-            next_id: Arc::new(AtomicUsize::new(1)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::clone(&closed),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&closed),
+        );
         let pool = Pool::new(
             driver,
             "typed_pool://",
@@ -1575,11 +1734,11 @@ mod tests {
 
         // Verify a waiter blocked on an exhausted pool wakes immediately when close() runs.
         let closed2 = Arc::new(AtomicUsize::new(0));
-        let driver2 = TestTypedDriver {
-            next_id: Arc::new(AtomicUsize::new(1)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::clone(&closed2),
-        };
+        let driver2 = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&closed2),
+        );
         let pool2 = Pool::new(
             driver2,
             "typed_pool://",
@@ -1623,11 +1782,11 @@ mod tests {
     )]
     async fn test_pool_close_with_discard() -> Result<()> {
         let closed = Arc::new(AtomicUsize::new(0));
-        let driver = TestTypedDriver {
-            next_id: Arc::new(AtomicUsize::new(1)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            closed: Arc::clone(&closed),
-        };
+        let driver = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&closed),
+        );
         let pool = Pool::new(
             driver,
             "typed_pool://",
@@ -1757,6 +1916,224 @@ mod tests {
             Err(crate::ErrorKind::Connection(_))
         ));
         close_task.await.expect("close task panicked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pool_dirty_connection_cleanup_and_eviction() -> Result<()> {
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let reset_ok = Arc::new(AtomicBool::new(true));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let driver = TestTypedDriver {
+            next_id: Arc::clone(&next_id),
+            healthy: Arc::clone(&healthy),
+            closed: Arc::clone(&closed),
+            reset_ok: Arc::clone(&reset_ok),
+            resets: Arc::clone(&resets),
+        };
+        let pool = Pool::new(
+            driver,
+            "typed_pool://",
+            PoolConfig {
+                max_connections: 1,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+
+        // Dropping an uncommitted transaction marks the connection dirty.
+        // PooledConnection::drop spawns async reset and returns the clean connection to idle.
+        let mut conn = pool.get().await?;
+        assert_eq!(conn.id, 1);
+        let tx = conn.begin().await?;
+        drop(tx);
+        drop(conn);
+        let mut conn2 = pool.get().await?;
+        assert_eq!(conn2.id, 1);
+        assert!(!conn2.is_dirty());
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+
+        // When reset fails, the dirty connection must be closed and evicted (never reused).
+        reset_ok.store(false, Ordering::SeqCst);
+        PooledConnection::mark_dirty(&mut conn2);
+        drop(conn2);
+
+        let mut conn3 = pool.get().await?;
+        assert_eq!(conn3.id, 2);
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        // Dropping a dirty connection while close() is waiting closes it cleanly via close().
+        PooledConnection::mark_dirty(&mut conn3);
+        let close_pool = pool.clone();
+        let close_task = tokio::spawn(async move {
+            close_pool.close().await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(conn3);
+        close_task.await.expect("close task panicked");
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+
+        // DynPool dirty connection reset and eviction path
+        let dyn_resets = Arc::new(AtomicUsize::new(0));
+        let dyn_resets_clone = Arc::clone(&dyn_resets);
+        let dyn_fail_reset = Arc::new(AtomicBool::new(false));
+        let dyn_fail_clone = Arc::clone(&dyn_fail_reset);
+        let dyn_created = Arc::new(AtomicUsize::new(0));
+        let dyn_created_clone = Arc::clone(&dyn_created);
+
+        let mut mock_driver = MockDriver::new();
+        mock_driver.expect_identifier().returning(|| "dirty_dyn");
+        mock_driver.expect_connect().returning(move |_| {
+            dyn_created_clone.fetch_add(1, Ordering::SeqCst);
+            let resets_ref = Arc::clone(&dyn_resets_clone);
+            let fail_ref = Arc::clone(&dyn_fail_clone);
+            let mut conn = MockConnection::new();
+            conn.expect_execute().returning(|_, _| Ok(0));
+            conn.expect_reset().returning(move || {
+                resets_ref.fetch_add(1, Ordering::SeqCst);
+                if fail_ref.load(Ordering::SeqCst) {
+                    Err(Error::connection("unrecoverable"))
+                } else {
+                    Ok(())
+                }
+            });
+            Ok(Box::new(conn))
+        });
+
+        let dyn_pool = DynPool::new(
+            Arc::new(mock_driver),
+            "dirty_dyn://",
+            PoolConfig {
+                max_connections: 1,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let mut c = dyn_pool.get().await?;
+        let tx = c.begin().await?;
+        drop(tx);
+        drop(c);
+        let mut c2 = dyn_pool.get().await?;
+        assert_eq!(dyn_created.load(Ordering::SeqCst), 1);
+        assert_eq!(dyn_resets.load(Ordering::SeqCst), 1);
+        assert!(!c2.is_dirty());
+
+        dyn_fail_reset.store(true, Ordering::SeqCst);
+        PooledConnection::mark_dirty(&mut c2);
+        drop(c2);
+
+        let c3 = dyn_pool.get().await?;
+        assert_eq!(dyn_created.load(Ordering::SeqCst), 2);
+        assert_eq!(dyn_resets.load(Ordering::SeqCst), 2);
+        drop(c3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pool_dirty_idle_evicted_on_checkout() -> Result<()> {
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let reset_ok = Arc::new(AtomicBool::new(false));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let driver = TestTypedDriver {
+            next_id: Arc::clone(&next_id),
+            healthy: Arc::clone(&healthy),
+            closed: Arc::clone(&closed),
+            reset_ok: Arc::clone(&reset_ok),
+            resets: Arc::clone(&resets),
+        };
+        let pool = Pool::new(
+            driver,
+            "typed_pool://",
+            PoolConfig {
+                max_connections: 1,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let dirty_conn = TestTypedConn {
+            id: 99,
+            healthy: Arc::clone(&healthy),
+            closed: Arc::clone(&closed),
+            dirty: true,
+            reset_ok: Arc::clone(&reset_ok),
+            resets: Arc::clone(&resets),
+        };
+        pool.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .idle
+            .push_front(IdleEntry::new(dirty_conn));
+        let mut fresh = pool.get().await?;
+        assert_eq!(fresh.id, 1);
+        assert!(PoolableConnection::pool_is_healthy(&mut *fresh).await);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        drop(fresh);
+
+        let mut mock_driver = MockDriver::new();
+        mock_driver.expect_identifier().returning(|| "dirty_idle");
+        mock_driver
+            .expect_connect()
+            .returning(|_| Ok(Box::new(MockConnection::new())));
+        let dyn_pool = DynPool::new(
+            Arc::new(mock_driver),
+            "dirty_idle://",
+            PoolConfig {
+                max_connections: 1,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let mut dirty_dyn = MockConnection::new();
+        dirty_dyn.mark_dirty();
+        dirty_dyn
+            .expect_reset()
+            .returning(|| Err(Error::connection("bad")));
+        dyn_pool
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .idle
+            .push_front(IdleEntry::new(Box::new(dirty_dyn)));
+        let mut fresh_dyn = dyn_pool.get().await?;
+        assert!(!fresh_dyn.is_dirty());
+        assert!(PoolableConnection::pool_is_healthy(&mut *fresh_dyn).await);
+        drop(fresh_dyn);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pool_dirty_connection_evicted_without_runtime() -> Result<()> {
+        let rt = tokio::runtime::Runtime::new().map_err(|e| Error::io(e.to_string()))?;
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let driver = TestTypedDriver::new(
+            Arc::clone(&next_id),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let pool = Pool::new(
+            driver,
+            "typed_pool://",
+            PoolConfig {
+                max_connections: 1,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let mut conn = rt.block_on(pool.get())?;
+        conn.mark_dirty();
+        // Drop outside Tokio runtime context -> evicted immediately, not returned to idle.
+        drop(conn);
+        assert_eq!(pool.stats().idle, 0);
+        let fresh = rt.block_on(pool.get())?;
+        assert_eq!(fresh.id, 2);
+        drop(fresh);
         Ok(())
     }
 }

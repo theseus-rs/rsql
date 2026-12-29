@@ -1,8 +1,9 @@
 use crate::results::{RusqliteQueryResult, push_rusqlite_row};
 use rsql_driver::{
-    ColumnBatch, ColumnChunk, ColumnInfo, DataType, DynConnectionRef, Error, Metadata, Result,
-    ResultSchema, Statement, StatementMetadata, TypedConnection, TypedDriver, UrlExtension,
-    ValueRef, default_match_statement, may_invalidate_schema,
+    BoxFuture, ColumnBatch, ColumnChunk, ColumnInfo, DataType, DynConnectionRef, DynTransaction,
+    Error, Metadata, Result, ResultSchema, Statement, StatementMetadata, Transaction,
+    TypedConnection, TypedDriver, TypedTransaction, UrlExtension, ValueRef,
+    default_match_statement, may_invalidate_schema,
 };
 use smallvec::SmallVec;
 use sqlparser::ast::Statement as SqlStatement;
@@ -70,6 +71,19 @@ enum WorkerCommand {
         schema: Option<Arc<ResultSchema>>,
         reply: oneshot::Sender<Result<QueryInit>>,
     },
+    Begin {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Commit {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Rollback {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RollbackNoReply,
+    Reset {
+        reply: oneshot::Sender<Result<()>>,
+    },
     IsHealthy {
         reply: oneshot::Sender<bool>,
     },
@@ -110,6 +124,126 @@ pub struct Connection {
     url: String,
     cmd_tx: Option<std_mpsc::SyncSender<WorkerCommand>>,
     worker: Option<JoinHandle<()>>,
+    dirty: bool,
+}
+
+/// Driver-native `SQLite` transaction running on the `rusqlite` worker thread.
+///
+/// Dropping a [`RusqliteTransaction`] without calling [`commit`](TypedTransaction::commit) or
+/// [`rollback`](TypedTransaction::rollback) queues an immediate rollback on the worker thread and
+/// synchronously marks the parent [`Connection`] dirty so
+/// [`PooledConnection`](rsql_driver::PooledConnection) verifies cleanup or evicts it on return.
+#[derive(Debug)]
+pub struct RusqliteTransaction<'c> {
+    connection: &'c mut Connection,
+    finished: bool,
+}
+
+impl Drop for RusqliteTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.dirty = true;
+            if let Some(tx) = &self.connection.cmd_tx {
+                drop(tx.try_send(WorkerCommand::RollbackNoReply));
+            }
+        }
+    }
+}
+
+impl TypedTransaction for RusqliteTransaction<'_> {
+    type QueryResult<'t>
+        = RusqliteQueryResult<'t>
+    where
+        Self: 't;
+
+    fn execute_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.execute_refs(sql, params)
+    }
+
+    fn query_refs<'t, 'p>(
+        &'t mut self,
+        sql: &'p str,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.query_refs(sql, params)
+    }
+
+    fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> impl Future<Output = Result<Statement>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.prepare(sql)
+    }
+
+    fn execute_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<u64>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.execute_prepared_refs(stmt, params)
+    }
+
+    fn query_prepared_refs<'t, 'p>(
+        &'t mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> impl Future<Output = Result<Self::QueryResult<'t>>> + Send
+    where
+        't: 'p,
+    {
+        self.connection.query_prepared_refs(stmt, params)
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        self.finished = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(err) = self
+            .connection
+            .send_cmd(WorkerCommand::Commit { reply: reply_tx })
+        {
+            self.connection.dirty = true;
+            return Err(err);
+        }
+        let res = reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped commit response"))?;
+        if res.is_err() {
+            self.connection.dirty = true;
+        }
+        res
+    }
+
+    async fn rollback(mut self) -> Result<()> {
+        self.finished = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(err) = self
+            .connection
+            .send_cmd(WorkerCommand::Rollback { reply: reply_tx })
+        {
+            self.connection.dirty = true;
+            return Err(err);
+        }
+        let res = reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped rollback response"))?;
+        if res.is_err() {
+            self.connection.dirty = true;
+        }
+        res
+    }
 }
 
 impl std::fmt::Debug for Connection {
@@ -148,6 +282,7 @@ impl Connection {
                 url: url.to_string(),
                 cmd_tx: Some(cmd_tx),
                 worker: Some(worker),
+                dirty: false,
             }),
             Ok(Err(err)) => {
                 drop(worker.join());
@@ -169,6 +304,22 @@ impl Connection {
             .ok_or_else(|| Error::connection("rusqlite connection is closed"))?;
         tx.send(cmd)
             .map_err(|_err| Error::connection("rusqlite worker thread terminated"))
+    }
+
+    /// Starts a zero-boxing driver-native [`RusqliteTransaction`] on the worker thread.
+    ///
+    /// # Errors
+    /// Returns an error if the connection is closed or executing `BEGIN` fails.
+    pub async fn begin_transaction(&mut self) -> Result<RusqliteTransaction<'_>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Begin { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped begin response"))??;
+        Ok(RusqliteTransaction {
+            connection: self,
+            finished: false,
+        })
     }
 }
 
@@ -317,6 +468,31 @@ impl TypedConnection for Connection {
             .map_err(|_err| Error::connection("rusqlite worker dropped batch response"))?
     }
 
+    fn begin<'c>(&'c mut self) -> BoxFuture<'c, Result<Box<dyn Transaction + 'c>>> {
+        Box::pin(async move {
+            let tx = self.begin_transaction().await?;
+            Ok(Box::new(DynTransaction::new(tx)) as Box<dyn Transaction + 'c>)
+        })
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WorkerCommand::Reset { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_err| Error::connection("rusqlite worker dropped reset response"))??;
+        self.dirty = false;
+        Ok(())
+    }
+
     async fn close(&mut self) -> Result<()> {
         if let Some(tx) = self.cmd_tx.take() {
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -446,6 +622,21 @@ fn run_worker(
                     reply,
                 );
             }
+            WorkerCommand::Begin { reply } => {
+                drop(reply.send(conn.execute_batch("BEGIN").map_err(map_rusqlite_error)));
+            }
+            WorkerCommand::Commit { reply } => {
+                drop(reply.send(conn.execute_batch("COMMIT").map_err(map_rusqlite_error)));
+            }
+            WorkerCommand::Rollback { reply } => {
+                drop(reply.send(rollback_if_active(&conn)));
+            }
+            WorkerCommand::RollbackNoReply => {
+                drop(rollback_if_active(&conn));
+            }
+            WorkerCommand::Reset { reply } => {
+                drop(reply.send(handle_reset(&conn)));
+            }
             WorkerCommand::IsHealthy { reply } => {
                 let ok = conn.query_row("SELECT 1", [], |_| Ok(())).is_ok();
                 if reply.send(ok).is_err() {}
@@ -457,6 +648,20 @@ fn run_worker(
             }
         }
     }
+}
+
+fn rollback_if_active(conn: &rusqlite::Connection) -> Result<()> {
+    if conn.is_autocommit() {
+        Ok(())
+    } else {
+        conn.execute_batch("ROLLBACK").map_err(map_rusqlite_error)
+    }
+}
+
+fn handle_reset(conn: &rusqlite::Connection) -> Result<()> {
+    rollback_if_active(conn)?;
+    conn.query_row("SELECT 1", [], |_| Ok(()))
+        .map_err(map_rusqlite_error)
 }
 
 fn handle_execute(
@@ -1175,5 +1380,108 @@ mod test {
             super::map_rusqlite_error(other).kind(),
             ErrorKind::IoError(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_native_transaction_savepoint_drop_rollback_and_pool_hygiene() -> Result<()> {
+        use rsql_driver::{
+            Pool, PoolConfig, Row, TransactionExt, TypedConnection, TypedConnectionExt,
+            TypedTransaction, TypedTransactionExt,
+        };
+
+        let pool = Pool::new(
+            Driver,
+            DATABASE_URL,
+            PoolConfig {
+                max_connections: 1,
+                ..Default::default()
+            },
+        );
+
+        let mut conn = pool.get().await?;
+        let _ = conn
+            .execute(
+                "CREATE TABLE tx_items (id INTEGER PRIMARY KEY, name TEXT)",
+                (),
+            )
+            .await?;
+
+        // Commit + savepoint via TypedTransaction
+        let mut tx = conn.begin_transaction().await?;
+        assert!(format!("{tx:?}").contains("RusqliteTransaction"));
+        let stmt = tx
+            .prepare("INSERT INTO tx_items (id, name) VALUES (?, ?)")
+            .await?;
+        assert_eq!(tx.execute_prepared(&stmt, (1i64, "committed")).await?, 1);
+        let sel_stmt = tx.prepare("SELECT name FROM tx_items WHERE id = ?").await?;
+        let mut pqr = tx.query_prepared(&sel_stmt, (1i64,)).await?;
+        assert_eq!(
+            pqr.next().await?.expect("row").get_str(0)?,
+            Some("committed")
+        );
+        drop(pqr);
+        tx.savepoint("sp1").await?;
+        let _ = tx
+            .execute(
+                "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+                (2i64, "sp"),
+            )
+            .await?;
+        tx.rollback_to_savepoint("sp1").await?;
+        tx.release_savepoint("sp1").await?;
+        let count: (i64,) = tx.query_one_as("SELECT COUNT(*) FROM tx_items", ()).await?;
+        assert_eq!(count, (1,));
+        tx.commit().await?;
+        assert!(!conn.is_dirty());
+
+        // Commit/rollback error paths (when SQL ended transaction early) mark dirty
+        let mut tx_err = conn.begin_transaction().await?;
+        let _ = tx_err.execute("ROLLBACK", ()).await?;
+        assert!(tx_err.commit().await.is_err());
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        // Rollback when already out of transaction is idempotent; mark_dirty + reset clears dirty
+        let mut tx_rb_noop = conn.begin_transaction().await?;
+        let _ = tx_rb_noop.execute("ROLLBACK", ()).await?;
+        tx_rb_noop.rollback().await?;
+        conn.mark_dirty();
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        // Explicit rollback via dyn Transaction
+        let mut dtx = conn.begin().await?;
+        let _ = dtx
+            .execute(
+                "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+                (3i64, "rolled_back"),
+            )
+            .await?;
+        dtx.rollback().await?;
+        assert!(!conn.is_dirty());
+
+        // Drop uncommitted transaction -> dirty + immediate rollback queued -> pool reset
+        let mut dropped_tx = conn.begin_transaction().await?;
+        let _ = dropped_tx
+            .execute(
+                "INSERT INTO tx_items (id, name) VALUES (?, ?)",
+                (4i64, "uncommitted"),
+            )
+            .await?;
+        drop(dropped_tx);
+        assert!(conn.is_dirty());
+        drop(conn);
+
+        let mut conn2 = pool.get().await?;
+        assert!(!conn2.is_dirty());
+        let rows: Vec<(i64, String)> = conn2
+            .query_as("SELECT id, name FROM tx_items ORDER BY id", ())
+            .await?;
+        assert_eq!(rows, vec![(1, "committed".to_string())]);
+        drop(conn2);
+        pool.close_idle().await;
+        Ok(())
     }
 }

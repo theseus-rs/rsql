@@ -11,5 +11,5 @@ mod driver;
 mod metadata;
 mod results;
 
-pub use driver::{Connection, Driver};
+pub use driver::{Connection, Driver, SqlServerTransaction};
 pub use results::{SqlServerQueryResult, SqlServerRow};
