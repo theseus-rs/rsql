@@ -704,6 +704,8 @@ pub enum ColumnData<'a> {
     },
     /// UTF-8 string column.
     Str(StrColumn<'a>),
+    /// Raw UTF-8 JSON column preserving [`ValueRef::Json`] semantics.
+    Json(StrColumn<'a>),
     /// Binary bytes column.
     Bytes(BytesColumn<'a>),
     /// Fixed-point decimal column.
@@ -771,7 +773,7 @@ impl<'a> ColumnData<'a> {
             Self::U128 { values, .. } => values.len(),
             Self::F32 { values, .. } => values.len(),
             Self::F64 { values, .. } => values.len(),
-            Self::Str(c) => c.len(),
+            Self::Str(c) | Self::Json(c) => c.len(),
             Self::Bytes(c) => c.len(),
             Self::Decimal { values, .. } => values.len(),
             Self::Date { values, .. } => values.len(),
@@ -818,6 +820,7 @@ impl<'a> ColumnData<'a> {
             Self::F32 { values, nulls } => trunc_prim!(F32, values, nulls),
             Self::F64 { values, nulls } => trunc_prim!(F64, values, nulls),
             Self::Str(c) => Self::Str(c.truncate(max_len)),
+            Self::Json(c) => Self::Json(c.truncate(max_len)),
             Self::Bytes(c) => Self::Bytes(c.truncate(max_len)),
             Self::Decimal { values, nulls } => trunc_prim!(Decimal, values, nulls),
             Self::Date { values, nulls } => trunc_prim!(Date, values, nulls),
@@ -904,6 +907,15 @@ impl<'a> ColumnData<'a> {
         }
     }
 
+    /// Returns the [`StrColumn`] view if this column holds raw UTF-8 JSON documents.
+    #[must_use]
+    pub const fn as_json_column(&self) -> Option<StrColumn<'a>> {
+        match self {
+            Self::Json(col) => Some(*col),
+            _ => None,
+        }
+    }
+
     /// Returns the [`BytesColumn`] view if this column holds binary slices.
     #[must_use]
     pub const fn as_bytes_column(&self) -> Option<BytesColumn<'a>> {
@@ -957,6 +969,7 @@ impl<'a> ColumnData<'a> {
             Self::F32 { values, nulls } => read_prim!(values, nulls, F32),
             Self::F64 { values, nulls } => read_prim!(values, nulls, F64),
             Self::Str(col) => Ok(col.try_get(row)?.map_or(ValueRef::Null, ValueRef::Str)),
+            Self::Json(col) => Ok(col.try_get(row)?.map_or(ValueRef::Null, ValueRef::Json)),
             Self::Bytes(col) => Ok(col.try_get(row)?.map_or(ValueRef::Null, ValueRef::Bytes)),
             Self::Decimal { values, nulls } => read_prim!(values, nulls, Decimal),
             Self::Date { values, nulls } => read_prim!(values, nulls, Date),
@@ -1574,8 +1587,18 @@ impl<'a> FromColumn<'a> for &'a str {
                 offsets,
                 data,
                 nulls: None,
+            })
+            | ColumnData::Json(StrColumn::Packed {
+                offsets,
+                data,
+                nulls: None,
             }) => StrReader::PackedDense { offsets, data },
             ColumnData::Str(StrColumn::Packed {
+                offsets,
+                data,
+                nulls: Some(nulls),
+            })
+            | ColumnData::Json(StrColumn::Packed {
                 offsets,
                 data,
                 nulls: Some(nulls),
@@ -1584,7 +1607,7 @@ impl<'a> FromColumn<'a> for &'a str {
                 data,
                 nulls,
             },
-            ColumnData::Str(col) => StrReader::Column(col),
+            ColumnData::Str(col) | ColumnData::Json(col) => StrReader::Column(col),
             other => StrReader::Dynamic(other),
         })
     }
@@ -1823,16 +1846,41 @@ impl<'a> FromColumn<'a> for Value {
     }
 }
 
+/// Pre-bound reader for [`serde_json::Value`] columns.
+///
+/// [`ColumnReader::get`] yields [`serde_json::Value::Null`] for SQL `NULL` cells (matching
+/// [`FromSql`] semantics), while [`ColumnReader::get_opt`] returns `Ok(None)` so
+/// `Option<serde_json::Value>` distinguishes SQL `NULL` (`None`) from JSON `null`
+/// (`Some(serde_json::Value::Null)`).
+#[cfg(feature = "json")]
+#[derive(Clone, Copy, Debug)]
+pub struct JsonValueColumnReader<'a> {
+    data: ColumnData<'a>,
+}
+
+#[cfg(feature = "json")]
+impl<'a> ColumnReader<'a, serde_json::Value> for JsonValueColumnReader<'a> {
+    #[inline]
+    fn get_opt(&self, row: usize) -> Result<Option<serde_json::Value>> {
+        match self.data.get_value_ref(row)? {
+            ValueRef::Null => Ok(None),
+            value => serde_json::Value::from_value_ref(value).map(Some),
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> Result<serde_json::Value> {
+        serde_json::Value::from_value_ref(self.data.get_value_ref(row)?)
+    }
+}
+
 #[cfg(feature = "json")]
 impl<'a> FromColumn<'a> for serde_json::Value {
-    type Reader = GenericColumnReader<'a, Self>;
+    type Reader = JsonValueColumnReader<'a>;
 
     #[inline]
     fn bind(data: ColumnData<'a>) -> Result<Self::Reader> {
-        Ok(GenericColumnReader {
-            data,
-            _marker: PhantomData,
-        })
+        Ok(JsonValueColumnReader { data })
     }
 }
 
@@ -2327,6 +2375,14 @@ mod tests {
                     nulls,
                 }),
                 ValueRef::Str("ab"),
+            ),
+            (
+                ColumnData::Json(StrColumn::Packed {
+                    offsets: &[0, 2, 4],
+                    data: "{}{}",
+                    nulls,
+                }),
+                ValueRef::Json("{}"),
             ),
             (
                 ColumnData::Bytes(BytesColumn::Packed {
@@ -3182,11 +3238,92 @@ mod tests {
     #[test]
     fn test_serde_json_from_column_and_from_sql() -> Result<()> {
         let json_schema = ResultSchema::from_names(["j"]);
-        let mut jchunk = crate::ColumnChunk::with_capacity(json_schema, 1);
+        let mut jchunk = crate::ColumnChunk::with_capacity(json_schema, 4);
         jchunk.push_cell(0, ValueRef::Json(r#"{"x":1}"#));
         jchunk.finish_row();
-        let jreader = <serde_json::Value as FromColumn<'_>>::bind(jchunk.column(0)?)?;
+        jchunk.push_cell(0, ValueRef::Null);
+        jchunk.finish_row();
+        jchunk.push_cell(0, ValueRef::Json("null"));
+        jchunk.finish_row();
+        jchunk.push_cell(0, ValueRef::Json(r#"[1,"two"]"#));
+        jchunk.finish_row();
+
+        let col = jchunk.column(0)?;
+        assert!(col.as_json_column().is_some());
+        assert!(col.as_str_column().is_none());
+
+        // Non-optional serde_json::Value decodes SQL NULL to Value::Null (matching FromSql)
+        let jreader = <serde_json::Value as FromColumn<'_>>::bind(col)?;
         assert_eq!(jreader.get(0)?, serde_json::json!({"x": 1}));
+        assert_eq!(jreader.get(1)?, serde_json::Value::Null);
+        assert_eq!(jreader.get(2)?, serde_json::Value::Null);
+        assert_eq!(jreader.get(3)?, serde_json::json!([1, "two"]));
+
+        // Option<serde_json::Value> distinguishes SQL NULL (None) from JSON "null" (Some(Null))
+        let opt_reader = <Option<serde_json::Value> as FromColumn<'_>>::bind(col)?;
+        assert_eq!(opt_reader.get(0)?, Some(serde_json::json!({"x": 1})));
+        assert_eq!(opt_reader.get(1)?, None);
+        assert_eq!(opt_reader.get(2)?, Some(serde_json::Value::Null));
+        assert_eq!(opt_reader.get(3)?, Some(serde_json::json!([1, "two"])));
+
+        // FromBatch tuple decoding with both serde_json::Value and Option<serde_json::Value>
+        let mut decoded_vals = Vec::new();
+        <(serde_json::Value,) as FromBatch<'_>>::visit_batch(&jchunk, |(v,)| {
+            decoded_vals.push(v);
+            Ok(())
+        })?;
+        assert_eq!(
+            decoded_vals,
+            vec![
+                serde_json::json!({"x": 1}),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+                serde_json::json!([1, "two"]),
+            ]
+        );
+
+        let mut decoded_opts = Vec::new();
+        <(Option<serde_json::Value>,) as FromBatch<'_>>::visit_batch(&jchunk, |(v,)| {
+            decoded_opts.push(v);
+            Ok(())
+        })?;
+        assert_eq!(
+            decoded_opts,
+            vec![
+                Some(serde_json::json!({"x": 1})),
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!([1, "two"])),
+            ]
+        );
+
+        // Also test all-NULL column with serde_json::Value
+        let null_schema = ResultSchema::from_names(["n"]);
+        let mut null_chunk = crate::ColumnChunk::with_capacity(null_schema, 1);
+        null_chunk.push_cell(0, ValueRef::Null);
+        null_chunk.finish_row();
+        let mut null_rows = Vec::new();
+        <(serde_json::Value,) as FromBatch<'_>>::visit_batch(&null_chunk, |(v,)| {
+            null_rows.push(v);
+            Ok(())
+        })?;
+        assert_eq!(null_rows, vec![serde_json::Value::Null]);
+
+        // StrReader fast-path works on ColumnData::Json
+        let str_reader = <&str as FromColumn<'_>>::bind(jchunk.column(0)?)?;
+        assert_eq!(
+            <StrReader<'_> as ColumnReader<'_, &str>>::get(&str_reader, 0)?,
+            r#"{"x":1}"#
+        );
+        assert_eq!(
+            <StrReader<'_> as ColumnReader<'_, &str>>::get_opt(&str_reader, 1)?,
+            None
+        );
+        assert_eq!(
+            <StrReader<'_> as ColumnReader<'_, &str>>::get(&str_reader, 2)?,
+            "null"
+        );
+
         assert_eq!(
             <serde_json::Value as FromSql>::from_value_ref(ValueRef::Json(r#"{"x":2}"#))?,
             serde_json::json!({"x": 2})
@@ -3281,6 +3418,15 @@ mod tests {
                 },
             ]
         );
+
+        let json_col = ColumnData::Json(StrColumn::Packed {
+            offsets: &[0, 2, 4],
+            data: "{}{}",
+            nulls: None,
+        });
+        assert!(json_col.as_json_column().is_some());
+        assert_eq!(json_col.truncate(1).len(), 1);
+        assert!(ColumnData::Null { len: 1 }.as_json_column().is_none());
         Ok(())
     }
 }

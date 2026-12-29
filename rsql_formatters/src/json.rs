@@ -580,4 +580,117 @@ mod test {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_format_json_and_jsonl_color_empty_batch_and_zero_cols() -> anyhow::Result<()> {
+        // 1. Highlighted pretty JSON array
+        let color_opts = FormatterOptions {
+            color: true,
+            footer: false,
+            ..Default::default()
+        };
+        let mut qr_color = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string()],
+            vec![vec![Value::I64(1)]],
+        )));
+        let out_color = &mut Output::default();
+        format_json(&color_opts, false, &mut qr_color, out_color).await?;
+        assert!(out_color.to_string().contains("id"));
+
+        // 2. Highlighted JSONL (via format_json + direct write_jsonl_highlighted for non-TTY CI)
+        let mut qr_jsonl_color = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string(), "name".to_string()],
+            vec![
+                vec![Value::I64(1), Value::String("a".to_string())],
+                vec![Value::I64(2), Value::String("b".to_string())],
+            ],
+        )));
+        let out_jsonl_color = &mut Output::default();
+        format_json(&color_opts, true, &mut qr_jsonl_color, out_jsonl_color).await?;
+        assert_eq!(out_jsonl_color.to_string().lines().count(), 2);
+
+        let highlighter = Highlighter::new(&color_opts, "json");
+        let mut direct_qr: BoxQueryResult<'_> = Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string(), "name".to_string()],
+            vec![
+                vec![Value::I64(1), Value::String("a".to_string())],
+                vec![Value::I64(2), Value::String("b".to_string())],
+            ],
+        ));
+        let direct_schema = std::sync::Arc::clone(direct_qr.schema());
+        let out_direct = &mut Output::default();
+        let direct_rows =
+            write_jsonl_highlighted(out_direct, &highlighter, &mut direct_qr, &direct_schema, 0)
+                .await?;
+        assert_eq!(direct_rows, 2);
+        assert_eq!(out_direct.to_string().lines().count(), 2);
+
+        let mut direct_empty_qr: BoxQueryResult<'_> =
+            Box::pin(MemoryQueryResult::new(vec!["id".to_string()], vec![]));
+        let empty_schema = std::sync::Arc::clone(direct_empty_qr.schema());
+        let out_direct_empty = &mut Output::default();
+        let empty_rows = write_jsonl_highlighted(
+            out_direct_empty,
+            &highlighter,
+            &mut direct_empty_qr,
+            &empty_schema,
+            0,
+        )
+        .await?;
+        assert_eq!(empty_rows, 0);
+        assert_eq!(out_direct_empty.to_string(), "");
+
+        let mut qr_jsonl_empty = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string()],
+            vec![],
+        )));
+        let out_jsonl_empty = &mut Output::default();
+        format_json(&color_opts, true, &mut qr_jsonl_empty, out_jsonl_empty).await?;
+        assert_eq!(out_jsonl_empty.to_string(), "");
+
+        // 3. Buffered JSONL batch path (multi-row SingleChunkQueryResult)
+        let plain_opts = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let schema = ResultSchema::from_names(["id", "v"]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::I64(1));
+        chunk.push_cell(1, ValueRef::Str("x"));
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(2));
+        chunk.push_cell(1, ValueRef::Null);
+        chunk.finish_row();
+        let mut batch_jsonl = Query(Box::pin(SingleChunkQueryResult::new(chunk)));
+        let out_batch_jsonl = &mut Output::default();
+        format_json(&plain_opts, true, &mut batch_jsonl, out_batch_jsonl).await?;
+        assert_eq!(
+            out_batch_jsonl.to_string(),
+            "{\"id\":1,\"v\":\"x\"}\n{\"id\":2,\"v\":null}\n"
+        );
+
+        // 4. Pretty JSON array with 0 columns (both batch and row-only paths) and 0 rows
+        let mut zero_col_chunk = ColumnChunk::with_capacity(ResultSchema::empty(), 2);
+        zero_col_chunk.finish_row();
+        zero_col_chunk.finish_row();
+        let mut batch_zero_cols = Query(Box::pin(SingleChunkQueryResult::new(zero_col_chunk)));
+        let out_zero_batch = &mut Output::default();
+        format_json(&plain_opts, false, &mut batch_zero_cols, out_zero_batch).await?;
+        assert_eq!(out_zero_batch.to_string().trim(), "[\n  {},\n  {}\n]");
+
+        let mut row_zero_cols = Query(Box::pin(MemoryQueryResult::new(vec![], vec![vec![]])));
+        let out_zero_row = &mut Output::default();
+        format_json(&plain_opts, false, &mut row_zero_cols, out_zero_row).await?;
+        assert_eq!(out_zero_row.to_string().trim(), "[\n  {}\n]");
+
+        let mut empty_pretty = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string()],
+            vec![],
+        )));
+        let out_empty_pretty = &mut Output::default();
+        format_json(&plain_opts, false, &mut empty_pretty, out_empty_pretty).await?;
+        assert_eq!(out_empty_pretty.to_string().trim(), "[]");
+        Ok(())
+    }
 }

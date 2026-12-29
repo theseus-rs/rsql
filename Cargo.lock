@@ -9612,7 +9612,9 @@ dependencies = [
  "polars",
  "polars-sql",
  "rsql_driver",
+ "rust_decimal",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -124,6 +124,15 @@ pub enum ColumnBuffer {
         /// Optional validity mask.
         nulls: Option<Vec<bool>>,
     },
+    /// Packed raw UTF-8 JSON arena preserving [`ValueRef::Json`] semantics.
+    Json {
+        /// Contiguous UTF-8 JSON bytes for all rows in the chunk.
+        data: String,
+        /// `len + 1` byte offsets into `data`.
+        offsets: Vec<usize>,
+        /// Optional validity mask.
+        nulls: Option<Vec<bool>>,
+    },
     /// Packed binary byte arena.
     Bytes {
         /// Contiguous bytes for all rows in the chunk.
@@ -172,10 +181,42 @@ pub enum ColumnBuffer {
     Mixed(MixedColumn),
 }
 
+#[derive(Debug)]
+enum MixedCell {
+    Value(Value),
+    Json(String),
+}
+
+impl MixedCell {
+    #[inline]
+    fn from_value_ref(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Json(raw) => Self::Json(raw.to_string()),
+            other => Self::Value(other.to_owned()),
+        }
+    }
+
+    #[inline]
+    fn as_ref(&self) -> ValueRef<'_> {
+        match self {
+            Self::Value(value) => value.as_ref(),
+            Self::Json(raw) => ValueRef::Json(raw.as_str()),
+        }
+    }
+
+    #[inline]
+    const fn is_null(&self) -> bool {
+        match self {
+            Self::Value(value) => value.is_null(),
+            Self::Json(_) => false,
+        }
+    }
+}
+
 /// Dynamic heterogeneous column backing [`ColumnBuffer::Mixed`].
 #[derive(Debug, Default)]
 pub struct MixedColumn {
-    values: Vec<Value>,
+    values: Vec<MixedCell>,
 }
 
 impl DynamicColumn for MixedColumn {
@@ -186,7 +227,7 @@ impl DynamicColumn for MixedColumn {
     fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
         self.values
             .get(index)
-            .map(Value::as_ref)
+            .map(MixedCell::as_ref)
             .ok_or_else(|| row_oob(index))
     }
 }
@@ -336,9 +377,9 @@ impl ColumnBuffer {
             Self::U128 { values, .. } => values.len(),
             Self::F32 { values, .. } => values.len(),
             Self::F64 { values, .. } => values.len(),
-            Self::Str { offsets, .. } | Self::Bytes { offsets, .. } => {
-                offsets.len().saturating_sub(1)
-            }
+            Self::Str { offsets, .. }
+            | Self::Json { offsets, .. }
+            | Self::Bytes { offsets, .. } => offsets.len().saturating_sub(1),
             Self::Decimal { values, .. } => values.len(),
             Self::Date { values, .. } => values.len(),
             Self::Time { values, .. } => values.len(),
@@ -381,6 +422,11 @@ impl ColumnBuffer {
             Self::F32 { values, nulls } => clear_prim!(values, nulls),
             Self::F64 { values, nulls } => clear_prim!(values, nulls),
             Self::Str {
+                data,
+                offsets,
+                nulls,
+            }
+            | Self::Json {
                 data,
                 offsets,
                 nulls,
@@ -495,19 +541,19 @@ impl ColumnBuffer {
         match value {
             Value::Null => self.push_null(),
             Value::Array(_) | Value::Map(_) => match self {
-                Self::Mixed(col) => col.values.push(value),
+                Self::Mixed(col) => col.values.push(MixedCell::Value(value)),
                 Self::Null { len, capacity } => {
                     let existing_nulls = *len;
                     let cap = (*capacity).max(existing_nulls + 1);
                     let mut mixed = Vec::with_capacity(cap);
-                    mixed.resize(existing_nulls, Value::Null);
-                    mixed.push(value);
+                    mixed.resize_with(existing_nulls, || MixedCell::Value(Value::Null));
+                    mixed.push(MixedCell::Value(value));
                     *self = Self::Mixed(MixedColumn { values: mixed });
                 }
                 this => {
                     this.promote_to_mixed();
                     if let Self::Mixed(col) = this {
-                        col.values.push(value);
+                        col.values.push(MixedCell::Value(value));
                     }
                 }
             },
@@ -563,7 +609,15 @@ impl ColumnBuffer {
                     offsets,
                     nulls,
                 },
-                ValueRef::Str(v) | ValueRef::Json(v),
+                ValueRef::Str(v),
+            )
+            | (
+                Self::Json {
+                    data,
+                    offsets,
+                    nulls,
+                },
+                ValueRef::Json(v),
             ) => {
                 if let Some(mask) = nulls {
                     mask.push(true);
@@ -595,13 +649,13 @@ impl ColumnBuffer {
             }
             (Self::Uuid { values, nulls }, ValueRef::Uuid(v)) => push_prim!(values, nulls, v),
             (Self::Mixed(col), other) => {
-                col.values.push(other.to_owned());
+                col.values.push(MixedCell::from_value_ref(other));
             }
             (this, other) => {
                 // Heterogeneous type in same column (e.g. SQLite mixed affinity): promote to Mixed.
                 this.promote_to_mixed();
                 if let Self::Mixed(col) = this {
-                    col.values.push(other.to_owned());
+                    col.values.push(MixedCell::from_value_ref(other));
                 }
             }
         }
@@ -636,6 +690,11 @@ impl ColumnBuffer {
                 data,
                 offsets,
                 nulls,
+            }
+            | Self::Json {
+                data,
+                offsets,
+                nulls,
             } => {
                 let len = offsets.len().saturating_sub(1);
                 ensure_nulls(nulls, len).push(false);
@@ -655,38 +714,48 @@ impl ColumnBuffer {
             Self::Time { values, nulls } => push_prim_null!(values, nulls, Time::MIN),
             Self::DateTime { values, nulls } => push_prim_null!(values, nulls, DateTime::MIN),
             Self::Uuid { values, nulls } => push_prim_null!(values, nulls, Uuid::nil()),
-            Self::Mixed(col) => col.values.push(Value::Null),
+            Self::Mixed(col) => col.values.push(MixedCell::Value(Value::Null)),
         }
     }
 
     fn specialize_for(sample: &ValueRef<'_>, existing_nulls: usize, capacity: usize) -> Self {
-        let dtype = match sample {
-            ValueRef::Null => DataType::Null,
-            ValueRef::Bool(_) => DataType::Bool,
-            ValueRef::Bytes(_) => DataType::Bytes,
-            ValueRef::I8(_) => DataType::I8,
-            ValueRef::I16(_) => DataType::I16,
-            ValueRef::I32(_) => DataType::I32,
-            ValueRef::I64(_) => DataType::I64,
-            ValueRef::I128(_) => DataType::I128,
-            ValueRef::U8(_) => DataType::U8,
-            ValueRef::U16(_) => DataType::U16,
-            ValueRef::U32(_) => DataType::U32,
-            ValueRef::U64(_) => DataType::U64,
-            ValueRef::U128(_) => DataType::U128,
-            ValueRef::F32(_) => DataType::F32,
-            ValueRef::F64(_) => DataType::F64,
-            ValueRef::Str(_) => DataType::Str,
-            ValueRef::Decimal(_) => DataType::Decimal,
-            ValueRef::Date(_) => DataType::Date,
-            ValueRef::Time(_) => DataType::Time,
-            ValueRef::DateTime(_) => DataType::DateTime,
-            ValueRef::Uuid(_) => DataType::Uuid,
-            ValueRef::Array(_) => DataType::Array,
-            ValueRef::Map(_) | ValueRef::Json(_) | ValueRef::Timestamp(_) => DataType::Map,
-        };
         let target_cap = capacity.max(existing_nulls + 1);
-        let mut buf = Self::with_type_and_capacity(dtype, target_cap);
+        let mut buf = if matches!(sample, ValueRef::Json(_)) {
+            let mut offsets = Vec::with_capacity(target_cap + 1);
+            offsets.push(0);
+            Self::Json {
+                data: String::with_capacity(target_cap.saturating_mul(16)),
+                offsets,
+                nulls: None,
+            }
+        } else {
+            let dtype = match sample {
+                ValueRef::Null => DataType::Null,
+                ValueRef::Bool(_) => DataType::Bool,
+                ValueRef::Bytes(_) => DataType::Bytes,
+                ValueRef::I8(_) => DataType::I8,
+                ValueRef::I16(_) => DataType::I16,
+                ValueRef::I32(_) => DataType::I32,
+                ValueRef::I64(_) => DataType::I64,
+                ValueRef::I128(_) => DataType::I128,
+                ValueRef::U8(_) => DataType::U8,
+                ValueRef::U16(_) => DataType::U16,
+                ValueRef::U32(_) => DataType::U32,
+                ValueRef::U64(_) => DataType::U64,
+                ValueRef::U128(_) => DataType::U128,
+                ValueRef::F32(_) => DataType::F32,
+                ValueRef::F64(_) => DataType::F64,
+                ValueRef::Str(_) | ValueRef::Json(_) => DataType::Str,
+                ValueRef::Decimal(_) => DataType::Decimal,
+                ValueRef::Date(_) => DataType::Date,
+                ValueRef::Time(_) => DataType::Time,
+                ValueRef::DateTime(_) => DataType::DateTime,
+                ValueRef::Uuid(_) => DataType::Uuid,
+                ValueRef::Array(_) => DataType::Array,
+                ValueRef::Map(_) | ValueRef::Timestamp(_) => DataType::Map,
+            };
+            Self::with_type_and_capacity(dtype, target_cap)
+        };
         for _ in 0..existing_nulls {
             buf.push_null();
         }
@@ -699,7 +768,7 @@ impl ColumnBuffer {
         for row in 0..len {
             let val = self
                 .get_value_ref(row)
-                .map_or(Value::Null, ValueRef::into_owned);
+                .map_or(MixedCell::Value(Value::Null), MixedCell::from_value_ref);
             mixed.push(val);
         }
         *self = Self::Mixed(MixedColumn { values: mixed });
@@ -756,6 +825,19 @@ impl ColumnBuffer {
                 let text = data.get(start..end).ok_or_else(|| row_oob(row))?;
                 Ok(ValueRef::Str(text))
             }
+            Self::Json {
+                data,
+                offsets,
+                nulls,
+            } => {
+                let start = *offsets.get(row).ok_or_else(|| row_oob(row))?;
+                let end = *offsets.get(row + 1).ok_or_else(|| row_oob(row))?;
+                if is_mask_null(nulls.as_deref(), row) {
+                    return Ok(ValueRef::Null);
+                }
+                let text = data.get(start..end).ok_or_else(|| row_oob(row))?;
+                Ok(ValueRef::Json(text))
+            }
             Self::Bytes {
                 data,
                 offsets,
@@ -800,13 +882,14 @@ impl ColumnBuffer {
             | Self::F32 { nulls, .. }
             | Self::F64 { nulls, .. }
             | Self::Str { nulls, .. }
+            | Self::Json { nulls, .. }
             | Self::Bytes { nulls, .. }
             | Self::Decimal { nulls, .. }
             | Self::Date { nulls, .. }
             | Self::Time { nulls, .. }
             | Self::DateTime { nulls, .. }
             | Self::Uuid { nulls, .. } => Ok(is_mask_null(nulls.as_deref(), row)),
-            Self::Mixed(col) => Ok(col.values.get(row).is_none_or(Value::is_null)),
+            Self::Mixed(col) => Ok(col.values.get(row).is_none_or(MixedCell::is_null)),
         }
     }
 
@@ -897,6 +980,11 @@ impl ColumnBuffer {
             data,
             offsets,
             nulls,
+        }
+        | Self::Json {
+            data,
+            offsets,
+            nulls,
         } = self
         {
             let start = *offsets.get(row).ok_or_else(|| row_oob(row))?;
@@ -940,65 +1028,46 @@ impl ColumnBuffer {
         fn to_nulls(nulls: Option<&[bool]>) -> Option<NullBuffer<'_>> {
             nulls.map(NullBuffer::Bools)
         }
+        macro_rules! prim_col {
+            ($variant:ident, $values:expr, $nulls:expr) => {
+                ColumnData::$variant {
+                    values: $values,
+                    nulls: to_nulls($nulls.as_deref()),
+                }
+            };
+        }
         match self {
             Self::Null { len, .. } => ColumnData::Null { len: *len },
             Self::Bool { values, nulls } => ColumnData::Bool(BoolColumn::Slice {
                 values,
                 nulls: to_nulls(nulls.as_deref()),
             }),
-            Self::I8 { values, nulls } => ColumnData::I8 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::I16 { values, nulls } => ColumnData::I16 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::I32 { values, nulls } => ColumnData::I32 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::I64 { values, nulls } => ColumnData::I64 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::I128 { values, nulls } => ColumnData::I128 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::U8 { values, nulls } => ColumnData::U8 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::U16 { values, nulls } => ColumnData::U16 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::U32 { values, nulls } => ColumnData::U32 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::U64 { values, nulls } => ColumnData::U64 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::U128 { values, nulls } => ColumnData::U128 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::F32 { values, nulls } => ColumnData::F32 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::F64 { values, nulls } => ColumnData::F64 {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
+            Self::I8 { values, nulls } => prim_col!(I8, values, nulls),
+            Self::I16 { values, nulls } => prim_col!(I16, values, nulls),
+            Self::I32 { values, nulls } => prim_col!(I32, values, nulls),
+            Self::I64 { values, nulls } => prim_col!(I64, values, nulls),
+            Self::I128 { values, nulls } => prim_col!(I128, values, nulls),
+            Self::U8 { values, nulls } => prim_col!(U8, values, nulls),
+            Self::U16 { values, nulls } => prim_col!(U16, values, nulls),
+            Self::U32 { values, nulls } => prim_col!(U32, values, nulls),
+            Self::U64 { values, nulls } => prim_col!(U64, values, nulls),
+            Self::U128 { values, nulls } => prim_col!(U128, values, nulls),
+            Self::F32 { values, nulls } => prim_col!(F32, values, nulls),
+            Self::F64 { values, nulls } => prim_col!(F64, values, nulls),
             Self::Str {
                 data,
                 offsets,
                 nulls,
             } => ColumnData::Str(StrColumn::Packed {
+                offsets,
+                data: data.as_str(),
+                nulls: to_nulls(nulls.as_deref()),
+            }),
+            Self::Json {
+                data,
+                offsets,
+                nulls,
+            } => ColumnData::Json(StrColumn::Packed {
                 offsets,
                 data: data.as_str(),
                 nulls: to_nulls(nulls.as_deref()),
@@ -1012,26 +1081,11 @@ impl ColumnBuffer {
                 data: data.as_slice(),
                 nulls: to_nulls(nulls.as_deref()),
             }),
-            Self::Decimal { values, nulls } => ColumnData::Decimal {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::Date { values, nulls } => ColumnData::Date {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::Time { values, nulls } => ColumnData::Time {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::DateTime { values, nulls } => ColumnData::DateTime {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
-            Self::Uuid { values, nulls } => ColumnData::Uuid {
-                values,
-                nulls: to_nulls(nulls.as_deref()),
-            },
+            Self::Decimal { values, nulls } => prim_col!(Decimal, values, nulls),
+            Self::Date { values, nulls } => prim_col!(Date, values, nulls),
+            Self::Time { values, nulls } => prim_col!(Time, values, nulls),
+            Self::DateTime { values, nulls } => prim_col!(DateTime, values, nulls),
+            Self::Uuid { values, nulls } => prim_col!(Uuid, values, nulls),
             Self::Mixed(col) => ColumnData::Dynamic(col),
         }
     }
@@ -1791,6 +1845,140 @@ mod tests {
         assert_typed_row_getters(&view)?;
         let cursor = ChunkCursor::new(chunk);
         assert_typed_row_getters(&cursor)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_chunk_packed_json_round_trip() -> Result<()> {
+        let schema = ResultSchema::new(vec![ColumnInfo::with_type(
+            "pure_json",
+            DataType::Unknown,
+            "JSON",
+            Some(true),
+        )]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 5);
+        let values = [
+            ValueRef::Null,
+            ValueRef::Json(r#"{"a":1}"#),
+            ValueRef::Json(r#"[1,2,"three"]"#),
+            ValueRef::Json(r#""quoted""#),
+            ValueRef::Json("null"),
+        ];
+        for val in values {
+            chunk.push_cell(0, val);
+            chunk.finish_row();
+        }
+
+        let col = chunk.column(0)?;
+        assert!(matches!(col, ColumnData::Json(_)));
+        for (idx, expected) in values.iter().enumerate() {
+            assert_eq!(col.get_value_ref(idx)?, *expected);
+            let row = chunk.row_view(idx).expect("row");
+            assert_eq!(row.is_null(0)?, expected.is_null());
+        }
+        assert_eq!(chunk.row_view(4).expect("row 4").get::<&str>(0)?, "null");
+        assert!(col.get_value_ref(99).is_err());
+
+        // Clearing and reusing a Json buffer preserves Json semantics
+        chunk.clear();
+        assert_eq!(chunk.num_rows(), 0);
+        chunk.push_cell(0, ValueRef::Json(r#"{"reused":true}"#));
+        chunk.finish_row();
+        assert_eq!(
+            chunk.row_view(0).expect("reused").get_ref(0)?,
+            ValueRef::Json(r#"{"reused":true}"#)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_chunk_json_mixed_order_independence() -> Result<()> {
+        let schema = ResultSchema::new(vec![
+            ColumnInfo::with_type("str_then_json", DataType::Str, "TEXT", Some(true)),
+            ColumnInfo::with_type("json_then_str", DataType::Unknown, "", Some(true)),
+            ColumnInfo::with_type("map_col_json", DataType::Map, "JSONB", Some(true)),
+        ]);
+        let mut chunk = ColumnChunk::with_capacity(schema, 4);
+
+        let obj = r#"{"a":1}"#;
+        let jstr = r#""quoted""#;
+        let jnull = "null";
+        let rows = [
+            [
+                ValueRef::Str("plain"),
+                ValueRef::Json(obj),
+                ValueRef::Json(jnull),
+            ],
+            [
+                ValueRef::Json(obj),
+                ValueRef::Str("plain"),
+                ValueRef::Json(obj),
+            ],
+            [ValueRef::Json(jnull), ValueRef::Json(jnull), ValueRef::Null],
+            [ValueRef::Null, ValueRef::Null, ValueRef::Json(jstr)],
+        ];
+        for row in rows {
+            for (col_idx, cell) in row.iter().enumerate() {
+                chunk.push_cell(col_idx, *cell);
+            }
+            chunk.finish_row();
+        }
+
+        for (row_idx, expected_row) in rows.iter().enumerate() {
+            let view = chunk.row_view(row_idx).expect("row");
+            for (col_idx, expected) in expected_row.iter().enumerate() {
+                assert_eq!(view.get_ref(col_idx)?, *expected);
+                assert_eq!(view.is_null(col_idx)?, expected.is_null());
+            }
+        }
+
+        verify_mixed_json_decoding(&chunk)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "json")]
+    fn verify_mixed_json_decoding(chunk: &ColumnChunk) -> Result<()> {
+        assert_eq!(
+            chunk.row_view(1).expect("r1").get::<serde_json::Value>(0)?,
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(
+            chunk.row_view(0).expect("r0").get::<serde_json::Value>(1)?,
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(
+            chunk
+                .row_view(2)
+                .expect("r2")
+                .get::<Option<serde_json::Value>>(0)?,
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(
+            chunk
+                .row_view(3)
+                .expect("r3")
+                .get::<Option<serde_json::Value>>(0)?,
+            None
+        );
+        assert_eq!(
+            chunk
+                .row_view(0)
+                .expect("r0")
+                .get::<Option<serde_json::Value>>(2)?,
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(
+            chunk
+                .row_view(2)
+                .expect("r2")
+                .get::<Option<serde_json::Value>>(2)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "json"))]
+    fn verify_mixed_json_decoding(_chunk: &ColumnChunk) -> Result<()> {
         Ok(())
     }
 }

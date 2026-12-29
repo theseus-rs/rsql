@@ -1169,6 +1169,13 @@ impl RowBinaryDecoder {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CursorState {
+    Unstarted,
+    Row,
+    Batch,
+}
+
 /// Streaming `ClickHouse` query result decoding `RowBinaryWithNamesAndTypes` incrementally into
 /// bounded 1024-row [`ColumnChunk`]s.
 pub struct ClickHouseQueryResult {
@@ -1176,7 +1183,7 @@ pub struct ClickHouseQueryResult {
     cursor: BytesCursor,
     eof: bool,
     active: Option<ChunkCursor>,
-    started_row_in_chunk: bool,
+    state: CursorState,
 }
 
 impl std::fmt::Debug for ClickHouseQueryResult {
@@ -1231,7 +1238,7 @@ impl ClickHouseQueryResult {
             cursor,
             eof,
             active: None,
-            started_row_in_chunk: false,
+            state: CursorState::Unstarted,
         })
     }
 
@@ -1271,19 +1278,15 @@ impl QueryResult for ClickHouseQueryResult {
         let this = self.get_mut();
         loop {
             if let Some(cursor) = &mut this.active {
-                if this.started_row_in_chunk {
+                if this.state == CursorState::Row {
                     let next = cursor.row_index() + 1;
                     if next < cursor.chunk().row_count() {
                         cursor.set_row(next);
                         return Poll::Ready(Ok(true));
                     }
-                } else if cursor.chunk().row_count() > 0 {
-                    cursor.set_row(0);
-                    this.started_row_in_chunk = true;
-                    return Poll::Ready(Ok(true));
                 }
                 this.active = None;
-                this.started_row_in_chunk = false;
+                this.state = CursorState::Unstarted;
             }
 
             match this.poll_next_chunk(cx) {
@@ -1293,7 +1296,8 @@ impl QueryResult for ClickHouseQueryResult {
                 Poll::Ready(Ok(Some(chunk))) => {
                     if chunk.row_count() > 0 {
                         this.active = Some(ChunkCursor::new(chunk));
-                        this.started_row_in_chunk = false;
+                        this.state = CursorState::Row;
+                        return Poll::Ready(Ok(true));
                     }
                 }
             }
@@ -1301,7 +1305,7 @@ impl QueryResult for ClickHouseQueryResult {
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
-        if !self.started_row_in_chunk {
+        if self.state != CursorState::Row {
             return None;
         }
         self.active.as_ref().map(|cursor| cursor as &dyn Row)
@@ -1309,8 +1313,16 @@ impl QueryResult for ClickHouseQueryResult {
 
     fn poll_advance_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
+        if let Some(cursor) = &this.active
+            && this.state == CursorState::Row
+            && cursor.row_index() + 1 < cursor.chunk().row_count()
+        {
+            return Poll::Ready(Err(Error::decode(
+                "cannot switch from row iteration to batch iteration mid-batch",
+            )));
+        }
         this.active = None;
-        this.started_row_in_chunk = false;
+        this.state = CursorState::Unstarted;
 
         loop {
             match this.poll_next_chunk(cx) {
@@ -1320,7 +1332,7 @@ impl QueryResult for ClickHouseQueryResult {
                 Poll::Ready(Ok(Some(chunk))) => {
                     if chunk.row_count() > 0 {
                         this.active = Some(ChunkCursor::new(chunk));
-                        this.started_row_in_chunk = true;
+                        this.state = CursorState::Batch;
                         return Poll::Ready(Ok(true));
                     }
                 }
@@ -1329,7 +1341,7 @@ impl QueryResult for ClickHouseQueryResult {
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
-        if !self.started_row_in_chunk {
+        if self.state != CursorState::Batch {
             return None;
         }
         self.active
@@ -1346,7 +1358,7 @@ impl TypedQueryResult for ClickHouseQueryResult {
 
     #[inline]
     fn current_typed_row(&self) -> Option<&ChunkCursor> {
-        if !self.started_row_in_chunk {
+        if self.state != CursorState::Row {
             return None;
         }
         self.active.as_ref()
@@ -2363,6 +2375,82 @@ mod tests {
         assert!(decode_owned_value(&[0x80; 11], &mut p2, &ChType::String).is_err());
 
         assert!(server.await.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clickhouse_cursor_state_transitions() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        // 1026 rows -> chunk 1 has 1024 rows (0..1024), chunk 2 has 2 rows (1024, 1025)
+        let mut two_chunk_body = Vec::new();
+        write_header(&mut two_chunk_body, &[("id", "Int64")]);
+        for i in 0..1026i64 {
+            two_chunk_body.extend_from_slice(&i.to_le_bytes());
+        }
+        let body_clone = two_chunk_body.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.expect("accept 1");
+            let _ = read_http_request(&mut s1).await;
+            write_http_response(&mut s1, "200 OK", &two_chunk_body).await;
+
+            let (mut s2, _) = listener.accept().await.expect("accept 2");
+            let _ = read_http_request(&mut s2).await;
+            write_http_response(&mut s2, "200 OK", &body_clone).await;
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}?scheme=http", addr.port());
+        let mut conn = Driver.connect(&url).await?;
+
+        // 1. Batch -> Row transition skips already-yielded chunk 1 and yields row 0 of chunk 2
+        let mut res = conn.query("SELECT id FROM t", ()).await?;
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+
+        let batch1 = res.next_batch().await?.expect("chunk 1");
+        assert_eq!(batch1.num_rows(), 1024);
+        assert!(res.current_batch().is_some());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+
+        let row = res.next().await?.expect("first row of chunk 2");
+        assert_eq!(row.get::<i64>(0)?, 1024);
+        assert!(res.current_row().is_some());
+        assert!(res.current_typed_row().is_some());
+        assert!(res.current_batch().is_none());
+
+        // Switching to batch mid-chunk must fail with Decode error without dropping row 1025
+        let err = res
+            .next_batch()
+            .await
+            .expect_err("mid-chunk switch must fail");
+        assert!(matches!(err.kind(), rsql_driver::ErrorKind::Decode(_)));
+
+        let last_row = res.next().await?.expect("second row of chunk 2");
+        assert_eq!(last_row.get::<i64>(0)?, 1025);
+        assert!(res.next_batch().await?.is_none());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+        drop(res);
+
+        // 2. Row -> Batch at exact chunk boundary yields chunk 2 cleanly
+        let mut res2 = conn.query("SELECT id FROM t", ()).await?;
+        for expected in 0..1024i64 {
+            let r = res2.next().await?.expect("row");
+            assert_eq!(r.get::<i64>(0)?, expected);
+        }
+        let batch2 = res2.next_batch().await?.expect("chunk 2");
+        assert_eq!(batch2.num_rows(), 2);
+        assert!(res2.current_batch().is_some());
+        assert!(res2.current_row().is_none());
+        assert!(res2.next().await?.is_none());
+        drop(res2);
+
+        server.await.map_err(|error| Error::io(error.to_string()))?;
         Ok(())
     }
 }

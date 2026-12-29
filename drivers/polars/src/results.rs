@@ -640,13 +640,20 @@ impl Row for PolarsBatchCursor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CursorState {
+    Unstarted,
+    Row,
+    Batch,
+}
+
 /// Zero-copy columnar and row-cursor [`QueryResult`] backed by Polars `DataFrame` chunks.
 #[derive(Debug)]
 pub struct PolarsQueryResult {
     schema: Arc<ResultSchema>,
     chunks: VecDeque<DataFrame>,
     active: Option<PolarsBatchCursor>,
-    started: bool,
+    state: CursorState,
 }
 
 impl PolarsQueryResult {
@@ -688,7 +695,7 @@ impl PolarsQueryResult {
             schema,
             chunks,
             active: None,
-            started: false,
+            state: CursorState::Unstarted,
         }
     }
 }
@@ -702,19 +709,15 @@ impl QueryResult for PolarsQueryResult {
         let this = self.get_mut();
         loop {
             if let Some(cursor) = &mut this.active {
-                if this.started {
+                if this.state == CursorState::Row {
                     let next = cursor.row_index + 1;
                     if next < cursor.batch.num_rows() {
                         cursor.row_index = next;
                         return Poll::Ready(Ok(true));
                     }
-                } else if cursor.batch.num_rows() > 0 {
-                    cursor.row_index = 0;
-                    this.started = true;
-                    return Poll::Ready(Ok(true));
                 }
                 this.active = None;
-                this.started = false;
+                this.state = CursorState::Unstarted;
             }
 
             let Some(chunk) = this.chunks.pop_front() else {
@@ -724,14 +727,14 @@ impl QueryResult for PolarsQueryResult {
             drop(chunk);
             if batch.num_rows() > 0 {
                 this.active = Some(PolarsBatchCursor::new(batch));
-                this.started = true;
+                this.state = CursorState::Row;
                 return Poll::Ready(Ok(true));
             }
         }
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
-        if !self.started {
+        if self.state != CursorState::Row {
             return None;
         }
         self.active.as_ref().map(|cursor| cursor as &dyn Row)
@@ -739,15 +742,23 @@ impl QueryResult for PolarsQueryResult {
 
     fn poll_advance_batch(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
+        if let Some(cursor) = &this.active
+            && this.state == CursorState::Row
+            && cursor.row_index + 1 < cursor.batch.num_rows()
+        {
+            return Poll::Ready(Err(Error::decode(
+                "cannot switch from row iteration to batch iteration mid-batch",
+            )));
+        }
         this.active = None;
-        this.started = false;
+        this.state = CursorState::Unstarted;
 
         while let Some(chunk) = this.chunks.pop_front() {
             let batch = PolarsDataFrameBatch::from_chunk(Arc::clone(&this.schema), &chunk);
             drop(chunk);
             if batch.num_rows() > 0 {
                 this.active = Some(PolarsBatchCursor::new(batch));
-                this.started = true;
+                this.state = CursorState::Batch;
                 return Poll::Ready(Ok(true));
             }
         }
@@ -756,7 +767,7 @@ impl QueryResult for PolarsQueryResult {
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
-        if !self.started {
+        if self.state != CursorState::Batch {
             return None;
         }
         self.active
@@ -773,7 +784,7 @@ impl TypedQueryResult for PolarsQueryResult {
 
     #[inline]
     fn current_typed_row(&self) -> Option<&PolarsBatchCursor> {
-        if !self.started {
+        if self.state != CursorState::Row {
             return None;
         }
         self.active.as_ref()
@@ -1182,6 +1193,69 @@ mod tests {
         ));
         assert_eq!(u16_acc.get_i32_at(0)?, Some(6));
         assert_eq!(u16_acc.get_i64_at(0)?, Some(6));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_polars_cursor_state_transitions() -> Result<()> {
+        let df1 = DataFrame::new_infer_height(vec![Column::from(Series::new(
+            "id".into(),
+            &[10i64, 20i64],
+        ))])
+        .map_err(|error| Error::io(error.to_string()))?;
+        let df2 = DataFrame::new_infer_height(vec![Column::from(Series::new(
+            "id".into(),
+            &[30i64, 40i64],
+        ))])
+        .map_err(|error| Error::io(error.to_string()))?;
+        let mut combined = df1;
+        combined
+            .vstack_mut_owned(df2)
+            .map_err(|error| Error::io(error.to_string()))?;
+
+        // Batch -> Row transition must not duplicate rows from already-yielded batch
+        let mut res = PolarsQueryResult::from_data_frame(combined.clone());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+
+        let batch = res.next_batch().await?.expect("first batch");
+        assert_eq!(batch.num_rows(), 2);
+        assert!(res.current_batch().is_some());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+
+        let row = res.next().await?.expect("first row of second batch");
+        assert_eq!(row.get::<i64>(0)?, 30);
+        assert!(res.current_row().is_some());
+        assert!(res.current_typed_row().is_some());
+        assert!(res.current_batch().is_none());
+
+        // Switching to batch iteration mid-batch must return Decode error without losing unread rows
+        let err = res
+            .next_batch()
+            .await
+            .expect_err("mid-batch switch must fail");
+        assert!(matches!(err.kind(), rsql_driver::ErrorKind::Decode(_)));
+
+        // Unread row 1 of second batch is still intact
+        let row2 = res.next().await?.expect("second row of second batch");
+        assert_eq!(row2.get::<i64>(0)?, 40);
+        // At last row of batch, switching to next_batch succeeds and returns None (exhausted)
+        assert!(res.next_batch().await?.is_none());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+
+        // Row -> Batch transition at exact batch boundary yields the next batch cleanly
+        let mut res2 = PolarsQueryResult::from_data_frame(combined);
+        assert_eq!(res2.next().await?.expect("row 0").get::<i64>(0)?, 10);
+        assert_eq!(res2.next().await?.expect("row 1").get::<i64>(0)?, 20);
+        let batch2 = res2.next_batch().await?.expect("second batch");
+        assert_eq!(batch2.num_rows(), 2);
+        assert!(res2.current_batch().is_some());
+        assert!(res2.current_row().is_none());
+        assert!(res2.next().await?.is_none());
         Ok(())
     }
 }

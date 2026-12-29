@@ -68,6 +68,7 @@ impl Drop for MySqlTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            self.statement_cache.clear();
         }
     }
 }
@@ -109,14 +110,15 @@ impl TypedTransaction for MySqlTransaction<'_> {
     where
         't: 'p,
     {
-        let invalidates = may_invalidate_schema(sql);
-        if invalidates {
-            self.statement_cache.clear();
-        }
-        let sql_str = self.statement_cache.get(sql).map_or_else(
-            || AssertSqlSafe(sql).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) = if let Some(cached) = self.statement_cache.get(sql) {
+            (cached.sql.clone(), false)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), invalidates)
+        };
         let args = bind_mysql_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -149,12 +151,17 @@ impl TypedTransaction for MySqlTransaction<'_> {
         't: 'p,
     {
         let cached = self.statement_cache.get(sql).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.decoders))),
-            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.decoders)), true)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta).await
+        query_on_conn(conn, sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'t, 'p>(&'t mut self, sql: &'p str) -> Result<Statement>
@@ -165,6 +172,10 @@ impl TypedTransaction for MySqlTransaction<'_> {
             return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
         }
 
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = AssertSqlSafe(sql).into_sql_str();
         let conn = self.conn_mut()?;
         let desc = conn
@@ -173,14 +184,20 @@ impl TypedTransaction for MySqlTransaction<'_> {
             .map_err(|error| map_sqlx_error(&error))?;
         let (schema, decoders) = build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
-        self.statement_cache.insert(
-            sql.to_string(),
-            CachedMySqlStatement {
-                sql: sql_str,
-                schema: Arc::clone(&schema),
-                decoders,
-            },
-        );
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        } else {
+            self.statement_cache.insert(
+                sql.to_string(),
+                CachedMySqlStatement {
+                    sql: sql_str,
+                    schema: Arc::clone(&schema),
+                    decoders,
+                },
+            );
+        }
 
         Ok(Statement::new(sql, schema))
     }
@@ -206,19 +223,22 @@ impl TypedTransaction for MySqlTransaction<'_> {
     {
         let effective = stmt.effective_sql();
         let cached = self.statement_cache.get(effective).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.decoders))),
-            None => (
-                AssertSqlSafe(effective).into_sql_str(),
-                if stmt.schema().is_empty() {
-                    None
-                } else {
-                    Some((Arc::clone(stmt.schema()), Arc::from([])))
-                },
-            ),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.decoders)), true)
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            let meta = if invalidates || stmt.schema().is_empty() {
+                None
+            } else {
+                Some((Arc::clone(stmt.schema()), Arc::from([])))
+            };
+            (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql_str, params, meta).await
+        query_on_conn(conn, sql_str, params, meta, persistent).await
     }
 
     async fn savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
@@ -244,6 +264,11 @@ impl TypedTransaction for MySqlTransaction<'_> {
         't: 'p,
     {
         validate_savepoint_name(name)?;
+        self.statement_cache.clear();
+        let conn = self.conn_mut()?;
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
         let _ = self
             .exec_raw(&format!("ROLLBACK TO SAVEPOINT {name}"))
             .await?;
@@ -252,6 +277,12 @@ impl TypedTransaction for MySqlTransaction<'_> {
 
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
         let tx = self.take_tx()?;
         if let Err(error) = tx.commit().await {
             *self.dirty = true;
@@ -262,6 +293,12 @@ impl TypedTransaction for MySqlTransaction<'_> {
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
         let tx = self.take_tx()?;
         if let Err(error) = tx.rollback().await {
             *self.dirty = true;
@@ -276,9 +313,17 @@ async fn query_on_conn<'c>(
     sql: SqlStr,
     params: &[ValueRef<'_>],
     cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
+    persistent: bool,
 ) -> Result<MySqlQueryResult<'c>> {
     let args = bind_mysql_params(params)?;
-    let mut stream = sqlx::query_with(sql, args).fetch(conn);
+    if !persistent {
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
+    }
+    let mut stream = sqlx::query_with(sql, args)
+        .persistent(persistent)
+        .fetch(conn);
     if cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, decoders)) = cached
     {
@@ -357,9 +402,10 @@ impl Connection {
         sql: SqlStr,
         params: &[ValueRef<'_>],
         cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
+        persistent: bool,
     ) -> Result<MySqlQueryResult<'c>> {
         let conn = self.conn_mut()?;
-        query_on_conn(conn, sql, params, cached).await
+        query_on_conn(conn, sql, params, cached, persistent).await
     }
 }
 
@@ -378,14 +424,15 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let invalidates = may_invalidate_schema(sql);
-        if invalidates {
-            self.statement_cache.clear();
-        }
-        let sql_str = self.statement_cache.get(sql).map_or_else(
-            || AssertSqlSafe(sql).into_sql_str(),
-            |cached| cached.sql.clone(),
-        );
+        let (sql_str, invalidates) = if let Some(cached) = self.statement_cache.get(sql) {
+            (cached.sql.clone(), false)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), invalidates)
+        };
         let args = bind_mysql_params(params)?;
         let conn = self.conn_mut()?;
         if invalidates {
@@ -418,11 +465,16 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let cached = self.statement_cache.get(sql).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.decoders))),
-            None => (AssertSqlSafe(sql).into_sql_str(), None),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.decoders)), true)
+        } else {
+            let invalidates = may_invalidate_schema(sql);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            (AssertSqlSafe(sql).into_sql_str(), None, !invalidates)
         };
-        self.query_internal(sql_str, params, meta).await
+        self.query_internal(sql_str, params, meta, persistent).await
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -433,6 +485,10 @@ impl TypedConnection for Connection {
             return Ok(Statement::new(sql, Arc::clone(&cached.schema)));
         }
 
+        let invalidates = may_invalidate_schema(sql);
+        if invalidates {
+            self.statement_cache.clear();
+        }
         let sql_str = AssertSqlSafe(sql).into_sql_str();
         let conn = self.conn_mut()?;
         let desc = conn
@@ -441,14 +497,20 @@ impl TypedConnection for Connection {
             .map_err(|error| map_sqlx_error(&error))?;
         let (schema, decoders) = build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
-        self.statement_cache.insert(
-            sql.to_string(),
-            CachedMySqlStatement {
-                sql: sql_str,
-                schema: Arc::clone(&schema),
-                decoders,
-            },
-        );
+        if invalidates {
+            conn.clear_cached_statements()
+                .await
+                .map_err(|error| map_sqlx_error(&error))?;
+        } else {
+            self.statement_cache.insert(
+                sql.to_string(),
+                CachedMySqlStatement {
+                    sql: sql_str,
+                    schema: Arc::clone(&schema),
+                    decoders,
+                },
+            );
+        }
 
         Ok(Statement::new(sql, schema))
     }
@@ -474,18 +536,21 @@ impl TypedConnection for Connection {
     {
         let effective = stmt.effective_sql();
         let cached = self.statement_cache.get(effective).cloned();
-        let (sql_str, meta) = match cached {
-            Some(entry) => (entry.sql, Some((entry.schema, entry.decoders))),
-            None => (
-                AssertSqlSafe(effective).into_sql_str(),
-                if stmt.schema().is_empty() {
-                    None
-                } else {
-                    Some((Arc::clone(stmt.schema()), Arc::from([])))
-                },
-            ),
+        let (sql_str, meta, persistent) = if let Some(entry) = cached {
+            (entry.sql, Some((entry.schema, entry.decoders)), true)
+        } else {
+            let invalidates = may_invalidate_schema(effective);
+            if invalidates {
+                self.statement_cache.clear();
+            }
+            let meta = if invalidates || stmt.schema().is_empty() {
+                None
+            } else {
+                Some((Arc::clone(stmt.schema()), Arc::from([])))
+            };
+            (AssertSqlSafe(effective).into_sql_str(), meta, !invalidates)
         };
-        self.query_internal(sql_str, params, meta).await
+        self.query_internal(sql_str, params, meta, persistent).await
     }
 
     async fn execute_batch<'c, 'p>(&'c mut self, sql: &'p str) -> Result<u64>
@@ -520,7 +585,11 @@ impl TypedConnection for Connection {
     }
 
     async fn reset(&mut self) -> Result<()> {
+        self.statement_cache.clear();
         let conn = self.conn_mut()?;
+        conn.clear_cached_statements()
+            .await
+            .map_err(|error| map_sqlx_error(&error))?;
         conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
         self.dirty = false;
         Ok(())
@@ -948,5 +1017,44 @@ mod tests {
             Err(RsqlErrorKind::Connection(_))
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invalidating_query_and_prepare_clear_statement_cache() {
+        let seed = |conn: &mut Connection| {
+            conn.statement_cache.insert(
+                "SELECT id FROM t".to_string(),
+                CachedMySqlStatement {
+                    sql: AssertSqlSafe("SELECT id FROM t").into_sql_str(),
+                    schema: ResultSchema::from_names(["id"]),
+                    decoders: Arc::from([MySqlColKind::I32]),
+                },
+            );
+        };
+
+        let mut conn = closed_connection();
+        seed(&mut conn);
+        // Non-invalidating query miss preserves statement cache.
+        assert!(conn.query_refs("SELECT 1", &[]).await.is_err());
+        assert_eq!(conn.statement_cache.len(), 1);
+
+        // Invalidating query_refs clears statement cache.
+        assert!(
+            conn.query_refs("ALTER TABLE t ADD COLUMN b INT", &[])
+                .await
+                .is_err()
+        );
+        assert!(conn.statement_cache.is_empty());
+
+        // Invalidating query_prepared_refs clears statement cache.
+        seed(&mut conn);
+        let ddl_stmt = Statement::new("ROLLBACK", ResultSchema::empty());
+        assert!(conn.query_prepared_refs(&ddl_stmt, &[]).await.is_err());
+        assert!(conn.statement_cache.is_empty());
+
+        // Invalidating prepare clears statement cache.
+        seed(&mut conn);
+        assert!(conn.prepare("EXPLAIN SELECT * FROM t").await.is_err());
+        assert!(conn.statement_cache.is_empty());
     }
 }

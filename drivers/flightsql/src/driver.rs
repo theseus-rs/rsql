@@ -681,4 +681,66 @@ mod tests {
         handle.abort();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_flightsql_cursor_state_transitions() -> Result<()> {
+        use rsql_driver::TypedQueryResult;
+
+        let service = MockFlightSql::default();
+        let multi_calls = Arc::clone(&service.multi_calls);
+        let (port, handle) = spawn_mock_server(service).await;
+        let url = format!("flightsql://127.0.0.1:{port}?scheme=http");
+        let mut conn = TypedDriver::connect(&Driver, &url).await?;
+
+        // MULTI_ENDPOINT yields batch 1 ([10, 20]) and batch 2 ([30]).
+        let mut res = conn.query("MULTI_ENDPOINT", ()).await?;
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+        assert!(res.current_batch().is_none());
+
+        // Batch -> Row must advance to batch 2 without duplicating row 1 (20) of batch 1
+        let batch1 = res.next_batch().await?.expect("batch 1");
+        assert_eq!(batch1.num_rows(), 2);
+        assert!(res.current_batch().is_some());
+        assert!(res.current_row().is_none());
+        assert!(res.current_typed_row().is_none());
+
+        let row = res.next().await?.expect("row 0 of batch 2");
+        assert_eq!(row.get::<i32>(0)?, 30);
+        assert!(res.current_row().is_some());
+        assert!(res.current_typed_row().is_some());
+        assert!(res.current_batch().is_none());
+        assert!(res.next().await?.is_none());
+        drop(res);
+
+        // Reset mock endpoint counter for the second MULTI_ENDPOINT query
+        multi_calls.store(0, Ordering::SeqCst);
+
+        // Row -> mid-batch next_batch must fail with Decode error, leaving unread row intact
+        let mut res2 = conn.query("MULTI_ENDPOINT", ()).await?;
+        let r0 = res2.next().await?.expect("row 0");
+        assert_eq!(r0.get::<i32>(0)?, 10);
+        assert!(res2.current_row().is_some());
+        assert!(res2.current_typed_row().is_some());
+        assert!(res2.current_batch().is_none());
+
+        let err = res2
+            .next_batch()
+            .await
+            .expect_err("mid-batch switch must fail");
+        assert!(matches!(err.kind(), rsql_driver::ErrorKind::Decode(_)));
+
+        // Unread row 1 of batch 1 is still readable, then at batch boundary next_batch yields batch 2
+        let r1 = res2.next().await?.expect("row 1");
+        assert_eq!(r1.get::<i32>(0)?, 20);
+        let batch2 = res2.next_batch().await?.expect("batch 2");
+        assert_eq!(batch2.num_rows(), 1);
+        assert!(res2.current_batch().is_some());
+        assert!(res2.current_row().is_none());
+        assert!(res2.next_batch().await?.is_none());
+        drop(res2);
+
+        handle.abort();
+        Ok(())
+    }
 }

@@ -221,6 +221,7 @@ impl Drop for PgTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            self.statement_cache.clear();
         }
     }
 }
@@ -238,11 +239,7 @@ impl<'c> PgTransaction<'c> {
             .ok_or_else(|| Error::connection("PostgreSQL transaction is already finished"))
     }
 
-    async fn prepare_cached(&mut self, sql: &str) -> Result<(Arc<CachedPgStatement>, bool)> {
-        if let Some(cached) = self.statement_cache.get(sql) {
-            return Ok((Arc::clone(cached), true));
-        }
-
+    async fn prepare_and_cache(&mut self, sql: &str) -> Result<Arc<CachedPgStatement>> {
         let statement = self
             .tx_ref()?
             .prepare(sql)
@@ -257,10 +254,26 @@ impl<'c> PgTransaction<'c> {
         });
         self.statement_cache
             .insert(sql.to_string(), Arc::clone(&cached));
-        Ok((cached, false))
+        Ok(cached)
     }
 
     async fn execute_sql(&mut self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
+        if let Some(cached) = self.statement_cache.get(sql).cloned() {
+            return match self
+                .tx_ref()?
+                .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
+                .await
+            {
+                Ok(rows) => Ok(rows),
+                Err(error) => {
+                    if is_cached_plan_invalid(&error) {
+                        let _ = self.statement_cache.remove(sql);
+                    }
+                    Err(map_pg_error(&error))
+                }
+            };
+        }
+
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
             let tx = self.tx_ref()?;
@@ -274,20 +287,11 @@ impl<'c> PgTransaction<'c> {
                 .map_err(|error| map_pg_error(&error));
         }
 
-        let (cached, was_cached) = self.prepare_cached(sql).await?;
-        match self
-            .tx_ref()?
+        let cached = self.prepare_and_cache(sql).await?;
+        self.tx_ref()?
             .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-        {
-            Ok(rows) => Ok(rows),
-            Err(error) => {
-                if was_cached && is_cached_plan_invalid(&error) {
-                    let _ = self.statement_cache.remove(sql);
-                }
-                Err(map_pg_error(&error))
-            }
-        }
+            .map_err(|error| map_pg_error(&error))
     }
 
     async fn query_sql<'t>(
@@ -295,20 +299,51 @@ impl<'c> PgTransaction<'c> {
         sql: &str,
         params: &[ValueRef<'_>],
     ) -> Result<PostgresQueryResult<'t>> {
-        let (cached, was_cached) = self.prepare_cached(sql).await?;
-        let row_stream = match self
+        if let Some(cached) = self.statement_cache.get(sql).cloned() {
+            let row_stream = match self
+                .tx_ref()?
+                .query_raw(&cached.statement, params.iter().copied().map(PgParam))
+                .await
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if is_cached_plan_invalid(&error) {
+                        let _ = self.statement_cache.remove(sql);
+                    }
+                    return Err(map_pg_error(&error));
+                }
+            };
+            return Ok(PostgresQueryResult::new(
+                Arc::clone(&cached.schema),
+                Arc::clone(&cached.decoders),
+                cached.has_extras,
+                row_stream,
+            ));
+        }
+
+        if may_invalidate_schema(sql) {
+            self.statement_cache.clear();
+            let tx = self.tx_ref()?;
+            let statement = tx
+                .prepare(sql)
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
+            let row_stream = tx
+                .query_raw(&statement, params.iter().copied().map(PgParam))
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            return Ok(PostgresQueryResult::new(
+                schema, decoders, has_extras, row_stream,
+            ));
+        }
+
+        let cached = self.prepare_and_cache(sql).await?;
+        let row_stream = self
             .tx_ref()?
             .query_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-        {
-            Ok(stream) => stream,
-            Err(error) => {
-                if was_cached && is_cached_plan_invalid(&error) {
-                    let _ = self.statement_cache.remove(sql);
-                }
-                return Err(map_pg_error(&error));
-            }
-        };
+            .map_err(|error| map_pg_error(&error))?;
         Ok(PostgresQueryResult::new(
             Arc::clone(&cached.schema),
             Arc::clone(&cached.decoders),
@@ -353,7 +388,28 @@ impl TypedTransaction for PgTransaction<'_> {
         't: 'p,
     {
         let rewritten = convert_to_numbered_placeholders(sql);
-        let (cached, _) = self.prepare_cached(rewritten.as_ref()).await?;
+        if let Some(cached) = self.statement_cache.get(rewritten.as_ref()) {
+            return Ok(Statement::with_rewritten_sql(
+                sql,
+                rewritten.as_ref(),
+                Arc::clone(&cached.schema),
+            ));
+        }
+        if may_invalidate_schema(rewritten.as_ref()) {
+            self.statement_cache.clear();
+            let statement = self
+                .tx_ref()?
+                .prepare(rewritten.as_ref())
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            let (schema, _, _) = build_schema_and_decoders(statement.columns());
+            return Ok(Statement::with_rewritten_sql(
+                sql,
+                rewritten.as_ref(),
+                schema,
+            ));
+        }
+        let cached = self.prepare_and_cache(rewritten.as_ref()).await?;
         Ok(Statement::with_rewritten_sql(
             sql,
             rewritten.as_ref(),
@@ -410,6 +466,7 @@ impl TypedTransaction for PgTransaction<'_> {
         't: 'p,
     {
         validate_savepoint_name(name)?;
+        self.statement_cache.clear();
         self.tx_ref()?
             .batch_execute(&format!("ROLLBACK TO SAVEPOINT {name}"))
             .await
@@ -418,6 +475,7 @@ impl TypedTransaction for PgTransaction<'_> {
 
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
         let tx = self.take_tx()?;
         if let Err(error) = tx.commit().await {
             *self.dirty = true;
@@ -428,6 +486,7 @@ impl TypedTransaction for PgTransaction<'_> {
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
+        self.statement_cache.clear();
         let tx = self.take_tx()?;
         if let Err(error) = tx.rollback().await {
             *self.dirty = true;
@@ -525,11 +584,11 @@ impl Connection {
         })
     }
 
-    async fn prepare_cached(&mut self, sql: &str) -> Result<(Arc<CachedPgStatement>, bool)> {
-        if let Some(cached) = self.statement_cache.get(sql) {
-            return Ok((Arc::clone(cached), true));
-        }
-
+    /// Prepares `sql` and inserts it into `self.statement_cache`.
+    ///
+    /// Callers must only invoke this for statements where `may_invalidate_schema(sql)` is `false`,
+    /// preserving the invariant that cache hits never require re-scanning for schema invalidation.
+    async fn prepare_and_cache(&mut self, sql: &str) -> Result<Arc<CachedPgStatement>> {
         let statement = self
             .client
             .prepare(sql)
@@ -544,10 +603,29 @@ impl Connection {
         });
         self.statement_cache
             .insert(sql.to_string(), Arc::clone(&cached));
-        Ok((cached, false))
+        Ok(cached)
     }
 
     async fn execute_sql(&mut self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
+        if let Some(cached) = self.statement_cache.get(sql).cloned() {
+            return match self
+                .client
+                .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
+                .await
+            {
+                Ok(rows) => Ok(rows),
+                Err(error) if is_cached_plan_invalid(&error) => {
+                    let _ = self.statement_cache.remove(sql);
+                    let fresh = self.prepare_and_cache(sql).await?;
+                    self.client
+                        .execute_raw(&fresh.statement, params.iter().copied().map(PgParam))
+                        .await
+                        .map_err(|err| map_pg_error(&err))
+                }
+                Err(error) => Err(map_pg_error(&error)),
+            };
+        }
+
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
             let statement = self
@@ -562,23 +640,11 @@ impl Connection {
                 .map_err(|error| map_pg_error(&error));
         }
 
-        let (cached, was_cached) = self.prepare_cached(sql).await?;
-        match self
-            .client
+        let cached = self.prepare_and_cache(sql).await?;
+        self.client
             .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-        {
-            Ok(rows) => Ok(rows),
-            Err(error) if was_cached && is_cached_plan_invalid(&error) => {
-                let _ = self.statement_cache.remove(sql);
-                let (fresh, _) = self.prepare_cached(sql).await?;
-                self.client
-                    .execute_raw(&fresh.statement, params.iter().copied().map(PgParam))
-                    .await
-                    .map_err(|err| map_pg_error(&err))
-            }
-            Err(error) => Err(map_pg_error(&error)),
-        }
+            .map_err(|error| map_pg_error(&error))
     }
 
     async fn query_sql<'c>(
@@ -586,29 +652,61 @@ impl Connection {
         sql: &str,
         params: &[ValueRef<'_>],
     ) -> Result<PostgresQueryResult<'c>> {
-        let (cached, was_cached) = self.prepare_cached(sql).await?;
-        let (active_cached, row_stream) = match self
+        if let Some(cached) = self.statement_cache.get(sql).cloned() {
+            let (active_cached, row_stream) = match self
+                .client
+                .query_raw(&cached.statement, params.iter().copied().map(PgParam))
+                .await
+            {
+                Ok(stream) => (cached, stream),
+                Err(error) if is_cached_plan_invalid(&error) => {
+                    let _ = self.statement_cache.remove(sql);
+                    let fresh = self.prepare_and_cache(sql).await?;
+                    let stream = self
+                        .client
+                        .query_raw(&fresh.statement, params.iter().copied().map(PgParam))
+                        .await
+                        .map_err(|err| map_pg_error(&err))?;
+                    (fresh, stream)
+                }
+                Err(error) => return Err(map_pg_error(&error)),
+            };
+            return Ok(PostgresQueryResult::new(
+                Arc::clone(&active_cached.schema),
+                Arc::clone(&active_cached.decoders),
+                active_cached.has_extras,
+                row_stream,
+            ));
+        }
+
+        if may_invalidate_schema(sql) {
+            self.statement_cache.clear();
+            let statement = self
+                .client
+                .prepare(sql)
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
+            let row_stream = self
+                .client
+                .query_raw(&statement, params.iter().copied().map(PgParam))
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            return Ok(PostgresQueryResult::new(
+                schema, decoders, has_extras, row_stream,
+            ));
+        }
+
+        let cached = self.prepare_and_cache(sql).await?;
+        let row_stream = self
             .client
             .query_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-        {
-            Ok(stream) => (cached, stream),
-            Err(error) if was_cached && is_cached_plan_invalid(&error) => {
-                let _ = self.statement_cache.remove(sql);
-                let (fresh, _) = self.prepare_cached(sql).await?;
-                let stream = self
-                    .client
-                    .query_raw(&fresh.statement, params.iter().copied().map(PgParam))
-                    .await
-                    .map_err(|err| map_pg_error(&err))?;
-                (fresh, stream)
-            }
-            Err(error) => return Err(map_pg_error(&error)),
-        };
+            .map_err(|error| map_pg_error(&error))?;
         Ok(PostgresQueryResult::new(
-            Arc::clone(&active_cached.schema),
-            Arc::clone(&active_cached.decoders),
-            active_cached.has_extras,
+            Arc::clone(&cached.schema),
+            Arc::clone(&cached.decoders),
+            cached.has_extras,
             row_stream,
         ))
     }
@@ -650,7 +748,28 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let rewritten = convert_to_numbered_placeholders(sql);
-        let (cached, _) = self.prepare_cached(rewritten.as_ref()).await?;
+        if let Some(cached) = self.statement_cache.get(rewritten.as_ref()) {
+            return Ok(Statement::with_rewritten_sql(
+                sql,
+                rewritten.as_ref(),
+                Arc::clone(&cached.schema),
+            ));
+        }
+        if may_invalidate_schema(rewritten.as_ref()) {
+            self.statement_cache.clear();
+            let statement = self
+                .client
+                .prepare(rewritten.as_ref())
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+            let (schema, _, _) = build_schema_and_decoders(statement.columns());
+            return Ok(Statement::with_rewritten_sql(
+                sql,
+                rewritten.as_ref(),
+                schema,
+            ));
+        }
+        let cached = self.prepare_and_cache(rewritten.as_ref()).await?;
         Ok(Statement::with_rewritten_sql(
             sql,
             rewritten.as_ref(),
@@ -708,6 +827,7 @@ impl TypedConnection for Connection {
     }
 
     async fn reset(&mut self) -> Result<()> {
+        self.statement_cache.clear();
         if self.client.is_closed() {
             return Err(Error::connection("PostgreSQL connection is closed"));
         }
@@ -1935,13 +2055,23 @@ mod test {
             .map_err(|e| map_pg_error(&e))?;
 
         let mut tx_q = conn.begin_transaction().await?;
-        // Inside an explicit PG transaction, 0A000 triggers retry + cache eviction (PG aborts tx)
+        // Inside an explicit PG transaction, 0A000 triggers cache eviction (PG aborts tx)
         assert!(
             tx_q.query("SELECT * FROM pg_tx_plan WHERE id = ?", (1i32,))
                 .await
                 .is_err()
         );
         tx_q.rollback().await?;
+
+        // Re-populate UPDATE cache after rollback cleared statement_cache, then alter again to
+        // exercise the 0A000 eviction path in PgTransaction::execute_sql as well.
+        let _ = conn
+            .prepare("UPDATE pg_tx_plan SET label = ? WHERE id = ? RETURNING *")
+            .await?;
+        conn.client
+            .batch_execute("ALTER TABLE pg_tx_plan ADD COLUMN extra2 INT4 DEFAULT 0")
+            .await
+            .map_err(|e| map_pg_error(&e))?;
 
         let mut tx_e = conn.begin_transaction().await?;
         assert!(
@@ -1954,15 +2084,301 @@ mod test {
         );
         tx_e.rollback().await?;
 
-        // Next transaction succeeds cleanly with refreshed 3-column cached plan
+        // Next transaction succeeds cleanly with refreshed 4-column cached plan
         let mut tx_ok = conn.begin_transaction().await?;
         let refreshed = tx_ok
             .query("SELECT * FROM pg_tx_plan WHERE id = ?", (1i32,))
             .await?;
-        assert_eq!(refreshed.schema().len(), 3);
+        assert_eq!(refreshed.schema().len(), 4);
         drop(refreshed);
         assert!(tx_ok.query("SELECT 1 / 0", ()).await.is_err());
         tx_ok.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rollback_cache_invalidation() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rb_t (id INT4, label TEXT);
+                 INSERT INTO rb_t VALUES (1, 'base');",
+            )
+            .await?;
+
+        // 1. Transactional ALTER TABLE + ROLLBACK invalidates cached 3-col plan.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_t ADD COLUMN extra TEXT DEFAULT 'tmp'", &[])
+            .await?;
+        let mut in_tx = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(in_tx.schema().len(), 3);
+        let _ = in_tx.next().await?;
+        drop(in_tx);
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        let mut after_rb = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(
+            after_rb.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        let row = after_rb.next().await?.expect("row after rollback");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(1), Value::String("base".to_string())]
+        );
+        drop(after_rb);
+
+        // 2. Rolled-back TEMP table shadowing base table of identical shape invalidates cached OID.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs("CREATE TEMP TABLE rb_t (id INT4, label TEXT)", &[])
+            .await?;
+        let _ = conn
+            .execute_refs("INSERT INTO rb_t VALUES (2, 'temp')", &[])
+            .await?;
+        let mut temp_qr = conn.query_refs("SELECT id, label FROM rb_t", &[]).await?;
+        let temp_row = temp_qr.next().await?.expect("temp row");
+        assert_eq!(temp_row.get_ref(1)?, ValueRef::Str("temp"));
+        drop(temp_qr);
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        let mut base_qr = conn.query_refs("SELECT id, label FROM rb_t", &[]).await?;
+        let base_row = base_qr.next().await?.expect("base row");
+        assert_eq!(base_row.get_ref(1)?, ValueRef::Str("base"));
+        drop(base_qr);
+
+        // 3. ROLLBACK TO SAVEPOINT invalidates cached schema.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn.execute_refs("SAVEPOINT sp1", &[]).await?;
+        let _ = conn
+            .execute_refs("ALTER TABLE rb_t ADD COLUMN sp_col INT4 DEFAULT 7", &[])
+            .await?;
+        let _ = conn.prepare("SELECT * FROM rb_t").await?;
+        let _ = conn.execute_refs("ROLLBACK TO SAVEPOINT sp1", &[]).await?;
+        let after_sp = conn.query_refs("SELECT * FROM rb_t", &[]).await?;
+        assert_eq!(after_sp.schema().len(), 2);
+        drop(after_sp);
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+
+        // 4. ROLLBACK after an aborted transaction recovers cleanly.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        assert!(conn.execute_refs("SELECT 1 / 0", &[]).await.is_err());
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_query_ddl_cache_invalidation() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE rb_t (id INT4, label TEXT);
+                 INSERT INTO rb_t VALUES (1, 'base');
+                 CREATE TABLE rb_t2 (id INT4, label TEXT);
+                 INSERT INTO rb_t2 VALUES (1, 'orig');",
+            )
+            .await?;
+
+        // 1. SELECT ... INTO TEMP executed via query_refs invalidates cached base-table OID.
+        let mut before_into = conn.query_refs("SELECT id, label FROM rb_t", &[]).await?;
+        assert_eq!(
+            before_into.next().await?.expect("row").get_ref(1)?,
+            ValueRef::Str("base")
+        );
+        drop(before_into);
+
+        let mut into_qr = conn
+            .query_refs(
+                "SELECT 9::INT4 AS id, 'shadow'::TEXT AS label INTO TEMP rb_t",
+                &[],
+            )
+            .await?;
+        assert!(into_qr.next().await?.is_none());
+        drop(into_qr);
+
+        let mut after_into = conn.query_refs("SELECT id, label FROM rb_t", &[]).await?;
+        let shadow_row = after_into.next().await?.expect("shadow row");
+        assert_eq!(shadow_row.get_ref(0)?, ValueRef::I32(9));
+        assert_eq!(shadow_row.get_ref(1)?, ValueRef::Str("shadow"));
+        drop(after_into);
+
+        // 2. Prepared SELECT ... INTO TEMP executed via query_prepared_refs also invalidates.
+        let into_stmt = conn
+            .prepare("SELECT 10::INT4 AS id, 'prep'::TEXT AS label INTO TEMP rb_t2")
+            .await?;
+        let _ = conn.prepare("SELECT id, label FROM rb_t2").await?;
+        let mut prep_into_qr = conn.query_prepared_refs(&into_stmt, &[]).await?;
+        assert!(prep_into_qr.next().await?.is_none());
+        drop(prep_into_qr);
+        assert!(conn.statement_cache.is_empty());
+        let mut after_prep_into = conn.query_refs("SELECT id, label FROM rb_t2", &[]).await?;
+        assert_eq!(
+            after_prep_into.next().await?.expect("row").get_ref(1)?,
+            ValueRef::Str("prep")
+        );
+        drop(after_prep_into);
+
+        // 3. EXPLAIN ANALYZE CREATE TABLE ... AS via query_refs is not cached and invalidates.
+        let mut explain_qr = conn
+            .query_refs(
+                "EXPLAIN ANALYZE CREATE TABLE explain_t AS SELECT 1 AS v",
+                &[],
+            )
+            .await?;
+        assert!(explain_qr.next().await?.is_some());
+        drop(explain_qr);
+        assert!(conn.statement_cache.is_empty());
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    async fn assert_base_commit_t(conn: &mut super::Connection) -> Result<()> {
+        use super::*;
+
+        assert!(conn.statement_cache.is_empty());
+        let prepared = conn.prepare("SELECT * FROM commit_t").await?;
+        assert_eq!(
+            prepared.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        let mut qr = conn.query_refs("SELECT * FROM commit_t", &[]).await?;
+        assert_eq!(
+            qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        let row = qr
+            .next()
+            .await?
+            .ok_or_else(|| Error::io("expected base row"))?;
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(1), Value::String("base".to_string())]
+        );
+        assert!(qr.next().await?.is_none());
+        drop(qr);
+        Ok(())
+    }
+
+    async fn run_on_commit_drop_via_sql_tx(conn: &mut super::Connection) -> Result<()> {
+        use super::*;
+        use rsql_driver::SqlTransaction;
+
+        let mut dyn_conn = DynConnectionRef(conn);
+        let mut tx = SqlTransaction::begin(&mut dyn_conn).await?;
+        let _ = tx
+            .execute(
+                "CREATE TEMP TABLE commit_t (id INT4, label TEXT, extra INT4) ON COMMIT DROP",
+                (),
+            )
+            .await?;
+        let mut tx_qr = tx.query("SELECT * FROM commit_t", ()).await?;
+        assert_eq!(tx_qr.schema().len(), 3);
+        assert!(tx_qr.next().await?.is_none());
+        drop(tx_qr);
+        tx.commit().await
+    }
+
+    #[tokio::test]
+    async fn test_commit_and_end_cache_invalidation() -> Result<()> {
+        use super::*;
+
+        let driver = Driver;
+        let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        let _ = conn
+            .execute_batch(
+                "CREATE TABLE commit_t (id INT4, label TEXT);
+                 INSERT INTO commit_t VALUES (1, 'base');",
+            )
+            .await?;
+
+        // 1. CREATE TEMP TABLE ... ON COMMIT DROP + COMMIT invalidates cached schema/plan.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs(
+                "CREATE TEMP TABLE commit_t (id INT4, label TEXT, extra INT4) ON COMMIT DROP",
+                &[],
+            )
+            .await?;
+        let _ = conn
+            .execute_refs("INSERT INTO commit_t VALUES (2, 'temp', 99)", &[])
+            .await?;
+        let temp_stmt = conn.prepare("SELECT * FROM commit_t").await?;
+        assert_eq!(temp_stmt.schema().len(), 3);
+        let mut temp_qr = conn.query_refs("SELECT * FROM commit_t", &[]).await?;
+        assert_eq!(temp_qr.schema().len(), 3);
+        assert_eq!(
+            temp_qr.next().await?.expect("temp row").get_ref(1)?,
+            ValueRef::Str("temp")
+        );
+        drop(temp_qr);
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+        assert_base_commit_t(&mut conn).await?;
+
+        // 2. Same ON COMMIT DROP workflow via SqlTransaction::commit without prior prepare.
+        run_on_commit_drop_via_sql_tx(&mut conn).await?;
+        assert!(conn.statement_cache.is_empty());
+        let mut after_tx_qr = conn.query_refs("SELECT * FROM commit_t", &[]).await?;
+        assert_eq!(
+            after_tx_qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        assert_eq!(
+            after_tx_qr.next().await?.expect("base row").get_ref(1)?,
+            ValueRef::Str("base")
+        );
+        drop(after_tx_qr);
+
+        // 3. Aborted-transaction DDL + COMMIT silently rolls back and invalidates caches.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs(
+                "ALTER TABLE commit_t ADD COLUMN extra TEXT DEFAULT 'tmp'",
+                &[],
+            )
+            .await?;
+        assert_eq!(
+            conn.prepare("SELECT * FROM commit_t").await?.schema().len(),
+            3
+        );
+        let mut in_tx = conn.query_refs("SELECT * FROM commit_t", &[]).await?;
+        assert_eq!(in_tx.schema().len(), 3);
+        let _ = in_tx.next().await?;
+        drop(in_tx);
+        assert!(conn.execute_refs("SELECT 1 / 0", &[]).await.is_err());
+        let _ = conn.execute_refs("COMMIT", &[]).await?;
+        assert_base_commit_t(&mut conn).await?;
+
+        // 4. Aborted-transaction DDL + END silently rolls back and invalidates caches.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let _ = conn
+            .execute_refs(
+                "CREATE TEMP TABLE commit_t (id INT4, label TEXT, extra INT4)",
+                &[],
+            )
+            .await?;
+        assert_eq!(
+            conn.prepare("SELECT * FROM commit_t").await?.schema().len(),
+            3
+        );
+        let mut in_tx_end = conn.query_refs("SELECT * FROM commit_t", &[]).await?;
+        assert_eq!(in_tx_end.schema().len(), 3);
+        assert!(in_tx_end.next().await?.is_none());
+        drop(in_tx_end);
+        assert!(conn.execute_refs("SELECT 1 / 0", &[]).await.is_err());
+        let _ = conn.execute_refs("END", &[]).await?;
+        assert_base_commit_t(&mut conn).await?;
+
+        conn.close().await?;
         Ok(())
     }
 }
