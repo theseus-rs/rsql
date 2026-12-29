@@ -9,6 +9,7 @@
 
 mod driver;
 mod results;
+mod tls;
 
 pub use driver::{Connection, Driver, PgTransaction};
 pub use results::{PgRowView, PostgresQueryResult};
