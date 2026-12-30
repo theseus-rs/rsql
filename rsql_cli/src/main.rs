@@ -17,11 +17,11 @@ mod version;
 
 use crate::error::{Error, Result};
 use crate::profile::{ProfileArgs, execute_profile_command};
-use crate::update::check_for_newer_version;
+use crate::update::{fetch_available_update, prompt_and_apply_update, should_run_update_check};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use rsql_core::{
-    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, OsKeystore, Profile,
+    AgentMode, Configuration, ConfigurationBuilder, DetectedAgent, EchoMode, OsKeystore, Profile,
     ProfileStore, SecretStore, detect_agent, parse_duration, resolve_agent_mode,
     resolve_agent_output_format,
 };
@@ -30,9 +30,15 @@ use rsql_repl::shell::{ShellArgs, ShellBuilder};
 use rsql_repl::writers::{Output, StdoutWriter};
 use rust_i18n::t;
 use serde::Serialize;
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::{env, io};
 use supports_color::Stream;
-use tracing::{info, warn};
+use tokio::sync::Notify;
+use tracing::{Level, info, warn};
 
 i18n!("locales", fallback = "en");
 
@@ -104,7 +110,7 @@ pub(crate) struct Args {
 
 const DEFAULT_AGENT_MAX_CELL_BYTES: usize = 4096;
 
-fn finish(result: Result<i32>, stderr: &mut dyn io::Write) -> i32 {
+fn finish(result: Result<i32>, stderr: &mut dyn Write) -> i32 {
     match result {
         Ok(exit_code) => exit_code,
         Err(error) => {
@@ -114,22 +120,34 @@ fn finish(result: Result<i32>, stderr: &mut dyn io::Write) -> i32 {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     drop(dotenvy::dotenv());
-    std::process::exit(finish(run(Args::parse()).await, &mut io::stderr()));
+    let args = Args::parse();
+    std::process::exit(finish(run(args), &mut io::stderr()));
 }
 
-async fn run(mut args: Args) -> Result<i32> {
+fn run(mut args: Args) -> Result<i32> {
     let program_name = "rsql";
     let version = env!("CARGO_PKG_VERSION");
+
+    if args.command.is_none() && args.version {
+        let configuration = Configuration {
+            program_name: program_name.to_string(),
+            version: version.to_string(),
+            ..Default::default()
+        };
+        let mut stdout = io::stdout();
+        writeln!(stdout, "{}", version::full(&configuration))?;
+        return Ok(0);
+    }
+
     let detected_agent = detect_agent();
     let configuration_builder = ConfigurationBuilder::new(program_name, version).with_config();
     let stdout_supports_color = supports_color::on(Stream::Stdout).is_some();
 
     if let Some(Command::Profile(profile_args)) = args.command.take() {
         let configuration = configure_from_args(
-            configuration_builder,
+            configuration_builder.with_theme_detection(false),
             &args,
             None,
             detected_agent.as_ref(),
@@ -161,7 +179,15 @@ async fn run(mut args: Args) -> Result<i32> {
     )?;
     let output = Output::new(Box::<StdoutWriter>::default());
 
-    execute(args, configuration, output).await
+    let worker_threads = std::thread::available_parallelism().map_or(2, |cores| cores.get().min(2));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(execute(args, configuration, output));
+    // Detach any lingering blocking tasks (e.g. stalled DNS lookups) so CLI exit never hangs.
+    runtime.shutdown_background();
+    result
 }
 
 fn configure_with_profile(
@@ -171,13 +197,11 @@ fn configure_with_profile(
     stdout_supports_color: bool,
     keystore: &dyn SecretStore,
 ) -> Result<Configuration> {
-    let base_config = configuration_builder.clone().build();
     let profile = if let Some(profile_name) = args.shell_args.profile.clone() {
-        let config_dir = base_config
-            .config_dir
-            .clone()
-            .unwrap_or_else(|| env::current_dir().unwrap_or_default());
-        let store = ProfileStore::new(config_dir, &base_config.program_name);
+        let config_dir = configuration_builder
+            .config_dir()
+            .map_or_else(|| env::current_dir().unwrap_or_default(), Path::to_path_buf);
+        let store = ProfileStore::new(config_dir, configuration_builder.program_name());
         let Some(profile) = store.get(&profile_name)? else {
             return Err(Error::Message(format!(
                 "Profile '{profile_name}' not found"
@@ -278,13 +302,60 @@ fn apply_shell_arg_overrides(
     Ok(configuration_builder)
 }
 
-fn configure_from_args(
+fn is_highlighted_format(format: &str) -> bool {
+    matches!(
+        format,
+        "columnar" | "html" | "json" | "jsonl" | "xml" | "yaml"
+    )
+}
+
+fn should_detect_theme(
+    configuration_builder: &ConfigurationBuilder,
+    args: &Args,
+    color: bool,
+    effective_format: &str,
+) -> bool {
+    if !configuration_builder.detect_theme() || args.command.is_some() || !color || args.version {
+        return false;
+    }
+
+    let is_non_interactive = !args.shell_args.commands.is_empty() || args.shell_args.file.is_some();
+    if !is_non_interactive
+        || configuration_builder.echo() != &EchoMode::Off
+        || is_highlighted_format(effective_format)
+    {
+        return true;
+    }
+
+    if configuration_builder.sql_only() {
+        return false;
+    }
+
+    if args.shell_args.file.is_some() {
+        return true;
+    }
+
+    let command_identifier = configuration_builder.command_identifier();
+    args.shell_args.commands.iter().any(|cmd| {
+        cmd.lines()
+            .any(|line| line.trim_start().starts_with(command_identifier))
+    })
+}
+
+struct PreparedConfiguration {
+    builder: ConfigurationBuilder,
+    effective_format: String,
+    agent_mode: bool,
+    is_non_interactive: bool,
+}
+
+fn prepare_configuration_builder(
     mut configuration_builder: ConfigurationBuilder,
     args: &Args,
     profile: Option<&Profile>,
     detected_agent: Option<&DetectedAgent>,
     stdout_supports_color: bool,
-) -> Result<Configuration> {
+) -> Result<PreparedConfiguration> {
     let agent_mode = resolve_agent_mode(args.agent.into(), detected_agent);
     let is_non_interactive = !args.shell_args.commands.is_empty() || args.shell_args.file.is_some();
     let color = match args.color {
@@ -302,40 +373,251 @@ fn configure_from_args(
     }
     configuration_builder = apply_shell_arg_overrides(configuration_builder, &args.shell_args)?;
 
-    let mut configuration = configuration_builder.build();
     let explicit_format = args.shell_args.format.as_deref().or_else(|| {
         let profile = profile?;
         profile.format.as_deref()
     });
-    configuration.results_format = resolve_agent_output_format(
+    let effective_format = resolve_agent_output_format(
         explicit_format,
         agent_mode,
         args.version,
-        &configuration.results_format,
+        configuration_builder.results_format(),
     );
+    let needs_theme_detection = should_detect_theme(
+        &configuration_builder,
+        args,
+        color,
+        effective_format.as_str(),
+    );
+    configuration_builder = configuration_builder.with_theme_detection(needs_theme_detection);
+
+    Ok(PreparedConfiguration {
+        builder: configuration_builder,
+        effective_format,
+        agent_mode,
+        is_non_interactive,
+    })
+}
+
+fn configure_from_args(
+    configuration_builder: ConfigurationBuilder,
+    args: &Args,
+    profile: Option<&Profile>,
+    detected_agent: Option<&DetectedAgent>,
+    stdout_supports_color: bool,
+) -> Result<Configuration> {
+    let prepared = prepare_configuration_builder(
+        configuration_builder,
+        args,
+        profile,
+        detected_agent,
+        stdout_supports_color,
+    )?;
+
+    let mut configuration = prepared.builder.build();
+    configuration.results_format = prepared.effective_format;
     let explicit_bail = args.shell_args.bail.or_else(|| {
         let profile = profile?;
         profile.bail_on_error
     });
-    if explicit_bail.is_none() && (agent_mode || is_non_interactive) {
+    if explicit_bail.is_none() && (prepared.agent_mode || prepared.is_non_interactive) {
         configuration.bail_on_error = true;
     }
     let explicit_footer = args.shell_args.footer.or_else(|| {
         let profile = profile?;
         profile.footer
     });
-    if explicit_footer.is_none() && agent_mode {
+    if explicit_footer.is_none() && prepared.agent_mode {
         configuration.results_footer = false;
     }
     let explicit_max_cell_bytes = args.shell_args.max_cell_bytes.or_else(|| {
         let profile = profile?;
         profile.max_cell_bytes
     });
-    if explicit_max_cell_bytes.is_none() && agent_mode && configuration.results_max_cell_bytes == 0
+    if explicit_max_cell_bytes.is_none()
+        && prepared.agent_mode
+        && configuration.results_max_cell_bytes == 0
     {
         configuration.results_max_cell_bytes = DEFAULT_AGENT_MAX_CELL_BYTES;
     }
     Ok(configuration)
+}
+
+#[derive(Debug)]
+struct BackgroundUpdateCheck<T = axoupdater::AxoUpdater> {
+    result_rx: mpsc::Receiver<Result<Option<T>>>,
+    cancelled: Arc<AtomicBool>,
+    cancel: Arc<Notify>,
+}
+
+impl BackgroundUpdateCheck<axoupdater::AxoUpdater> {
+    fn start(configuration: Configuration) -> Option<Self> {
+        configuration.config_dir.as_ref()?;
+        Self::start_with(
+            move || should_run_update_check(&configuration),
+            fetch_available_update,
+        )
+    }
+}
+
+impl<T: Send + 'static> BackgroundUpdateCheck<T> {
+    /// Runs the weekly update check on a dedicated OS thread with its own `current_thread`
+    /// Tokio runtime and thread-local progress suppression.
+    ///
+    /// Keeping the check (and every detached `reqwest`/`hyper`/`h2` connection task it spawns)
+    /// on a single suppressed thread ensures its tracing spans can never render progress bars
+    /// onto stderr during `connect()`, interactive `readline()`, or foreground SQL queries, while
+    /// still allowing file logging. Dropping the guard cancels the task and shuts down the
+    /// thread's runtime in the background so stalled DNS lookups never block CLI exit.
+    fn start_with<Pre, Fut, F>(precheck: Pre, task: F) -> Option<Self>
+    where
+        Pre: FnOnce() -> Result<bool> + Send + 'static,
+        Fut: Future<Output = Result<Option<T>>>,
+        F: FnOnce() -> Fut + Send + 'static,
+    {
+        let (result_tx, result_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Notify::new());
+        let thread_cancelled = Arc::clone(&cancelled);
+        let thread_cancel = Arc::clone(&cancel);
+
+        let spawn_result = std::thread::Builder::new()
+            .name("rsql-update-check".to_string())
+            .spawn(move || {
+                let _progress_guard = rsql_core::suppress_local_progress();
+                if thread_cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = match precheck() {
+                    Ok(false) => Ok(None),
+                    Err(error) => Err(error),
+                    Ok(true) => {
+                        if thread_cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(runtime) => {
+                                let output = runtime.block_on(async {
+                                    let notified = thread_cancel.notified();
+                                    let mut notified = std::pin::pin!(notified);
+                                    notified.as_mut().enable();
+                                    if thread_cancelled.load(Ordering::Acquire) {
+                                        return None;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        () = &mut notified => None,
+                                        res = task() => Some(res),
+                                    }
+                                });
+                                runtime.shutdown_background();
+                                let Some(output) = output else {
+                                    return;
+                                };
+                                output
+                            }
+                            Err(error) => Err(error.into()),
+                        }
+                    }
+                };
+                drop(result_tx.send(result));
+            });
+
+        match spawn_result {
+            Ok(_handle) => Some(Self {
+                result_rx,
+                cancelled,
+                cancel,
+            }),
+            Err(error) => {
+                warn!("Failed to spawn update check thread: {error}");
+                None
+            }
+        }
+    }
+}
+
+impl<T> BackgroundUpdateCheck<T> {
+    fn try_take_ready(&self) -> Option<Result<Option<T>>> {
+        match self.result_rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                warn!("Update check task failed");
+                None
+            }
+        }
+    }
+}
+
+impl<T> Drop for BackgroundUpdateCheck<T> {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel.notify_one();
+    }
+}
+
+async fn finish_update_check_with<T, F, Fut>(
+    update_check: Option<BackgroundUpdateCheck<T>>,
+    can_prompt: bool,
+    apply: F,
+) where
+    F: FnOnce(T) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    if !can_prompt {
+        drop(update_check);
+        return;
+    }
+    // Dropping `check` right after `try_take_ready()` cancels an unfinished check immediately.
+    let Some(result) = update_check.and_then(|check| check.try_take_ready()) else {
+        return;
+    };
+    match result {
+        Ok(Some(updater)) => {
+            if let Err(error) = apply(updater).await {
+                warn!("Failed to apply update: {error}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!("Failed to check for newer version: {error}");
+        }
+    }
+}
+
+async fn finish_update_check(
+    update_check: Option<BackgroundUpdateCheck>,
+    configuration: &Configuration,
+    can_prompt: bool,
+) {
+    finish_update_check_with(update_check, can_prompt, |mut updater| async move {
+        prompt_and_apply_update(&mut updater, configuration, &mut io::stderr()).await
+    })
+    .await;
+}
+
+fn start_interactive_session(
+    args: &Args,
+    configuration: &Configuration,
+    full_version: &str,
+    can_prompt: bool,
+    output: &mut dyn Write,
+) -> Result<Option<BackgroundUpdateCheck>> {
+    welcome_message(configuration, full_version, output)?;
+    if args.disable_update_check || !can_prompt {
+        return Ok(None);
+    }
+    Ok(BackgroundUpdateCheck::start(configuration.clone()))
+}
+
+fn log_version_event(full_version: Option<&str>, event: &str) {
+    if let Some(version) = full_version {
+        info!("{version} {event}");
+    }
 }
 
 pub(crate) async fn execute(
@@ -343,45 +625,57 @@ pub(crate) async fn execute(
     configuration: Configuration,
     mut output: Output,
 ) -> Result<i32> {
-    let version = version::full(&configuration);
-
-    info!("{version} initialized");
-
-    let exit_code = if args.version {
+    if args.version {
+        let version = version::full(&configuration);
+        log_version_event(Some(version.as_str()), "initialized");
         writeln!(output, "{version}")?;
-        0
-    } else {
-        if !configuration.agent_mode
-            && args.shell_args.commands.is_empty()
-            && args.shell_args.file.is_none()
-        {
-            welcome_message(&args, &configuration, &mut io::stderr()).await?;
-        }
+        log_version_event(Some(version.as_str()), "completed");
+        return Ok(0);
+    }
 
-        let mut shell = ShellBuilder::default()
-            .with_configuration(configuration)
-            .with_output(output)
-            .build();
-        shell.execute(&args.shell_args).await?
-    };
+    let is_interactive = !configuration.agent_mode
+        && args.shell_args.commands.is_empty()
+        && args.shell_args.file.is_none();
+    let full_version =
+        (is_interactive || tracing::enabled!(Level::INFO)).then(|| version::full(&configuration));
 
-    info!("{version} completed");
+    log_version_event(full_version.as_deref(), "initialized");
+
+    let update_check_task =
+        if let Some(version) = full_version.as_deref().filter(|_| is_interactive) {
+            start_interactive_session(
+                &args,
+                &configuration,
+                version,
+                io::stdin().is_terminal(),
+                &mut io::stderr(),
+            )?
+        } else {
+            None
+        };
+
+    let mut shell = ShellBuilder::default()
+        .with_configuration(configuration)
+        .with_output(output)
+        .build();
+    let exit_code = shell.execute(&args.shell_args).await?;
+
+    let can_prompt = io::stdin().is_terminal() && !shell.exited_on_readline_error;
+    finish_update_check(update_check_task, &shell.configuration, can_prompt).await;
+
+    log_version_event(full_version.as_deref(), "completed");
     Ok(exit_code)
 }
 
-async fn welcome_message(
-    args: &Args,
+fn welcome_message(
     configuration: &Configuration,
-    output: &mut dyn io::Write,
+    full_version: &str,
+    output: &mut dyn Write,
 ) -> Result<()> {
     let command_identifier = &configuration.command_identifier;
     let locale = configuration.locale.as_str();
 
-    let banner_version = t!(
-        "banner_version",
-        locale = locale,
-        version = version::full(configuration)
-    );
+    let banner_version = t!("banner_version", locale = locale, version = full_version);
 
     let mut help_command = format!(
         "{command_identifier}{help}",
@@ -406,14 +700,6 @@ async fn welcome_message(
     );
 
     writeln!(output, "{banner_version}")?;
-    if !args.disable_update_check {
-        match check_for_newer_version(configuration, output).await {
-            Ok(()) => {}
-            Err(error) => {
-                warn!("Failed to check for newer version: {error}");
-            }
-        }
-    }
     writeln!(output, "{banner_message}")?;
     Ok(())
 }
@@ -695,9 +981,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_welcome_message() -> Result<()> {
-        let args = Args::default();
+    #[test]
+    fn test_welcome_message() -> Result<()> {
         let configuration = Configuration {
             program_name: "rsql".to_string(),
             version: "0.0.0".to_string(),
@@ -707,17 +992,18 @@ mod tests {
             ..Default::default()
         };
         let mut output = Vec::new();
-        welcome_message(&args, &configuration, &mut output).await?;
+        let full_version = version::full(&configuration);
+        welcome_message(&configuration, full_version.as_str(), &mut output)?;
 
-        let command_output = String::from_utf8(output).unwrap();
+        let command_output = String::from_utf8(output)?;
         assert!(command_output.starts_with("rsql/0.0.0"));
         assert!(command_output.contains(".help"));
         assert!(command_output.contains(".quit"));
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_profile_and_shell_arg_overrides_and_welcome_no_color() {
+    #[test]
+    fn test_profile_and_shell_arg_overrides_and_welcome_no_color() {
         let dir = tempfile::tempdir().unwrap();
         let store = ProfileStore::new(dir.path(), "rsql");
         let keystore = rsql_core::MemoryKeystore::new();
@@ -794,11 +1080,7 @@ mod tests {
             .is_err()
         );
 
-        // Welcome message with color=false and disable_update_check=true
-        let welcome_args = Args {
-            disable_update_check: true,
-            ..Default::default()
-        };
+        // Welcome message with color=false
         let welcome_cfg = Configuration {
             program_name: "rsql".to_string(),
             version: "0.0.0".to_string(),
@@ -808,9 +1090,8 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        welcome_message(&welcome_args, &welcome_cfg, &mut out)
-            .await
-            .unwrap();
+        let full_version = version::full(&welcome_cfg);
+        welcome_message(&welcome_cfg, full_version.as_str(), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(".help"));
     }
@@ -829,13 +1110,25 @@ mod tests {
         assert_eq!(String::from_utf8(stderr).unwrap(), "Error: boom\n");
     }
 
-    #[tokio::test]
-    async fn test_run_version_and_profile_list() -> Result<()> {
+    #[test]
+    fn test_is_highlighted_format() {
+        for fmt in ["columnar", "html", "json", "jsonl", "xml", "yaml"] {
+            assert!(is_highlighted_format(fmt));
+        }
+        for fmt in [
+            "psql", "ascii", "csv", "tsv", "markdown", "plain", "unicode",
+        ] {
+            assert!(!is_highlighted_format(fmt));
+        }
+    }
+
+    #[test]
+    fn test_run_version_and_profile_list() -> Result<()> {
         let version_args = Args {
             version: true,
             ..Default::default()
         };
-        assert_eq!(run(version_args).await?, 0);
+        assert_eq!(run(version_args)?, 0);
 
         let profile_args = Args {
             command: Some(Command::Profile(ProfileArgs {
@@ -843,7 +1136,571 @@ mod tests {
             })),
             ..Default::default()
         };
-        assert_eq!(run(profile_args).await?, 0);
+        assert_eq!(run(profile_args)?, 0);
+
+        let command_args = Args {
+            shell_args: ShellArgs {
+                url: "rusqlite://".to_string(),
+                commands: vec!["SELECT 1".to_string()],
+                ..Default::default()
+            },
+            disable_update_check: true,
+            ..Default::default()
+        };
+        assert_eq!(run(command_args)?, 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_start_interactive_session() -> Result<()> {
+        let configuration = Configuration {
+            program_name: "rsql".to_string(),
+            version: "0.0.0".to_string(),
+            locale: "en".to_string(),
+            color: false,
+            command_identifier: ".".to_string(),
+            config_dir: None,
+            ..Default::default()
+        };
+        let full_version = version::full(&configuration);
+
+        let mut out = Vec::new();
+        let disabled_args = Args {
+            disable_update_check: true,
+            ..Default::default()
+        };
+        assert!(
+            start_interactive_session(
+                &disabled_args,
+                &configuration,
+                &full_version,
+                true,
+                &mut out,
+            )?
+            .is_none()
+        );
+        assert!(String::from_utf8(out)?.contains(".help"));
+
+        // Non-terminal stdin skips starting update check
+        let mut out = Vec::new();
+        let enabled_args = Args::default();
+        assert!(
+            start_interactive_session(
+                &enabled_args,
+                &configuration,
+                &full_version,
+                false,
+                &mut out,
+            )?
+            .is_none()
+        );
+
+        // Missing config_dir returns None from BackgroundUpdateCheck::start
+        let mut out = Vec::new();
+        assert!(
+            start_interactive_session(
+                &enabled_args,
+                &configuration,
+                &full_version,
+                true,
+                &mut out,
+            )?
+            .is_none()
+        );
+
+        // With a configured dir, start_interactive_session spawns BackgroundUpdateCheck
+        let temp_dir = tempfile::tempdir()?;
+        let with_dir_config = Configuration {
+            config_dir: Some(temp_dir.path().to_path_buf()),
+            ..configuration.clone()
+        };
+        let mut out = Vec::new();
+        let started = start_interactive_session(
+            &enabled_args,
+            &with_dir_config,
+            &full_version,
+            true,
+            &mut out,
+        )?;
+        assert!(started.is_some());
+        drop(started);
+
+        // Interactive execute with invalid URL exercises start_interactive_session in execute
+        let interactive_err = execute(
+            Args {
+                shell_args: ShellArgs {
+                    url: "nonexistent-driver://".to_string(),
+                    ..Default::default()
+                },
+                disable_update_check: true,
+                ..Default::default()
+            },
+            configuration,
+            Output::default(),
+        )
+        .await;
+        assert!(interactive_err.is_err());
+        Ok(())
+    }
+
+    async fn noop_apply((): ()) -> Result<()> {
+        Ok(())
+    }
+
+    async fn finish_with_prompt_spy<T>(
+        check: BackgroundUpdateCheck<T>,
+        can_prompt: bool,
+    ) -> Option<T> {
+        let mut received = None;
+        finish_update_check_with(Some(check), can_prompt, |updater| {
+            received = Some(updater);
+            async { Ok(()) }
+        })
+        .await;
+        received
+    }
+
+    fn start_with_task_spy(
+        precheck: impl FnOnce() -> Result<bool> + Send + 'static,
+    ) -> (
+        BackgroundUpdateCheck<u32>,
+        Arc<AtomicBool>,
+        mpsc::Receiver<()>,
+    ) {
+        let task_called = Arc::new(AtomicBool::new(false));
+        let task_called_clone = Arc::clone(&task_called);
+        let (exited_tx, exited_rx) = mpsc::channel::<()>();
+        let check = BackgroundUpdateCheck::<u32>::start_with(precheck, move || async move {
+            task_called_clone.store(true, Ordering::Release);
+            drop(exited_tx);
+            Ok(Some(1))
+        })
+        .expect("background check should spawn");
+        (check, task_called, exited_rx)
+    }
+
+    fn wait_for_ready<T>(check: &BackgroundUpdateCheck<T>) -> Result<Option<T>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(res) = check.try_take_ready() {
+                return res;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background update check result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_finish_update_check_branches() {
+        let ready_check = |result: Result<Option<()>>| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(result).expect("channel open");
+            BackgroundUpdateCheck {
+                result_rx: rx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel: Arc::new(Notify::new()),
+            }
+        };
+
+        if !io::stdin().is_terminal() {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(Some(axoupdater::AxoUpdater::new_for("rsql_cli"))))
+                .expect("channel open");
+            let updater_check = BackgroundUpdateCheck {
+                result_rx: rx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel: Arc::new(Notify::new()),
+            };
+            finish_update_check(Some(updater_check), &Configuration::default(), true).await;
+        }
+
+        // finish_update_check_with branches
+        finish_update_check_with::<(), _, _>(None, true, noop_apply).await;
+
+        let (_tx_pending, rx_pending) = mpsc::channel::<Result<Option<()>>>();
+        let pending_check = BackgroundUpdateCheck {
+            result_rx: rx_pending,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(Notify::new()),
+        };
+        finish_update_check_with(Some(pending_check), true, noop_apply).await;
+
+        finish_update_check_with(Some(ready_check(Ok(Some(())))), true, noop_apply).await;
+
+        assert_eq!(
+            finish_with_prompt_spy(ready_check(Ok(Some(()))), true).await,
+            Some(())
+        );
+
+        finish_update_check_with(Some(ready_check(Ok(Some(())))), true, |()| async {
+            Err(Error::Message("apply failed".to_string()))
+        })
+        .await;
+
+        finish_update_check_with(Some(ready_check(Ok(None))), true, noop_apply).await;
+
+        finish_update_check_with(
+            Some(ready_check(Err(Error::Message("check failed".to_string())))),
+            true,
+            noop_apply,
+        )
+        .await;
+
+        // Disconnected sender (e.g. panicked background thread) is handled cleanly.
+        let (tx_disconnected, rx_disconnected) = mpsc::channel::<Result<Option<()>>>();
+        drop(tx_disconnected);
+        let disconnected_check = BackgroundUpdateCheck {
+            result_rx: rx_disconnected,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(Notify::new()),
+        };
+        finish_update_check_with(Some(disconnected_check), true, noop_apply).await;
+    }
+
+    #[test]
+    fn test_profile_keeps_theme_detection_disabled() -> Result<()> {
+        let mut parsed = Args::try_parse_from(["rsql", "--agent", "no", "profile", "list"])?;
+        assert!(parsed.command.is_some());
+
+        // Even before `args.command.take()`, `profile` disables theme detection.
+        let prepared_with_cmd = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &parsed,
+            None,
+            None,
+            true,
+        )?;
+        assert!(!prepared_with_cmd.builder.detect_theme());
+
+        // Matches `run()` after `args.command.take()` with `.with_theme_detection(false)`.
+        let _command = parsed.command.take();
+        let prepared_after_take = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0").with_theme_detection(false),
+            &parsed,
+            None,
+            None,
+            true,
+        )?;
+        assert!(!prepared_after_take.builder.detect_theme());
+        Ok(())
+    }
+
+    #[test]
+    fn test_theme_detection_for_file_scripts_and_multiline_commands() -> Result<()> {
+        let mut script = tempfile::NamedTempFile::new()?;
+        writeln!(script, ".format json\nSELECT 1;")?;
+        let script_path = script.path().to_string_lossy().to_string();
+
+        // `-f script.sql` with default format and dot-commands enabled requires theme detection.
+        let file_args = Args::try_parse_from(["rsql", "--agent", "no", "-f", &script_path])?;
+        let prepared_file = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &file_args,
+            None,
+            None,
+            true,
+        )?;
+        assert!(prepared_file.builder.detect_theme());
+
+        // `-f script.sql --sql-only` with default `psql` format skips theme detection.
+        let file_sql_only = Args::try_parse_from([
+            "rsql",
+            "--agent",
+            "no",
+            "--sql-only",
+            "true",
+            "-f",
+            &script_path,
+        ])?;
+        let prepared_file_sql_only = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &file_sql_only,
+            None,
+            None,
+            true,
+        )?;
+        assert!(!prepared_file_sql_only.builder.detect_theme());
+
+        // `-f script.sql --sql-only` with a highlighted format still runs theme detection.
+        let file_sql_only_json = Args::try_parse_from([
+            "rsql",
+            "--agent",
+            "no",
+            "--sql-only",
+            "true",
+            "--format",
+            "json",
+            "-f",
+            &script_path,
+        ])?;
+        let prepared_file_json = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &file_sql_only_json,
+            None,
+            None,
+            true,
+        )?;
+        assert!(prepared_file_json.builder.detect_theme());
+
+        // Multi-line `--` argument with a dot-command on a later line requires theme detection.
+        let multiline_args = Args::try_parse_from([
+            "rsql",
+            "--agent",
+            "no",
+            "--",
+            "SELECT 1;\n  .format json\nSELECT 2;",
+        ])?;
+        let prepared_multiline = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &multiline_args,
+            None,
+            None,
+            true,
+        )?;
+        assert!(prepared_multiline.builder.detect_theme());
+
+        // Custom command identifier on a later line requires theme detection.
+        let custom_id_args =
+            Args::try_parse_from(["rsql", "--agent", "no", "--", "SELECT 1;\n\\schema"])?;
+        let prepared_custom_id = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0").with_command_identifier("\\"),
+            &custom_id_args,
+            None,
+            None,
+            true,
+        )?;
+        assert!(prepared_custom_id.builder.detect_theme());
+
+        // Multi-line `--` argument with `--sql-only` disables dot-commands and skips detection.
+        let multiline_sql_only = Args::try_parse_from([
+            "rsql",
+            "--agent",
+            "no",
+            "--sql-only",
+            "true",
+            "--",
+            "SELECT 1;\n.format json\nSELECT 2;",
+        ])?;
+        let prepared_multiline_sql_only = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &multiline_sql_only,
+            None,
+            None,
+            true,
+        )?;
+        assert!(!prepared_multiline_sql_only.builder.detect_theme());
+
+        // Plain non-interactive SQL skips theme detection.
+        let plain_sql_args = Args::try_parse_from(["rsql", "--agent", "no", "--", "SELECT 1"])?;
+        let prepared_plain_sql = prepare_configuration_builder(
+            ConfigurationBuilder::new("rsql", "0.0.0"),
+            &plain_sql_args,
+            None,
+            None,
+            true,
+        )?;
+        assert!(!prepared_plain_sql.builder.detect_theme());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_background_update_check_suppresses_progress_including_spawned_tasks() {
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let check = BackgroundUpdateCheck::start_with(
+            || Ok(true),
+            move || async move {
+                let direct_suppressed = rsql_core::is_progress_suppressed();
+                let spawned_suppressed = tokio::spawn(async {
+                    let _span = tracing::debug_span!(parent: None, "Connection").entered();
+                    rsql_core::is_progress_suppressed()
+                })
+                .await
+                .expect("spawned task must not panic");
+                done_tx
+                    .send((direct_suppressed, spawned_suppressed))
+                    .expect("receiver must be alive");
+                Ok(Some(42u32))
+            },
+        )
+        .expect("background update check should spawn");
+
+        let (direct_suppressed, spawned_suppressed) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("background update check should complete");
+        assert!(direct_suppressed);
+        assert!(spawned_suppressed);
+        assert!(!rsql_core::is_progress_suppressed());
+
+        let ready = wait_for_ready(&check);
+        assert_eq!(ready.unwrap(), Some(42u32));
+    }
+
+    #[tokio::test]
+    async fn test_background_update_check_cancels_and_does_not_block_on_blocking_lookup() {
+        struct NotifyOnDrop(mpsc::SyncSender<()>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _sent = self.0.send(());
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        let check = BackgroundUpdateCheck::<axoupdater::AxoUpdater>::start_with(
+            || Ok(true),
+            move || async move {
+                let _drop_signal = NotifyOnDrop(cancelled_tx);
+                let _blocking = tokio::task::spawn_blocking(move || {
+                    let _sent = started_tx.send(());
+                    let _released = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+                });
+                std::future::pending::<Result<Option<axoupdater::AxoUpdater>>>().await
+            },
+        )
+        .expect("background update check should spawn");
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocking task should start");
+
+        let start = std::time::Instant::now();
+        finish_update_check(Some(check), &Configuration::default(), true).await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "unfinished update check must not delay exit"
+        );
+        cancelled_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("dropping BackgroundUpdateCheck must cancel the in-flight async task");
+        // Release the simulated stalled DNS lookup thread once exit non-blocking is verified.
+        drop(release_tx);
+    }
+
+    #[tokio::test]
+    async fn test_finish_update_check_skips_prompt_when_cannot_prompt() {
+        struct NotifyOnDrop(mpsc::SyncSender<()>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _sent = self.0.send(());
+            }
+        }
+
+        let ready_check = |value: u32| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(Some(value))).expect("channel open");
+            BackgroundUpdateCheck {
+                result_rx: rx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel: Arc::new(Notify::new()),
+            }
+        };
+
+        // Even when an update is already available, prompting is skipped when `can_prompt` is false.
+        assert_eq!(
+            finish_with_prompt_spy(ready_check(7), false).await,
+            None,
+            "must not prompt when stdin is not a terminal or REPL exited on readline error"
+        );
+
+        // When prompting is permitted and an update is ready, the prompt runs with the updater.
+        assert_eq!(finish_with_prompt_spy(ready_check(9), true).await, Some(9));
+
+        // When `can_prompt` is false and a check is still in flight, it is cancelled immediately.
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(1);
+        let pending_check = BackgroundUpdateCheck::<u32>::start_with(
+            || Ok(true),
+            move || async move {
+                let _drop_signal = NotifyOnDrop(cancelled_tx);
+                let _sent = started_tx.send(());
+                std::future::pending::<Result<Option<u32>>>().await
+            },
+        )
+        .expect("background check should spawn");
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("pending check should start");
+        assert_eq!(finish_with_prompt_spy(pending_check, false).await, None);
+        cancelled_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("skipping prompt must still cancel an in-flight background check");
+    }
+
+    #[test]
+    fn test_background_update_check_skips_when_not_due_or_missing_config_dir() {
+        assert!(
+            BackgroundUpdateCheck::start(Configuration {
+                config_dir: None,
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        // Recent `last_update_check` timestamp causes `BackgroundUpdateCheck::start` to skip cleanly.
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let recent = chrono::Utc::now().to_rfc3339();
+        std::fs::write(temp_dir.path().join("last_update_check"), recent).expect("write timestamp");
+        let started_recent = BackgroundUpdateCheck::start(Configuration {
+            config_dir: Some(temp_dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .expect("background check should spawn");
+        assert!(wait_for_ready(&started_recent).unwrap().is_none());
+
+        // Precheck error propagates cleanly without running the update task.
+        let (error_check, error_task_called, error_exited_rx) =
+            start_with_task_spy(|| Err(Error::Message("precheck failed".to_string())));
+        assert!(wait_for_ready(&error_check).is_err());
+        assert_eq!(
+            error_exited_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!error_task_called.load(Ordering::Acquire));
+
+        // Precheck returning Ok(false) skips the update task.
+        let (not_due_check, not_due_task_called, not_due_exited_rx) =
+            start_with_task_spy(|| Ok(false));
+        assert_eq!(wait_for_ready(&not_due_check).unwrap(), None);
+        assert_eq!(
+            not_due_exited_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!not_due_task_called.load(Ordering::Acquire));
+
+        // Dropping while precheck is in flight cancels before starting the async runtime.
+        let (precheck_started_tx, precheck_started_rx) = mpsc::sync_channel(1);
+        let (precheck_release_tx, precheck_release_rx) = mpsc::sync_channel::<()>(1);
+        let (cancelled_during_precheck, cancelled_task_called, cancelled_exited_rx) =
+            start_with_task_spy(move || {
+                let _sent = precheck_started_tx.send(());
+                let _released = precheck_release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                Ok(true)
+            });
+        precheck_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("precheck should start");
+        drop(cancelled_during_precheck);
+        drop(precheck_release_tx);
+        assert_eq!(
+            cancelled_exited_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "background thread should exit promptly after post-precheck cancellation"
+        );
+        assert!(!cancelled_task_called.load(Ordering::Acquire));
+
+        // Precheck returning Ok(true) executes the update task and returns its result.
+        let (due_check, due_task_called, due_exited_rx) = start_with_task_spy(|| Ok(true));
+        assert_eq!(wait_for_ready(&due_check).unwrap(), Some(1));
+        assert_eq!(
+            due_exited_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(due_task_called.load(Ordering::Acquire));
     }
 }

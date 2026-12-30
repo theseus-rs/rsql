@@ -83,9 +83,9 @@ line or environment, use `--color always`, `--color never`, or `COLOR=never`.
 | `base16-ocean.light` | Light |
 | `InspiredGitHub` | Light |
 
-When `[shell] theme` is unset, `rsql` detects your terminal's background (`termbg`) and falls back
-to OS dark/light mode (`dark-light`), selecting `theme.light` in light mode and `theme.dark` in dark
-mode (or when appearance cannot be detected).
+When `[shell] theme` is unset, `rsql` detects your terminal's background (via `COLORFGBG` or an
+OSC 11 query) and falls back to OS dark/light mode (`dark-light`), selecting `theme.light` in light
+mode and `theme.dark` in dark mode (or when appearance cannot be detected).
 
 > **TOML syntax caution:** In TOML, `theme.light = "..."` and `theme.dark = "..."` define a nested
 > `[shell.theme]` table. If you uncomment `theme = "..."` to pin a single theme, you **must comment

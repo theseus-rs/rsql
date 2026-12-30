@@ -17,12 +17,16 @@ pub mod error;
 pub mod keystore;
 /// Named connection profile storage, policy overrides, and URL secret resolution.
 pub mod profile;
+mod theme;
 
 pub use agent::{
     AgentMode, DetectedAgent, detect_agent, detect_agent_with, resolve_agent_mode,
     resolve_agent_output_format,
 };
-pub use configuration::{Configuration, ConfigurationBuilder, EchoMode, EditMode, parse_duration};
+pub use configuration::{
+    Configuration, ConfigurationBuilder, EchoMode, EditMode, LocalProgressGuard, ProgressGuard,
+    is_progress_suppressed, parse_duration, suppress_local_progress, suppress_progress,
+};
 pub use error::{Error, Result};
 pub use keystore::{MemoryKeystore, OsKeystore, SecretStore};
 pub use profile::{

@@ -23,7 +23,6 @@ percent-encoding = { workspace = true }
 rsql_formatters = { path = "../rsql_formatters", version = "0.21.0" }
 serde = { workspace = true, features = ["derive"] }
 sys-locale = { workspace = true }
-termbg = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
@@ -36,7 +35,9 @@ tracing-subscriber = { workspace = true, features = [
 url = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+crossterm = { workspace = true }
 keyring = { workspace = true }
+supports-color = { workspace = true }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }

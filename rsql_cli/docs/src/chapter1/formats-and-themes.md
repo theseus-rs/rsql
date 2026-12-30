@@ -129,7 +129,7 @@ All 7 built-in `syntect` themes are supported:
 When `[shell] theme` is **not** set in [`rsql.toml`](../appendix/rsql-toml.md), `rsql` detects your
 terminal's background appearance on startup:
 
-1. Queries the terminal background color via `termbg` (20ms timeout).
+1. Checks `COLORFGBG` or queries the terminal background color via OSC 11 (15ms timeout).
 2. If terminal detection is unavailable, falls back to the operating system's light/dark appearance
    via `dark-light`.
 3. Selects `shell.theme.light` for light mode, or `shell.theme.dark` for dark mode (and as the

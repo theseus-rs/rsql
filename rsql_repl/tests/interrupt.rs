@@ -79,6 +79,7 @@ fn run_repl_child(edit_mode: EditMode) -> TestResult {
     let exit_code = tokio::runtime::Runtime::new()?.block_on(shell.execute(&args))?;
     println!("REPL_EXIT_CODE={exit_code}");
     assert_eq!(exit_code, 0);
+    assert!(shell.exited_on_readline_error);
 
     Ok(())
 }

@@ -38,7 +38,9 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
     drop(query_result);
 
     for mut catalog in catalogs {
-        retrieve_schemas(connection, &mut catalog).await?;
+        if catalog.current() {
+            retrieve_schemas(connection, &mut catalog).await?;
+        }
         metadata.add(catalog);
     }
 

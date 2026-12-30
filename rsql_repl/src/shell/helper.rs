@@ -1,4 +1,3 @@
-use crate::shell::Result;
 use crate::shell::completer::ReplCompleter;
 use rsql_core::Configuration;
 use rsql_drivers::{Connection, Metadata};
@@ -20,14 +19,14 @@ impl ReplHelper {
         Self::new_with_metadata(configuration, Arc::new(Metadata::default()))
     }
 
-    pub(crate) async fn with_connection(
+    pub(crate) fn from_connection(
         configuration: &Configuration,
-        connection: &mut dyn Connection,
-    ) -> Result<Self> {
-        Ok(Self::new_with_metadata(
+        connection: &dyn Connection,
+    ) -> Self {
+        Self::new_with_metadata(
             configuration,
-            connection.metadata().await?,
-        ))
+            Arc::new(Metadata::with_dialect(connection.dialect())),
+        )
     }
 
     pub(crate) fn new_with_metadata(

@@ -39,10 +39,10 @@ arrow-flight = "60.3.0"
 async-trait = "0.1.95"
 axoupdater = "0.10.3"
 aws-credential-types = { version = "1.4.0", features = ["hardcoded-credentials"] }
-aws-config = { version = "1.15.0", features = ["behavior-version-latest"] }
+aws-config = { version = "1.15.1", features = ["behavior-version-latest"] }
 aws-sdk-athena = { version = "1.140.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-dynamodb = { version = "1.145.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-aws-sdk-s3 = { version = "1.167.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+aws-sdk-dynamodb = { version = "1.146.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.168.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 base64 = "0.23.1"
 bigdecimal = "0.4.11"
 # tokio-postgres supports bit-vec through 0.9.
@@ -56,8 +56,9 @@ clap-stdin = "1.0.0"
 clearscreen = "5.0.1"
 clickhouse = "0.15.3"
 colored = "3.1.1"
-config = "0.15.27"
+config = { version = "0.15.27", default-features = false, features = ["toml"] }
 criterion = "0.8.2"
+crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
 csv = "1.4.0"
 dark-light = "3.0.0"
 dirs = "7.0.0"
@@ -106,10 +107,10 @@ rust-i18n = "4.2.4"
 rustls = { version = "0.23.49", default-features = false }
 rustls-native-certs = "0.8.5"
 rustyline = "19.0.0"
-ryu = "1.0.23"
+ryu = "1.0.24"
 send_wrapper = "0.6.0"
 serde = "1.0.230"
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 serde-saphyr = "3.2.0"
 scylla = { version = "1.10.0", default-features = false, features = ["bigdecimal-04", "chrono-04", "num-bigint-04", "rustls-023", "unstable-client-routes"] }
 sha2 = "0.11.3"
@@ -118,16 +119,15 @@ sqlx = "0.9.1"
 sqlparser = "0.64.0"
 static_vcruntime = "3.0.0"
 supports-color = "3.0.2"
-syn = "3.0.12"
+syn = "3.0.15"
 sys-locale = "0.3.2"
-syntect = "5.3.0"
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 tabled = { version = "0.22.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
-termbg = "0.6.2"
 test-log = "0.2.21"
 testcontainers = "0.29.2"
 testcontainers-modules = "0.16.0"
-thiserror = "2.0.27"
+thiserror = "2.0.28"
 tiberius = { version = "0.13.0", default-features = false }
 tokio = "1.55.1"
 tokio-postgres = "0.7.19"
@@ -143,7 +143,7 @@ tracing-indicatif = "0.3.14"
 tracing-subscriber = "0.3.24"
 unicode-width = "0.2.3"
 url = "2.5.9"
-uuid = "1.30.0"
+uuid = "1.30.1"
 winres = "0.1.12"
 wiremock = "0.6.5"
 zstd = "0.14.6"

@@ -33,7 +33,6 @@ allow = [
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2024-0320", reason = "yaml-rust: unmaintained" },
     { id = "RUSTSEC-2025-0141", reason = "bincode: unmaintained" },
     { id = "RUSTSEC-2026-0097", reason = "winauth requires rand 0.7" },
     { id = "RUSTSEC-2026-0194", reason = "quick-xml: quadratic run time when checking a start tag for duplicate attribute names" },
