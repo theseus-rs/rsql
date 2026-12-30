@@ -9,9 +9,11 @@ use std::time::Duration;
 use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
 #[tokio::test]
 #[ignore = "fails with: container is not ready: container startup timeout"]
-async fn test_clickhouse_driver() -> anyhow::Result<()> {
+async fn test_clickhouse_driver() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::clickhouse::ClickHouse::default(),
     )
@@ -37,7 +39,7 @@ async fn test_clickhouse_driver() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "fails with: container is not ready: container startup timeout"]
-async fn test_clickhouse_types() -> anyhow::Result<()> {
+async fn test_clickhouse_types() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::clickhouse::ClickHouse::default(),
     )
@@ -127,7 +129,7 @@ async fn test_clickhouse_types() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "fails with: container is not ready: container startup timeout"]
-async fn test_clickhouse_multiple_columns() -> anyhow::Result<()> {
+async fn test_clickhouse_multiple_columns() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::clickhouse::ClickHouse::default(),
     )
@@ -168,7 +170,7 @@ async fn test_clickhouse_multiple_columns() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "fails with: container is not ready: container startup timeout"]
-async fn test_clickhouse_dynamic_queries() -> anyhow::Result<()> {
+async fn test_clickhouse_dynamic_queries() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::clickhouse::ClickHouse::default(),
     )
@@ -258,7 +260,7 @@ async fn test_clickhouse_dynamic_queries() -> anyhow::Result<()> {
     clippy::too_many_lines,
     reason = "the metadata integration test validates one connected schema fixture"
 )]
-async fn test_clickhouse_metadata() -> anyhow::Result<()> {
+async fn test_clickhouse_metadata() -> Result {
     let image = testcontainers::ContainerRequest::from(
         testcontainers_modules::clickhouse::ClickHouse::default(),
     )

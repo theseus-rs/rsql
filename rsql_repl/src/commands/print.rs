@@ -63,7 +63,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let configuration = &mut Configuration {
             locale: "en".to_string(),
             ..Default::default()
@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_argument() -> anyhow::Result<()> {
+    async fn test_execute_argument() -> Result<()> {
         let configuration = &mut Configuration {
             locale: "en".to_string(),
             ..Default::default()

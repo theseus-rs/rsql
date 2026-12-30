@@ -24,7 +24,6 @@ tonic = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["arrow_flightsql"] }
 tokio = { workspace = true, features = ["macros", "net", "rt"] }

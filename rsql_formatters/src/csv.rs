@@ -38,7 +38,7 @@ mod test {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_format() -> anyhow::Result<()> {
+    async fn test_format() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),

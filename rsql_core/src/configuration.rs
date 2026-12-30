@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use crate::{Error, Result};
 use config::{Config, FileFormat};
 use dirs::home_dir;
 use indicatif::ProgressStyle;
@@ -589,7 +589,11 @@ impl ConfigFile {
             "hourly" => Rotation::HOURLY,
             "daily" => Rotation::DAILY,
             "never" => Rotation::NEVER,
-            rotation => bail!("Invalid log.rotation: {rotation}"),
+            rotation => {
+                return Err(Error::Configuration(format!(
+                    "Invalid log.rotation: {rotation}"
+                )));
+            }
         };
 
         configuration.locale = get_locale(config);
@@ -597,7 +601,11 @@ impl ConfigFile {
         configuration.edit_mode = match config.get::<String>("shell.edit_mode")?.as_str() {
             "emacs" => EditMode::Emacs,
             "vi" => EditMode::Vi,
-            mode => bail!("Invalid shell.edit_mode: {mode}"),
+            mode => {
+                return Err(Error::Configuration(format!(
+                    "Invalid shell.edit_mode: {mode}"
+                )));
+            }
         };
 
         if let Ok(history) = config.get("shell.history.enabled") {
@@ -700,44 +708,42 @@ fn theme(config: &Config) -> Result<String> {
 pub fn parse_duration(input: &str) -> Result<Duration> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        bail!("Duration cannot be empty");
+        return Err(Error::InvalidDuration(
+            "Duration cannot be empty".to_string(),
+        ));
     }
 
     if let Some(ms) = trimmed.strip_suffix("ms") {
-        let value: u64 = ms
-            .trim()
-            .parse()
-            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        let value: u64 = ms.trim().parse().map_err(|error| {
+            Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
+        })?;
         return Ok(Duration::from_millis(value));
     }
 
     if let Some(secs) = trimmed.strip_suffix('s') {
-        let value: u64 = secs
-            .trim()
-            .parse()
-            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        let value: u64 = secs.trim().parse().map_err(|error| {
+            Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
+        })?;
         return Ok(Duration::from_secs(value));
     }
 
     if let Some(mins) = trimmed.strip_suffix('m') {
-        let value: u64 = mins
-            .trim()
-            .parse()
-            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        let value: u64 = mins.trim().parse().map_err(|error| {
+            Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
+        })?;
         return Ok(Duration::from_secs(value.saturating_mul(60)));
     }
 
     if let Some(hours) = trimmed.strip_suffix('h') {
-        let value: u64 = hours
-            .trim()
-            .parse()
-            .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        let value: u64 = hours.trim().parse().map_err(|error| {
+            Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
+        })?;
         return Ok(Duration::from_secs(value.saturating_mul(3600)));
     }
 
     let secs: u64 = trimmed
         .parse()
-        .map_err(|error| anyhow::anyhow!("Invalid duration '{input}': {error}"))?;
+        .map_err(|error| Error::InvalidDuration(format!("Invalid duration '{input}': {error}")))?;
     Ok(Duration::from_secs(secs))
 }
 

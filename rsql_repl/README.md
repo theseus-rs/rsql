@@ -17,7 +17,7 @@ Add `rsql_repl` with the desired driver and format features (or `all`), then bui
 use rsql_core::ConfigurationBuilder;
 use rsql_repl::shell::{ShellArgs, ShellBuilder};
 
-# async fn run() -> anyhow::Result<()> {
+# async fn run() -> rsql_repl::shell::Result<()> {
 let configuration = ConfigurationBuilder::new("my-sql", "0.1.0")
     .with_results_format("psql")
     .build();

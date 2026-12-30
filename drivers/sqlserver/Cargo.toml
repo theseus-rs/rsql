@@ -51,7 +51,6 @@ features = [
 workspace = true
 
 [dev-dependencies]
-anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["mssql_server"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

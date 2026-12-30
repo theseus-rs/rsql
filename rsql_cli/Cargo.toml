@@ -20,7 +20,6 @@ license = false
 eula = false
 
 [target."cfg(windows)".build-dependencies]
-anyhow = { workspace = true }
 static_vcruntime = { workspace = true }
 winres = { workspace = true }
 
@@ -28,7 +27,6 @@ winres = { workspace = true }
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 axoupdater = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
@@ -42,6 +40,7 @@ rust-i18n = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 supports-color = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 tracing = { workspace = true }
 

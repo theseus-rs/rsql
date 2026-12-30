@@ -19,7 +19,6 @@ rsql_driver_postgresql = { path = "../postgresql", default-features = false, ver
 url = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["cratedb"] }
 tokio = { workspace = true, features = ["macros", "rt"] }

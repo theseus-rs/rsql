@@ -1088,7 +1088,7 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn test_metadata_serde_roundtrip() -> anyhow::Result<()> {
+    fn test_metadata_serde_roundtrip() -> serde_json::Result<()> {
         let metadata = build_sample_metadata();
         let json = serde_json::to_string(&metadata)?;
         let decoded: Metadata = serde_json::from_str(&json)?;

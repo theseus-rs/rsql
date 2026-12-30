@@ -549,7 +549,7 @@ mod test {
     use crate::shell::helper::ReplHelper;
 
     #[test]
-    fn test_complete() -> anyhow::Result<()> {
+    fn test_complete() -> crate::shell::Result<()> {
         let configuration = Configuration::default();
         let helper = ReplHelper::new(&configuration);
         let history = DefaultHistory::new();

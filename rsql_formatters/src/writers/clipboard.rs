@@ -114,7 +114,7 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn test_writer() -> anyhow::Result<()> {
+    fn test_writer() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let data = "Hello, world!";
         let mut writer = ClipboardWriter::default();
         writer.write_all(data.as_bytes())?;

@@ -8,8 +8,8 @@ pub enum Error {
     #[error(transparent)]
     DriverError(#[from] rsql_drivers::Error),
     /// IO error.
-    #[error(transparent)]
-    IoError(anyhow::Error),
+    #[error("{0}")]
+    IoError(String),
     /// Error when parsing an integer.
     #[error(transparent)]
     TryFromIntError(#[from] std::num::TryFromIntError),
@@ -25,7 +25,7 @@ pub enum Error {
 /// Converts a [`csv::Error`] into an [`IoError`](Error::IoError).
 impl From<csv::Error> for Error {
     fn from(error: csv::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
@@ -33,7 +33,7 @@ impl From<csv::Error> for Error {
 /// Converts a [`quick_xml::Error`] into an [`IoError`](Error::IoError).
 impl From<quick_xml::Error> for Error {
     fn from(error: quick_xml::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
@@ -41,7 +41,7 @@ impl From<quick_xml::Error> for Error {
 /// Converts a [`serde_json::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
@@ -49,7 +49,7 @@ impl From<serde_json::Error> for Error {
 /// Converts a [`serde_saphyr::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_saphyr::Error> for Error {
     fn from(error: serde_saphyr::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
@@ -57,21 +57,21 @@ impl From<serde_saphyr::Error> for Error {
 /// Converts a [`serde_saphyr::ser::Error`] into an [`IoError`](Error::IoError).
 impl From<serde_saphyr::ser::Error> for Error {
     fn from(error: serde_saphyr::ser::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError).
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Convert [`utf8 errors`](std::string::FromUtf8Error) to [`IoError`](Error::IoError).
 impl From<std::string::FromUtf8Error> for Error {
     fn from(error: std::string::FromUtf8Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 

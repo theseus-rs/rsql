@@ -172,7 +172,8 @@ async fn write_jsonl_highlighted(
             write_json_value_ref(&mut line_buf, val, max_cell_bytes, None)?;
         }
         line_buf.push(b'}');
-        let text = std::str::from_utf8(&line_buf).map_err(|e| crate::Error::IoError(e.into()))?;
+        let text =
+            std::str::from_utf8(&line_buf).map_err(|e| crate::Error::IoError(e.to_string()))?;
         write!(output, "{}", highlighter.highlight(text)?)?;
         rows += 1;
     }
@@ -269,7 +270,7 @@ mod test {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_format_execute() -> anyhow::Result<()> {
+    async fn test_format_execute() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),
@@ -287,7 +288,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query() -> anyhow::Result<()> {
+    async fn test_format_query() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),
@@ -331,7 +332,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query_column_batch_path() -> anyhow::Result<()> {
+    async fn test_format_query_column_batch_path() -> Result<()> {
         let schema = ResultSchema::from_names(["id", "label"]);
         let mut chunk = ColumnChunk::with_capacity(schema, 2);
         chunk.push_cell(0, ValueRef::I64(1));
@@ -359,7 +360,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_execute_without_footer() -> anyhow::Result<()> {
+    async fn test_format_execute_without_footer() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             footer: false,
@@ -376,7 +377,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query_max_cell_bytes() -> anyhow::Result<()> {
+    async fn test_format_query_max_cell_bytes() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             footer: false,
@@ -401,7 +402,7 @@ mod test {
 
     #[cfg(feature = "jsonl")]
     #[tokio::test]
-    async fn test_jsonl_multiline_malformed_and_empty() -> anyhow::Result<()> {
+    async fn test_jsonl_multiline_malformed_and_empty() -> Result<()> {
         use crate::jsonl;
         use rsql_drivers::{QueryResult, Result as DriverResult, Row, ValueRef};
         use std::pin::Pin;
@@ -496,7 +497,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_json_short_batch_returns_error() -> anyhow::Result<()> {
+    async fn test_json_short_batch_returns_error() -> Result<()> {
         use rsql_drivers::{ColumnBatch, ColumnData, QueryResult, Result as DriverResult, Row};
         use std::pin::Pin;
         use std::sync::Arc;
@@ -582,7 +583,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_json_and_jsonl_color_empty_batch_and_zero_cols() -> anyhow::Result<()> {
+    async fn test_format_json_and_jsonl_color_empty_batch_and_zero_cols() -> Result<()> {
         // 1. Highlighted pretty JSON array
         let color_opts = FormatterOptions {
             color: true,

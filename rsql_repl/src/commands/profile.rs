@@ -3,8 +3,7 @@ use crate::commands::schema::{DialectStyle, is_json_format};
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
 use rsql_drivers::{
-    BoxQueryResult, Column, Connection, ConnectionExt, MemoryQueryResult, QueryResultExt, Row,
-    Value,
+    BoxQueryResult, Column, Connection, MemoryQueryResult, QueryResultExt, Row, Value,
 };
 use rsql_formatters::{Highlighter, Results};
 use rust_i18n::t;
@@ -141,11 +140,9 @@ impl ShellCommand for Command {
 
         if is_json_format(configuration.results_format.as_str()) {
             let json = if configuration.results_format == "columnar" {
-                serde_json::to_string(&table_profile)
-                    .map_err(|error| crate::commands::Error::IoError(anyhow::Error::from(error)))?
+                serde_json::to_string(&table_profile)?
             } else {
-                serde_json::to_string_pretty(&table_profile)
-                    .map_err(|error| crate::commands::Error::IoError(anyhow::Error::from(error)))?
+                serde_json::to_string_pretty(&table_profile)?
             };
             let highlighter = Highlighter::new(&formatter_options, "json");
             writeln!(output, "{}", highlighter.highlight(&json)?)?;
@@ -154,11 +151,8 @@ impl ShellCommand for Command {
 
         let mut results = build_profile_table_results(&table_profile);
         let result_format = &configuration.results_format;
-        let formatter = options.formatter_manager.get(result_format).ok_or(
-            rsql_formatters::Error::UnknownFormat {
-                format: result_format.clone(),
-            },
-        )?;
+        let formatter =
+            crate::commands::command::get_formatter(options.formatter_manager, result_format)?;
         formatter
             .format(&formatter_options, &mut results, output)
             .await?;
@@ -318,19 +312,7 @@ async fn run_query<'c>(
     sql: &str,
     timeout: Option<Duration>,
 ) -> Result<BoxQueryResult<'c>> {
-    match timeout {
-        Some(duration) if !duration.is_zero() => {
-            let result = tokio::time::timeout(duration, connection.query(sql, ()))
-                .await
-                .map_err(|_elapsed| {
-                    crate::commands::Error::IoError(anyhow::anyhow!(
-                        "Profile query timed out after {duration:?}"
-                    ))
-                })??;
-            Ok(result)
-        }
-        _ => Ok(connection.query(sql, ()).await?),
-    }
+    crate::commands::command::query_with_timeout(connection, sql, timeout, "Profile").await
 }
 
 async fn query_first_row(
@@ -424,7 +406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_profile_json_and_table_output() -> anyhow::Result<()> {
+    async fn test_profile_json_and_table_output() -> Result<()> {
         let mut metadata = Metadata::default();
         let mut catalog = Catalog::new("main", true);
         let mut schema = Schema::new("public", true);

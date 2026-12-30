@@ -162,7 +162,7 @@ mod test {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_format_execute() -> anyhow::Result<()> {
+    async fn test_format_execute() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             timer: false,
@@ -179,7 +179,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query_and_truncation() -> anyhow::Result<()> {
+    async fn test_format_query_and_truncation() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             timer: true,
@@ -220,7 +220,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_column_batch_with_limit() -> anyhow::Result<()> {
+    async fn test_format_column_batch_with_limit() -> Result<()> {
         let schema = ResultSchema::from_names(["id", "text"]);
         let mut chunk = ColumnChunk::with_capacity(schema, 3);
         chunk.push_cell(0, ValueRef::I64(1));

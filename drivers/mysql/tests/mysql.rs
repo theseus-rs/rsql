@@ -20,8 +20,11 @@ use std::str::FromStr;
 use testcontainers::runners::AsyncRunner;
 
 #[cfg(target_os = "linux")]
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn test_mysql_driver() -> anyhow::Result<()> {
+async fn test_mysql_driver() -> Result {
     let image =
         testcontainers::ContainerRequest::from(testcontainers_modules::mysql::Mysql::default());
     let container = image.start().await?;
@@ -43,7 +46,7 @@ async fn test_mysql_driver() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-async fn test_mysql_transactions(database_url: &str) -> anyhow::Result<()> {
+async fn test_mysql_transactions(database_url: &str) -> Result {
     use rsql_driver::{
         TransactionExt, TypedConnection, TypedConnectionExt, TypedDriver, TypedTransactionExt,
     };
@@ -93,9 +96,7 @@ async fn test_mysql_transactions(database_url: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-async fn test_mysql_tx_commit_and_savepoint(
-    conn: &mut rsql_driver_mysql::Connection,
-) -> anyhow::Result<()> {
+async fn test_mysql_tx_commit_and_savepoint(conn: &mut rsql_driver_mysql::Connection) -> Result {
     use rsql_driver::{Row, TypedConnection, TypedTransaction, TypedTransactionExt};
 
     let mut tx = conn.begin_transaction().await?;
@@ -113,10 +114,7 @@ async fn test_mysql_tx_commit_and_savepoint(
     let sel_stmt = tx.prepare("SELECT name FROM tx_items WHERE id = ?").await?;
     let mut pqr = tx.query_prepared(&sel_stmt, (1i32,)).await?;
     assert_eq!(
-        pqr.next()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("row"))?
-            .get_str(0)?,
+        pqr.next().await?.ok_or("row")?.get_str(0)?,
         Some("committed")
     );
     drop(pqr);
@@ -152,7 +150,7 @@ async fn test_mysql_tx_commit_and_savepoint(
 #[cfg(target_os = "linux")]
 async fn test_mysql_tx_external_statements(
     tx: &mut rsql_driver_mysql::MySqlTransaction<'_>,
-) -> anyhow::Result<()> {
+) -> Result {
     use rsql_driver::{ResultSchema, Row, Statement, TypedTransaction, TypedTransactionExt};
 
     assert!(
@@ -175,20 +173,13 @@ async fn test_mysql_tx_external_statements(
         ResultSchema::empty(),
     );
     let mut ext_qr2 = tx.query_prepared(&ext_empty, (1i32,)).await?;
-    assert_eq!(
-        ext_qr2
-            .next()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("row"))?
-            .get_i32(0)?,
-        Some(1)
-    );
+    assert_eq!(ext_qr2.next().await?.ok_or("row")?.get_i32(0)?, Some(1));
     drop(ext_qr2);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", ())
         .await?;
@@ -203,10 +194,7 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
         query_result.schema().column_names().collect::<Vec<_>>(),
         vec!["id", "name"]
     );
-    let row = query_result
-        .next()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("row"))?;
+    let row = query_result.next().await?.ok_or("row")?;
     assert_eq!(
         row.to_owned_values()?,
         vec![Value::I32(1), Value::String("foo".to_string())]
@@ -215,19 +203,15 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> anyhow::R
     drop(query_result);
 
     let metadata = connection.metadata().await?;
-    let catalog = metadata
-        .current_catalog()
-        .ok_or_else(|| anyhow::anyhow!("catalog"))?;
-    let schema = catalog
-        .current_schema()
-        .ok_or_else(|| anyhow::anyhow!("schema"))?;
+    let catalog = metadata.current_catalog().ok_or("catalog")?;
+    let schema = catalog.current_schema().ok_or("schema")?;
     assert!(schema.tables().any(|table| table.name() == "person"));
 
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn test_data_types(connection: &mut dyn Connection) -> Result {
     let sql = indoc! {r"
             CREATE TABLE data_types (
                 char_type CHAR,
@@ -277,10 +261,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
               FROM data_types
         "};
     let mut query_result = connection.query(sql, ()).await?;
-    let row = query_result
-        .next()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("row"))?;
+    let row = query_result.next().await?.ok_or("row")?;
     assert_eq!(
         row.to_owned_values()?,
         vec![
@@ -314,7 +295,7 @@ async fn test_data_types(connection: &mut dyn Connection) -> anyhow::Result<()> 
 }
 
 #[cfg(target_os = "linux")]
-async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute(
             "CREATE TABLE typed_vals (
@@ -356,10 +337,10 @@ async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> anyhow
             (),
         )
         .await?;
-    let r0 = qr.next().await?.ok_or_else(|| anyhow::anyhow!("r0"))?;
+    let r0 = qr.next().await?.ok_or("r0")?;
     verify_mysql_typed_row_values(r0)?;
 
-    let r1 = qr.next().await?.ok_or_else(|| anyhow::anyhow!("r1"))?;
+    let r1 = qr.next().await?.ok_or("r1")?;
     verify_mysql_typed_row_nulls(r1)?;
     drop(qr);
 
@@ -367,7 +348,7 @@ async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> anyhow
         .prepare("SELECT i32_col, txt_col FROM typed_vals WHERE i32_col = ?")
         .await?;
     let mut pqr = connection.query_prepared(&stmt, (3i32,)).await?;
-    let prow = pqr.next().await?.ok_or_else(|| anyhow::anyhow!("prow"))?;
+    let prow = pqr.next().await?.ok_or("prow")?;
     assert_eq!(prow.get_i32(0)?, Some(3));
     drop(pqr);
     let _ = connection
@@ -381,7 +362,7 @@ async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> anyhow
 }
 
 #[cfg(target_os = "linux")]
-async fn exercise_mysql_cache_and_ddl(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn exercise_mysql_cache_and_ddl(connection: &mut dyn Connection) -> Result {
     // First non-prepared query populates the decoder cache; second hits it.
     let mut cached1 = connection
         .query(
@@ -414,7 +395,7 @@ async fn exercise_mysql_cache_and_ddl(connection: &mut dyn Connection) -> anyhow
 }
 
 #[cfg(target_os = "linux")]
-fn verify_mysql_typed_row_values(r0: &dyn rsql_driver::Row) -> anyhow::Result<()> {
+fn verify_mysql_typed_row_values(r0: &dyn rsql_driver::Row) -> Result {
     assert!(!r0.is_null(0)?);
     assert!(r0.is_null(17)?);
     assert!(r0.is_null(99).is_err());
@@ -442,7 +423,7 @@ fn verify_mysql_typed_row_values(r0: &dyn rsql_driver::Row) -> anyhow::Result<()
 }
 
 #[cfg(target_os = "linux")]
-fn verify_mysql_typed_row_nulls(r1: &dyn rsql_driver::Row) -> anyhow::Result<()> {
+fn verify_mysql_typed_row_nulls(r1: &dyn rsql_driver::Row) -> Result {
     assert!(r1.is_null(0)?);
     assert_eq!(r1.get_bool(17)?, None);
     assert_eq!(r1.get_i32(17)?, None);
@@ -467,7 +448,7 @@ fn verify_mysql_typed_row_nulls(r1: &dyn rsql_driver::Row) -> anyhow::Result<()>
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn test_mysql_metadata() -> anyhow::Result<()> {
+async fn test_mysql_metadata() -> Result {
     let image =
         testcontainers::ContainerRequest::from(testcontainers_modules::mysql::Mysql::default());
     let container = image.start().await?;
@@ -490,7 +471,7 @@ async fn test_mysql_metadata() -> anyhow::Result<()> {
     clippy::cognitive_complexity,
     reason = "integration test asserts tables, columns, primary keys, indexes, and foreign keys"
 )]
-async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
+async fn test_schema(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute(
             "CREATE TABLE contacts (id INT PRIMARY KEY, email VARCHAR(20))",
@@ -505,65 +486,45 @@ async fn test_schema(connection: &mut dyn Connection) -> anyhow::Result<()> {
         .await?;
 
     let metadata = connection.metadata().await?;
-    let catalog = metadata
-        .current_catalog()
-        .ok_or_else(|| anyhow::anyhow!("catalog"))?;
-    let schema = catalog
-        .current_schema()
-        .ok_or_else(|| anyhow::anyhow!("schema"))?;
+    let catalog = metadata.current_catalog().ok_or("catalog")?;
+    let schema = catalog.current_schema().ok_or("schema")?;
 
-    let contacts_table = schema
-        .get("contacts")
-        .ok_or_else(|| anyhow::anyhow!("contacts table"))?;
+    let contacts_table = schema.get("contacts").ok_or("contacts table")?;
     assert_eq!(contacts_table.name(), "contacts");
     assert_eq!(contacts_table.columns().len(), 2);
-    let id_column = contacts_table
-        .get_column("id")
-        .ok_or_else(|| anyhow::anyhow!("id column"))?;
+    let id_column = contacts_table.get_column("id").ok_or("id column")?;
     assert_eq!(id_column.name(), "id");
     assert_eq!(id_column.data_type(), "int");
     assert!(id_column.not_null());
     assert_eq!(id_column.default(), None);
-    let email_column = contacts_table
-        .get_column("email")
-        .ok_or_else(|| anyhow::anyhow!("email column"))?;
+    let email_column = contacts_table.get_column("email").ok_or("email column")?;
     assert_eq!(email_column.name(), "email");
     assert_eq!(email_column.data_type(), "varchar(20)");
     assert!(!email_column.not_null());
     assert_eq!(email_column.default(), None);
 
     assert_eq!(contacts_table.indexes().len(), 1);
-    let primary_key_index = contacts_table
-        .get_index("PRIMARY")
-        .ok_or_else(|| anyhow::anyhow!("index"))?;
+    let primary_key_index = contacts_table.get_index("PRIMARY").ok_or("index")?;
     assert_eq!(primary_key_index.name(), "PRIMARY");
     assert_eq!(primary_key_index.columns(), ["id"]);
     assert!(primary_key_index.unique());
 
-    let users_table = schema
-        .get("users")
-        .ok_or_else(|| anyhow::anyhow!("users table"))?;
+    let users_table = schema.get("users").ok_or("users table")?;
     assert_eq!(users_table.name(), "users");
     assert_eq!(users_table.columns().len(), 2);
-    let id_column = users_table
-        .get_column("id")
-        .ok_or_else(|| anyhow::anyhow!("id column"))?;
+    let id_column = users_table.get_column("id").ok_or("id column")?;
     assert_eq!(id_column.name(), "id");
     assert_eq!(id_column.data_type(), "int");
     assert!(id_column.not_null());
     assert_eq!(id_column.default(), None);
-    let email_column = users_table
-        .get_column("email")
-        .ok_or_else(|| anyhow::anyhow!("email column"))?;
+    let email_column = users_table.get_column("email").ok_or("email column")?;
     assert_eq!(email_column.name(), "email");
     assert_eq!(email_column.data_type(), "varchar(20)");
     assert!(!email_column.not_null());
     assert_eq!(email_column.default(), None);
 
     assert_eq!(users_table.indexes().len(), 1);
-    let primary_key_index = users_table
-        .get_index("PRIMARY")
-        .ok_or_else(|| anyhow::anyhow!("index"))?;
+    let primary_key_index = users_table.get_index("PRIMARY").ok_or("index")?;
     assert_eq!(primary_key_index.name(), "PRIMARY");
     assert_eq!(primary_key_index.columns(), ["id"]);
     assert!(primary_key_index.unique());

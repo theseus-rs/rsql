@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_history_enabled() -> anyhow::Result<()> {
+    async fn test_execute_history_enabled() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let configuration = &mut Configuration {
             history: true,
             ..Default::default()
@@ -141,7 +141,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_history_disabled() -> anyhow::Result<()> {
+    async fn test_execute_history_disabled() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
         let configuration = &mut Configuration {
             history: false,
             ..Default::default()
@@ -169,7 +170,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_on() -> anyhow::Result<()> {
+    async fn test_execute_set_on() -> Result<()> {
         let configuration = &mut Configuration {
             history: false,
             ..Default::default()
@@ -192,7 +193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_off() -> anyhow::Result<()> {
+    async fn test_execute_set_off() -> Result<()> {
         let configuration = &mut Configuration {
             history: true,
             ..Default::default()

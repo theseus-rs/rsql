@@ -661,8 +661,10 @@ mod tests {
         Ok(())
     }
 
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
     #[test]
-    fn loads_tls_and_mtls_pem_files() -> anyhow::Result<()> {
+    fn loads_tls_and_mtls_pem_files() -> TestResult {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
         let directory = tempfile::tempdir()?;
@@ -727,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tls_config_edge_cases() -> anyhow::Result<()> {
+    fn test_tls_config_edge_cases() -> TestResult {
         // Native certs (no ssl_ca specified) + no client auth
         let native_cfg = Config::from_url("scylladb://localhost?sslmode=verify-full")?;
         drop(build_tls_config(&native_cfg));
@@ -791,7 +793,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_build_session_and_driver_connect_offline_errors() -> anyhow::Result<()> {
+    async fn test_build_session_and_driver_connect_offline_errors() -> TestResult {
         use rsql_driver::Driver as DynDriverTrait;
 
         let driver = Driver;

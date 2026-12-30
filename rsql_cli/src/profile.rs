@@ -1,6 +1,6 @@
 //! CLI subcommands for managing named connection profiles and OS keystore secrets.
 
-use anyhow::{Result, bail};
+use crate::error::{Error, Result};
 use clap::{Args, Subcommand};
 use inquire::Password;
 use rsql_core::{Configuration, Profile, ProfileStore, SecretStore, parse_duration, redact_url};
@@ -228,7 +228,7 @@ fn handle_show(
     output: &mut dyn Write,
 ) -> Result<()> {
     let Some(profile) = store.get(name)? else {
-        bail!("Profile '{name}' not found");
+        return Err(Error::Message(format!("Profile '{name}' not found")));
     };
     let view = ProfileView::from_profile(name, &profile);
     if json_output {
@@ -295,7 +295,9 @@ fn handle_remove(
 ) -> Result<()> {
     let removed = store.remove(name, keystore)?;
     if !removed {
-        bail!("Profile '{name}' not found in managed profiles");
+        return Err(Error::Message(format!(
+            "Profile '{name}' not found in managed profiles"
+        )));
     }
     if json_output {
         writeln!(
@@ -328,7 +330,10 @@ fn handle_set_secret(
     } else if secret_stdin {
         read_secret_from_stdin()?
     } else if agent_mode {
-        bail!("Cannot prompt interactively for a secret in agent mode; pass --secret-stdin");
+        return Err(Error::Message(
+            "Cannot prompt interactively for a secret in agent mode; pass --secret-stdin"
+                .to_string(),
+        ));
     } else {
         Password::new(&format!("Secret for profile '{name}':"))
             .without_confirmation()
@@ -371,11 +376,17 @@ fn handle_delete_secret(
 }
 
 fn read_secret_from_stdin() -> Result<String> {
+    read_secret_from_reader(&mut io::stdin())
+}
+
+fn read_secret_from_reader(reader: &mut dyn Read) -> Result<String> {
     let mut buffer = String::new();
-    io::stdin().read_to_string(&mut buffer)?;
+    reader.read_to_string(&mut buffer)?;
     let trimmed = buffer.trim_end_matches(['\r', '\n']).to_string();
     if trimmed.is_empty() {
-        bail!("Secret read from stdin was empty");
+        return Err(Error::Message(
+            "Secret read from stdin was empty".to_string(),
+        ));
     }
     Ok(trimmed)
 }
@@ -851,5 +862,16 @@ mod tests {
         )
         .unwrap();
         assert!(rm_txt.contains("Removed profile 'local'"));
+    }
+
+    #[test]
+    fn test_read_secret_from_reader() -> Result<()> {
+        let mut valid = io::Cursor::new(b"s3cr3t\r\n");
+        assert_eq!(read_secret_from_reader(&mut valid)?, "s3cr3t");
+
+        let mut empty = io::Cursor::new(b"\r\n");
+        let err = read_secret_from_reader(&mut empty).expect_err("expected empty secret error");
+        assert_eq!(err.to_string(), "Secret read from stdin was empty");
+        Ok(())
     }
 }

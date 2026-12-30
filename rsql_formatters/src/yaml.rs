@@ -100,7 +100,7 @@ mod test {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn test_format_execute() -> anyhow::Result<()> {
+    async fn test_format_execute() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),
@@ -118,7 +118,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_format_query() -> anyhow::Result<()> {
+    async fn test_format_query() -> Result<()> {
         let options = FormatterOptions {
             color: false,
             elapsed: Duration::from_nanos(9),

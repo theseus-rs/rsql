@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let mut output = Output::default();
         assert_eq!(output.to_string(), "");
         let options = CommandOptions {
@@ -111,7 +111,7 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
-    async fn test_execute_set_clipboard() -> anyhow::Result<()> {
+    async fn test_execute_set_clipboard() -> Result<()> {
         let mut output = Output::default();
         assert_eq!(output.to_string(), "");
         let options = CommandOptions {
@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_file() -> anyhow::Result<()> {
+    async fn test_execute_set_file() -> Result<()> {
         let mut output = Output::default();
         assert_eq!(output.to_string(), "");
         let file = NamedTempFile::new()?;

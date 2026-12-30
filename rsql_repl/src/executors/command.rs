@@ -166,7 +166,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    async fn test_execute(command_identifier: &str) -> anyhow::Result<()> {
+    async fn test_execute(command_identifier: &str) -> Result<()> {
         let mut configuration = Configuration {
             bail_on_error: false,
             command_identifier: command_identifier.to_string(),
@@ -195,17 +195,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_default_command_identifier() -> anyhow::Result<()> {
+    async fn test_execute_default_command_identifier() -> Result<()> {
         test_execute(".").await
     }
 
     #[tokio::test]
-    async fn test_execute_backslash_command_identifier() -> anyhow::Result<()> {
+    async fn test_execute_backslash_command_identifier() -> Result<()> {
         test_execute("\\").await
     }
 
     #[tokio::test]
-    async fn test_execute_multiple_character_command_identifier() -> anyhow::Result<()> {
+    async fn test_execute_multiple_character_command_identifier() -> Result<()> {
         test_execute("!!").await
     }
 

@@ -11,6 +11,8 @@
 pub mod agent;
 /// Application configuration loading, builder, and runtime settings.
 pub mod configuration;
+/// Error types for core configuration, profile, and keystore operations.
+pub mod error;
 /// Operating system keystore abstraction for storing connection profile secrets.
 pub mod keystore;
 /// Named connection profile storage, policy overrides, and URL secret resolution.
@@ -21,6 +23,7 @@ pub use agent::{
     resolve_agent_output_format,
 };
 pub use configuration::{Configuration, ConfigurationBuilder, EchoMode, EditMode, parse_duration};
+pub use error::{Error, Result};
 pub use keystore::{MemoryKeystore, OsKeystore, SecretStore};
 pub use profile::{
     Profile, ProfileStore, SECRET_PLACEHOLDER, extract_url_secret, inject_url_secret, redact_url,

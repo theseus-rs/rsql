@@ -259,7 +259,7 @@ mod tests {
     async fn test_format(
         options: &mut FormatterOptions,
         results: &mut Results<'_>,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String> {
         let theme = Theme::from_style(Style::ascii());
         let output = &mut Output::default();
         options.elapsed = Duration::from_nanos(9);
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_format() -> anyhow::Result<()> {
+    async fn test_execute_format() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             locale: "en".to_string(),
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_no_rows() -> anyhow::Result<()> {
+    async fn test_query_format_no_rows() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             locale: "en".to_string(),
@@ -305,7 +305,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_footer_no_timer() -> anyhow::Result<()> {
+    async fn test_query_format_footer_no_timer() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             footer: true,
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_two_rows_without_color() -> anyhow::Result<()> {
+    async fn test_query_format_two_rows_without_color() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             locale: "en".to_string(),
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_two_rows_with_color() -> anyhow::Result<()> {
+    async fn test_query_format_two_rows_with_color() -> Result<()> {
         let mut options = FormatterOptions {
             color: true,
             locale: "en".to_string(),
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_no_header_and_no_footer() -> anyhow::Result<()> {
+    async fn test_query_format_no_header_and_no_footer() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             footer: false,
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_no_columns() -> anyhow::Result<()> {
+    async fn test_query_format_no_columns() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             locale: "en".to_string(),
@@ -407,7 +407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_align_numbers_and_strings() -> anyhow::Result<()> {
+    async fn test_query_align_numbers_and_strings() -> Result<()> {
         let mut options = FormatterOptions {
             color: false,
             locale: "en".to_string(),
@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_query_format_column_batch_and_mixed_alignment() -> anyhow::Result<()> {
+    async fn test_query_format_column_batch_and_mixed_alignment() -> Result<()> {
         let schema = ResultSchema::from_names(["number", "nullable"]);
         let mut chunk = ColumnChunk::with_capacity(schema, 2);
         chunk.push_cell(0, ValueRef::I64(42));

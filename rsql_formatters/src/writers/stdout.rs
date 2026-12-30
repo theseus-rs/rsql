@@ -29,7 +29,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_writer() -> anyhow::Result<()> {
+    fn test_writer() -> Result<()> {
         let mut writer = StdoutWriter;
         writer.write_all(b"Hello, world!")?;
         writer.flush()?;

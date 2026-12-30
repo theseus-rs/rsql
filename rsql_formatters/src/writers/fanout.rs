@@ -60,7 +60,7 @@ mod tests {
     use crate::writers::MemoryWriter;
 
     #[test]
-    fn test_writer() -> anyhow::Result<()> {
+    fn test_writer() -> Result<()> {
         let data = "foo";
         let memory_writer1 = MemoryWriter::default();
         let memory_writer2 = MemoryWriter::default();

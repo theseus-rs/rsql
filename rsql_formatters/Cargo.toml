@@ -15,7 +15,6 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 colored = { workspace = true }
 csv = { workspace = true, optional = true }

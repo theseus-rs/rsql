@@ -59,11 +59,8 @@ impl ShellCommand for Command {
         let mut results = Results::Query(Box::pin(query_result));
         let formatter_options = &mut configuration.get_formatter_options();
         let result_format = &configuration.results_format;
-        let formatter = options.formatter_manager.get(result_format).ok_or(
-            rsql_formatters::Error::UnknownFormat {
-                format: result_format.clone(),
-            },
-        )?;
+        let formatter =
+            crate::commands::command::get_formatter(options.formatter_manager, result_format)?;
 
         formatter_options.elapsed = start.elapsed();
         formatter
@@ -105,7 +102,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         let mut metadata = Metadata::new();
         let mut catalog = Catalog::new("default", true);
         let mut schema = Schema::new("default", true);
@@ -141,7 +138,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_with_table() -> anyhow::Result<()> {
+    async fn test_execute_with_table() -> Result<()> {
         let mut metadata = Metadata::new();
         let mut catalog = Catalog::new("default", true);
         let mut schema = Schema::new("default", true);

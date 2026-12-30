@@ -64,7 +64,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_argument() -> anyhow::Result<()> {
+    async fn test_execute_no_argument() -> Result<()> {
         let mock_connection = &mut MockConnection::new();
         mock_connection.expect_close().returning(|| Ok(()));
 
@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_argument() -> anyhow::Result<()> {
+    async fn test_execute_argument() -> Result<()> {
         let mock_connection = &mut MockConnection::new();
         mock_connection.expect_close().returning(|| Ok(()));
 

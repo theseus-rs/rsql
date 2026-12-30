@@ -91,7 +91,7 @@ mod tests {
         command_identifier: &str,
         locale: &str,
         command: &str,
-    ) -> anyhow::Result<String> {
+    ) -> Result<String> {
         let mut configuration = Configuration {
             color,
             command_identifier: command_identifier.to_string(),
@@ -122,19 +122,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_postgresql_identifier() -> anyhow::Result<()> {
+    async fn test_execute_postgresql_identifier() -> Result<()> {
         let _ = test_execute(true, "\\", "en", "help").await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_execute_sqlite_identifier() -> anyhow::Result<()> {
+    async fn test_execute_sqlite_identifier() -> Result<()> {
         let _ = test_execute(true, ".", "en", "help").await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_execute_unicode_format_en() -> anyhow::Result<()> {
+    async fn test_execute_unicode_format_en() -> Result<()> {
         let contents = test_execute(false, ".", "en", "help").await?;
         let expected = indoc! {r"
             .footer [on|off]  Enable or disable result footer
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_unicode_format_de() -> anyhow::Result<()> {
+    async fn test_execute_unicode_format_de() -> Result<()> {
         let contents = test_execute(false, ".", "de", "Hilfe").await?;
         let expected = indoc! {r"
             .Fußzeile [ein|aus]  Ergebnisfußzeile aktivieren oder deaktivieren
@@ -156,25 +156,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_rtl() -> anyhow::Result<()> {
+    async fn test_execute_rtl() -> Result<()> {
         let _ = test_execute(false, ".", "ar", "مساعدة").await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_execute_unicode_format_ja() -> anyhow::Result<()> {
+    async fn test_execute_unicode_format_ja() -> Result<()> {
         let _ = test_execute(false, ".", "ja", "ヘルプ").await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_execute_unicode_format_ko() -> anyhow::Result<()> {
+    async fn test_execute_unicode_format_ko() -> Result<()> {
         let _ = test_execute(false, ".", "ko", "도움말").await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_execute_unicode_format_zh() -> anyhow::Result<()> {
+    async fn test_execute_unicode_format_zh() -> Result<()> {
         let _ = test_execute(false, ".", "zh", "帮助").await?;
         Ok(())
     }

@@ -80,7 +80,7 @@ impl Highlighter {
         let mut highlighter = HighlightLines::new(syntax, theme);
         let ranges: Vec<(Style, &str)> = highlighter
             .highlight_line(content, &SYNTAX_SET)
-            .map_err(|error| Error::IoError(error.into()))?;
+            .map_err(|error| Error::IoError(error.to_string()))?;
 
         if color_level.has_16m {
             let mut escaped = as_24_bit_terminal_escaped(&ranges, false);

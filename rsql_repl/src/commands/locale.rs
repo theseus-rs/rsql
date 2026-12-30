@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let mut output = Output::default();
         let configuration = &mut Configuration {
             locale: "en".to_string(),
@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_locale() -> anyhow::Result<()> {
+    async fn test_execute_set_locale() -> Result<()> {
         let configuration = &mut Configuration {
             locale: "en".to_string(),
             ..Default::default()

@@ -47,7 +47,7 @@ impl ShellCommand for Command {
         match executor.execute(contents?.as_str()).await {
             Ok(loop_condition) => Ok(loop_condition),
             Err(error) => {
-                return Err(Error::IoError(error.into()));
+                return Err(Error::IoError(error.to_string()));
             }
         }
     }
@@ -102,7 +102,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_read_file() -> anyhow::Result<()> {
+    async fn test_execute_read_file() -> Result<()> {
         let mut file = NamedTempFile::new()?;
         write!(file, ".locale de")?;
         let path = file.as_ref().to_string_lossy().to_string();
@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_error() -> anyhow::Result<()> {
+    async fn test_execute_error() -> Result<()> {
         let mut file = NamedTempFile::new()?;
         write!(file, ".exit 42")?;
         let path = file.as_ref().to_str().expect("Invalid path");

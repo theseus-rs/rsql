@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(description, "Enable or disable echoing commands");
     }
 
-    async fn test_execute_no_args(echo: EchoMode) -> anyhow::Result<()> {
+    async fn test_execute_no_args(echo: EchoMode) -> Result<()> {
         let mut output = Output::default();
         let configuration = &mut Configuration {
             echo: echo.clone(),
@@ -131,22 +131,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_on() -> anyhow::Result<()> {
+    async fn test_execute_no_args_on() -> Result<()> {
         test_execute_no_args(EchoMode::On).await
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_prompt() -> anyhow::Result<()> {
+    async fn test_execute_no_args_prompt() -> Result<()> {
         test_execute_no_args(EchoMode::Prompt).await
     }
 
     #[tokio::test]
-    async fn test_execute_no_args_off() -> anyhow::Result<()> {
+    async fn test_execute_no_args_off() -> Result<()> {
         test_execute_no_args(EchoMode::Off).await
     }
 
     #[tokio::test]
-    async fn test_execute_set_on() -> anyhow::Result<()> {
+    async fn test_execute_set_on() -> Result<()> {
         let configuration = &mut Configuration {
             echo: EchoMode::Off,
             ..Default::default()
@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_prompt() -> anyhow::Result<()> {
+    async fn test_execute_set_prompt() -> Result<()> {
         let configuration = &mut Configuration {
             echo: EchoMode::Off,
             ..Default::default()
@@ -192,7 +192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_set_off() -> anyhow::Result<()> {
+    async fn test_execute_set_off() -> Result<()> {
         let configuration = &mut Configuration {
             echo: EchoMode::On,
             ..Default::default()

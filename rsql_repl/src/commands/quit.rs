@@ -49,7 +49,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         let mock_connection = &mut MockConnection::new();
         mock_connection.expect_close().returning(|| Ok(()));
 

@@ -28,8 +28,8 @@ pub enum Error {
         command_name: String,
     },
     /// IO error.
-    #[error(transparent)]
-    IoError(anyhow::Error),
+    #[error("{0}")]
+    IoError(String),
     /// A SQL statement exceeded the configured timeout.
     #[error("Query timed out after {timeout:?}")]
     QueryTimeout {
@@ -44,28 +44,28 @@ pub enum Error {
 /// Converts a [`indicatif::style::TemplateError`] into an [`IoError`](Error::IoError).
 impl From<indicatif::style::TemplateError> for Error {
     fn from(error: indicatif::style::TemplateError) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`regex::Error`] into an [`IoError`](Error::IoError).
 impl From<regex::Error> for Error {
     fn from(error: regex::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`std::io::Error`] into an [`IoError`](Error::IoError).
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
 /// Converts a [`sqlparser::parser::ParserError`] into an [`IoError`](Error::IoError).
 impl From<sqlparser::parser::ParserError> for Error {
     fn from(error: sqlparser::parser::ParserError) -> Self {
-        Self::IoError(error.into())
+        Self::IoError(error.to_string())
     }
 }
 
@@ -94,5 +94,13 @@ mod tests {
         let io_error = Error::from(error);
 
         assert_eq!(io_error.to_string(), "test");
+    }
+
+    #[test]
+    fn test_parser_error() {
+        let error = sqlparser::parser::ParserError::ParserError("test".to_string());
+        let io_error = Error::from(error);
+
+        assert_eq!(io_error.to_string(), "sql parser error: test");
     }
 }

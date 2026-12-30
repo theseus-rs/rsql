@@ -169,11 +169,8 @@ impl ShellCommand for Command {
 
         let formatter_options = &mut configuration.get_formatter_options();
         let result_format = &configuration.results_format;
-        let formatter = options.formatter_manager.get(result_format).ok_or(
-            rsql_formatters::Error::UnknownFormat {
-                format: result_format.clone(),
-            },
-        )?;
+        let formatter =
+            crate::commands::command::get_formatter(options.formatter_manager, result_format)?;
 
         // Explicitly set the header to true and the footer to false and restore the values before
         // returning from the function
@@ -256,7 +253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_no_args() -> anyhow::Result<()> {
+    async fn test_execute_no_args() -> Result<()> {
         let options = CommandOptions {
             configuration: &mut Configuration::default(),
             command_manager: &CommandManager::default(),
@@ -274,7 +271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_invalid_table() -> anyhow::Result<()> {
+    async fn test_execute_invalid_table() -> Result<()> {
         let mut metadata = Metadata::default();
         let mut catalog = Catalog::new("default", true);
         let schema = Schema::default();
@@ -302,7 +299,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute() -> anyhow::Result<()> {
+    async fn test_execute() -> Result<()> {
         let configuration = &mut Configuration {
             color: false,
             results_format: "psql".to_string(),
@@ -376,7 +373,7 @@ mod tests {
 
     #[cfg(feature = "format-psql")]
     #[tokio::test]
-    async fn test_execute_view() -> anyhow::Result<()> {
+    async fn test_execute_view() -> Result<()> {
         let configuration = &mut Configuration {
             color: false,
             results_format: "psql".to_string(),

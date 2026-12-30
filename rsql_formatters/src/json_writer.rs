@@ -390,7 +390,7 @@ mod test {
     use serde_json::json;
 
     #[test]
-    fn test_maybe_flush_and_json_string_escaping() -> anyhow::Result<()> {
+    fn test_maybe_flush_and_json_string_escaping() -> Result<()> {
         let mut out = Vec::new();
         let mut buf = vec![b'a'; 16];
         maybe_flush(&mut buf, &mut out)?;
@@ -412,7 +412,8 @@ mod test {
     }
 
     #[test]
-    fn test_write_json_value_ref_all_variants() -> anyhow::Result<()> {
+    fn test_write_json_value_ref_all_variants()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let ts: Timestamp = "2025-06-15T10:20:30Z".parse()?;
         let neg_date = Date::constant(-44, 3, 15);
         let neg_dt = DateTime::constant(-44, 3, 15, 10, 20, 30, 0);
@@ -520,7 +521,7 @@ mod test {
     }
 
     #[test]
-    fn test_write_json_column_cell_primitives_and_bounds() -> anyhow::Result<()> {
+    fn test_write_json_column_cell_primitives_and_bounds() -> Result<()> {
         let nulls = NullBuffer::Bools(&[true, false]);
 
         let null_col = ColumnData::Null { len: 1 };
@@ -580,7 +581,7 @@ mod test {
     }
 
     #[test]
-    fn test_write_json_column_cell_str_bytes_and_fallback() -> anyhow::Result<()> {
+    fn test_write_json_column_cell_str_bytes_and_fallback() -> Result<()> {
         let nulls = NullBuffer::Bools(&[true, false]);
 
         let packed_str = ColumnData::Str(StrColumn::Packed {
