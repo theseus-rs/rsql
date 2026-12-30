@@ -52,6 +52,7 @@ changelog_include = [
     "rsql_driver_sqlite",
     "rsql_driver_sqlserver",
     "rsql_driver_test_utils",
+    "rsql_driver_trino",
     "rsql_driver_tsv",
     "rsql_driver_xml",
     "rsql_driver_xz",

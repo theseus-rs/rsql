@@ -74,6 +74,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | `driver-snowflake`     | Connect to [Snowflake][snowflake] through its SQL API.                                                            | No                 | No                       |
 | `driver-sqlite`        | Query [SQLite][sqlite] databases using SQLx.                                                                      | No                 | No                       |
 | `driver-sqlserver`     | Connect to [SQL Server][sqlserver] using Tiberius.                                                                | No                 | No                       |
+| `driver-trino`         | Connect to [Trino][trino] through its HTTP client protocol.                                                       | No                 | No                       |
 | `driver-tsv`           | Query [TSV][tsv] files.                                                                                           | No                 | Yes                      |
 | `driver-xml`           | Query [XML][xml] files.                                                                                           | No                 | Yes                      |
 | `driver-xz`            | Read [XZ][xz] compressed data.                                                                                    | No                 | Yes                      |
@@ -124,6 +125,7 @@ Default status follows this crate's `default` feature, including feature aliases
 [snowflake]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/snowflake.md
 [sqlite]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/sqlite.md
 [sqlserver]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/sqlserver.md
+[trino]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/trino.md
 [tsv]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/tsv.md
 [xml]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/xml.md
 [xz]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/xz.md

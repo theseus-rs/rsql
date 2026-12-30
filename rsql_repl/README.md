@@ -81,6 +81,7 @@ let exit_code = shell.execute(&args).await?;
 | `driver-snowflake`     | Connect to Snowflake through its SQL API.                                            | No                 |
 | `driver-sqlite`        | Query SQLite databases using SQLx.                                                   | No                 |
 | `driver-sqlserver`     | Connect to SQL Server using Tiberius.                                                | No                 |
+| `driver-trino`         | Connect to Trino through its HTTP client protocol.                                   | No                 |
 | `driver-tsv`           | Query TSV files.                                                                     | No                 |
 | `driver-xml`           | Query XML files.                                                                     | No                 |
 | `driver-xz`            | Read XZ compressed data.                                                             | No                 |
