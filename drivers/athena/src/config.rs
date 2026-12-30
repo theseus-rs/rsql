@@ -1,0 +1,221 @@
+use aws_config::Region;
+use aws_credential_types::Credentials;
+use percent_encoding::percent_decode_str;
+use rsql_driver::{Error, Result};
+use url::{Host, Url};
+
+pub(crate) const DEFAULT_CATALOG: &str = "AwsDataCatalog";
+
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+    pub(crate) credentials: Option<Credentials>,
+    pub(crate) region: Option<Region>,
+    pub(crate) endpoint_url: Option<String>,
+    pub(crate) catalog: String,
+    pub(crate) database: Option<String>,
+    pub(crate) workgroup: Option<String>,
+    pub(crate) output_location: Option<String>,
+}
+
+impl Config {
+    pub(crate) fn from_url(url: &str) -> Result<Self> {
+        let parsed = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
+        if parsed.scheme() != "athena" {
+            return Err(Error::invalid_url(format!(
+                "expected athena URL scheme, found {}",
+                parsed.scheme()
+            )));
+        }
+
+        let username = (!parsed.username().is_empty())
+            .then(|| decode_component(parsed.username(), "access_key_id"))
+            .transpose()?;
+        let password = parsed
+            .password()
+            .map(|value| decode_component(value, "secret_access_key"))
+            .transpose()?;
+        if username.is_some() != password.is_some() {
+            return Err(Error::invalid_url(
+                "Athena access_key_id and secret_access_key must be provided together".to_string(),
+            ));
+        }
+
+        let path = parsed.path().trim_matches('/');
+        if path.contains('/') {
+            return Err(Error::invalid_url(
+                "Athena URL path may contain at most one database name".to_string(),
+            ));
+        }
+        let mut database = (!path.is_empty())
+            .then(|| decode_component(path, "database"))
+            .transpose()?;
+
+        let mut region: Option<String> = None;
+        let mut catalog: Option<String> = None;
+        let mut workgroup: Option<String> = None;
+        let mut output_location: Option<String> = None;
+        let mut session_token: Option<String> = None;
+        let mut http_scheme: Option<String> = None;
+
+        for (name, value) in parsed.query_pairs() {
+            let value = value.into_owned();
+            match name.as_ref() {
+                "region" => set_non_empty_once(&mut region, value, "region")?,
+                "catalog" => set_non_empty_once(&mut catalog, value, "catalog")?,
+                "database" => set_non_empty_once(&mut database, value, "database")?,
+                "workgroup" => set_non_empty_once(&mut workgroup, value, "workgroup")?,
+                "output_location" => {
+                    set_non_empty_once(&mut output_location, value, "output_location")?;
+                }
+                "session_token" => set_non_empty_once(&mut session_token, value, "session_token")?,
+                "scheme" => {
+                    if value != "http" && value != "https" {
+                        return Err(Error::invalid_url(format!(
+                            "unsupported Athena scheme {value}; expected http or https"
+                        )));
+                    }
+                    set_once(&mut http_scheme, value, "scheme")?;
+                }
+                unknown => {
+                    return Err(Error::invalid_url(format!(
+                        "unsupported Athena URL option: {unknown}"
+                    )));
+                }
+            }
+        }
+
+        let credentials = match (username, password) {
+            (Some(access_key), Some(secret_key)) => Some(Credentials::from_keys(
+                access_key,
+                secret_key,
+                session_token,
+            )),
+            _ => None,
+        };
+
+        let endpoint_url = if let Some(scheme) = http_scheme {
+            let host = parsed.host().ok_or_else(|| {
+                Error::invalid_url("Athena URL with scheme requires a host".to_string())
+            })?;
+            let port = parsed
+                .port()
+                .unwrap_or(if scheme == "http" { 80 } else { 443 });
+            Some(format!("{scheme}://{}:{port}", format_host(&host)))
+        } else if let Some(host) = parsed.host() {
+            let port = parsed.port().unwrap_or(443);
+            Some(format!("https://{}:{port}", format_host(&host)))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            credentials,
+            region: region.map(Region::new),
+            endpoint_url,
+            catalog: catalog.unwrap_or_else(|| DEFAULT_CATALOG.to_string()),
+            database,
+            workgroup,
+            output_location,
+        })
+    }
+}
+
+fn format_host(host: &Host<&str>) -> String {
+    match host {
+        Host::Ipv6(address) => format!("[{address}]"),
+        Host::Ipv4(address) => address.to_string(),
+        Host::Domain(domain) => (*domain).to_string(),
+    }
+}
+
+fn set_once(target: &mut Option<String>, value: String, name: &str) -> Result<()> {
+    if target.replace(value).is_some() {
+        return Err(Error::invalid_url(format!(
+            "{name} may only be specified once"
+        )));
+    }
+    Ok(())
+}
+
+fn set_non_empty_once(target: &mut Option<String>, value: String, name: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::invalid_url(format!("{name} must not be empty")));
+    }
+    set_once(target, value, name)
+}
+
+fn decode_component(value: &str, name: &str) -> Result<String> {
+    percent_decode_str(value)
+        .decode_utf8()
+        .map(String::from)
+        .map_err(|error| Error::invalid_url(format!("invalid UTF-8 in Athena {name}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parses_athena_urls() -> Result<()> {
+        let aws = Config::from_url(
+            "athena:///analytics?region=us-east-1&workgroup=wg1&output_location=s3://b/p/",
+        )?;
+        assert!(aws.credentials.is_none());
+        assert_eq!(aws.region.as_ref().map(AsRef::as_ref), Some("us-east-1"));
+        assert_eq!(aws.endpoint_url, None);
+        assert_eq!(aws.catalog, DEFAULT_CATALOG);
+        assert_eq!(aws.database.as_deref(), Some("analytics"));
+        assert_eq!(aws.workgroup.as_deref(), Some("wg1"));
+        assert_eq!(aws.output_location.as_deref(), Some("s3://b/p/"));
+
+        let local = Config::from_url(
+            "athena://ak:sk@127.0.0.1:5000/default?region=us-west-2&scheme=http&catalog=custom&session_token=tok",
+        )?;
+        let creds = local.credentials.expect("missing credentials");
+        assert_eq!(creds.access_key_id(), "ak");
+        assert_eq!(creds.secret_access_key(), "sk");
+        assert_eq!(creds.session_token(), Some("tok"));
+        assert_eq!(local.endpoint_url.as_deref(), Some("http://127.0.0.1:5000"));
+        assert_eq!(local.catalog, "custom");
+
+        let https_host = Config::from_url("athena://[::1]/db?scheme=https")?;
+        assert_eq!(
+            https_host.endpoint_url.as_deref(),
+            Some("https://[::1]:443")
+        );
+
+        let custom_domain =
+            Config::from_url("athena://athena.us-east-1.amazonaws.com?database=d1")?;
+        assert_eq!(
+            custom_domain.endpoint_url.as_deref(),
+            Some("https://athena.us-east-1.amazonaws.com:443")
+        );
+        assert_eq!(custom_domain.database.as_deref(), Some("d1"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_invalid_urls() {
+        for url in [
+            "not a url",
+            "http://localhost/db",
+            "athena://onlyuser@localhost",
+            "athena://:onlypass@localhost",
+            "athena://localhost/db1/db2",
+            "athena:///db?scheme=http",
+            "athena://localhost?scheme=ftp",
+            "athena://localhost?scheme=http&scheme=https",
+            "athena://localhost?region=",
+            "athena://localhost?catalog=",
+            "athena://localhost?database=",
+            "athena://localhost/db1?database=db2",
+            "athena://localhost?workgroup=",
+            "athena://localhost?output_location=",
+            "athena://localhost?session_token=",
+            "athena://localhost?unknown=1",
+            "athena:///%FF",
+        ] {
+            assert!(Config::from_url(url).is_err(), "expected error for {url}");
+        }
+    }
+}

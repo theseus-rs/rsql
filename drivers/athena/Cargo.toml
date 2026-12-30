@@ -1,0 +1,40 @@
+[package]
+authors.workspace = true
+categories = ["database"]
+description = "rsql Amazon Athena driver"
+edition.workspace = true
+keywords = ["athena", "aws", "database", "rsql", "sql"]
+license.workspace = true
+name = "rsql_driver_athena"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sdk-athena = { workspace = true }
+file_type = { workspace = true }
+jiff = { workspace = true }
+percent-encoding = { workspace = true }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
+rust_decimal = { workspace = true }
+sqlparser = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json", "rustls"] }
+serde_json = { workspace = true }
+testcontainers = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid = { workspace = true }
+wiremock = { workspace = true }
+
+[package.metadata.docs.rs]
+features = []
+targets = ["x86_64-unknown-linux-gnu"]

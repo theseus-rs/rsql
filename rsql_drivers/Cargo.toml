@@ -19,6 +19,7 @@ workspace = true
 file_type = { workspace = true }
 rsql_driver = { path = "../rsql_driver", version = "0.21.0", features = ["full"] }
 rsql_driver_arrow = { path = "../drivers/arrow", optional = true, version = "0.21.0" }
+rsql_driver_athena = { path = "../drivers/athena", optional = true, version = "0.21.0" }
 rsql_driver_avro = { path = "../drivers/avro", optional = true, version = "0.21.0" }
 rsql_driver_brotli = { path = "../drivers/brotli", optional = true, version = "0.21.0" }
 rsql_driver_bzip2 = { path = "../drivers/bzip2", optional = true, version = "0.21.0" }
@@ -85,6 +86,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 [features]
 all = [
     "driver-arrow",
+    "driver-athena",
     "driver-avro",
     "driver-brotli",
     "driver-bzip2",
@@ -130,6 +132,7 @@ all = [
 ]
 all-wasm = [
     "driver-arrow",
+    # "driver-athena",
     "driver-avro",
     "driver-brotli",
     "driver-bzip2",
@@ -174,6 +177,7 @@ all-wasm = [
 ]
 default = []
 driver-arrow = ["dep:rsql_driver_arrow"]
+driver-athena = ["dep:rsql_driver_athena"]
 driver-avro = ["dep:rsql_driver_avro"]
 driver-brotli = ["dep:rsql_driver_brotli"]
 driver-bzip2 = ["dep:rsql_driver_bzip2"]

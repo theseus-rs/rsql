@@ -84,6 +84,8 @@ mod tests {
         let drivers: Vec<&str> = vec![
             #[cfg(feature = "driver-arrow")]
             "arrow",
+            #[cfg(feature = "driver-athena")]
+            "athena",
             #[cfg(feature = "driver-avro")]
             "avro",
             #[cfg(feature = "driver-brotli")]
