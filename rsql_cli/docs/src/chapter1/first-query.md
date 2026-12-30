@@ -36,6 +36,15 @@ The examples below show how to run a simple query against each supported databas
 format. Replace placeholders (such as `<user>`, `<host>`, and `<database>`) with your actual
 connection details.
 
+## Amazon Athena
+
+```shell
+# AWS Athena using the AWS SDK credential chain
+rsql --url "athena:///my_database?region=us-east-1&output_location=s3://my-bucket/athena-results/" -- "SELECT 1;"
+# Local Moto emulator
+rsql --url "athena://test:test@127.0.0.1:5000/default?region=us-east-1&scheme=http&output_location=s3://test-bucket/results/" -- "SELECT 1;"
+```
+
 ## Cassandra
 
 ```shell

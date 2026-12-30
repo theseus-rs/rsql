@@ -12,6 +12,7 @@ changelog_include = [
     "rsql_core",
     "rsql_driver",
     "rsql_driver_arrow",
+    "rsql_driver_athena",
     "rsql_driver_avro",
     "rsql_driver_brotli",
     "rsql_driver_bzip2",

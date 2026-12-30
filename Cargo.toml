@@ -40,6 +40,7 @@ async-trait = "0.1.95"
 axoupdater = "0.10.3"
 aws-credential-types = { version = "1.4.0", features = ["hardcoded-credentials"] }
 aws-config = { version = "1.15.0", features = ["behavior-version-latest"] }
+aws-sdk-athena = { version = "1.140.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-dynamodb = { version = "1.145.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1.167.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 base64 = "0.23.1"

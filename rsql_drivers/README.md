@@ -36,6 +36,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | `all`                  | Enable every driver; select a TLS backend separately.                                                             | No                 | N/A                      |
 | `all-wasm`             | Enable the driver subset for WebAssembly; see the WASM build limits below.                                        | No                 | N/A                      |
 | `driver-arrow`         | Query [Arrow IPC][arrow] files.                                                                                   | No                 | Yes                      |
+| `driver-athena`        | Connect to [Amazon Athena][athena] using the AWS SDK for Rust.                                                    | No                 | No                       |
 | `driver-avro`          | Query [Avro][avro] files.                                                                                         | No                 | Yes                      |
 | `driver-brotli`        | Read [Brotli][brotli] compressed data.                                                                            | No                 | Yes                      |
 | `driver-bzip2`         | Read [Bzip2][bzip2] compressed data.                                                                              | No                 | Yes                      |
@@ -86,6 +87,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | `tokio`                | Enable the optional Tokio dependency with filesystem support; registers no drivers.                               | No                 | N/A                      |
 
 [arrow]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/arrow.md
+[athena]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/athena.md
 [avro]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/avro.md
 [brotli]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/brotli.md
 [bzip2]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/bzip2.md

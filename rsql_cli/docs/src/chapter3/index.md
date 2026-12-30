@@ -23,6 +23,7 @@ drivers delegate to a detected format driver. Their pages describe which options
 
 | Driver        | Guide                                     |
 |---------------|-------------------------------------------|
+| `athena`      | [Amazon Athena](athena.md)                |
 | `cassandra`   | [Cassandra](cassandra.md)                 |
 | `clickhouse`  | [ClickHouse](clickhouse.md)               |
 | `cockroachdb` | [CockroachDB](cockroachdb.md)             |

@@ -90,6 +90,7 @@ rsql --url "parquet://data.parquet" -- "SELECT column1, COUNT(*) FROM data GROUP
 
 ### Databases
 
+- **Amazon Athena** (`athena://`)
 - **Apache Cassandra** (`cassandra://`)
 - **ClickHouse** (`clickhouse://`)
 - **CockroachDB** (`cockroachdb://`)
@@ -274,7 +275,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 
 | Feature               | Description                                                                                                                                                                                                                                                  |
 |-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Data Sources          | Arrow, Avro, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
+| Data Sources          | Arrow, Athena, Avro, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
 | Compression           | Brotli, Bzip2, Gzip, LZ4, XZ, Zstd                                                                                                                                                                                                                           |
 | Syntax Highlighting   | ✅ Full SQL syntax highlighting                                                                                                                                                                                                                               |
 | Result Highlighting   | ✅ Color output for better readability                                                                                                                                                                                                                        |
@@ -293,6 +294,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 | Driver             | URL                                                                                                                                                                                                                                                                        |
 |--------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | arrow (polars)     | `arrow://<file>`                                                                                                                                                                                                                                                           |
+| athena             | `athena://[<access_key_id>:<secret_access_key>@][<host>[:<port>]][/<database>][?region=<region>][&catalog=<catalog>][&workgroup=<workgroup>][&output_location=<s3://...>][&session_token=<token>][&scheme=<http\|https>]`                                                   |
 | avro (polars)      | `avro://<file>`                                                                                                                                                                                                                                                            |
 | brotli¹            | `brotli://<file>`                                                                                                                                                                                                                                                          |
 | bzip2¹             | `bzip2://<file>`                                                                                                                                                                                                                                                           |

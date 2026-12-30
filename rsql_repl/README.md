@@ -43,6 +43,7 @@ let exit_code = shell.execute(&args).await?;
 | `all-drivers`          | Enable every database, file, compression, and remote-data driver.                    | No                 |
 | `all-formats`          | Enable every output format.                                                          | No                 |
 | `driver-arrow`         | Query Arrow IPC files.                                                               | No                 |
+| `driver-athena`        | Connect to Amazon Athena using the AWS SDK for Rust.                                 | No                 |
 | `driver-avro`          | Query Avro files.                                                                    | No                 |
 | `driver-brotli`        | Read Brotli compressed data.                                                         | No                 |
 | `driver-bzip2`         | Read Bzip2 compressed data.                                                          | No                 |
