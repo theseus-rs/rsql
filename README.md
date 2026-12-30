@@ -90,6 +90,7 @@ rsql --url "parquet://data.parquet" -- "SELECT column1, COUNT(*) FROM data GROUP
 
 ### Databases
 
+- **Apache Cassandra** (`cassandra://`)
 - **ClickHouse** (`clickhouse://`)
 - **CockroachDB** (`cockroachdb://`)
 - **CrateDB** (`cratedb://`)
@@ -272,7 +273,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 
 | Feature               | Description                                                                                                                                                                                                                                                  |
 |-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Data Sources          | Arrow, Avro, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, TSV, XML, YAML |
+| Data Sources          | Arrow, Avro, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, TSV, XML, YAML |
 | Compression           | Brotli, Bzip2, Gzip, LZ4, XZ, Zstd                                                                                                                                                                                                                           |
 | Syntax Highlighting   | ✅ Full SQL syntax highlighting                                                                                                                                                                                                                               |
 | Result Highlighting   | ✅ Color output for better readability                                                                                                                                                                                                                        |
@@ -294,6 +295,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 | avro (polars)      | `avro://<file>`                                                                                                                                                                                                                                                            |
 | brotli¹            | `brotli://<file>`                                                                                                                                                                                                                                                          |
 | bzip2¹             | `bzip2://<file>`                                                                                                                                                                                                                                                           |
+| cassandra          | `cassandra://[<user>:<password>@]<host>[:<port>]/[<keyspace>][?node=<host>[:<port>]][&datacenter=<dc>][&sslmode=<disable\|verify-full>][&ssl_ca=<pem-file>][&ssl_cert=<pem-file>&ssl_key=<pem-file>]`                                                                     |
 | clickhouse         | `clickhouse://[<user>[:<password>]@][<host>[:<port>]][/<database>][?access_token=<token>][&scheme=<http\|https>]`                                                                                                                                                          |
 | cockroachdb (sqlx) | `cockroachdb://<user>[:<password>]@<host>[:<port>]/<database>`                                                                                                                                                                                                             |
 | cratedb (sqlx)     | `cratedb://<user>[:<password>]@<host>[:<port>]/<database>`                                                                                                                                                                                                                 |

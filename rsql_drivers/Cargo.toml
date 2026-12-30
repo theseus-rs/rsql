@@ -22,6 +22,7 @@ rsql_driver_arrow = { path = "../drivers/arrow", optional = true, version = "0.2
 rsql_driver_avro = { path = "../drivers/avro", optional = true, version = "0.21.0" }
 rsql_driver_brotli = { path = "../drivers/brotli", optional = true, version = "0.21.0" }
 rsql_driver_bzip2 = { path = "../drivers/bzip2", optional = true, version = "0.21.0" }
+rsql_driver_cassandra = { path = "../drivers/cassandra", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_clickhouse = { path = "../drivers/clickhouse", optional = true, version = "0.21.0" }
 rsql_driver_cockroachdb = { path = "../drivers/cockroachdb", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_cratedb = { path = "../drivers/cratedb", default-features = false, optional = true, version = "0.21.0" }
@@ -87,6 +88,7 @@ all = [
     "driver-avro",
     "driver-brotli",
     "driver-bzip2",
+    "driver-cassandra",
     "driver-clickhouse",
     "driver-cockroachdb",
     "driver-cratedb",
@@ -131,6 +133,7 @@ all-wasm = [
     "driver-avro",
     "driver-brotli",
     "driver-bzip2",
+    # "driver-cassandra",
     # "driver-cockroachdb",
     # "driver-cratedb",
     "driver-csv",
@@ -174,6 +177,7 @@ driver-arrow = ["dep:rsql_driver_arrow"]
 driver-avro = ["dep:rsql_driver_avro"]
 driver-brotli = ["dep:rsql_driver_brotli"]
 driver-bzip2 = ["dep:rsql_driver_bzip2"]
+driver-cassandra = ["dep:rsql_driver_cassandra"]
 driver-clickhouse = ["dep:rsql_driver_clickhouse"]
 driver-cockroachdb = ["dep:rsql_driver_cockroachdb"]
 driver-cratedb = ["dep:rsql_driver_cratedb"]
@@ -213,6 +217,7 @@ driver-xz = ["dep:rsql_driver_xz"]
 driver-yaml = ["dep:rsql_driver_yaml"]
 driver-zstd = ["dep:rsql_driver_zstd"]
 tls-native-tls = [
+    "rsql_driver_cassandra?/tls-native-tls",
     "rsql_driver_cockroachdb?/tls-native-tls",
     "rsql_driver_cratedb?/tls-native-tls",
     "rsql_driver_h2?/tls-native-tls",
@@ -228,6 +233,7 @@ tls-native-tls = [
 ]
 tls-rustls = ["tls-rustls-ring"]
 tls-rustls-aws-lc-rs = [
+    "rsql_driver_cassandra?/tls-rustls-aws-lc-rs",
     "rsql_driver_cockroachdb?/tls-rustls-aws-lc-rs",
     "rsql_driver_cratedb?/tls-rustls-aws-lc-rs",
     "rsql_driver_h2?/tls-rustls-aws-lc-rs",
@@ -242,6 +248,7 @@ tls-rustls-aws-lc-rs = [
     "rsql_driver_sqlite?/tls-rustls-aws-lc-rs",
 ]
 tls-rustls-ring = [
+    "rsql_driver_cassandra?/tls-rustls-ring",
     "rsql_driver_cockroachdb?/tls-rustls-ring",
     "rsql_driver_cratedb?/tls-rustls-ring",
     "rsql_driver_h2?/tls-rustls-ring",

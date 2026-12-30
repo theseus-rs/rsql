@@ -46,6 +46,7 @@ let exit_code = shell.execute(&args).await?;
 | `driver-avro`          | Query Avro files.                                                                    | No                 |
 | `driver-brotli`        | Read Brotli compressed data.                                                         | No                 |
 | `driver-bzip2`         | Read Bzip2 compressed data.                                                          | No                 |
+| `driver-cassandra`     | Connect to Apache Cassandra using native CQL.                                        | No                 |
 | `driver-clickhouse`    | Connect to ClickHouse through its HTTP interface.                                    | No                 |
 | `driver-cockroachdb`   | Connect to CockroachDB through the PostgreSQL protocol.                              | No                 |
 | `driver-cratedb`       | Connect to CrateDB through the PostgreSQL protocol.                                  | No                 |

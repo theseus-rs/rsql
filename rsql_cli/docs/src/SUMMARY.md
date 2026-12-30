@@ -52,6 +52,7 @@
     - [Avro](chapter3/avro.md)
     - [Brotli](chapter3/brotli.md)
     - [Bzip2](chapter3/bzip2.md)
+    - [Cassandra](chapter3/cassandra.md)
     - [ClickHouse](chapter3/clickhouse.md)
     - [CockroachDB](chapter3/cockroachdb.md)
     - [CrateDB](chapter3/cratedb.md)
