@@ -45,6 +45,7 @@ let exit_code = shell.execute(&args).await?;
 | `driver-arrow`         | Query Arrow IPC files.                                                               | No                 |
 | `driver-athena`        | Connect to Amazon Athena using the AWS SDK for Rust.                                 | No                 |
 | `driver-avro`          | Query Avro files.                                                                    | No                 |
+| `driver-bigquery`      | Connect to Google BigQuery through the BigQuery REST API v2.                         | No                 |
 | `driver-brotli`        | Read Brotli compressed data.                                                         | No                 |
 | `driver-bzip2`         | Read Bzip2 compressed data.                                                          | No                 |
 | `driver-cassandra`     | Connect to Apache Cassandra using native CQL.                                        | No                 |

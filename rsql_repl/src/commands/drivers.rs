@@ -88,6 +88,8 @@ mod tests {
             "athena",
             #[cfg(feature = "driver-avro")]
             "avro",
+            #[cfg(feature = "driver-bigquery")]
+            "bigquery",
             #[cfg(feature = "driver-brotli")]
             "brotli",
             #[cfg(feature = "driver-bzip2")]

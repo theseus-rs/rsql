@@ -98,6 +98,8 @@ impl DriverManager {
         Self::add(Arc::new(rsql_driver_athena::Driver))?;
         #[cfg(feature = "driver-avro")]
         Self::add(Arc::new(rsql_driver_avro::Driver))?;
+        #[cfg(feature = "driver-bigquery")]
+        Self::add(Arc::new(rsql_driver_bigquery::Driver))?;
         #[cfg(feature = "driver-brotli")]
         Self::add(Arc::new(rsql_driver_brotli::Driver))?;
         #[cfg(feature = "driver-bzip2")]
@@ -242,6 +244,8 @@ mod tests {
         #[cfg(feature = "driver-athena")]
         let driver_count = driver_count + 1;
         #[cfg(feature = "driver-avro")]
+        let driver_count = driver_count + 1;
+        #[cfg(feature = "driver-bigquery")]
         let driver_count = driver_count + 1;
         #[cfg(feature = "driver-brotli")]
         let driver_count = driver_count + 1;

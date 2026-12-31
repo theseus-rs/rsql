@@ -21,6 +21,7 @@ rsql_driver = { path = "../rsql_driver", version = "0.21.0", features = ["full"]
 rsql_driver_arrow = { path = "../drivers/arrow", optional = true, version = "0.21.0" }
 rsql_driver_athena = { path = "../drivers/athena", optional = true, version = "0.21.0" }
 rsql_driver_avro = { path = "../drivers/avro", optional = true, version = "0.21.0" }
+rsql_driver_bigquery = { path = "../drivers/bigquery", optional = true, version = "0.21.0" }
 rsql_driver_brotli = { path = "../drivers/brotli", optional = true, version = "0.21.0" }
 rsql_driver_bzip2 = { path = "../drivers/bzip2", optional = true, version = "0.21.0" }
 rsql_driver_cassandra = { path = "../drivers/cassandra", default-features = false, optional = true, version = "0.21.0" }
@@ -89,6 +90,7 @@ all = [
     "driver-arrow",
     "driver-athena",
     "driver-avro",
+    "driver-bigquery",
     "driver-brotli",
     "driver-bzip2",
     "driver-cassandra",
@@ -136,6 +138,7 @@ all-wasm = [
     "driver-arrow",
     # "driver-athena",
     "driver-avro",
+    # "driver-bigquery",
     "driver-brotli",
     "driver-bzip2",
     # "driver-cassandra",
@@ -182,6 +185,7 @@ default = []
 driver-arrow = ["dep:rsql_driver_arrow"]
 driver-athena = ["dep:rsql_driver_athena"]
 driver-avro = ["dep:rsql_driver_avro"]
+driver-bigquery = ["dep:rsql_driver_bigquery"]
 driver-brotli = ["dep:rsql_driver_brotli"]
 driver-bzip2 = ["dep:rsql_driver_bzip2"]
 driver-cassandra = ["dep:rsql_driver_cassandra"]

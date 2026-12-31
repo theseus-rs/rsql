@@ -97,6 +97,7 @@ rsql --url "parquet://data.parquet" -- "SELECT column1, COUNT(*) FROM data GROUP
 - **CrateDB** (`cratedb://`)
 - **DuckDB** (`duckdb://`) - High-performance analytics
 - **DynamoDB** (`dynamodb://`)
+- **Google BigQuery** (`bigquery://`)
 - **H2** (`h2://`)
 - **JDBC** (`jdbc:<subprotocol>:<database>`) - JDBC drivers running in [Ristretto](https://github.com/theseus-rs/ristretto)
 - **MySQL** / **MariaDB** (`mysql://` / `mariadb://`)
@@ -275,7 +276,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 
 | Feature               | Description                                                                                                                                                                                                                                                  |
 |-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Data Sources          | Arrow, Athena, Avro, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
+| Data Sources          | Arrow, Athena, Avro, BigQuery, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
 | Compression           | Brotli, Bzip2, Gzip, LZ4, XZ, Zstd                                                                                                                                                                                                                           |
 | Syntax Highlighting   | ✅ Full SQL syntax highlighting                                                                                                                                                                                                                               |
 | Result Highlighting   | ✅ Color output for better readability                                                                                                                                                                                                                        |
@@ -296,6 +297,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 | arrow (polars)     | `arrow://<file>`                                                                                                                                                                                                                                                           |
 | athena             | `athena://[<access_key_id>:<secret_access_key>@][<host>[:<port>]][/<database>][?region=<region>][&catalog=<catalog>][&workgroup=<workgroup>][&output_location=<s3://...>][&session_token=<token>][&scheme=<http\|https>]`                                                   |
 | avro (polars)      | `avro://<file>`                                                                                                                                                                                                                                                            |
+| bigquery           | `bigquery://[<host>[:<port>]]/<project>[/<dataset>][?credentials_file=<path>][&access_token=<token>][&location=<location>][&scheme=<http\|https>][&timeout_ms=<ms>]`                                                                                                       |
 | brotli¹            | `brotli://<file>`                                                                                                                                                                                                                                                          |
 | bzip2¹             | `bzip2://<file>`                                                                                                                                                                                                                                                           |
 | cassandra          | `cassandra://[<user>:<password>@]<host>[:<port>]/[<keyspace>][?node=<host>[:<port>]][&datacenter=<dc>][&sslmode=<disable\|verify-full>][&ssl_ca=<pem-file>][&ssl_cert=<pem-file>&ssl_key=<pem-file>]`                                                                     |

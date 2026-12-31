@@ -51,6 +51,7 @@
     - [Amazon Redshift](chapter3/redshift.md)
     - [Arrow IPC](chapter3/arrow.md)
     - [Avro](chapter3/avro.md)
+    - [BigQuery](chapter3/bigquery.md)
     - [Brotli](chapter3/brotli.md)
     - [Bzip2](chapter3/bzip2.md)
     - [Cassandra](chapter3/cassandra.md)

@@ -38,6 +38,7 @@ Default status follows this crate's `default` feature, including feature aliases
 | `driver-arrow`         | Query [Arrow IPC][arrow] files.                                                                                   | No                 | Yes                      |
 | `driver-athena`        | Connect to [Amazon Athena][athena] using the AWS SDK for Rust.                                                    | No                 | No                       |
 | `driver-avro`          | Query [Avro][avro] files.                                                                                         | No                 | Yes                      |
+| `driver-bigquery`      | Connect to [Google BigQuery][bigquery] through the BigQuery REST API v2.                                          | No                 | No                       |
 | `driver-brotli`        | Read [Brotli][brotli] compressed data.                                                                            | No                 | Yes                      |
 | `driver-bzip2`         | Read [Bzip2][bzip2] compressed data.                                                                              | No                 | Yes                      |
 | `driver-cassandra`     | Connect to [Apache Cassandra][cassandra] using native CQL.                                                        | No                 | No                       |
@@ -89,6 +90,7 @@ Default status follows this crate's `default` feature, including feature aliases
 [arrow]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/arrow.md
 [athena]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/athena.md
 [avro]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/avro.md
+[bigquery]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/bigquery.md
 [brotli]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/brotli.md
 [bzip2]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/bzip2.md
 [cassandra]: https://github.com/theseus-rs/rsql/blob/main/rsql_cli/docs/src/chapter3/cassandra.md

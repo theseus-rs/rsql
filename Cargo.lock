@@ -9302,6 +9302,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsql_driver_bigquery"
+version = "0.21.0"
+dependencies = [
+ "base64 0.23.1",
+ "file_type",
+ "indexmap 2.15.0",
+ "jiff 1.1.1",
+ "jwt-simple",
+ "percent-encoding",
+ "reqwest 0.13.6",
+ "rsql_driver",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlparser 0.64.0",
+ "tempfile",
+ "testcontainers",
+ "tokio",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "rsql_driver_brotli"
 version = "0.21.0"
 dependencies = [
@@ -10016,6 +10040,7 @@ dependencies = [
  "rsql_driver_arrow",
  "rsql_driver_athena",
  "rsql_driver_avro",
+ "rsql_driver_bigquery",
  "rsql_driver_brotli",
  "rsql_driver_bzip2",
  "rsql_driver_cassandra",
