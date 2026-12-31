@@ -9423,6 +9423,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsql_driver_databricks"
+version = "0.21.0"
+dependencies = [
+ "base64 0.23.1",
+ "file_type",
+ "indexmap 2.15.0",
+ "jiff 1.1.1",
+ "percent-encoding",
+ "reqwest 0.13.6",
+ "rsql_driver",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlparser 0.64.0",
+ "testcontainers",
+ "tokio",
+ "url",
+ "uuid",
+ "wiremock",
+]
+
+[[package]]
 name = "rsql_driver_delimited"
 version = "0.21.0"
 dependencies = [
@@ -10048,6 +10070,7 @@ dependencies = [
  "rsql_driver_cockroachdb",
  "rsql_driver_cratedb",
  "rsql_driver_csv",
+ "rsql_driver_databricks",
  "rsql_driver_delimited",
  "rsql_driver_duckdb",
  "rsql_driver_dynamodb",

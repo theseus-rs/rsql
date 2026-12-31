@@ -1,0 +1,47 @@
+[package]
+authors.workspace = true
+categories = ["database"]
+description = "rsql Databricks SQL driver"
+edition.workspace = true
+keywords = ["database", "databricks", "rsql", "spark", "sql"]
+license.workspace = true
+name = "rsql_driver_databricks"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+file_type = { workspace = true }
+indexmap = { workspace = true }
+jiff = { workspace = true }
+percent-encoding = { workspace = true }
+reqwest = { workspace = true, features = [
+    "charset",
+    "gzip",
+    "http2",
+    "json",
+    "query",
+    "rustls",
+    "system-proxy",
+] }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+sqlparser = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+url = { workspace = true }
+
+[dev-dependencies]
+testcontainers = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid = { workspace = true }
+wiremock = { workspace = true }
+
+[package.metadata.docs.rs]
+features = []
+targets = ["x86_64-unknown-linux-gnu"]

@@ -29,6 +29,7 @@ rsql_driver_clickhouse = { path = "../drivers/clickhouse", optional = true, vers
 rsql_driver_cockroachdb = { path = "../drivers/cockroachdb", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_cratedb = { path = "../drivers/cratedb", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_csv = { path = "../drivers/csv", optional = true, version = "0.21.0" }
+rsql_driver_databricks = { path = "../drivers/databricks", optional = true, version = "0.21.0" }
 rsql_driver_delimited = { path = "../drivers/delimited", optional = true, version = "0.21.0" }
 rsql_driver_duckdb = { path = "../drivers/duckdb", optional = true, version = "0.21.0" }
 rsql_driver_dynamodb = { path = "../drivers/dynamodb", optional = true, version = "0.21.0" }
@@ -98,6 +99,7 @@ all = [
     "driver-cockroachdb",
     "driver-cratedb",
     "driver-csv",
+    "driver-databricks",
     "driver-delimited",
     "driver-duckdb",
     "driver-dynamodb",
@@ -145,6 +147,7 @@ all-wasm = [
     # "driver-cockroachdb",
     # "driver-cratedb",
     "driver-csv",
+    # "driver-databricks",
     "driver-delimited",
     # "driver-duckdb",
     # "driver-dynamodb",
@@ -193,6 +196,7 @@ driver-clickhouse = ["dep:rsql_driver_clickhouse"]
 driver-cockroachdb = ["dep:rsql_driver_cockroachdb"]
 driver-cratedb = ["dep:rsql_driver_cratedb"]
 driver-csv = ["dep:rsql_driver_csv"]
+driver-databricks = ["dep:rsql_driver_databricks"]
 driver-delimited = ["dep:rsql_driver_delimited"]
 driver-duckdb = ["dep:rsql_driver_duckdb"]
 driver-dynamodb = ["dep:rsql_driver_dynamodb"]

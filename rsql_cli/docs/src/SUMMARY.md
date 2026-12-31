@@ -59,6 +59,7 @@
     - [CockroachDB](chapter3/cockroachdb.md)
     - [CrateDB](chapter3/cratedb.md)
     - [CSV](chapter3/csv.md)
+    - [Databricks](chapter3/databricks.md)
     - [Delimited text](chapter3/delimited.md)
     - [DuckDB](chapter3/duckdb.md)
     - [DynamoDB](chapter3/dynamodb.md)

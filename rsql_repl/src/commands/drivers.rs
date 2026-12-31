@@ -104,6 +104,8 @@ mod tests {
             "cratedb",
             #[cfg(feature = "driver-csv")]
             "csv",
+            #[cfg(feature = "driver-databricks")]
+            "databricks",
             #[cfg(feature = "driver-delimited")]
             "delimited",
             #[cfg(feature = "driver-duckdb")]

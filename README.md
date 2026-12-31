@@ -95,6 +95,7 @@ rsql --url "parquet://data.parquet" -- "SELECT column1, COUNT(*) FROM data GROUP
 - **ClickHouse** (`clickhouse://`)
 - **CockroachDB** (`cockroachdb://`)
 - **CrateDB** (`cratedb://`)
+- **Databricks** (`databricks://`)
 - **DuckDB** (`duckdb://`) - High-performance analytics
 - **DynamoDB** (`dynamodb://`)
 - **Google BigQuery** (`bigquery://`)
@@ -276,7 +277,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 
 | Feature               | Description                                                                                                                                                                                                                                                  |
 |-----------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Data Sources          | Arrow, Athena, Avro, BigQuery, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
+| Data Sources          | Arrow, Athena, Avro, BigQuery, Cassandra, ClickHouse, CockroachDB, CrateDB, CSV, Databricks, Delimited, DuckDB, DynamoDB, Excel, File, FlightSQL, FWF, H2, HTTP, HTTPS, JDBC, JSON, JSONL, MariaDB, MySQL, ODS, ORC, Parquet, PostgreSQL, Redshift, S3, ScyllaDB, Snowflake, SQLite3, SQL Server, Trino, TSV, XML, YAML |
 | Compression           | Brotli, Bzip2, Gzip, LZ4, XZ, Zstd                                                                                                                                                                                                                           |
 | Syntax Highlighting   | ✅ Full SQL syntax highlighting                                                                                                                                                                                                                               |
 | Result Highlighting   | ✅ Color output for better readability                                                                                                                                                                                                                        |
@@ -305,6 +306,7 @@ To use `rsql` drivers programmatically from Rust, see the runnable example in
 | cockroachdb (sqlx) | `cockroachdb://<user>[:<password>]@<host>[:<port>]/<database>`                                                                                                                                                                                                             |
 | cratedb (sqlx)     | `cratedb://<user>[:<password>]@<host>[:<port>]/<database>`                                                                                                                                                                                                                 |
 | csv (polars)       | `csv://<file>[?has_header=<true\|false>][&quote=<char>][&skip_rows=<n>]`                                                                                                                                                                                                   |
+| databricks         | `databricks://[:<token>@]<host>[:<port>][/<catalog>[/<schema>]]?warehouse_id=<id>[&token=<token>][&http_path=<path>][&scheme=<http\|https>][&wait_timeout=<secs>]`                                                                                                         |
 | delimited (polars) | `delimited://<file>[?separator=<char>][&has_header=<true\|false>][&quote=<char>][&skip_rows=<n>]`                                                                                                                                                                          |
 | duckdb             | `duckdb://[<file>]`                                                                                                                                                                                                                                                        |
 | dynamodb           | `dynamodb://[<access_key_id>:<secret_access_key>@][<host>[:<port>]][?region=<region>][&session_token=<token>][&scheme=<http\|https>]`                                                                                                                                      |
