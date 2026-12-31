@@ -18,25 +18,34 @@ base64 = { workspace = true }
 file_type = { workspace = true }
 jiff = { workspace = true }
 jwt-simple = { workspace = true, default-features = false, features = ["pure-rust"] }
-reqwest = { workspace = true, features = [
+percent-encoding = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = [
     "charset",
     "gzip",
     "http2",
     "json",
     "query",
-    "rustls",
     "system-proxy",
 ] }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rust_decimal = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
 sqlparser = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs", "rt", "time"] }
 url = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rustls = { workspace = true, features = ["ring"], optional = true }
+
 [dev-dependencies]
-rust_decimal = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 wiremock = { workspace = true }
+
+[features]
+default = ["tls-native-tls"]
+tls-native-tls = ["reqwest/native-tls"]
+tls-rustls-aws-lc-rs = ["reqwest/rustls"]
+tls-rustls-ring = ["dep:rustls", "reqwest/rustls-no-provider"]

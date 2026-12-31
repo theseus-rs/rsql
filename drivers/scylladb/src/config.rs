@@ -1,7 +1,7 @@
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
 use std::path::PathBuf;
-use url::Url;
+use url::{Host, Url};
 
 const DEFAULT_PORT: u16 = 9042;
 
@@ -69,7 +69,7 @@ impl Config {
 
         let mut nodes = vec![primary_node];
         let mut datacenter = None;
-        let mut ssl_mode = SslMode::Disable;
+        let mut ssl_mode = None;
         let mut ssl_ca = None;
         let mut ssl_cert = None;
         let mut ssl_key = None;
@@ -86,7 +86,7 @@ impl Config {
                 }
                 "datacenter" => set_once(&mut datacenter, value, "datacenter")?,
                 "sslmode" => {
-                    ssl_mode = match value.as_str() {
+                    let parsed_mode = match value.as_str() {
                         "disable" => SslMode::Disable,
                         "verify-full" => SslMode::VerifyFull,
                         _ => {
@@ -95,6 +95,11 @@ impl Config {
                             )));
                         }
                     };
+                    if ssl_mode.replace(parsed_mode).is_some() {
+                        return Err(Error::invalid_url(
+                            "sslmode may only be specified once".to_string(),
+                        ));
+                    }
                 }
                 "ssl_ca" => set_path_once(&mut ssl_ca, value, "ssl_ca")?,
                 "ssl_cert" => set_path_once(&mut ssl_cert, value, "ssl_cert")?,
@@ -115,6 +120,13 @@ impl Config {
             }
         }
 
+        let all_loopback =
+            is_loopback_host(&host) && nodes.iter().skip(1).all(|n| is_loopback_node_addr(n));
+        let ssl_mode = ssl_mode.unwrap_or(if all_loopback {
+            SslMode::Disable
+        } else {
+            SslMode::VerifyFull
+        });
         if ssl_cert.is_some() != ssl_key.is_some() {
             return Err(Error::invalid_url(
                 "ssl_cert and ssl_key must be provided together".to_string(),
@@ -128,7 +140,7 @@ impl Config {
         }
         if !client_routes.is_empty() && (ssl_mode != SslMode::Disable || has_tls_files) {
             return Err(Error::invalid_url(
-                "Client Routes does not currently support TLS options".to_string(),
+                "Client Routes does not currently support TLS; pass ?sslmode=disable explicitly to allow cleartext connections".to_string(),
             ));
         }
 
@@ -147,8 +159,45 @@ impl Config {
     }
 }
 
+fn is_loopback_domain(domain: &str) -> bool {
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "localhost" || normalized.ends_with(".localhost")
+}
+
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+        Host::Domain(domain) => domain
+            .parse::<std::net::IpAddr>()
+            .map_or_else(|_| is_loopback_domain(domain), |ip| ip.is_loopback()),
+    }
+}
+
+fn is_loopback_node_addr(node: &str) -> bool {
+    let host_part = if let Some(rest) = node.strip_prefix('[') {
+        rest.split_once(']').map_or(rest, |(h, _)| h)
+    } else if node.parse::<std::net::Ipv6Addr>().is_ok() {
+        node
+    } else {
+        node.rsplit_once(':').map_or(node, |(h, _)| h)
+    };
+    if let Ok(ip) = host_part.parse::<std::net::IpAddr>() {
+        ip.is_loopback()
+    } else {
+        is_loopback_domain(host_part)
+    }
+}
 fn with_default_port(node: &str) -> String {
-    if node.starts_with('[') || node.rsplit_once(':').is_some() {
+    if let Some(rest) = node.strip_prefix('[') {
+        if rest.contains("]:") {
+            node.to_string()
+        } else {
+            format!("{node}:{DEFAULT_PORT}")
+        }
+    } else if node.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{node}]:{DEFAULT_PORT}")
+    } else if node.rsplit_once(':').is_some() {
         node.to_string()
     } else {
         format!("{node}:{DEFAULT_PORT}")
@@ -190,9 +239,18 @@ mod tests {
     #[test]
     fn parses_direct_url() -> Result<()> {
         let config = Config::from_url(
-            "scylladb://user:secret@db.example/analytics?node=db2:9142&node=db3&datacenter=dc1",
+            "scylladb://user:secret@db.example/analytics?node=db2:9142&node=db3&node=[::1]&node=[::1]:9142&datacenter=dc1",
         )?;
-        assert_eq!(config.nodes, ["db.example:9042", "db2:9142", "db3:9042"]);
+        assert_eq!(
+            config.nodes,
+            [
+                "db.example:9042",
+                "db2:9142",
+                "db3:9042",
+                "[::1]:9042",
+                "[::1]:9142"
+            ]
+        );
         assert_eq!(config.keyspace.as_deref(), Some("analytics"));
         assert_eq!(config.username.as_deref(), Some("user"));
         assert_eq!(config.password.as_deref(), Some("secret"));
@@ -208,10 +266,21 @@ mod tests {
         assert_eq!(tls.ssl_mode, SslMode::VerifyFull);
         assert_eq!(tls.ssl_ca, Some(PathBuf::from("ca.pem")));
 
+        // Remote client_route requires explicit sslmode=disable rather than silently downgrading.
+        assert!(
+            Config::from_url(
+                "scylladb://private.example?client_route=route-a&client_route=route-b"
+            )
+            .is_err()
+        );
         let routes = Config::from_url(
-            "scylladb://private.example?client_route=route-a&client_route=route-b",
+            "scylladb://private.example?client_route=route-a&client_route=route-b&sslmode=disable",
         )?;
         assert_eq!(routes.client_routes, ["route-a", "route-b"]);
+        assert_eq!(routes.ssl_mode, SslMode::Disable);
+
+        let local_routes = Config::from_url("scylladb://127.0.0.1?client_route=route-a")?;
+        assert_eq!(local_routes.ssl_mode, SslMode::Disable);
         Ok(())
     }
 
@@ -240,6 +309,7 @@ mod tests {
             "scylladb://localhost?datacenter=dc1&datacenter=dc2",
             "scylladb://localhost?sslmode=invalid",
             "scylladb://localhost?sslmode=require",
+            "scylladb://localhost?sslmode=verify-full&sslmode=disable",
             "scylladb://localhost?sslmode=verify-full&ssl_ca=",
             "scylladb://localhost?sslmode=verify-full&ssl_ca=a.pem&ssl_ca=b.pem",
             "scylladb://localhost?ssl_cert=client.pem",
@@ -263,6 +333,13 @@ mod tests {
 
         let ipv6 = Config::from_url("scylladb://[::1]")?;
         assert_eq!(ipv6.nodes, ["[::1]:9042"]);
+        assert_eq!(ipv6.ssl_mode, SslMode::Disable);
+
+        // Remote hosts default to VerifyFull so credentials are never sent in cleartext by default.
+        let remote = Config::from_url("scylladb://user:secret@db.example/ks")?;
+        assert_eq!(remote.ssl_mode, SslMode::VerifyFull);
+        let mixed = Config::from_url("scylladb://127.0.0.1?node=remote.example")?;
+        assert_eq!(mixed.ssl_mode, SslMode::VerifyFull);
         Ok(())
     }
 }

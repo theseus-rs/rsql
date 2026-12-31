@@ -13,6 +13,7 @@ extern crate rust_i18n;
 
 mod chunk;
 mod columnar;
+mod compression;
 mod connection;
 #[cfg(feature = "file-type")]
 mod decompress;
@@ -40,6 +41,15 @@ pub use columnar::{
     FromColumn, GenericColumnReader, I32Reader, I64Reader, NullBuffer, OptColumnReader, StrColumn,
     StrReader, ValueColumnReader, ValueRefColumnReader,
 };
+#[cfg(all(feature = "file-type", not(target_family = "wasm")))]
+pub use compression::sniff_file_type_async;
+pub use compression::{
+    DEFAULT_MAX_DECOMPRESSED_BYTES, MAX_DECOMPRESSION_DEPTH, copy_bounded, decompressed_file_name,
+    is_windows_reserved_device_name, open_regular_file, parse_bounded_byte_limit,
+    parse_max_decompressed_bytes, sanitize_temp_file_name, with_decompression_depth,
+};
+#[cfg(feature = "file-type")]
+pub use compression::{MAX_FILE_TYPE_SNIFF_BYTES, sniff_file_type};
 pub use connection::{
     BoxFuture, CachedMetadataConnection, Connection, ConnectionExt, DynConnection,
     DynConnectionRef, DynTransaction, MockConnection, ScopedConnection, SqlTransaction,
@@ -64,12 +74,19 @@ pub use statement::{
     DEFAULT_STATEMENT_CACHE_CAPACITY, Statement, StatementCache, may_invalidate_schema,
 };
 pub use to_sql::{ParamRefs, Params, RawJson, ToSql, collect_params, to_values};
-pub use url::UrlExtension;
+#[cfg(not(target_family = "wasm"))]
+pub use url::resolve_and_validate_host;
+pub use url::{
+    UrlExtension, file_path_to_url, has_ambiguous_url_credentials, is_private_or_reserved_ip,
+    is_sensitive_query_key, percent_decode, redact_url, resolve_and_validate_host_sync,
+    validate_http_scheme,
+};
 #[cfg(feature = "format")]
 pub use value::ValueFormatter;
 pub use value::{
-    Value, ValueRef, format_date, format_datetime, format_decimal, format_time, write_base64,
-    write_date, write_datetime, write_decimal, write_time,
+    Value, ValueRef, format_date, format_datetime, format_decimal, format_time,
+    timestamp_to_utc_secs_and_nanos, write_base64, write_date, write_datetime, write_decimal,
+    write_time,
 };
 
 #[cfg(feature = "file-type")]

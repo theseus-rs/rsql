@@ -1,5 +1,7 @@
 use clap::Parser;
 use clap_stdin::FileOrStdin;
+use rsql_driver::redact_url;
+use std::fmt;
 
 #[cfg(feature = "driver-rusqlite")]
 const DEFAULT_URL: &str = "rusqlite://";
@@ -8,10 +10,10 @@ const DEFAULT_URL: &str = "rusqlite://";
 const DEFAULT_URL: &str = "";
 
 /// Command-line arguments controlling the REPL shell and query execution.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 pub struct ShellArgs {
     /// The output format (e.g., psql, ascii, csv, json, markdown).
-    #[arg(long)]
+    #[arg(long, env = "RSQL_RESULTS_FORMAT")]
     pub format: Option<String>,
 
     /// Display the column header (true|false).
@@ -19,7 +21,7 @@ pub struct ShellArgs {
     pub header: Option<bool>,
 
     /// Display the result footer (true|false).
-    #[arg(long)]
+    #[arg(long, env = "RSQL_RESULTS_FOOTER")]
     pub footer: Option<bool>,
 
     /// Display the query execution time (true|false).
@@ -88,6 +90,29 @@ pub struct ShellArgs {
     /// SQL queries or REPL commands to execute after '--'.
     #[arg(last = true)]
     pub commands: Vec<String>,
+}
+
+impl fmt::Debug for ShellArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShellArgs")
+            .field("format", &self.format)
+            .field("header", &self.header)
+            .field("footer", &self.footer)
+            .field("timer", &self.timer)
+            .field("rows", &self.rows)
+            .field("changes", &self.changes)
+            .field("limit", &self.limit)
+            .field("max_cell_bytes", &self.max_cell_bytes)
+            .field("bail", &self.bail)
+            .field("read_only", &self.read_only)
+            .field("sql_only", &self.sql_only)
+            .field("timeout", &self.timeout)
+            .field("profile", &self.profile)
+            .field("url", &redact_url(&self.url))
+            .field("file", &self.file)
+            .field("commands", &self.commands)
+            .finish()
+    }
 }
 
 impl Default for ShellArgs {

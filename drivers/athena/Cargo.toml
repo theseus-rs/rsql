@@ -23,7 +23,7 @@ percent-encoding = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
 rust_decimal = { workspace = true }
 sqlparser = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 url = { workspace = true }
 

@@ -10,10 +10,7 @@ impl rsql_driver::Driver for Driver {
     }
 
     fn connect<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Box<dyn Connection>>> {
-        Box::pin(async move {
-            let driver = rsql_driver_https::Driver;
-            driver.connect(url).await
-        })
+        rsql_driver_https::connect_http(url)
     }
 
     fn supports_file_type(&self, file_type: &FileType) -> bool {

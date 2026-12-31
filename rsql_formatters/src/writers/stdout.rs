@@ -1,6 +1,6 @@
 use crate::writers::writer::Writer;
 use std::fmt::Display;
-use std::io::{Result, Write, stdout};
+use std::io::{IsTerminal, Result, Write, stdout};
 
 /// A [`Writer`] that writes output to standard output (`stdout`).
 #[derive(Debug, Default)]
@@ -22,7 +22,15 @@ impl Display for StdoutWriter {
     }
 }
 
-impl Writer for StdoutWriter {}
+impl Writer for StdoutWriter {
+    fn is_terminal(&self) -> bool {
+        stdout().is_terminal()
+    }
+
+    fn supports_color(&self) -> bool {
+        true
+    }
+}
 
 #[cfg(test)]
 mod tests {

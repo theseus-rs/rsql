@@ -193,18 +193,18 @@ fn skip_single_quoted(bytes: &[u8], i: &mut usize) -> bool {
     false
 }
 
-fn skip_quoted_ident(bytes: &[u8], i: &mut usize, quote: u8) -> bool {
+fn skip_double_quoted(bytes: &[u8], i: &mut usize) -> bool {
     *i += 1;
     while let Some(&b) = bytes.get(*i) {
-        if b == quote {
+        if b == b'"' {
             *i += 1;
-            if bytes.get(*i) == Some(&quote) {
+            if bytes.get(*i) == Some(&b'"') {
                 *i += 1;
                 continue;
             }
             return true;
         }
-        if quote == b'"' && b == b'\\' {
+        if b == b'\\' {
             match bytes.get(*i + 1) {
                 Some(&b'\\') => {
                     *i += 2;
@@ -239,13 +239,19 @@ fn skip_bracketed(bytes: &[u8], i: &mut usize) -> bool {
     false
 }
 
-fn dollar_body_is_ambiguous(body: &[u8], check_into: bool, on_hash_line: bool) -> bool {
+fn delimited_body_is_ambiguous(
+    body: &[u8],
+    check_into: bool,
+    on_hash_line: bool,
+    extra_delim: u8,
+) -> bool {
     let mut k = 0usize;
     while let Some(&b) = body.get(k) {
         match b {
-            // In SQLite/MySQL, `$tag$` is not a dollar-quote; fail closed if the body
-            // contains delimiters or `INTO` that could hide statements or desync quotes.
-            b';' | b'\'' | b'"' | b'`' | b'[' | b'#' | b'\\' => return true,
+            // Fail closed when a dialect-dependent delimited span contains syntax tokens
+            // or `INTO` that could hide statements or desync lexing in other dialects.
+            b';' | b'\'' | b'"' | b'[' | b'#' | b'\\' => return true,
+            b if b == extra_delim => return true,
             b'\n' | b'\r' if on_hash_line => return true,
             b'-' if body.get(k + 1) == Some(&b'-') => return true,
             b'/' if body.get(k + 1) == Some(&b'*') => return true,
@@ -268,6 +274,29 @@ fn dollar_body_is_ambiguous(body: &[u8], check_into: bool, on_hash_line: bool) -
             _ => {}
         }
         k += 1;
+    }
+    false
+}
+
+fn skip_backtick_ident(bytes: &[u8], i: &mut usize, check_into: bool, on_hash_line: bool) -> bool {
+    let body_start = *i + 1;
+    let mut pos = body_start;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'`' {
+            if bytes.get(pos + 1) == Some(&b'`') {
+                pos += 2;
+                continue;
+            }
+            let Some(body) = bytes.get(body_start..pos) else {
+                return false;
+            };
+            if delimited_body_is_ambiguous(body, check_into, on_hash_line, b'$') {
+                return false;
+            }
+            *i = pos + 1;
+            return true;
+        }
+        pos += 1;
     }
     false
 }
@@ -306,7 +335,7 @@ fn skip_dollar_quoted(
     while pos + tag.len() <= bytes.len() {
         if bytes.get(pos..pos + tag.len()) == Some(tag) {
             let body = bytes.get(tag_end..pos)?;
-            if dollar_body_is_ambiguous(body, check_into, on_hash_line) {
+            if delimited_body_is_ambiguous(body, check_into, on_hash_line, b'`') {
                 return Some(false);
             }
             *i = pos + tag.len();
@@ -432,8 +461,9 @@ impl IntoTracker {
 /// another token), and dialect-ambiguous lexing constructs (such as MySQL `/*!...*/` executable
 /// comments, nested `/* /* */ */` block comments, bare `\r` in `--` comments, backslash-escaped
 /// quotes, MySQL `#` comments crossing newlines via quotes/comments, SQLite `[...]` identifiers
-/// containing delimiters, or dollar-quoted bodies containing delimiters/`INTO`) conservatively
-/// return `true` so callers can invalidate per-connection statement/schema caches.
+/// containing delimiters, backtick-quoted spans containing delimiters/`INTO`, or dollar-quoted
+/// bodies containing delimiters/`INTO`) conservatively return `true` so callers can invalidate
+/// per-connection statement/schema caches.
 /// Single-statement DML, query, and non-invalidating transaction-control statements (`INSERT`,
 /// `UPDATE`, `DELETE`, `MERGE`, `REPLACE`, `SELECT`, `WITH`, `VALUES`, `BEGIN`, `START`,
 /// `SAVEPOINT`, `RELEASE`, `SHOW`, `DESCRIBE`, `DESC`) return `false` in a single allocation-free
@@ -490,12 +520,18 @@ pub fn may_invalidate_schema(sql: &str) -> bool {
                     return true;
                 }
             }
-            b'"' | b'`' => {
+            b'"' => {
                 tracker.reset_dml();
                 let start = i;
-                if !skip_quoted_ident(bytes, &mut i, b)
+                if !skip_double_quoted(bytes, &mut i)
                     || (on_hash_line && has_line_break(bytes, start, i))
                 {
+                    return true;
+                }
+            }
+            b'`' => {
+                tracker.reset_dml();
+                if !skip_backtick_ident(bytes, &mut i, tracker.check_into, on_hash_line) {
                     return true;
                 }
             }
@@ -743,7 +779,6 @@ mod tests {
             "SELECT 'O''Brien;x' FROM t",
             r"SELECT 'esc\\;ok' FROM t",
             r#"SELECT "col;name", "a""b", "esc\\ok" FROM t"#,
-            "SELECT `col;name` FROM t",
             "SELECT $$hello$$ FROM t",
             "SELECT $tag$hello world$tag$ FROM t",
             "SELECT $é$hello$é$ FROM t",
@@ -896,6 +931,33 @@ mod tests {
             "WITH cte AS (SELECT 1) (SELECT (1) insert INTO TEMP new_t FROM cte)",
             "WITH a AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * INTO new_t FROM a",
             "WITH a AS (INSERT INTO t VALUES (1) RETURNING *) SELECT (1) insert INTO new_t FROM a",
+        ];
+        for sql in invalidating {
+            assert!(may_invalidate_schema(sql), "expected invalidating: {sql}");
+        }
+    }
+
+    #[test]
+    fn test_may_invalidate_schema_backticks() {
+        let non_invalidating = [
+            "SELECT `create` FROM `drop`",
+            "SELECT `col_name`, `a``b`, `into_col` FROM `my_table`",
+            "INSERT INTO `into` VALUES (1)",
+        ];
+        for sql in non_invalidating {
+            assert!(!may_invalidate_schema(sql), "expected safe: {sql}");
+        }
+
+        let invalidating = [
+            // Dialect-dependent backtick spans (custom operator character in PostgreSQL)
+            "SELECT 1 -` 1; CREATE TABLE t(x INT); SELECT 1 -` 2",
+            "SELECT 1 -` 1 INTO TEMP new_t FROM old_t -` 2",
+            "SELECT 1 -` 'a' -` 2",
+            "SELECT 1 -` -- comment\n -` 2",
+            "SELECT 1 -` /* comment */ -` 2",
+            "SELECT 1 -` $x$foo$x$ -` 2",
+            "SELECT a -` b FROM t",
+            "SELECT `col;name` FROM t",
         ];
         for sql in invalidating {
             assert!(may_invalidate_schema(sql), "expected invalidating: {sql}");

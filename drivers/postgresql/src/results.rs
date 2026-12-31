@@ -7,8 +7,10 @@ use rsql_driver::{
     Value, ValueRef,
 };
 use sqlx::postgres::types::{Oid, PgTimeTz};
-use sqlx::postgres::{PgColumn, PgRow, PgValueFormat};
-use sqlx::{Column, Decode, Row as SqlxRow, TypeInfo, ValueRef as SqlxValueRef};
+use sqlx::postgres::{PgColumn, PgHasArrayType, PgRow, PgTypeInfo, PgValueFormat, PgValueRef};
+use sqlx::{
+    Column, Decode, Postgres, Row as SqlxRow, Type as SqlxType, TypeInfo, ValueRef as SqlxValueRef,
+};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -23,6 +25,7 @@ pub(crate) enum PgColKind {
     BoolArray,
     Text,
     InternalChar,
+    InternalCharArray,
     TextArray,
     Bytea,
     ByteaArray,
@@ -67,6 +70,8 @@ impl PgColKind {
             self,
             Self::Bit
                 | Self::InternalChar
+                | Self::InternalCharArray
+                | Self::Timetz
                 | Self::BoolArray
                 | Self::TextArray
                 | Self::ByteaArray
@@ -95,7 +100,8 @@ pub(crate) fn classify_pg_type(type_name: &str) -> (DataType, PgColKind) {
         "BOOL[]" => (DataType::Array, PgColKind::BoolArray),
         "CHAR" | "BPCHAR" | "NAME" | "TEXT" | "VARCHAR" => (DataType::Str, PgColKind::Text),
         "\"CHAR\"" => (DataType::Str, PgColKind::InternalChar),
-        "CHAR[]" | "BPCHAR[]" | "\"CHAR\"[]" | "NAME[]" | "TEXT[]" | "VARCHAR[]" => {
+        "\"CHAR\"[]" => (DataType::Array, PgColKind::InternalCharArray),
+        "CHAR[]" | "BPCHAR[]" | "NAME[]" | "TEXT[]" | "VARCHAR[]" => {
             (DataType::Array, PgColKind::TextArray)
         }
         "BYTEA" => (DataType::Bytes, PgColKind::Bytea),
@@ -120,7 +126,7 @@ pub(crate) fn classify_pg_type(type_name: &str) -> (DataType, PgColKind) {
         "DATE" => (DataType::Date, PgColKind::Date),
         "DATE[]" => (DataType::Array, PgColKind::DateArray),
         "TIME" => (DataType::Time, PgColKind::Time),
-        "TIMETZ" => (DataType::Time, PgColKind::Timetz),
+        "TIMETZ" => (DataType::Str, PgColKind::Timetz),
         "TIME[]" => (DataType::Array, PgColKind::TimeArray),
         "TIMETZ[]" => (DataType::Array, PgColKind::TimetzArray),
         "TIMESTAMP" => (DataType::DateTime, PgColKind::Timestamp),
@@ -309,6 +315,8 @@ impl Row for PgRowView {
                 .map_or(ValueRef::Null, ValueRef::Json)),
             PgColKind::Bit
             | PgColKind::InternalChar
+            | PgColKind::InternalCharArray
+            | PgColKind::Timetz
             | PgColKind::BoolArray
             | PgColKind::TextArray
             | PgColKind::ByteaArray
@@ -335,12 +343,6 @@ impl Row for PgRowView {
                 Some(t) => Ok(ValueRef::Time(naive_time_to_jiff(t)?)),
                 None => Ok(ValueRef::Null),
             },
-            PgColKind::Timetz => {
-                match decode_opt::<PgTimeTz<NaiveTime, chrono::FixedOffset>>(&self.row, index)? {
-                    Some(tz) => Ok(ValueRef::Time(naive_time_to_jiff(tz.time)?)),
-                    None => Ok(ValueRef::Null),
-                }
-            }
             PgColKind::Timestamp => match decode_opt::<NaiveDateTime>(&self.row, index)? {
                 Some(dt) => Ok(ValueRef::DateTime(naive_date_time_to_jiff(dt)?)),
                 None => Ok(ValueRef::Null),
@@ -598,6 +600,12 @@ pub(crate) fn decode_extra_value(
         PgColKind::InternalChar => decode_opt::<i8>(row, idx)?.map_or(Value::Null, |byte| {
             Value::String(char::from(byte.cast_unsigned()).to_string())
         }),
+        PgColKind::InternalCharArray => decode_array_value(row, idx, |byte: i8| {
+            Value::String(char::from(byte.cast_unsigned()).to_string())
+        })?,
+        PgColKind::Timetz => {
+            decode_opt::<RawPgTimeTz>(row, idx)?.map_or(Value::Null, |tz| Value::String(tz.0))
+        }
         PgColKind::BoolArray => decode_array_value(row, idx, Value::Bool)?,
         PgColKind::TextArray => decode_array_value(row, idx, Value::String)?,
         PgColKind::ByteaArray => decode_array_value(row, idx, Value::Bytes)?,
@@ -612,9 +620,7 @@ pub(crate) fn decode_extra_value(
         PgColKind::DateArray => decode_array_try_value(row, idx, naive_date_to_value)?,
         PgColKind::TimeArray => decode_array_try_value(row, idx, naive_time_to_value)?,
         PgColKind::TimetzArray => {
-            decode_array_try_value(row, idx, |v: PgTimeTz<NaiveTime, chrono::FixedOffset>| {
-                naive_time_to_value(v.time)
-            })?
+            decode_array_value(row, idx, |v: RawPgTimeTz| Value::String(v.0))?
         }
         PgColKind::TimestampArray => decode_array_try_value(row, idx, naive_date_time_to_value)?,
         PgColKind::TimestamptzArray => {
@@ -631,10 +637,90 @@ pub(crate) fn decode_extra_value(
     Ok(Some(val))
 }
 
+/// Decoder for `PostgreSQL` `TIMETZ` that preserves the timezone offset and supports `24:00:00`.
+struct RawPgTimeTz(String);
+
+impl SqlxType<Postgres> for RawPgTimeTz {
+    fn type_info() -> PgTypeInfo {
+        <PgTimeTz<NaiveTime, chrono::FixedOffset> as SqlxType<Postgres>>::type_info()
+    }
+}
+
+impl PgHasArrayType for RawPgTimeTz {
+    fn array_type_info() -> PgTypeInfo {
+        <PgTimeTz<NaiveTime, chrono::FixedOffset> as PgHasArrayType>::array_type_info()
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for RawPgTimeTz {
+    #[expect(
+        clippy::big_endian_bytes,
+        reason = "PostgreSQL binary wire protocol encodes TIMETZ in big-endian byte order"
+    )]
+    fn decode(value: PgValueRef<'r>) -> core::result::Result<Self, sqlx::error::BoxDynError> {
+        match value.format() {
+            PgValueFormat::Text => Ok(Self(value.as_str()?.to_string())),
+            PgValueFormat::Binary => {
+                let raw = value.as_bytes()?;
+                if raw.len() != 12 {
+                    return Err(format!("invalid TIMETZ payload length {}", raw.len()).into());
+                }
+                let micros_bytes: [u8; 8] =
+                    raw.get(..8).ok_or("invalid TIMETZ payload")?.try_into()?;
+                let offset_bytes: [u8; 4] =
+                    raw.get(8..12).ok_or("invalid TIMETZ payload")?.try_into()?;
+                let micros = i64::from_be_bytes(micros_bytes);
+                let offset_west_secs = i32::from_be_bytes(offset_bytes);
+                format_pg_timetz(micros, offset_west_secs).map(Self)
+            }
+        }
+    }
+}
+
+fn format_pg_timetz(
+    micros: i64,
+    offset_west_secs: i32,
+) -> core::result::Result<String, sqlx::error::BoxDynError> {
+    use std::fmt::Write;
+    if !(0..=86_400_000_000).contains(&micros) {
+        return Err(format!("TIMETZ microseconds out of range: {micros}").into());
+    }
+    let east_secs = -i64::from(offset_west_secs);
+    if east_secs.abs() >= 86_400 {
+        return Err(format!("TIMETZ offset out of range: {offset_west_secs}s").into());
+    }
+    let micros_u = micros.cast_unsigned();
+    let total_secs = micros_u / 1_000_000;
+    let subsec_micros = micros_u % 1_000_000;
+    let hour = total_secs / 3_600;
+    let minute = (total_secs % 3_600) / 60;
+    let second = total_secs % 60;
+
+    let sign = if east_secs >= 0 { '+' } else { '-' };
+    let abs_off = east_secs.unsigned_abs();
+    let off_h = abs_off / 3_600;
+    let off_m = (abs_off % 3_600) / 60;
+    let off_s = abs_off % 60;
+
+    let mut out = if subsec_micros == 0 {
+        format!("{hour:02}:{minute:02}:{second:02}")
+    } else {
+        let frac = format!("{subsec_micros:06}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{hour:02}:{minute:02}:{second:02}.{trimmed}")
+    };
+    if off_s == 0 {
+        write!(&mut out, "{sign}{off_h:02}:{off_m:02}")?;
+    } else {
+        write!(&mut out, "{sign}{off_h:02}:{off_m:02}:{off_s:02}")?;
+    }
+    Ok(out)
+}
+
 #[inline]
 pub(crate) fn decode_opt<'r, T>(row: &'r PgRow, index: usize) -> Result<Option<T>>
 where
-    T: Decode<'r, sqlx::Postgres>,
+    T: Decode<'r, Postgres>,
 {
     let raw = row.try_get_raw(index).map_err(Error::decode_from)?;
     if raw.is_null() {
@@ -649,7 +735,7 @@ fn decode_array_value<'r, T>(
     to_value: impl Fn(T) -> Value,
 ) -> Result<Value>
 where
-    Vec<Option<T>>: Decode<'r, sqlx::Postgres>,
+    Vec<Option<T>>: Decode<'r, Postgres>,
 {
     decode_array_try_value(row, index, |item| Ok(to_value(item)))
 }
@@ -660,7 +746,7 @@ fn decode_array_try_value<'r, T>(
     to_value: impl Fn(T) -> Result<Value>,
 ) -> Result<Value>
 where
-    Vec<Option<T>>: Decode<'r, sqlx::Postgres>,
+    Vec<Option<T>>: Decode<'r, Postgres>,
 {
     match decode_opt::<Vec<Option<T>>>(row, index)? {
         Some(items) => {
@@ -751,7 +837,12 @@ mod tests {
             ("\"CHAR\"", DataType::Str, PgColKind::InternalChar, true),
             ("CHAR[]", DataType::Array, PgColKind::TextArray, true),
             ("BPCHAR[]", DataType::Array, PgColKind::TextArray, true),
-            ("\"CHAR\"[]", DataType::Array, PgColKind::TextArray, true),
+            (
+                "\"CHAR\"[]",
+                DataType::Array,
+                PgColKind::InternalCharArray,
+                true,
+            ),
             ("NAME[]", DataType::Array, PgColKind::TextArray, true),
             ("TEXT[]", DataType::Array, PgColKind::TextArray, true),
             ("VARCHAR[]", DataType::Array, PgColKind::TextArray, true),
@@ -778,7 +869,7 @@ mod tests {
             ("DATE", DataType::Date, PgColKind::Date, false),
             ("DATE[]", DataType::Array, PgColKind::DateArray, true),
             ("TIME", DataType::Time, PgColKind::Time, false),
-            ("TIMETZ", DataType::Time, PgColKind::Timetz, false),
+            ("TIMETZ", DataType::Str, PgColKind::Timetz, true),
             ("TIME[]", DataType::Array, PgColKind::TimeArray, true),
             ("TIMETZ[]", DataType::Array, PgColKind::TimetzArray, true),
             ("TIMESTAMP", DataType::DateTime, PgColKind::Timestamp, false),

@@ -3,17 +3,125 @@ use crate::convert::{ColumnSpec, to_query_parameters};
 use crate::metadata;
 use crate::results::{BigQueryQueryResult, PageClient, QueryResponse};
 use file_type::FileType;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rsql_driver::{
     ColumnInfo, Error, Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef,
+    redact_url,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as JsonValue, json};
 use sqlparser::dialect::{BigQueryDialect, Dialect};
-use std::future::{Future, ready};
+use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_POLL_BACKOFF: Duration = Duration::from_secs(2);
+const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// RFC 3986 path-segment encoding set (preserves unreserved characters `-._~` and encodes `/`, `?`,
+/// `#`, `%`, `@`, etc.).
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+pub(crate) fn encode_path_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+pub(crate) fn format_reqwest_error(error: reqwest::Error) -> String {
+    let redacted = error.url().map(|url| redact_url(url.as_str()));
+    let base = error.without_url();
+    match redacted {
+        Some(url) => format!("{base} for url ({url})"),
+        None => base.to_string(),
+    }
+}
+
+pub(crate) fn sensitive_auth_header(header: &str) -> Result<HeaderValue> {
+    let mut val =
+        HeaderValue::from_str(header).map_err(|error| Error::conversion(error.to_string()))?;
+    val.set_sensitive(true);
+    Ok(val)
+}
+
+#[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+#[expect(
+    deprecated,
+    reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+)]
+pub(crate) fn install_rustls_ring_provider() {
+    let _install_result = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(test)]
+pub(crate) fn test_http_client() -> reqwest::Client {
+    #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+    install_rustls_ring_provider();
+    reqwest::Client::new()
+}
+
+pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+pub(crate) async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
+    {
+        return Err(Error::io(format!(
+            "BigQuery HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::io(format_reqwest_error(error)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::io(format!(
+                "BigQuery HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_error_text(mut response: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        if let Some(slice) = chunk.get(..take) {
+            buf.extend_from_slice(slice);
+        }
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<T> {
+    let bytes = read_bounded_bytes(response, MAX_RESPONSE_BODY_BYTES).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::io(format!("failed to parse {context}: {error}")))
+}
 
 /// Driver for Google `BigQuery` using the `BigQuery` REST API v2.
 #[derive(Debug)]
@@ -26,8 +134,8 @@ impl TypedDriver for Driver {
         "bigquery"
     }
 
-    fn connect(&self, url: &str) -> impl Future<Output = Result<Self::Connection>> + Send {
-        ready(Connection::new(url))
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
+        Connection::new(url).await
     }
 
     fn supports_file_type(&self, _file_type: &FileType) -> bool {
@@ -38,11 +146,40 @@ impl TypedDriver for Driver {
 rsql_driver::impl_dyn_driver!(Driver);
 
 /// Active Google `BigQuery` REST connection.
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     config: Config,
     client: reqwest::Client,
+    poll_timeout: Duration,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+struct JobCancelGuard {
+    page_client: PageClient,
+    job_id: String,
+    active: bool,
+}
+
+impl Drop for JobCancelGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let page_client = self.page_client.clone();
+            let job_id = self.job_id.clone();
+            handle.spawn(async move {
+                page_client.cancel_job(job_id).await;
+            });
+        }
+    }
 }
 
 impl Connection {
@@ -50,13 +187,31 @@ impl Connection {
     ///
     /// # Errors
     /// Returns an error if the URL, credentials file, or HTTP client configuration is invalid.
-    pub fn new(url: &str) -> Result<Self> {
-        let config = Config::from_url(url)?;
-        let client = reqwest::Client::builder().build().map_err(Error::io_from)?;
+    pub async fn new(url: &str) -> Result<Self> {
+        let config = Config::from_url(url).await?;
+        #[cfg(not(any(
+            feature = "tls-native-tls",
+            feature = "tls-rustls-aws-lc-rs",
+            feature = "tls-rustls-ring"
+        )))]
+        if config.base_url.starts_with("https://") || config.auth.uses_https_token_uri() {
+            return Err(Error::connection(
+                "TLS requested (scheme=https) but rsql_driver_bigquery was compiled without a TLS feature; enable tls-native-tls, tls-rustls-aws-lc-rs, or tls-rustls-ring",
+            ));
+        }
+        #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+        install_rustls_ring_provider();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         Ok(Self {
             url: url.to_string(),
             config,
             client,
+            poll_timeout: DEFAULT_POLL_TIMEOUT,
         })
     }
 
@@ -72,12 +227,12 @@ impl Connection {
         self.config.dataset.as_deref()
     }
 
-    fn page_client(&self) -> PageClient {
+    fn page_client(&self, location_override: Option<String>) -> PageClient {
         PageClient {
             client: self.client.clone(),
             base_url: self.config.base_url.clone(),
             project: self.config.project.clone(),
-            location: self.config.location.clone(),
+            location: location_override.or_else(|| self.config.location.clone()),
             auth: self.config.auth.clone(),
         }
     }
@@ -92,24 +247,25 @@ impl Connection {
             request = request.query(query);
         }
         if let Some(header) = self.config.auth.authorization_header(&self.client).await? {
-            request = request.header("Authorization", header);
+            request = request.header(AUTHORIZATION, sensitive_auth_header(&header)?);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(response).await;
             return Err(Error::io(format!("BigQuery HTTP {status}: {body}")));
         }
-        response
-            .json::<T>()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse BigQuery response: {error}")))
+        read_bounded_json(response, "BigQuery response").await
     }
 
     async fn run_query(&self, sql: &str, params: &[ValueRef<'_>]) -> Result<QueryResponse> {
+        let encoded_project = encode_path_segment(&self.config.project);
         let url = format!(
-            "{}/bigquery/v2/projects/{}/queries",
-            self.config.base_url, self.config.project
+            "{}/bigquery/v2/projects/{encoded_project}/queries",
+            self.config.base_url
         );
         let mut body = Map::new();
         body.insert("query".to_string(), JsonValue::String(sql.to_string()));
@@ -143,31 +299,64 @@ impl Connection {
 
         let mut request = self.client.post(&url).json(&body);
         if let Some(header) = self.config.auth.authorization_header(&self.client).await? {
-            request = request.header("Authorization", header);
+            request = request.header(AUTHORIZATION, sensitive_auth_header(&header)?);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = read_bounded_error_text(response).await;
             return Err(Error::io(format!("BigQuery HTTP {status}: {text}")));
         }
-        let mut parsed: QueryResponse = response
-            .json()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse BigQuery response: {error}")))?;
+        let mut parsed: QueryResponse = read_bounded_json(response, "BigQuery response").await?;
         parsed.check_errors()?;
 
-        while !parsed.job_complete {
-            let Some(job_ref) = &parsed.job_reference else {
+        if !parsed.job_complete {
+            let Some(initial_job_ref) = parsed.job_reference.clone() else {
                 return Err(Error::io(
                     "incomplete BigQuery job response missing jobReference".to_string(),
                 ));
             };
-            tokio::time::sleep(POLL_INTERVAL).await;
-            parsed = self
-                .page_client()
-                .get_query_results(job_ref.job_id.clone(), None)
-                .await?;
+            let job_id = initial_job_ref.job_id.clone();
+            let job_location = initial_job_ref.location.clone();
+            let poll_client = self.page_client(job_location);
+            let mut cancel_guard = JobCancelGuard {
+                page_client: poll_client.clone(),
+                job_id: job_id.clone(),
+                active: true,
+            };
+            let started = Instant::now();
+            let mut backoff = INITIAL_POLL_BACKOFF;
+
+            while !parsed.job_complete {
+                let elapsed = started.elapsed();
+                if elapsed >= self.poll_timeout {
+                    cancel_guard.active = false;
+                    poll_client.clone().cancel_job(job_id).await;
+                    return Err(Error::cancelled("BigQuery job polling timed out"));
+                }
+                let remaining = self.poll_timeout.saturating_sub(elapsed);
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = (backoff * 2).min(MAX_POLL_BACKOFF);
+                parsed = poll_client
+                    .clone()
+                    .get_query_results(job_id.clone(), None)
+                    .await?;
+            }
+            cancel_guard.active = false;
+            match parsed.job_reference.as_mut() {
+                None => parsed.job_reference = Some(initial_job_ref),
+                Some(final_ref) => {
+                    if final_ref.job_id.is_empty() {
+                        final_ref.job_id = initial_job_ref.job_id;
+                    }
+                    if final_ref.location.is_none() {
+                        final_ref.location = initial_job_ref.location;
+                    }
+                }
+            }
         }
 
         Ok(parsed)
@@ -221,11 +410,14 @@ impl TypedConnection for Connection {
             specs.push(spec);
         }
         let schema = ResultSchema::new(column_infos);
-        let job_id = response.job_reference.map(|r| r.job_id);
+        let (job_id, job_location) = match response.job_reference {
+            Some(job_ref) => (Some(job_ref.job_id), job_ref.location),
+            None => (None, None),
+        };
         Ok(BigQueryQueryResult::new(
             schema,
             specs,
-            self.page_client(),
+            self.page_client(job_location),
             job_id,
             response.rows,
             response.page_token,
@@ -342,7 +534,8 @@ mod tests {
             addr.ip(),
             addr.port()
         );
-        let mut conn = Connection::new(&url)?;
+        let mut conn = Connection::new(&url).await?;
+        assert!(!format!("{conn:?}").contains("tok123"));
         assert_eq!(conn.execute("UPDATE users SET active = true", ()).await?, 5);
 
         let mut qr = conn
@@ -439,7 +632,7 @@ mod tests {
             addr.ip(),
             addr.port()
         );
-        let mut conn = Connection::new(&url)?;
+        let mut conn = Connection::new(&url).await?;
         let metadata = conn.metadata().await?;
         let catalog = metadata.current_catalog().expect("missing catalog");
         assert_eq!(catalog.name(), "proj");
@@ -509,7 +702,7 @@ mod tests {
             addr.ip(),
             addr.port()
         );
-        let mut conn = Connection::new(&url)?;
+        let mut conn = Connection::new(&url).await?;
         assert!(conn.execute("BAD_JSON", ()).await.is_err());
         assert!(conn.execute("NO_JOB_REF", ()).await.is_err());
 

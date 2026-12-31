@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use jiff::{SignedDuration, Timestamp, ToSpan};
+use jiff::{SignedDuration, Span, Timestamp};
 use polars::datatypes::{AnyValue, DataType, TimeUnit};
 use rsql_driver::{DataType as RsqlDataType, Value};
 
@@ -10,7 +10,7 @@ pub trait ToValue {
 }
 
 pub(crate) fn polars_date_to_jiff(days: i32) -> Option<Date> {
-    let span = i64::from(days).days();
+    let span = Span::new().try_days(i64::from(days)).ok()?;
     Date::new(1970, 1, 1).ok()?.checked_add(span).ok()
 }
 
@@ -23,12 +23,16 @@ pub(crate) fn polars_time_to_jiff(nanos: i64) -> Option<Time> {
         .ok()
 }
 
+pub(crate) fn polars_timestamp_to_jiff(value: i64, unit: TimeUnit) -> Option<Timestamp> {
+    match unit {
+        TimeUnit::Nanoseconds => Timestamp::from_nanosecond(i128::from(value)).ok(),
+        TimeUnit::Microseconds => Timestamp::from_microsecond(value).ok(),
+        TimeUnit::Milliseconds => Timestamp::from_millisecond(value).ok(),
+    }
+}
+
 pub(crate) fn polars_datetime_to_jiff(value: i64, unit: TimeUnit) -> Option<DateTime> {
-    let timestamp = match unit {
-        TimeUnit::Nanoseconds => Timestamp::from_nanosecond(i128::from(value)).ok()?,
-        TimeUnit::Microseconds => Timestamp::from_microsecond(value).ok()?,
-        TimeUnit::Milliseconds => Timestamp::from_millisecond(value).ok()?,
-    };
+    let timestamp = polars_timestamp_to_jiff(value, unit)?;
     Some(Offset::UTC.to_datetime(timestamp))
 }
 
@@ -49,8 +53,8 @@ pub(crate) const fn polars_dtype_to_rsql(dtype: &DataType) -> RsqlDataType {
         DataType::Binary | DataType::BinaryOffset => RsqlDataType::Bytes,
         DataType::Date => RsqlDataType::Date,
         DataType::Time => RsqlDataType::Time,
-        DataType::Datetime(_, None) => RsqlDataType::DateTime,
-        DataType::List(_) => RsqlDataType::Array,
+        DataType::Datetime(_, _) => RsqlDataType::DateTime,
+        DataType::List(_) | DataType::Array(_, _) => RsqlDataType::Array,
         DataType::Struct(_) => RsqlDataType::Map,
         _ => RsqlDataType::Str,
     }
@@ -64,8 +68,11 @@ impl ToValue for AnyValue<'_> {
             AnyValue::Binary(v) => Value::Bytes(v.to_vec()),
             AnyValue::BinaryOwned(v) => Value::Bytes(v.clone()),
             AnyValue::Date(days) => polars_date_to_jiff(*days).map_or(Value::Null, Value::Date),
-            AnyValue::Datetime(ts, unit, None) => {
+            AnyValue::Datetime(ts, unit, None) | AnyValue::DatetimeOwned(ts, unit, None) => {
                 polars_datetime_to_jiff(*ts, *unit).map_or(Value::Null, Value::DateTime)
+            }
+            AnyValue::Datetime(ts, unit, Some(_)) | AnyValue::DatetimeOwned(ts, unit, Some(_)) => {
+                polars_timestamp_to_jiff(*ts, *unit).map_or(Value::Null, Value::Timestamp)
             }
             AnyValue::Float32(v) => Value::F32(*v),
             AnyValue::Float64(v) => Value::F64(*v),
@@ -73,13 +80,20 @@ impl ToValue for AnyValue<'_> {
             AnyValue::Int16(v) => Value::I16(*v),
             AnyValue::Int32(v) => Value::I32(*v),
             AnyValue::Int64(v) => Value::I64(*v),
-            AnyValue::List(series) => {
+            AnyValue::List(series) | AnyValue::Array(series, _) => {
                 let mut values = Vec::with_capacity(series.len());
                 for value in series.iter() {
                     values.push(value.to_value());
                 }
                 Value::Array(values)
             }
+            AnyValue::Categorical(_, _)
+            | AnyValue::CategoricalOwned(_, _)
+            | AnyValue::Enum(_, _)
+            | AnyValue::EnumOwned(_, _) => self
+                .get_str()
+                .map_or(Value::Null, |v| Value::String(v.to_string())),
+            AnyValue::Decimal(_, _, scale) if *scale > 38 => Value::Null,
             AnyValue::String(v) => Value::String((*v).to_string()),
             AnyValue::StringOwned(v) => Value::String(v.to_string()),
             any_value @ AnyValue::Struct(_, _, fields) => {
@@ -321,10 +335,39 @@ mod test {
         let dur = AnyValue::Duration(500, TimeUnit::Milliseconds);
         assert!(matches!(dur.to_value(), Value::String(_)));
 
-        // Out-of-range date and time fall back to Null
+        // Out-of-range date and time fall back to Null without panicking
         assert_eq!(polars_date_to_jiff(7_000_000), None);
+        assert_eq!(polars_date_to_jiff(7_304_485), None);
+        assert_eq!(polars_date_to_jiff(-7_304_485), None);
+        assert_eq!(polars_date_to_jiff(i32::MAX), None);
+        assert_eq!(polars_date_to_jiff(i32::MIN), None);
         assert_eq!(AnyValue::Date(7_000_000).to_value(), Value::Null);
+        assert_eq!(AnyValue::Date(i32::MAX).to_value(), Value::Null);
+        assert_eq!(AnyValue::Date(i32::MIN).to_value(), Value::Null);
+        assert_eq!(polars_date_to_jiff(0), Some(civil::date(1970, 1, 1)));
+        assert_eq!(polars_date_to_jiff(-1), Some(civil::date(1969, 12, 31)));
+        assert_eq!(polars_date_to_jiff(18628), Some(civil::date(2021, 1, 1)));
+        assert_eq!(polars_time_to_jiff(i64::MIN), None);
+        assert_eq!(polars_time_to_jiff(-1), None);
+        assert_eq!(polars_time_to_jiff(86_400_000_000_000), None);
         assert_eq!(AnyValue::Time(i64::MAX).to_value(), Value::Null);
+        assert_eq!(AnyValue::Time(i64::MIN).to_value(), Value::Null);
+        assert_eq!(
+            polars_timestamp_to_jiff(i64::MAX, TimeUnit::Milliseconds),
+            None
+        );
+        assert_eq!(
+            polars_timestamp_to_jiff(i64::MIN, TimeUnit::Milliseconds),
+            None
+        );
+        assert_eq!(
+            polars_datetime_to_jiff(i64::MAX, TimeUnit::Milliseconds),
+            None
+        );
+        assert_eq!(
+            polars_datetime_to_jiff(i64::MIN, TimeUnit::Milliseconds),
+            None
+        );
     }
 
     #[test]
@@ -365,6 +408,10 @@ mod test {
             RsqlDataType::Array
         );
         assert_eq!(
+            polars_dtype_to_rsql(&DataType::Array(Box::new(DataType::Date), 1)),
+            RsqlDataType::Array
+        );
+        assert_eq!(
             polars_dtype_to_rsql(&DataType::Struct(vec![Field::new(
                 PlSmallStr::from("x"),
                 DataType::Int32
@@ -380,5 +427,73 @@ mod test {
             polars_dtype_to_rsql(&DataType::Duration(TimeUnit::Milliseconds)),
             RsqlDataType::Str
         );
+    }
+
+    #[test]
+    fn test_array_out_of_range_temporal_values_convert_safely() {
+        let bad_date = Series::new("d".into(), &[i32::MAX])
+            .cast(&DataType::Date)
+            .expect("date");
+        let bad_dt = Series::new("dt".into(), &[i64::MAX])
+            .cast(&DataType::Datetime(TimeUnit::Milliseconds, None))
+            .expect("dt");
+        let bad_time = Series::new("t".into(), &[-1i64])
+            .cast(&DataType::Time)
+            .expect("time");
+
+        assert_eq!(
+            AnyValue::Array(bad_date.clone(), 1).to_value(),
+            Value::Array(vec![Value::Null])
+        );
+        assert_eq!(
+            AnyValue::Array(bad_dt.clone(), 1).to_value(),
+            Value::Array(vec![Value::Null])
+        );
+        assert_eq!(
+            AnyValue::Array(bad_time.clone(), 1).to_value(),
+            Value::Array(vec![Value::Null])
+        );
+
+        // Nested AnyValue::Array inside StructOwned and List must also convert without panicking
+        let fields = vec![
+            Field::new(
+                PlSmallStr::from("d"),
+                DataType::Array(Box::new(DataType::Date), 1),
+            ),
+            Field::new(
+                PlSmallStr::from("dt"),
+                DataType::Array(
+                    Box::new(DataType::Datetime(TimeUnit::Milliseconds, None)),
+                    1,
+                ),
+            ),
+            Field::new(
+                PlSmallStr::from("t"),
+                DataType::Array(Box::new(DataType::Time), 1),
+            ),
+        ];
+        let values = vec![
+            AnyValue::Array(bad_date, 1),
+            AnyValue::Array(bad_dt, 1),
+            AnyValue::Array(bad_time, 1),
+        ];
+        let struct_av = AnyValue::StructOwned(Box::new((values, fields)));
+        let mut expected_map = IndexMap::new();
+        expected_map.insert(
+            Value::String("d".to_string()),
+            Value::Array(vec![Value::Null]),
+        );
+        expected_map.insert(
+            Value::String("dt".to_string()),
+            Value::Array(vec![Value::Null]),
+        );
+        expected_map.insert(
+            Value::String("t".to_string()),
+            Value::Array(vec![Value::Null]),
+        );
+        assert_eq!(struct_av.to_value(), Value::map(expected_map));
+
+        // Nested Categorical / Enum and oversized Decimal scale must not panic
+        assert_eq!(AnyValue::Decimal(1, 38, 39).to_value(), Value::Null);
     }
 }

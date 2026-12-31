@@ -1,6 +1,6 @@
 use crate::value::{
     ToValue, polars_date_to_jiff, polars_datetime_to_jiff, polars_dtype_to_rsql,
-    polars_time_to_jiff,
+    polars_time_to_jiff, polars_timestamp_to_jiff,
 };
 use polars::datatypes::{
     BinaryChunked, BooleanChunked, DataType, Float32Chunked, Float64Chunked, Int8Chunked,
@@ -122,6 +122,27 @@ impl DynamicColumn for PolarsDatetimeColumn {
 }
 
 #[derive(Debug)]
+struct PolarsTimestampColumn {
+    values: Int64Chunked,
+    unit: TimeUnit,
+}
+
+impl DynamicColumn for PolarsTimestampColumn {
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn get_ref(&self, index: usize) -> Result<ValueRef<'_>> {
+        if index >= self.values.len() {
+            return Err(Error::decode(format!("row index {index} out of bounds")));
+        }
+        Ok(get_primitive(&self.values, index)
+            .and_then(|ts| polars_timestamp_to_jiff(ts, self.unit))
+            .map_or(ValueRef::Null, ValueRef::Timestamp))
+    }
+}
+
+#[derive(Debug)]
 struct PolarsDynamicColumn(Vec<Value>);
 
 impl PolarsDynamicColumn {
@@ -211,6 +232,7 @@ enum PolarsColumnAccessor {
     Date(PolarsDateColumn),
     Time(PolarsTimeColumn),
     Datetime(PolarsDatetimeColumn),
+    Timestamp(PolarsTimestampColumn),
     Dynamic(PolarsDynamicColumn),
 }
 
@@ -241,17 +263,26 @@ impl PolarsColumnAccessor {
             DataType::Float64 => Self::F64(series.f64().ok()?.clone()),
             DataType::String => Self::Str(PolarsStrColumn(series.str().ok()?.clone())),
             DataType::Binary => Self::Bytes(PolarsBytesColumn(series.binary().ok()?.clone())),
+            DataType::BinaryOffset => {
+                let casted = series.cast(&DataType::Binary).ok()?;
+                Self::Bytes(PolarsBytesColumn(casted.binary().ok()?.clone()))
+            }
             DataType::Date => Self::Date(PolarsDateColumn(
                 series.to_physical_repr().i32().ok()?.clone(),
             )),
             DataType::Time => Self::Time(PolarsTimeColumn(
                 series.to_physical_repr().i64().ok()?.clone(),
             )),
-            DataType::Datetime(unit, None) => Self::Datetime(PolarsDatetimeColumn {
-                values: series.to_physical_repr().i64().ok()?.clone(),
-                unit: *unit,
-            }),
-            DataType::List(_) | DataType::Struct(_) => {
+            DataType::Datetime(unit, tz) => {
+                let values = series.to_physical_repr().i64().ok()?.clone();
+                let unit = *unit;
+                if tz.is_some() {
+                    Self::Timestamp(PolarsTimestampColumn { values, unit })
+                } else {
+                    Self::Datetime(PolarsDatetimeColumn { values, unit })
+                }
+            }
+            DataType::List(_) | DataType::Array(_, _) | DataType::Struct(_) => {
                 Self::Dynamic(PolarsDynamicColumn::from_series(series))
             }
             _ => return None,
@@ -259,17 +290,27 @@ impl PolarsColumnAccessor {
     }
 
     fn fallback_to_string(series: &Series) -> Self {
-        if let Ok(casted) = series.cast(&DataType::String)
+        let safe_to_cast = !matches!(
+            series.dtype(),
+            DataType::Date
+                | DataType::Time
+                | DataType::Datetime(_, _)
+                | DataType::List(_)
+                | DataType::Array(_, _)
+                | DataType::Struct(_)
+        );
+        if safe_to_cast
+            && let Ok(casted) = series.cast(&DataType::String)
             && let Ok(ca) = casted.str()
         {
             return Self::Str(PolarsStrColumn(ca.clone()));
         }
         let mut builder = StringChunkedBuilder::new(series.name().clone(), series.len());
         for value in series.iter() {
-            if value.is_null() {
-                builder.append_null();
-            } else {
-                builder.append_value(value.to_string());
+            match value.to_value() {
+                Value::Null => builder.append_null(),
+                Value::String(s) => builder.append_value(s),
+                other => builder.append_value(other.to_string()),
             }
         }
         Self::Str(PolarsStrColumn(builder.finish()))
@@ -322,6 +363,7 @@ impl PolarsColumnAccessor {
             Self::Date(col) => Ok(ColumnData::Dynamic(col)),
             Self::Time(col) => Ok(ColumnData::Dynamic(col)),
             Self::Datetime(col) => Ok(ColumnData::Dynamic(col)),
+            Self::Timestamp(col) => Ok(ColumnData::Dynamic(col)),
             Self::Dynamic(col) => Ok(ColumnData::Dynamic(col)),
         }
     }
@@ -375,6 +417,7 @@ impl PolarsColumnAccessor {
             Self::Date(col) => col.get_ref(row),
             Self::Time(col) => col.get_ref(row),
             Self::Datetime(col) => col.get_ref(row),
+            Self::Timestamp(col) => col.get_ref(row),
             Self::Dynamic(col) => col.get_ref(row),
         }
     }
@@ -1218,5 +1261,65 @@ mod tests {
             PolarsColumnAccessor::from_series(u16s),
             PolarsColumnAccessor::U16(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_fixed_size_array_out_of_range_temporal_no_panic() -> Result<()> {
+        use polars::prelude::{IntoSeries, StructChunked};
+
+        let date_inner = Series::new("d".into(), &[i32::MAX])
+            .cast(&DataType::Date)
+            .expect("date");
+        let dt_inner = Series::new("dt".into(), &[i64::MAX])
+            .cast(&DataType::Datetime(TimeUnit::Milliseconds, None))
+            .expect("dt");
+        let time_inner = Series::new("t".into(), &[-1i64])
+            .cast(&DataType::Time)
+            .expect("time");
+
+        let date_arr = Series::new("arr_date".into(), &[date_inner])
+            .cast(&DataType::Array(Box::new(DataType::Date), 1))
+            .expect("array date");
+        let dt_arr = Series::new("arr_dt".into(), &[dt_inner])
+            .cast(&DataType::Array(
+                Box::new(DataType::Datetime(TimeUnit::Milliseconds, None)),
+                1,
+            ))
+            .expect("array dt");
+        let time_arr = Series::new("arr_time".into(), &[time_inner])
+            .cast(&DataType::Array(Box::new(DataType::Time), 1))
+            .expect("array time");
+        let list_of_arr = Series::new("list_arr".into(), std::slice::from_ref(&date_arr));
+        let struct_of_arr =
+            StructChunked::from_series("struct_arr".into(), 1, [dt_arr.clone()].iter())
+                .expect("struct")
+                .into_series();
+
+        let df = DataFrame::new_infer_height(vec![
+            Column::from(date_arr),
+            Column::from(dt_arr),
+            Column::from(time_arr),
+            Column::from(list_of_arr),
+            Column::from(struct_of_arr),
+        ])
+        .expect("df");
+
+        let mut res = PolarsQueryResult::from_data_frame(df);
+        let row = res.next().await?.expect("row 0");
+        assert_eq!(row.get_ref(0)?.to_owned(), Value::Array(vec![Value::Null]));
+        assert_eq!(row.get_ref(1)?.to_owned(), Value::Array(vec![Value::Null]));
+        assert_eq!(row.get_ref(2)?.to_owned(), Value::Array(vec![Value::Null]));
+        assert_eq!(
+            row.get_ref(3)?.to_owned(),
+            Value::Array(vec![Value::Array(vec![Value::Null])])
+        );
+        let mut expected_map = indexmap::IndexMap::new();
+        expected_map.insert(
+            Value::String("arr_dt".to_string()),
+            Value::Array(vec![Value::Null]),
+        );
+        assert_eq!(row.get_ref(4)?.to_owned(), Value::map(expected_map));
+        assert!(res.next().await?.is_none());
+        Ok(())
     }
 }

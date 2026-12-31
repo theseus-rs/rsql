@@ -20,7 +20,9 @@ indexmap = { workspace = true }
 jiff = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 rust_decimal = { workspace = true }
+serde = { workspace = true }
 sqlparser = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 url = { workspace = true }
 uuid = { workspace = true }
 
@@ -28,3 +30,15 @@ uuid = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["clickhouse"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+
+[features]
+default = ["tls-native-tls"]
+tls-native-tls = ["clickhouse/native-tls"]
+tls-rustls-aws-lc-rs = [
+    "clickhouse/rustls-tls-aws-lc",
+    "clickhouse/rustls-tls-native-roots",
+]
+tls-rustls-ring = [
+    "clickhouse/rustls-tls-ring",
+    "clickhouse/rustls-tls-native-roots",
+]

@@ -58,13 +58,19 @@ impl ShellCommand for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::LoopCondition;
-    use crate::commands::{CommandManager, CommandOptions};
+    #[cfg(feature = "format-psql")]
+    use crate::commands::{CommandManager, CommandOptions, LoopCondition};
+    #[cfg(feature = "format-psql")]
     use crate::writers::Output;
+    #[cfg(feature = "format-psql")]
     use rsql_core::Configuration;
+    #[cfg(feature = "format-psql")]
     use rsql_driver::Catalog;
+    #[cfg(feature = "format-psql")]
     use rsql_drivers::{Column, Metadata, MockConnection, Schema, View};
+    #[cfg(feature = "format-psql")]
     use rsql_formatters::FormatterManager;
+    #[cfg(feature = "format-psql")]
     use rustyline::history::DefaultHistory;
 
     #[test]
@@ -79,6 +85,7 @@ mod tests {
         assert_eq!(description, "List the views in the schema");
     }
 
+    #[cfg(feature = "format-psql")]
     #[tokio::test]
     async fn test_execute() -> Result<()> {
         let mut metadata = Metadata::new();

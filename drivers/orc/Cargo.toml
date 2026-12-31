@@ -16,13 +16,18 @@ workspace = true
 [dependencies]
 # Match the Arrow types returned by orc-rust 0.9.
 arrow-array = "59.3.3"
+arrow-schema = "59.3.3"
+chrono-tz = "0.10.4"
 file_type = { workspace = true }
+flate2 = { workspace = true }
 orc-rust = { workspace = true }
 polars = { workspace = true, features = ["lazy"] }
 polars-sql = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
 rsql_driver_polars = { path = "../polars", version = "0.21.0" }
+serde_json = { workspace = true }
 url = { workspace = true }
+zstd = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt"] }

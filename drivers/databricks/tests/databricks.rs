@@ -36,6 +36,14 @@ async fn databricks_driver_round_trip_types_and_metadata() -> Result {
         .await?;
     let port = container.get_host_port_ipv4(8000).await?;
     let base_http = format!("http://127.0.0.1:{port}");
+    #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+    #[expect(
+        deprecated,
+        reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+    )]
+    {
+        let _install = rustls::crypto::ring::default_provider().install_default();
+    }
     let http = reqwest::Client::new();
 
     // Wait for MiniLake HTTP server to become ready

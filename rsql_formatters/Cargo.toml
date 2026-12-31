@@ -16,7 +16,6 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
-colored = { workspace = true }
 csv = { workspace = true, optional = true }
 itoa = { workspace = true, optional = true }
 jiff = { workspace = true }
@@ -27,7 +26,7 @@ ryu = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["preserve_order"], optional = true }
 serde-saphyr = { workspace = true, optional = true }
-tabled = { workspace = true, features = ["ansi"], optional = true }
+tabled = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

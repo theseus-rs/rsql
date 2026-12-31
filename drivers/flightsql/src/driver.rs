@@ -1,22 +1,66 @@
 use crate::metadata;
 use crate::results::{FlightSqlQueryResult, arrow_to_rsql_data_type};
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch,
+    StringArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
 use arrow_flight::flight_service_client::FlightServiceClient;
-use arrow_flight::sql::client::FlightSqlServiceClient;
+use arrow_flight::sql::client::{FlightSqlServiceClient, PreparedStatement};
 use arrow_flight::{FlightInfo, Ticket};
+use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use file_type::FileType;
+use jiff::civil::{Date, DateTime};
 use rsql_driver::{
-    ColumnInfo, Error, Metadata, QueryResultExt, Result, ResultSchema, TypedConnection,
-    TypedDriver, ValueRef,
+    ColumnInfo, Error, Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef,
+    percent_decode, redact_url, validate_http_scheme,
 };
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 use tonic::transport::Channel;
 use url::Url;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const EPOCH_DATE: Date = Date::constant(1970, 1, 1);
+const EPOCH_DATETIME: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
+
+struct PreparedStatementGuard(Option<PreparedStatement<Channel>>);
+
+impl PreparedStatementGuard {
+    const fn new(stmt: PreparedStatement<Channel>) -> Self {
+        Self(Some(stmt))
+    }
+
+    const fn as_mut(&mut self) -> Option<&mut PreparedStatement<Channel>> {
+        self.0.as_mut()
+    }
+
+    const fn take(&mut self) -> Option<PreparedStatement<Channel>> {
+        self.0.take()
+    }
+
+    async fn close_now(mut self) {
+        if let Some(stmt) = self.0.take() {
+            drop(stmt.close().await);
+        }
+    }
+}
+
+impl Drop for PreparedStatementGuard {
+    fn drop(&mut self) {
+        if let Some(stmt) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            drop(handle.spawn(async move {
+                drop(stmt.close().await);
+            }));
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Driver;
@@ -39,10 +83,17 @@ impl TypedDriver for Driver {
 
 rsql_driver::impl_dyn_driver!(Driver);
 
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     client: FlightSqlServiceClient<Channel>,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Connection {
@@ -53,25 +104,30 @@ impl Connection {
     pub async fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         let parameters: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
-        let scheme = parameters.get("scheme").map_or("https", String::as_str);
+        let scheme =
+            validate_http_scheme(parameters.get("scheme").map_or("https", String::as_str))?;
         let host = parsed_url
             .host_str()
             .ok_or_else(|| Error::invalid_url("Missing host"))?;
         let port = parsed_url.port().unwrap_or(31337);
         let connection_url = format!("{scheme}://{host}:{port}");
-        let channel = Channel::from_shared(connection_url)
+        let endpoint = Channel::from_shared(connection_url)
             .map_err(Error::io_from)?
-            .connect()
-            .await
-            .map_err(Error::io_from)?;
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT);
+        let endpoint = configure_tls(endpoint, scheme)?;
+        let channel = endpoint.connect().await.map_err(Error::connection_from)?;
         let service_client = FlightServiceClient::new(channel);
         let mut client = FlightSqlServiceClient::new_from_inner(service_client);
-        let username = parsed_url.username();
-        let password = parsed_url.password().map_or_default(ToString::to_string);
+        let username = percent_decode(parsed_url.username());
+        let has_password = parsed_url.password().is_some();
+        let password = parsed_url
+            .password()
+            .map_or_else(String::new, |pw| percent_decode(pw).into_owned());
 
-        if !username.is_empty() {
+        if !username.is_empty() || has_password {
             let _ = client
-                .handshake(username, &password)
+                .handshake(&username, &password)
                 .await
                 .map_err(Error::io_from)?;
         }
@@ -86,6 +142,42 @@ impl Connection {
     pub(crate) const fn client_mut(&mut self) -> &mut FlightSqlServiceClient<Channel> {
         &mut self.client
     }
+}
+
+#[cfg(any(
+    feature = "tls-native-tls",
+    feature = "tls-rustls-aws-lc-rs",
+    feature = "tls-rustls-ring"
+))]
+fn configure_tls(
+    endpoint: tonic::transport::Endpoint,
+    scheme: &str,
+) -> Result<tonic::transport::Endpoint> {
+    if scheme == "https" {
+        let tls_config = tonic::transport::ClientTlsConfig::new().with_enabled_roots();
+        endpoint
+            .tls_config(tls_config)
+            .map_err(|error| Error::connection(error.to_string()))
+    } else {
+        Ok(endpoint)
+    }
+}
+
+#[cfg(not(any(
+    feature = "tls-native-tls",
+    feature = "tls-rustls-aws-lc-rs",
+    feature = "tls-rustls-ring"
+)))]
+fn configure_tls(
+    endpoint: tonic::transport::Endpoint,
+    scheme: &str,
+) -> Result<tonic::transport::Endpoint> {
+    if scheme == "https" {
+        return Err(Error::connection(
+            "TLS requested (scheme=https) but rsql_driver_flightsql was compiled without a TLS feature; enable tls-native-tls, tls-rustls-aws-lc-rs, or tls-rustls-ring",
+        ));
+    }
+    Ok(endpoint)
 }
 
 impl TypedConnection for Connection {
@@ -103,12 +195,38 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let mut query_result = self.query_refs(sql, params).await?;
-        let mut rows = 0u64;
-        while let Some(batch) = query_result.next_batch().await? {
-            rows += u64::try_from(batch.num_rows()).unwrap_or(0);
+        if params.is_empty() {
+            match self.client.execute_update(sql.to_string(), None).await {
+                Ok(rows) => return Ok(u64::try_from(rows).unwrap_or(0)),
+                Err(error) if is_flight_unimplemented(&error) => {}
+                Err(error) => return Err(Error::io(error.to_string())),
+            }
         }
-        Ok(rows)
+
+        let statement = self
+            .client
+            .prepare(sql.to_string(), None)
+            .await
+            .map_err(|error| Error::io(error.to_string()))?;
+        let mut guard = PreparedStatementGuard::new(statement);
+        if !params.is_empty() {
+            let stmt = guard
+                .as_mut()
+                .ok_or_else(|| Error::io("missing prepared statement"))?;
+            let param_schema = stmt.parameter_schema().ok();
+            let batch = value_refs_to_record_batch_with_schema(params, param_schema)?;
+            if let Err(error) = stmt.set_parameters(batch) {
+                guard.close_now().await;
+                return Err(Error::io(error.to_string()));
+            }
+        }
+        let update_result = match guard.as_mut() {
+            Some(stmt) => stmt.execute_update().await,
+            None => return Err(Error::io("missing prepared statement")),
+        };
+        guard.close_now().await;
+        let rows = update_result.map_err(|error| Error::io(error.to_string()))?;
+        Ok(u64::try_from(rows).unwrap_or(0))
     }
 
     async fn query_refs<'c, 'p>(
@@ -119,17 +237,47 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        let mut statement = self
+        if params.is_empty() {
+            match self.client.execute(sql.to_string(), None).await {
+                Ok(flight_info) => {
+                    return convert_flight_info_to_query_result(&mut self.client, flight_info)
+                        .await;
+                }
+                Err(error) if is_flight_unimplemented(&error) => {}
+                Err(error) => return Err(Error::io(error.to_string())),
+            }
+        }
+
+        let statement = self
             .client
             .prepare(sql.to_string(), None)
             .await
             .map_err(Error::io_from)?;
+        let mut guard = PreparedStatementGuard::new(statement);
         if !params.is_empty() {
-            let batch = value_refs_to_record_batch(params)?;
-            statement.set_parameters(batch).map_err(Error::io_from)?;
+            let stmt = guard
+                .as_mut()
+                .ok_or_else(|| Error::io("missing prepared statement"))?;
+            let param_schema = stmt.parameter_schema().ok();
+            let batch = value_refs_to_record_batch_with_schema(params, param_schema)?;
+            if let Err(error) = stmt.set_parameters(batch) {
+                guard.close_now().await;
+                return Err(Error::io(error.to_string()));
+            }
         }
-        let flight_info = statement.execute().await.map_err(Error::io_from)?;
-        convert_flight_info_to_query_result(&mut self.client, flight_info).await
+        let flight_info = match guard.as_mut() {
+            Some(stmt) => match stmt.execute().await {
+                Ok(info) => info,
+                Err(error) => {
+                    guard.close_now().await;
+                    return Err(Error::io(error.to_string()));
+                }
+            },
+            None => return Err(Error::io("missing prepared statement")),
+        };
+        let statement = guard.take();
+        convert_flight_info_to_query_result_with_stmt(&mut self.client, flight_info, statement)
+            .await
     }
 
     async fn metadata(&mut self) -> Result<Arc<Metadata>> {
@@ -138,47 +286,155 @@ impl TypedConnection for Connection {
     }
 }
 
+fn is_flight_unimplemented(error: &impl fmt::Display) -> bool {
+    let msg = error.to_string();
+    msg.contains("Operation is not implemented") || msg.contains("Unimplemented")
+}
+
+#[cfg(test)]
 fn value_refs_to_record_batch(values: &[ValueRef<'_>]) -> Result<RecordBatch> {
-    let columns: Vec<(String, ArrayRef)> = values
-        .iter()
-        .enumerate()
-        .map(|(i, value)| {
-            let name = format!("param{}", i + 1);
-            let array: ArrayRef = match value {
-                ValueRef::Null => Arc::new(StringArray::from(vec![None::<&str>])),
-                ValueRef::Bool(v) => Arc::new(BooleanArray::from(vec![*v])),
-                ValueRef::I8(v) => Arc::new(Int8Array::from(vec![*v])),
-                ValueRef::I16(v) => Arc::new(Int16Array::from(vec![*v])),
-                ValueRef::I32(v) => Arc::new(Int32Array::from(vec![*v])),
-                ValueRef::I64(v) => Arc::new(Int64Array::from(vec![*v])),
-                ValueRef::U8(v) => Arc::new(UInt8Array::from(vec![*v])),
-                ValueRef::U16(v) => Arc::new(UInt16Array::from(vec![*v])),
-                ValueRef::U32(v) => Arc::new(UInt32Array::from(vec![*v])),
-                ValueRef::U64(v) => Arc::new(UInt64Array::from(vec![*v])),
-                ValueRef::F32(v) => Arc::new(Float32Array::from(vec![*v])),
-                ValueRef::F64(v) => Arc::new(Float64Array::from(vec![*v])),
-                ValueRef::Str(v) | ValueRef::Json(v) => Arc::new(StringArray::from(vec![*v])),
-                ValueRef::Bytes(v) => Arc::new(BinaryArray::from_vec(vec![*v])),
-                _ => {
-                    let s = value.to_string();
+    value_refs_to_record_batch_with_schema(values, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every ValueRef variant and target Arrow schema field type"
+)]
+fn value_refs_to_record_batch_with_schema(
+    values: &[ValueRef<'_>],
+    param_schema: Option<&ArrowSchema>,
+) -> Result<RecordBatch> {
+    let mut fields = Vec::with_capacity(values.len());
+    let mut arrays = Vec::with_capacity(values.len());
+
+    for (i, value) in values.iter().enumerate() {
+        let target_field = param_schema
+            .and_then(|s| s.fields().get(i))
+            .map(Arc::as_ref);
+        let name = target_field.map_or_else(|| format!("param{}", i + 1), |f| f.name().clone());
+        let array: ArrayRef = match value {
+            ValueRef::Null => {
+                if let Some(field) = target_field {
+                    new_null_array(field.data_type(), 1)
+                } else {
+                    Arc::new(StringArray::from(vec![None::<&str>]))
+                }
+            }
+            ValueRef::Bool(v) => Arc::new(BooleanArray::from(vec![*v])),
+            ValueRef::I8(v) => Arc::new(Int8Array::from(vec![*v])),
+            ValueRef::I16(v) => Arc::new(Int16Array::from(vec![*v])),
+            ValueRef::I32(v) => Arc::new(Int32Array::from(vec![*v])),
+            ValueRef::I64(v) => Arc::new(Int64Array::from(vec![*v])),
+            ValueRef::I128(v) => {
+                if v.unsigned_abs().to_string().len() <= 38 {
+                    let dec = Decimal128Array::from(vec![*v])
+                        .with_precision_and_scale(38, 0)
+                        .map_err(|error| Error::conversion(error.to_string()))?;
+                    Arc::new(dec)
+                } else {
+                    let s = v.to_string();
                     Arc::new(StringArray::from(vec![s.as_str()]))
                 }
-            };
-            (name, array)
-        })
-        .collect();
-    RecordBatch::try_from_iter(columns).map_err(Error::io_from)
+            }
+            ValueRef::U8(v) => Arc::new(UInt8Array::from(vec![*v])),
+            ValueRef::U16(v) => Arc::new(UInt16Array::from(vec![*v])),
+            ValueRef::U32(v) => Arc::new(UInt32Array::from(vec![*v])),
+            ValueRef::U64(v) => Arc::new(UInt64Array::from(vec![*v])),
+            ValueRef::U128(v) => {
+                if let Ok(signed) = i128::try_from(*v)
+                    && signed.unsigned_abs().to_string().len() <= 38
+                {
+                    let dec = Decimal128Array::from(vec![signed])
+                        .with_precision_and_scale(38, 0)
+                        .map_err(|error| Error::conversion(error.to_string()))?;
+                    Arc::new(dec)
+                } else {
+                    let s = v.to_string();
+                    Arc::new(StringArray::from(vec![s.as_str()]))
+                }
+            }
+            ValueRef::F32(v) => Arc::new(Float32Array::from(vec![*v])),
+            ValueRef::F64(v) => Arc::new(Float64Array::from(vec![*v])),
+            ValueRef::Decimal(v) => {
+                let scale = i8::try_from(v.scale())
+                    .map_err(|error| Error::conversion(error.to_string()))?;
+                let digits =
+                    u8::try_from(v.mantissa().unsigned_abs().to_string().len()).unwrap_or(38);
+                let precision = digits
+                    .max(u8::try_from(v.scale()).unwrap_or(0))
+                    .clamp(1, 38);
+                let dec = Decimal128Array::from(vec![v.mantissa()])
+                    .with_precision_and_scale(precision, scale)
+                    .map_err(|error| Error::conversion(error.to_string()))?;
+                Arc::new(dec)
+            }
+            ValueRef::Str(v) | ValueRef::Json(v) => Arc::new(StringArray::from(vec![*v])),
+            ValueRef::Bytes(v) => Arc::new(BinaryArray::from_vec(vec![*v])),
+            ValueRef::Date(d) => {
+                let days = i32::try_from(d.duration_since(EPOCH_DATE).as_hours() / 24)
+                    .map_err(|error| Error::conversion(error.to_string()))?;
+                Arc::new(Date32Array::from(vec![days]))
+            }
+            ValueRef::Time(t) => {
+                let nanos = i64::from(t.hour()) * 3_600_000_000_000
+                    + i64::from(t.minute()) * 60_000_000_000
+                    + i64::from(t.second()) * 1_000_000_000
+                    + i64::from(t.subsec_nanosecond());
+                Arc::new(Time64NanosecondArray::from(vec![nanos]))
+            }
+            ValueRef::DateTime(dt) => {
+                let dur = dt.duration_since(EPOCH_DATETIME);
+                if let Ok(nanos) = i64::try_from(dur.as_nanos()) {
+                    Arc::new(TimestampNanosecondArray::from(vec![nanos]))
+                } else {
+                    let micros = i64::try_from(dur.as_micros())
+                        .map_err(|error| Error::conversion(error.to_string()))?;
+                    Arc::new(TimestampMicrosecondArray::from(vec![micros]))
+                }
+            }
+            ValueRef::Timestamp(ts) => {
+                if let Ok(nanos) = i64::try_from(ts.as_nanosecond()) {
+                    Arc::new(TimestampNanosecondArray::from(vec![nanos]).with_timezone("UTC"))
+                } else {
+                    let micros = ts.as_microsecond();
+                    Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_timezone("UTC"))
+                }
+            }
+            ValueRef::Uuid(u) => {
+                if matches!(
+                    target_field.map(ArrowField::data_type),
+                    Some(ArrowDataType::FixedSizeBinary(16))
+                ) {
+                    let arr = FixedSizeBinaryArray::try_from_iter(std::iter::once(u.as_bytes()))
+                        .map_err(|error| Error::conversion(error.to_string()))?;
+                    Arc::new(arr)
+                } else {
+                    let s = u.to_string();
+                    Arc::new(StringArray::from(vec![s.as_str()]))
+                }
+            }
+            _ => {
+                let s = value.to_string();
+                Arc::new(StringArray::from(vec![s.as_str()]))
+            }
+        };
+        fields.push(ArrowField::new(name, array.data_type().clone(), true));
+        arrays.push(array);
+    }
+    let schema = Arc::new(ArrowSchema::new(fields));
+    RecordBatch::try_new(schema, arrays).map_err(Error::io_from)
 }
 
 /// Converts a `FlightInfo` object to a streaming [`FlightSqlQueryResult`] that lazily streams
 /// `RecordBatch`es across all endpoints without buffering.
 pub(crate) async fn convert_flight_info_to_query_result(
     client: &mut FlightSqlServiceClient<Channel>,
-    mut flight_info: FlightInfo,
+    flight_info: FlightInfo,
 ) -> Result<FlightSqlQueryResult> {
-    let endpoints = std::mem::take(&mut flight_info.endpoint);
-    let arrow_schema = flight_info.try_decode_schema().map_err(Error::io_from)?;
+    convert_flight_info_to_query_result_with_stmt(client, flight_info, None).await
+}
 
+fn arrow_schema_to_result_schema(arrow_schema: &ArrowSchema) -> Arc<ResultSchema> {
     let columns: Vec<ColumnInfo> = arrow_schema
         .fields
         .iter()
@@ -191,24 +447,98 @@ pub(crate) async fn convert_flight_info_to_query_result(
             )
         })
         .collect();
-    let schema = ResultSchema::new(columns);
+    ResultSchema::new(columns)
+}
+
+async fn convert_flight_info_to_query_result_with_stmt(
+    client: &mut FlightSqlServiceClient<Channel>,
+    mut flight_info: FlightInfo,
+    prepared_statement: Option<PreparedStatement<Channel>>,
+) -> Result<FlightSqlQueryResult> {
+    use futures_util::TryStreamExt;
+
+    let endpoints = std::mem::take(&mut flight_info.endpoint);
+    for endpoint in &endpoints {
+        if !endpoint.location.is_empty()
+            && !endpoint
+                .location
+                .iter()
+                .any(|loc| loc.uri == "arrow-flight-reuse-connection://?")
+        {
+            if let Some(stmt) = prepared_statement {
+                drop(stmt.close().await);
+            }
+            let uri = endpoint
+                .location
+                .first()
+                .map_or("<unknown>", |loc| loc.uri.as_str());
+            return Err(Error::io(format!(
+                "FlightSQL endpoint specifies unsupported external location redirect '{uri}'"
+            )));
+        }
+    }
 
     let mut tickets: VecDeque<Ticket> = endpoints
         .into_iter()
         .filter_map(|endpoint| endpoint.ticket)
         .collect();
 
-    let first_stream = if let Some(ticket) = tickets.pop_front() {
-        Some(client.do_get(ticket).await.map_err(Error::io_from)?)
+    let mut first_stream = if let Some(ticket) = tickets.pop_front() {
+        match client.do_get(ticket).await {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                if let Some(stmt) = prepared_statement {
+                    drop(stmt.close().await);
+                }
+                return Err(Error::io(error.to_string()));
+            }
+        }
     } else {
         None
     };
 
-    Ok(FlightSqlQueryResult::new(
+    let mut prefetched_batch: Option<RecordBatch> = None;
+    let schema = if flight_info.schema.is_empty() {
+        if let Some(stream) = first_stream.as_mut() {
+            match stream.try_next().await {
+                Ok(Some(batch)) => {
+                    let s = arrow_schema_to_result_schema(batch.schema().as_ref());
+                    prefetched_batch = Some(batch);
+                    s
+                }
+                Ok(None) => stream.schema().map_or_else(ResultSchema::empty, |s| {
+                    arrow_schema_to_result_schema(s.as_ref())
+                }),
+                Err(error) => {
+                    if let Some(stmt) = prepared_statement {
+                        drop(stmt.close().await);
+                    }
+                    return Err(Error::io(error.to_string()));
+                }
+            }
+        } else {
+            ResultSchema::empty()
+        }
+    } else {
+        let arrow_schema = match flight_info.try_decode_schema() {
+            Ok(schema) => schema,
+            Err(error) => {
+                if let Some(stmt) = prepared_statement {
+                    drop(stmt.close().await);
+                }
+                return Err(Error::io(error.to_string()));
+            }
+        };
+        arrow_schema_to_result_schema(&arrow_schema)
+    };
+
+    Ok(FlightSqlQueryResult::with_prefetched_batch(
         schema,
         client.clone(),
         first_stream,
+        prefetched_batch,
         tickets,
+        prepared_statement,
     ))
 }
 
@@ -219,16 +549,18 @@ mod tests {
     use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
     use arrow_flight::sql::server::{FlightSqlService, PeekableFlightDataStream};
     use arrow_flight::sql::{
-        ActionCreatePreparedStatementRequest, ActionCreatePreparedStatementResult,
-        CommandGetCatalogs, CommandGetDbSchemas, CommandPreparedStatementQuery,
+        ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
+        ActionCreatePreparedStatementResult, CommandGetCatalogs, CommandGetDbSchemas,
+        CommandPreparedStatementQuery, CommandPreparedStatementUpdate,
         DoPutPreparedStatementResult,
     };
     use arrow_flight::{
         Action, FlightDescriptor, FlightEndpoint, HandshakeRequest, HandshakeResponse,
     };
     use futures_util::{Stream, TryStreamExt};
-    use jiff::civil::Date;
-    use rsql_driver::{Driver as DynDriver, QueryResult, RowExt, TypedConnectionExt};
+    use rsql_driver::{
+        Driver as DynDriver, QueryResult, QueryResultExt, RowExt, TypedConnectionExt,
+    };
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
@@ -255,6 +587,9 @@ mod tests {
         second_err_calls: Arc<AtomicUsize>,
         fail_catalogs: Arc<AtomicBool>,
         fail_schemas: Arc<AtomicBool>,
+        update_calls: Arc<AtomicUsize>,
+        close_calls: Arc<AtomicUsize>,
+        last_auth_header: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     fn make_int_batch(vals: Vec<i32>) -> RecordBatch {
@@ -262,7 +597,7 @@ mod tests {
             .expect("batch")
     }
 
-    fn internal_status(error: impl std::fmt::Display) -> Status {
+    fn internal_status(error: impl fmt::Display) -> Status {
         Status::internal(error.to_string())
     }
 
@@ -298,6 +633,9 @@ mod tests {
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default();
+            if let Ok(mut guard) = self.last_auth_header.lock() {
+                *guard = Some(auth.to_string());
+            }
             // Base64("bad:pass") == "YmFkOnBhc3M="
             if auth.contains("YmFkOnBhc3M=") {
                 return Err(Status::unauthenticated("invalid credentials"));
@@ -345,6 +683,29 @@ mod tests {
             Ok(DoPutPreparedStatementResult {
                 prepared_statement_handle: Some(query.prepared_statement_handle),
             })
+        }
+
+        async fn do_put_prepared_statement_update(
+            &self,
+            _query: CommandPreparedStatementUpdate,
+            request: Request<PeekableFlightDataStream>,
+        ) -> std::result::Result<i64, Status> {
+            let _ = request
+                .into_inner()
+                .into_inner()
+                .try_collect::<Vec<_>>()
+                .await?;
+            self.update_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(3)
+        }
+
+        async fn do_action_close_prepared_statement(
+            &self,
+            _query: ActionClosePreparedStatementRequest,
+            _request: Request<Action>,
+        ) -> std::result::Result<(), Status> {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         async fn get_flight_info_prepared_statement(
@@ -568,6 +929,16 @@ mod tests {
         assert!(Connection::new("://invalid").await.is_err());
         assert!(Connection::new("flightsql:///no-host").await.is_err());
         assert!(
+            Connection::new("flightsql://127.0.0.1:1?scheme=ftp")
+                .await
+                .is_err()
+        );
+        assert!(
+            Connection::new("flightsql://127.0.0.1:1?scheme=http://evil.com#")
+                .await
+                .is_err()
+        );
+        assert!(
             Connection::new("flightsql://127.0.0.1:1?scheme=http")
                 .await
                 .is_err()
@@ -581,7 +952,29 @@ mod tests {
 
     #[tokio::test]
     async fn test_mock_flightsql_query_execute_streaming_and_errors() -> Result<()> {
-        let (port, shutdown, handle) = spawn_mock_server(MockFlightSql::default()).await;
+        let service = MockFlightSql::default();
+        let update_calls = Arc::clone(&service.update_calls);
+        let close_calls = Arc::clone(&service.close_calls);
+        let last_auth = Arc::clone(&service.last_auth_header);
+        let (port, shutdown, handle) = spawn_mock_server(service).await;
+
+        // Default scheme is https; connecting to a plaintext server must NOT silently downgrade
+        let https_url = format!("flightsql://user:secretpass@127.0.0.1:{port}");
+        assert!(Connection::new(&https_url).await.is_err());
+
+        // Percent-encoded credentials are decoded before Basic auth handshake, and redacted in Debug
+        let encoded_auth_url =
+            format!("flightsql://user%40org:p%40ss%2Fw%2Bord@127.0.0.1:{port}?scheme=http");
+        let auth_conn = Connection::new(&encoded_auth_url).await?;
+        let debug_str = format!("{auth_conn:?}");
+        assert!(debug_str.contains("Connection"));
+        assert!(!debug_str.contains("p%40ss"));
+        assert!(!debug_str.contains("p@ss"));
+        assert!(!debug_str.contains("mock-token"));
+        let recorded = last_auth.lock().expect("lock").clone().unwrap_or_default();
+        // Base64("user@org:p@ss/w+ord") == "dXNlckBvcmc6cEBzcy93K29yZA=="
+        assert_eq!(recorded, "Basic dXNlckBvcmc6cEBzcy93K29yZA==");
+        drop(auth_conn);
 
         // Connect with valid handshake credentials via DynDriver
         let auth_url = format!("flightsql://user:pass@127.0.0.1:{port}?scheme=http");
@@ -599,9 +992,11 @@ mod tests {
         assert_eq!(conn.url(), url);
         assert!(format!("{conn:?}").contains("Connection"));
 
-        // Execute with parameters
-        let rows = conn.execute("SELECT 1", (42i32,)).await?;
-        assert_eq!(rows, 2);
+        // Execute with parameters uses execute_update() and closes prepared statement
+        let rows = conn.execute("UPDATE t SET x = ?", (42i32,)).await?;
+        assert_eq!(rows, 3);
+        assert_eq!(update_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1);
 
         // Multi-endpoint row streaming (includes empty batch skipping + 2nd endpoint do_get)
         let mut res = conn.query("MULTI_ENDPOINT", ()).await?;
@@ -613,8 +1008,9 @@ mod tests {
             vals.push(row.get::<i32>(0)?);
         }
         assert_eq!(vals, vec![10, 20, 30]);
-        // Calling next() after done returns None
+        // Calling next() after done returns None, and prepared statement was closed
         assert!(res.next().await?.is_none());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 2);
         drop(res);
 
         // Batch streaming via next_batch
@@ -624,17 +1020,21 @@ mod tests {
             batch_rows.push(batch.num_rows());
         }
         assert_eq!(batch_rows, vec![2]);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 3);
         drop(batch_res);
 
         // Zero endpoints
         let mut empty_res = conn.query("NO_ENDPOINTS", ()).await?;
         assert!(empty_res.next().await?.is_none());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 4);
         drop(empty_res);
 
         // Error paths: prepare, execute, corrupt schema, stream error, second endpoint error
         assert!(conn.query("FAIL_PREPARE", ()).await.is_err());
         assert!(conn.query("FAIL_EXEC", ()).await.is_err());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 5);
         assert!(conn.query("BAD_SCHEMA", ()).await.is_err());
+        assert_eq!(close_calls.load(Ordering::SeqCst), 6);
 
         let mut stream_err = conn.query("STREAM_ERROR", ()).await?;
         assert!(stream_err.next().await.is_err());

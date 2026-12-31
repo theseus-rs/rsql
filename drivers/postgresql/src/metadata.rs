@@ -1,7 +1,7 @@
 use indoc::indoc;
 use rsql_driver::{
-    Catalog, Column, Connection, ConnectionExt, ForeignKey, Index, Metadata, PrimaryKey,
-    QueryResultExt, Result, Schema, Table, ValueRef, View,
+    BoxQueryResult, Catalog, Column, Connection, ConnectionExt, Error, ErrorKind, ForeignKey,
+    Index, Metadata, PrimaryKey, QueryResultExt, Result, Schema, Table, ValueRef, View,
 };
 
 /// Retrieves the metadata from the database.
@@ -151,20 +151,25 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
 async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! { r"
             SELECT
-                table_name,
-                column_name,
-                udt_name,
-                character_maximum_length,
-                is_nullable,
-                column_default
+                c.table_name,
+                c.column_name,
+                c.udt_name,
+                c.character_maximum_length,
+                c.is_nullable,
+                c.column_default
             FROM
-                information_schema.columns
+                information_schema.columns c
+                JOIN information_schema.tables t
+                    ON c.table_catalog = t.table_catalog
+                    AND c.table_schema = t.table_schema
+                    AND c.table_name = t.table_name
             WHERE
-                table_catalog = current_database()
-                AND table_schema = current_schema()
+                t.table_type = 'BASE TABLE'
+                AND c.table_catalog = current_database()
+                AND c.table_schema = current_schema()
             ORDER BY
-                table_name,
-                ordinal_position
+                c.table_name,
+                c.ordinal_position
         "};
     let mut query_result = connection.query(sql, ()).await?;
 
@@ -209,22 +214,22 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
 async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! {r"
             SELECT
-                ist.table_name,
+                t.relname AS table_name,
                 i.relname AS index_name,
                 a.attname AS column_name,
                 ix.indisunique AS unique
             FROM
                 pg_class t
+                JOIN pg_namespace n ON n.oid = t.relnamespace
                 JOIN pg_index ix ON ix.indrelid = t.oid
                 JOIN pg_attribute a ON a.attrelid = t.oid
                 JOIN pg_class i ON i.oid = ix.indexrelid
-                JOIN information_schema.tables ist ON ist.table_name = t.relname
             WHERE
                 a.attnum = ANY(ix.indkey)
-                AND t.relkind = 'r'
-                AND ist.table_schema = current_schema()
+                AND t.relkind IN ('r', 'p')
+                AND n.nspname = current_schema()
             ORDER BY
-                ist.table_name,
+                t.relname,
                 index_name,
                 array_position(ix.indkey, a.attnum)
         "};
@@ -280,6 +285,7 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
                 JOIN information_schema.key_column_usage kcu
                     ON tc.constraint_name = kcu.constraint_name
                     AND tc.table_schema = kcu.table_schema
+                    AND tc.table_name = kcu.table_name
             WHERE
                 tc.constraint_type = 'PRIMARY KEY'
                 AND tc.table_schema = current_schema()
@@ -289,99 +295,374 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
                 kcu.ordinal_position
         "};
     let mut query_result = connection.query(sql, ()).await?;
+    let mut pks: std::collections::BTreeMap<String, (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
 
     while let Some(row) = query_result.next().await? {
-        let table_name_ref = row.get_ref(0)?;
-        let table = if let Some(name) = table_name_ref.as_str() {
-            schema.get_mut(name)
-        } else {
-            let owned = table_name_ref.to_string();
-            schema.get_mut(&owned)
-        };
-        let Some(table) = table else {
-            continue;
-        };
-
-        if table.primary_key().is_some() {
-            // Multi-column PK: already captured by first row
-            continue;
-        }
+        let table_name = row.get_ref(0)?.to_string();
         let constraint_name = row.get_ref(1)?.to_string();
         let column_name = row.get_ref(2)?.to_string();
-        let pk = PrimaryKey::new(constraint_name, vec![column_name], false);
-        table.set_primary_key(pk);
+        let entry = pks
+            .entry(table_name)
+            .or_insert_with(|| (constraint_name.clone(), Vec::new()));
+        if entry.0 == constraint_name {
+            entry.1.push(column_name);
+        }
+    }
+    drop(query_result);
+
+    for (table_name, (constraint_name, columns)) in pks {
+        if let Some(table) = schema.get_mut(&table_name) {
+            table.set_primary_key(PrimaryKey::new(constraint_name, columns, false));
+        }
     }
 
     Ok(())
 }
 
-async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
-    let sql = indoc! {r"
-            SELECT
-                kcu.table_name,
-                tc.constraint_name,
-                kcu.column_name,
-                ccu.table_name AS referenced_table_name,
-                ccu.column_name AS referenced_column_name
-            FROM
-                information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage ccu
-                    ON ccu.constraint_name = tc.constraint_name
-                    AND ccu.table_schema = tc.table_schema
-            WHERE
-                tc.constraint_type = 'FOREIGN KEY'
-                AND tc.table_schema = current_schema()
-            ORDER BY
-                kcu.table_name,
-                tc.constraint_name,
-                kcu.ordinal_position
-        "};
-    let mut query_result = connection.query(sql, ()).await?;
+type FkMap = std::collections::BTreeMap<(String, String), (String, Vec<String>, Vec<String>)>;
 
-    while let Some(row) = query_result.next().await? {
-        let table_name_ref = row.get_ref(0)?;
-        let table = if let Some(name) = table_name_ref.as_str() {
-            schema.get_mut(name)
-        } else {
-            let owned = table_name_ref.to_string();
-            schema.get_mut(&owned)
-        };
-        let Some(table) = table else {
-            continue;
-        };
+const PG_FOREIGN_KEYS_SQL: &str = indoc! {r"
+    SELECT
+        src_tbl.relname AS table_name,
+        con.conname AS constraint_name,
+        src_att.attname AS column_name,
+        ref_tbl.relname AS referenced_table_name,
+        ref_att.attname AS referenced_column_name
+    FROM
+        pg_constraint con
+        JOIN pg_class src_tbl ON src_tbl.oid = con.conrelid
+        JOIN pg_namespace src_ns ON src_ns.oid = src_tbl.relnamespace
+        JOIN pg_class ref_tbl ON ref_tbl.oid = con.confrelid
+        JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(src_attnum, ref_attnum, ord) ON true
+        JOIN pg_attribute src_att ON src_att.attrelid = con.conrelid AND src_att.attnum = cols.src_attnum
+        JOIN pg_attribute ref_att ON ref_att.attrelid = con.confrelid AND ref_att.attnum = cols.ref_attnum
+    WHERE
+        con.contype = 'f'
+        AND src_ns.nspname = current_schema()
+    ORDER BY
+        src_tbl.relname,
+        con.conname,
+        cols.ord
+"};
 
-        let constraint_name_ref = row.get_ref(1)?;
-        let exists = if let Some(name) = constraint_name_ref.as_str() {
-            table.get_foreign_key(name).is_some()
-        } else {
-            table
-                .get_foreign_key(constraint_name_ref.to_string())
-                .is_some()
-        };
-        if exists {
-            // Multi-column FK: columns already captured by first row
-            continue;
+const FALLBACK_FOREIGN_KEYS_SQL: &str = indoc! {r"
+    SELECT
+        kcu.table_name,
+        tc.constraint_name,
+        kcu.column_name,
+        ref_kcu.table_name AS referenced_table_name,
+        ref_kcu.column_name AS referenced_column_name
+    FROM
+        information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+            ON tc.constraint_catalog = kcu.constraint_catalog
+            AND tc.constraint_schema = kcu.constraint_schema
+            AND tc.constraint_name = kcu.constraint_name
+            AND tc.table_catalog = kcu.table_catalog
+            AND tc.table_schema = kcu.table_schema
+            AND tc.table_name = kcu.table_name
+        JOIN information_schema.referential_constraints rc
+            ON tc.constraint_catalog = rc.constraint_catalog
+            AND tc.constraint_schema = rc.constraint_schema
+            AND tc.constraint_name = rc.constraint_name
+        JOIN information_schema.key_column_usage ref_kcu
+            ON rc.unique_constraint_catalog = ref_kcu.constraint_catalog
+            AND rc.unique_constraint_schema = ref_kcu.constraint_schema
+            AND rc.unique_constraint_name = ref_kcu.constraint_name
+            AND kcu.position_in_unique_constraint = ref_kcu.ordinal_position
+    WHERE
+        tc.constraint_type = 'FOREIGN KEY'
+        AND tc.table_catalog = current_database()
+        AND tc.table_schema = current_schema()
+    ORDER BY
+        kcu.table_name,
+        tc.constraint_name,
+        kcu.ordinal_position
+"};
+
+fn should_fallback_foreign_keys_error(error: &Error) -> bool {
+    let ErrorKind::Query {
+        message,
+        sqlstate,
+        retryable,
+    } = error.kind()
+    else {
+        return false;
+    };
+    if *retryable {
+        return false;
+    }
+    if let Some(code) = sqlstate.as_deref() {
+        if matches!(code, "0A000" | "42601" | "42883" | "42P01" | "42703") {
+            return true;
         }
+        // Never swallow unrelated database errors such as aborted transactions (25P02),
+        // permission errors (42501), cancellations (57014), or serialization failures (40xxx).
+        if code != "XX000" {
+            return false;
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("syntax error")
+        || lower.contains("does not exist")
+        || lower.contains("unknown function")
+        || lower.contains("unknown table")
+        || lower.contains("unknown relation")
+        || lower.contains("unknown column")
+        || lower.contains("unnest")
+        || lower.contains("ordinality")
+        || lower.contains("lateral")
+        || lower.contains("pg_constraint")
+}
 
-        let constraint_name = constraint_name_ref.to_string();
+async fn collect_foreign_key_rows(
+    query_result: &mut BoxQueryResult<'_>,
+    fks: &mut FkMap,
+) -> Result<()> {
+    while let Some(row) = query_result.next().await? {
+        let table_name = row.get_ref(0)?.to_string();
+        let constraint_name = row.get_ref(1)?.to_string();
         let column_name = row.get_ref(2)?.to_string();
         let referenced_table = row.get_ref(3)?.to_string();
         let referenced_column = row.get_ref(4)?.to_string();
 
-        let fk = ForeignKey::new(
-            constraint_name,
-            vec![column_name],
-            referenced_table,
-            vec![referenced_column],
-            false,
-        );
-        table.add_foreign_key(fk);
+        let entry = fks
+            .entry((table_name, constraint_name))
+            .or_insert_with(|| (referenced_table, Vec::new(), Vec::new()));
+        entry.1.push(column_name);
+        entry.2.push(referenced_column);
+    }
+    Ok(())
+}
+
+async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
+    // PostgreSQL-compatible engines such as Amazon Redshift and CrateDB do not support
+    // `JOIN LATERAL unnest(...) WITH ORDINALITY`; fall back to SQL-standard `information_schema`
+    // only on unsupported-feature, syntax, or missing-catalog errors.
+    let mut fks: FkMap = std::collections::BTreeMap::new();
+    let mut use_fallback = false;
+    match connection.query(PG_FOREIGN_KEYS_SQL, ()).await {
+        Ok(mut query_result) => {
+            collect_foreign_key_rows(&mut query_result, &mut fks).await?;
+        }
+        Err(error) if should_fallback_foreign_keys_error(&error) => {
+            use_fallback = true;
+        }
+        Err(error) => return Err(error),
+    }
+    if use_fallback {
+        let mut query_result = connection.query(FALLBACK_FOREIGN_KEYS_SQL, ()).await?;
+        collect_foreign_key_rows(&mut query_result, &mut fks).await?;
+    }
+
+    for ((table_name, constraint_name), (referenced_table, columns, referenced_columns)) in fks {
+        if let Some(table) = schema.get_mut(&table_name) {
+            let fk = ForeignKey::new(
+                constraint_name,
+                columns,
+                referenced_table,
+                referenced_columns,
+                false,
+            );
+            table.add_foreign_key(fk);
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod fk_unit_tests {
+    use super::*;
+    use rsql_driver::{MemoryQueryResult, MockConnection, Value};
+
+    #[test]
+    fn test_should_fallback_foreign_keys_error_classification() {
+        for code in ["0A000", "42601", "42883", "42P01", "42703"] {
+            let err = Error::query_with_state("unsupported", Some(code.to_string()), false);
+            assert!(
+                should_fallback_foreign_keys_error(&err),
+                "expected fallback for SQLSTATE {code}"
+            );
+        }
+        assert!(should_fallback_foreign_keys_error(
+            &Error::query_with_state(
+                "Unsupported feature: LATERAL",
+                Some("XX000".to_string()),
+                false,
+            )
+        ));
+        assert!(should_fallback_foreign_keys_error(&Error::query(
+            "syntax error near WITH ORDINALITY"
+        )));
+
+        // Must NOT swallow aborted transactions, permission errors, cancellations, transient/retryable
+        // errors, or transport errors.
+        for err in [
+            Error::query_with_state(
+                "current transaction is aborted",
+                Some("25P02".to_string()),
+                false,
+            ),
+            Error::query_with_state(
+                "permission denied for table pg_constraint",
+                Some("42501".to_string()),
+                false,
+            ),
+            Error::query_with_state(
+                "canceling statement due to statement timeout",
+                Some("57014".to_string()),
+                false,
+            ),
+            Error::query_with_state("deadlock detected", Some("40P01".to_string()), true),
+            Error::query_with_state("internal server crash", Some("XX000".to_string()), false),
+            Error::connection("broken pipe"),
+            Error::io("socket closed"),
+        ] {
+            assert!(
+                !should_fallback_foreign_keys_error(&err),
+                "must not fall back for error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retrieve_foreign_keys_fallback_preserves_composite_fk_order_and_propagates_fatal_errors()
+    -> Result<()> {
+        let mut mock = MockConnection::new();
+        mock.expect_query().returning(|sql, _params| {
+            if sql.contains("pg_constraint") {
+                return Err(Error::query_with_state(
+                    "WITH ORDINALITY is not supported",
+                    Some("0A000".to_string()),
+                    false,
+                ));
+            }
+            assert!(sql.contains("information_schema.referential_constraints"));
+            assert!(sql.contains("tc.table_name = kcu.table_name"));
+            assert!(sql.contains("kcu.position_in_unique_constraint = ref_kcu.ordinal_position"));
+            Ok(Box::pin(MemoryQueryResult::new(
+                vec![
+                    "table_name".to_string(),
+                    "constraint_name".to_string(),
+                    "column_name".to_string(),
+                    "referenced_table_name".to_string(),
+                    "referenced_column_name".to_string(),
+                ],
+                vec![
+                    vec![
+                        Value::String("child".to_string()),
+                        Value::String("fk_child_parent".to_string()),
+                        Value::String("a".to_string()),
+                        Value::String("parent".to_string()),
+                        Value::String("y".to_string()),
+                    ],
+                    vec![
+                        Value::String("child".to_string()),
+                        Value::String("fk_child_parent".to_string()),
+                        Value::String("b".to_string()),
+                        Value::String("parent".to_string()),
+                        Value::String("x".to_string()),
+                    ],
+                ],
+            )))
+        });
+
+        let mut schema = Schema::new("public", true);
+        schema.add(Table::new("child"));
+        retrieve_foreign_keys(&mut mock, &mut schema).await?;
+        let child = schema.get("child").expect("child table");
+        let fk = child
+            .get_foreign_key("fk_child_parent")
+            .expect("composite fk");
+        assert_eq!(fk.columns(), &["a".to_string(), "b".to_string()]);
+        assert_eq!(fk.referenced_table(), "parent");
+        assert_eq!(fk.referenced_columns(), &["y".to_string(), "x".to_string()]);
+
+        // Aborted transaction (25P02) must NOT fall back and must propagate directly.
+        let mut aborted_mock = MockConnection::new();
+        aborted_mock.expect_query().returning(|sql, _params| {
+            assert!(
+                sql.contains("pg_constraint"),
+                "fallback query must not be invoked after 25P02"
+            );
+            Err(Error::query_with_state(
+                "current transaction is aborted",
+                Some("25P02".to_string()),
+                false,
+            ))
+        });
+        let mut schema2 = Schema::new("public", true);
+        schema2.add(Table::new("child"));
+        let err = retrieve_foreign_keys(&mut aborted_mock, &mut schema2)
+            .await
+            .expect_err("25P02 must propagate");
+        assert_eq!(err.sqlstate(), Some("25P02"));
+        Ok(())
+    }
+
+    // postgresql_embedded does not publish a PostgreSQL asset for Windows ARM.
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn test_embedded_composite_fk_primary_and_fallback_queries_match() -> Result<()> {
+        use rsql_driver::Driver;
+
+        let driver = crate::Driver;
+        let mut connection = driver.connect("postgresql://?embedded=true").await?;
+        let _ = connection
+            .execute(
+                "CREATE TABLE fk_parent (x INT4 NOT NULL, y INT4 NOT NULL, PRIMARY KEY (x, y))",
+                (),
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE TABLE fk_child (\
+                    a INT4 NOT NULL, \
+                    b INT4 NOT NULL, \
+                    CONSTRAINT fk_child_parent FOREIGN KEY (a, b) REFERENCES fk_parent (y, x)\
+                )",
+                (),
+            )
+            .await?;
+
+        // Primary pg_constraint query via metadata()
+        let metadata = connection.metadata().await?;
+        let schema = metadata
+            .current_catalog()
+            .expect("catalog")
+            .current_schema()
+            .expect("schema");
+        let child = schema.get("fk_child").expect("fk_child");
+        let primary_fk = child
+            .get_foreign_key("fk_child_parent")
+            .expect("primary composite fk");
+        assert_eq!(primary_fk.columns(), &["a".to_string(), "b".to_string()]);
+        assert_eq!(primary_fk.referenced_table(), "fk_parent");
+        assert_eq!(
+            primary_fk.referenced_columns(),
+            &["y".to_string(), "x".to_string()]
+        );
+
+        // Execute FALLBACK_FOREIGN_KEYS_SQL directly against live PostgreSQL to verify
+        // positional alignment and absence of Cartesian duplicates.
+        let mut fallback_qr = connection.query(FALLBACK_FOREIGN_KEYS_SQL, ()).await?;
+        let mut fallback_fks = FkMap::new();
+        collect_foreign_key_rows(&mut fallback_qr, &mut fallback_fks).await?;
+        drop(fallback_qr);
+        let (ref_table, cols, ref_cols) = fallback_fks
+            .get(&("fk_child".to_string(), "fk_child_parent".to_string()))
+            .expect("fallback composite fk");
+        assert_eq!(ref_table, "fk_parent");
+        assert_eq!(cols, &["a".to_string(), "b".to_string()]);
+        assert_eq!(ref_cols, &["y".to_string(), "x".to_string()]);
+
+        connection.close().await?;
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -770,8 +1051,16 @@ mod test {
             if let Some(users) = schema.get("users") {
                 assert_eq!(users.columns().len(), 2);
                 assert!(users.get_index("idx_users_email").is_some());
-                assert!(users.primary_key().is_some());
-                assert!(users.get_foreign_key("fk_users_orgs").is_some());
+                assert_eq!(
+                    users.primary_key().map(PrimaryKey::columns),
+                    Some(&["id".to_string(), "email".to_string()][..])
+                );
+                let fk = users.get_foreign_key("fk_users_orgs").expect("fk");
+                assert_eq!(fk.columns(), &["id".to_string(), "email".to_string()]);
+                assert_eq!(
+                    fk.referenced_columns(),
+                    &["id".to_string(), "email".to_string()]
+                );
             }
             if let Some(num_table) = schema.get("42") {
                 assert!(num_table.get_index("7").is_some());

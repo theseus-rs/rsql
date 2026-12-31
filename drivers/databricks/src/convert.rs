@@ -237,6 +237,24 @@ fn parse_f64(raw: &JsonValue) -> Result<f64> {
     }
 }
 
+fn scan_nested_block_comment(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i + 1 < len && depth > 0 {
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 { len } else { i }
+}
+
 /// Converts positional `?` placeholders outside quotes and comments to Databricks named `:p1, :p2`
 /// parameter markers.
 pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
@@ -250,12 +268,42 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
     let mut param_idx = 0usize;
 
     while let Some(&b) = bytes.get(i) {
+        // Recognize Databricks/Spark raw string literals `r'...'`, `R'...'`, `r"..."`, `R"..."`
+        // where backslashes are literal characters, not escape prefixes.
+        let is_raw_string = matches!(b, b'r' | b'R')
+            && matches!(bytes.get(i + 1), Some(b'\'' | b'"'))
+            && i.checked_sub(1)
+                .and_then(|p| bytes.get(p))
+                .is_none_or(|&prev| {
+                    !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$')
+                });
+        if is_raw_string {
+            let start = i;
+            let quote = bytes.get(i + 1).copied().unwrap_or(b'\'');
+            i += 2;
+            while let Some(&c) = bytes.get(i) {
+                if c == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(sql.get(start..i).unwrap_or_default());
+            continue;
+        }
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
+            // Single- and double-quoted non-raw string literals treat `\` as an escape prefix
+            // in Databricks SQL; backtick-delimited identifiers use doubled backticks only.
+            let allow_backslash = quote == b'\'' || quote == b'"';
             let start = i;
             i += 1;
             while let Some(&c) = bytes.get(i) {
-                if c == b'\\' && quote != b'`' && i + 1 < len {
+                if allow_backslash && c == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
                 }
@@ -283,11 +331,7 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/')) {
-                i += 1;
-            }
-            i = (i + 2).min(len);
+            i = scan_nested_block_comment(bytes, start);
             out.push_str(sql.get(start..i).unwrap_or_default());
             continue;
         }
@@ -309,14 +353,52 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn format_databricks_f32(v: f32) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else {
+        v.to_string()
+    }
+}
+
+fn format_databricks_f64(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else {
+        v.to_string()
+    }
+}
+
+fn databricks_decimal_type(decimal: Decimal) -> String {
+    let scale = decimal.scale();
+    let mantissa_digits = decimal.mantissa().unsigned_abs().to_string().len();
+    let precision = u32::try_from(mantissa_digits)
+        .unwrap_or(38)
+        .max(scale)
+        .clamp(1, 38);
+    format!("DECIMAL({precision},{scale})")
+}
+
 /// Converts [`ValueRef`] parameters to Databricks Statement Execution API named `parameters`.
-pub(crate) fn to_statement_parameters(params: &[ValueRef<'_>]) -> Vec<JsonValue> {
+pub(crate) fn to_statement_parameters(params: &[ValueRef<'_>]) -> Result<Vec<JsonValue>> {
     params
         .iter()
         .enumerate()
         .map(|(index, value)| {
             let name = format!("p{}", index + 1);
-            match value {
+            let entry = match value {
                 ValueRef::Null => json!({ "name": name, "type": "STRING" }),
                 ValueRef::Bool(v) => {
                     json!({ "name": name, "value": v.to_string(), "type": "BOOLEAN" })
@@ -332,7 +414,13 @@ pub(crate) fn to_statement_parameters(params: &[ValueRef<'_>]) -> Vec<JsonValue>
                     json!({ "name": name, "value": v.to_string(), "type": "BIGINT" })
                 }
                 ValueRef::I128(v) => {
-                    json!({ "name": name, "value": v.to_string(), "type": "DECIMAL(38,0)" })
+                    let rendered = v.to_string();
+                    if v.unsigned_abs().to_string().len() > 38 {
+                        return Err(Error::conversion(format!(
+                            "i128 value {rendered} exceeds Databricks DECIMAL(38,0) precision"
+                        )));
+                    }
+                    json!({ "name": name, "value": rendered, "type": "DECIMAL(38,0)" })
                 }
                 ValueRef::U8(v) => {
                     json!({ "name": name, "value": v.to_string(), "type": "SMALLINT" })
@@ -341,17 +429,27 @@ pub(crate) fn to_statement_parameters(params: &[ValueRef<'_>]) -> Vec<JsonValue>
                 ValueRef::U32(v) => {
                     json!({ "name": name, "value": v.to_string(), "type": "BIGINT" })
                 }
-                ValueRef::U64(_) | ValueRef::U128(_) => {
-                    json!({ "name": name, "value": value.to_string(), "type": "DECIMAL(38,0)" })
+                ValueRef::U64(v) => {
+                    json!({ "name": name, "value": v.to_string(), "type": "DECIMAL(38,0)" })
+                }
+                ValueRef::U128(v) => {
+                    let rendered = v.to_string();
+                    if rendered.len() > 38 {
+                        return Err(Error::conversion(format!(
+                            "u128 value {rendered} exceeds Databricks DECIMAL(38,0) precision"
+                        )));
+                    }
+                    json!({ "name": name, "value": rendered, "type": "DECIMAL(38,0)" })
                 }
                 ValueRef::F32(v) => {
-                    json!({ "name": name, "value": v.to_string(), "type": "FLOAT" })
+                    json!({ "name": name, "value": format_databricks_f32(*v), "type": "FLOAT" })
                 }
                 ValueRef::F64(v) => {
-                    json!({ "name": name, "value": v.to_string(), "type": "DOUBLE" })
+                    json!({ "name": name, "value": format_databricks_f64(*v), "type": "DOUBLE" })
                 }
                 ValueRef::Decimal(v) => {
-                    json!({ "name": name, "value": v.to_string(), "type": "DECIMAL" })
+                    let dec_type = databricks_decimal_type(*v);
+                    json!({ "name": name, "value": v.to_string(), "type": dec_type })
                 }
                 ValueRef::Str(v) | ValueRef::Json(v) => {
                     json!({ "name": name, "value": v, "type": "STRING" })
@@ -377,7 +475,8 @@ pub(crate) fn to_statement_parameters(params: &[ValueRef<'_>]) -> Vec<JsonValue>
                 ValueRef::Array(_) | ValueRef::Map(_) => {
                     json!({ "name": name, "value": value.to_string(), "type": "STRING" })
                 }
-            }
+            };
+            Ok(entry)
         })
         .collect()
 }
@@ -581,16 +680,31 @@ mod tests {
             ValueRef::Uuid(Uuid::nil()),
             ValueRef::Array(&arr),
             ValueRef::Map(&map),
-        ]);
+        ])?;
         assert_eq!(params.len(), 25);
         assert_eq!(
             params.first().and_then(|p| p.get("name")),
             Some(&json!("p1"))
         );
         assert_eq!(
+            params.get(14).and_then(|p| p.get("type")),
+            Some(&json!("DECIMAL(3,2)"))
+        );
+        assert_eq!(
             params.get(17).and_then(|p| p.get("value")),
             Some(&json!("aGk="))
         );
+        // Non-finite floats emit Infinity / -Infinity / NaN and 39-digit i128/u128 return Err
+        let special = to_statement_parameters(&[
+            ValueRef::F64(f64::INFINITY),
+            ValueRef::F64(f64::NEG_INFINITY),
+            ValueRef::F32(f32::NAN),
+        ])?;
+        assert_eq!(special[0].get("value"), Some(&json!("Infinity")));
+        assert_eq!(special[1].get("value"), Some(&json!("-Infinity")));
+        assert_eq!(special[2].get("value"), Some(&json!("NaN")));
+        assert!(to_statement_parameters(&[ValueRef::I128(i128::MAX)]).is_err());
+        assert!(to_statement_parameters(&[ValueRef::U128(u128::MAX)]).is_err());
         Ok(())
     }
 
@@ -606,6 +720,31 @@ mod tests {
         assert_eq!(
             convert_to_named_placeholders("SELECT 'it\\'s ?', 'a''b?', ? -- ?\n/* ? */ + ?"),
             "SELECT 'it\\'s ?', 'a''b?', :p1 -- ?\n/* ? */ + :p2"
+        );
+        // Raw strings and backtick identifiers ending in backslash do not escape closing delimiter
+        assert_eq!(
+            convert_to_named_placeholders(
+                r#"SELECT r'foo\', r"bar\", R'baz?\', R"qux?\", `col\` FROM t WHERE a = ?"#
+            ),
+            r#"SELECT r'foo\', r"bar\", R'baz?\', R"qux?\", `col\` FROM t WHERE a = :p1"#
+        );
+        // Backtick identifier with doubled backtick and `?` inside
+        assert_eq!(
+            convert_to_named_placeholders("SELECT `col``?` FROM t WHERE a = ?"),
+            "SELECT `col``?` FROM t WHERE a = :p1"
+        );
+        // Databricks double-quoted string literals honor `\"` and `\\` backslash escapes
+        assert_eq!(
+            convert_to_named_placeholders(r#"SELECT "hello \" world" FROM t WHERE id = ?"#),
+            r#"SELECT "hello \" world" FROM t WHERE id = :p1"#
+        );
+        assert_eq!(
+            convert_to_named_placeholders(r#"SELECT "say \"hi?\"" FROM t WHERE id = ?"#),
+            r#"SELECT "say \"hi?\"" FROM t WHERE id = :p1"#
+        );
+        assert_eq!(
+            convert_to_named_placeholders(r#"SELECT "trail\\" FROM t WHERE id = ?"#),
+            r#"SELECT "trail\\" FROM t WHERE id = :p1"#
         );
     }
 }

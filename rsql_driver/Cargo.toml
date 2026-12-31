@@ -24,6 +24,7 @@ indexmap = { workspace = true }
 itoa = { workspace = true }
 jiff = { workspace = true }
 jiff-icu = { workspace = true, optional = true }
+percent-encoding = { workspace = true }
 pin-project-lite = { workspace = true }
 rsql_driver_macros = { path = "../rsql_driver_macros", optional = true, version = "0.21.0" }
 rust-i18n = { workspace = true, optional = true }
@@ -42,8 +43,12 @@ uuid = { workspace = true, features = ["v4"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
+jiff = { workspace = true, features = ["js"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]

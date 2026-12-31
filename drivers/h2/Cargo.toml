@@ -14,6 +14,7 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+form_urlencoded = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
 rsql_driver_jdbc = { path = "../jdbc", version = "0.21.0", default-features = false }
 

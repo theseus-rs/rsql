@@ -25,11 +25,13 @@ pub use agent::{
 };
 pub use configuration::{
     Configuration, ConfigurationBuilder, EchoMode, EditMode, LocalProgressGuard, ProgressGuard,
-    is_progress_suppressed, parse_duration, suppress_local_progress, suppress_progress,
+    is_progress_suppressed, parse_duration, restrict_file_permissions, suppress_local_progress,
+    suppress_progress,
 };
 pub use error::{Error, Result};
 pub use keystore::{MemoryKeystore, OsKeystore, SecretStore};
 pub use profile::{
-    Profile, ProfileStore, SECRET_PLACEHOLDER, extract_url_secret, inject_url_secret, redact_url,
+    Profile, ProfileStore, SECRET_PLACEHOLDER, extract_url_secret, has_secret_placeholder,
+    inject_url_secret, redact_url, try_inject_url_secret, url_preserves_secret_target,
     validate_profile_name,
 };

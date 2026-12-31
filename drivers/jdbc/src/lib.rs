@@ -17,7 +17,7 @@ mod options;
 mod results;
 mod values;
 
-pub use connection::Connection;
+pub use connection::{Connection, JdbcTransaction};
 pub use driver::Driver;
 pub use options::Options;
 pub use results::JdbcQueryResult;

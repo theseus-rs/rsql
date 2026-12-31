@@ -1,4 +1,4 @@
-use crate::auth::{AuthProvider, ServiceAccountAuth};
+use crate::auth::{AuthProvider, ServiceAccountAuth, validate_credentials_path};
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
 use std::path::PathBuf;
@@ -21,15 +21,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    pub(crate) fn from_url(url: &str) -> Result<Self> {
-        Self::parse(url, || std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok())
+    pub(crate) async fn from_url(url: &str) -> Result<Self> {
+        Self::parse(url, || std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok()).await
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "URL parsing validates the complete BigQuery connection option surface together"
     )]
-    fn parse(url: &str, from_env: impl FnOnce() -> Option<String>) -> Result<Self> {
+    async fn parse(url: &str, from_env: impl FnOnce() -> Option<String>) -> Result<Self> {
         let parsed = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         if parsed.scheme() != "bigquery" {
             return Err(Error::invalid_url(format!(
@@ -48,6 +48,7 @@ impl Config {
             .transpose()?;
         let mut location: Option<String> = None;
         let mut timeout_ms: Option<u64> = None;
+        let mut allow_private_ips = false;
 
         for (name, value) in parsed.query_pairs() {
             let value = value.into_owned();
@@ -66,7 +67,9 @@ impl Config {
                             "credentials_file must not be empty".to_string(),
                         ));
                     }
-                    if credentials_file.replace(PathBuf::from(value)).is_some() {
+                    let path = PathBuf::from(value);
+                    validate_credentials_path(&path)?;
+                    if credentials_file.replace(path).is_some() {
                         return Err(Error::invalid_url(
                             "credentials_file may only be specified once".to_string(),
                         ));
@@ -96,6 +99,17 @@ impl Config {
                         ));
                     }
                 }
+                "allow_private_ips" => {
+                    allow_private_ips = match value.to_ascii_lowercase().as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err(Error::invalid_url(format!(
+                                "invalid allow_private_ips value '{value}'; expected true or false"
+                            )));
+                        }
+                    };
+                }
                 unknown => {
                     return Err(Error::invalid_url(format!(
                         "unsupported BigQuery URL option: {unknown}"
@@ -123,14 +137,17 @@ impl Config {
         let auth = if let Some(token) = access_token {
             AuthProvider::StaticBearer(token)
         } else if let Some(path) = credentials_file {
-            AuthProvider::ServiceAccount(Arc::new(ServiceAccountAuth::from_file(&path)?))
+            AuthProvider::ServiceAccount(Arc::new(
+                ServiceAccountAuth::from_file(&path, allow_private_ips).await?,
+            ))
         } else if http_scheme == "https"
+            && is_google_bigquery_host(host)
             && let Some(env_path) = from_env()
             && !env_path.is_empty()
         {
-            AuthProvider::ServiceAccount(Arc::new(ServiceAccountAuth::from_file(&PathBuf::from(
-                env_path,
-            ))?))
+            AuthProvider::ServiceAccount(Arc::new(
+                ServiceAccountAuth::from_file(&PathBuf::from(env_path), allow_private_ips).await?,
+            ))
         } else {
             AuthProvider::None
         };
@@ -144,6 +161,11 @@ impl Config {
             auth,
         })
     }
+}
+
+fn is_google_bigquery_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == DEFAULT_HOST || normalized.ends_with(".googleapis.com")
 }
 
 fn parse_project_dataset(path: &str) -> Result<(String, Option<String>)> {
@@ -186,37 +208,39 @@ fn decode_component(value: &str, name: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parses_bigquery_urls() -> Result<()> {
+    #[tokio::test]
+    async fn test_parses_bigquery_urls() -> Result<()> {
         let gcp = Config::from_url(
             "bigquery:///my-project/my_dataset?access_token=tok&location=US&timeout_ms=5000",
-        )?;
+        )
+        .await?;
         assert_eq!(gcp.base_url, "https://bigquery.googleapis.com:443");
         assert_eq!(gcp.project, "my-project");
         assert_eq!(gcp.dataset.as_deref(), Some("my_dataset"));
         assert_eq!(gcp.location.as_deref(), Some("US"));
         assert_eq!(gcp.timeout_ms, 5000);
         assert!(matches!(gcp.auth, AuthProvider::StaticBearer(_)));
+        assert!(!format!("{gcp:?}").contains("tok"));
 
-        let emu = Config::from_url("bigquery://127.0.0.1:9050/test-project?scheme=http")?;
+        let emu = Config::from_url("bigquery://127.0.0.1:9050/test-project?scheme=http").await?;
         assert_eq!(emu.base_url, "http://127.0.0.1:9050");
         assert_eq!(emu.project, "test-project");
         assert_eq!(emu.dataset, None);
         assert_eq!(emu.timeout_ms, DEFAULT_TIMEOUT_MS);
         assert!(matches!(emu.auth, AuthProvider::None));
 
-        let ipv6 = Config::from_url("bigquery://:secret@[::1]/proj?scheme=http")?;
+        let ipv6 = Config::from_url("bigquery://:secret@[::1]/proj?scheme=http").await?;
         assert_eq!(ipv6.base_url, "http://[::1]:9050");
         assert!(matches!(ipv6.auth, AuthProvider::StaticBearer(_)));
 
-        let domain = Config::from_url("bigquery://bq.example.com/proj?scheme=https")?;
+        let domain = Config::from_url("bigquery://bq.example.com/proj?scheme=https").await?;
         assert_eq!(domain.base_url, "https://bq.example.com:443");
         assert!(matches!(domain.auth, AuthProvider::None));
         Ok(())
     }
 
-    #[test]
-    fn test_rejects_invalid_urls() {
+    #[tokio::test]
+    async fn test_rejects_invalid_urls() {
         for url in [
             "not a url",
             "bigquery://u:%FF@host/p",
@@ -227,6 +251,7 @@ mod tests {
             "bigquery:///proj?scheme=http&scheme=https",
             "bigquery:///proj?credentials_file=",
             "bigquery:///proj?credentials_file=/nonexistent/sa.json",
+            "bigquery:///proj?credentials_file=a%00b.json",
             "bigquery:///proj?credentials_file=a&credentials_file=b",
             "bigquery:///proj?access_token=",
             "bigquery:///proj?access_token=a&access_token=b",
@@ -234,21 +259,51 @@ mod tests {
             "bigquery:///proj?location=",
             "bigquery:///proj?timeout_ms=abc",
             "bigquery:///proj?timeout_ms=1&timeout_ms=2",
+            "bigquery:///proj?allow_private_ips=maybe",
             "bigquery:///proj?unknown=1",
             "bigquery:///%FF",
         ] {
-            assert!(Config::from_url(url).is_err(), "expected error for {url}");
+            assert!(
+                Config::from_url(url).await.is_err(),
+                "expected error for {url}"
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        for url in [
+            "bigquery:///proj?credentials_file=%5C%5Cattacker%5Cshare%5Csa.json",
+            "bigquery:///proj?credentials_file=//attacker/share/sa.json",
+            "bigquery:///proj?credentials_file=%5C%5C.%5Cpipe%5Cfoo",
+            "bigquery:///proj?credentials_file=%5C%5C?%5CC:%5Csa.json",
+            "bigquery:///proj?credentials_file=CON.json",
+        ] {
+            assert!(
+                Config::from_url(url).await.is_err(),
+                "expected Windows error for {url}"
+            );
         }
     }
 
-    #[test]
-    fn test_application_credentials_fallback() -> Result<()> {
+    #[tokio::test]
+    async fn test_application_credentials_fallback() -> Result<()> {
         let url = "bigquery:///project";
         assert!(matches!(
-            Config::parse(url, || Some(String::new()))?.auth,
+            Config::parse(url, || Some(String::new())).await?.auth,
             AuthProvider::None
         ));
-        assert!(Config::parse(url, || Some("missing-credentials.json".to_string())).is_err());
+        assert!(
+            Config::parse(url, || Some("missing-credentials.json".to_string()))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            Config::parse("bigquery://bq.example.com/project?scheme=https", || {
+                Some("missing-credentials.json".to_string())
+            })
+            .await?
+            .auth,
+            AuthProvider::None
+        ));
         Ok(())
     }
 }

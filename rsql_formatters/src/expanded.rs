@@ -3,7 +3,7 @@ use crate::Results::Query;
 use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::{FormatterOptions, with_integer_formatter, with_value_formatter};
-use crate::truncate::{truncate_str, truncate_string_owned};
+use crate::truncate::{sanitize_terminal_text, truncate_str, truncate_string_owned};
 use crate::writers::Output;
 use async_trait::async_trait;
 use rsql_drivers::{BoxQueryResult, QueryResultExt, ValueRef};
@@ -34,16 +34,23 @@ impl crate::Formatter for Formatter {
                 return Ok(());
             }
             let mut data: Vec<Vec<String>> = Vec::new();
-            data.push(schema.column_names().map(ToString::to_string).collect());
+            data.push(
+                schema
+                    .column_names()
+                    .map(|col| sanitize_terminal_text(col, true).into_owned())
+                    .collect(),
+            );
             rows = process_data(options, query_result, schema.len(), &mut data).await?;
-            let locale = options.locale.clone();
-            let table = ExtendedTable::from(data).template(move |index| {
-                let number = index + 1;
-                let formatted = with_integer_formatter(&locale, |vf| vf.format_integer(number));
-                record_label(&locale, number, formatted)
-            });
+            if rows > 0 {
+                let locale = options.locale.clone();
+                let table = ExtendedTable::from(data).template(move |index| {
+                    let number = index + 1;
+                    let formatted = with_integer_formatter(&locale, |vf| vf.format_integer(number));
+                    record_label(&locale, number, formatted)
+                });
 
-            writeln!(output, "{table}")?;
+                writeln!(output, "{table}")?;
+            }
         }
 
         write_footer(options, results, rows, output)?;
@@ -71,11 +78,13 @@ async fn process_data(
                 let cell = match row.get_ref(column)? {
                     ValueRef::Null => "NULL".to_string(),
                     ValueRef::Str(text) | ValueRef::Json(text) => {
-                        truncate_str(text, options.max_cell_bytes).into_owned()
+                        let truncated = truncate_str(text, options.max_cell_bytes);
+                        sanitize_terminal_text(truncated.as_ref(), true).into_owned()
                     }
                     other => {
                         let formatted = value_formatter.format_value_ref(&other);
-                        truncate_string_owned(formatted, options.max_cell_bytes)
+                        let truncated = truncate_string_owned(formatted, options.max_cell_bytes);
+                        sanitize_terminal_text(&truncated, true).into_owned()
                     }
                 };
                 row_data.push(cell);
@@ -136,6 +145,30 @@ mod tests {
             2 rows (9ns)
         "};
         assert_eq!(expanded_output, expected);
+
+        // 0-row expanded output without footer emits no spurious blank line
+        let no_footer = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let mut empty = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string()],
+            vec![],
+        )));
+        let empty_out = &mut Output::default();
+        formatter.format(&no_footer, &mut empty, empty_out).await?;
+        assert_eq!(empty_out.to_string(), "");
+
+        // Terminal escapes in expanded values are sanitized
+        let mut esc = Query(Box::pin(MemoryQueryResult::new(
+            vec!["col\x1b[31m".to_string()],
+            vec![vec![Value::String("\x1b]52;c;abc\x07".to_string())]],
+        )));
+        let esc_out = &mut Output::default();
+        formatter.format(&no_footer, &mut esc, esc_out).await?;
+        assert!(!esc_out.to_string().contains('\x1b'));
+        assert!(!esc_out.to_string().contains('\x07'));
         Ok(())
     }
 

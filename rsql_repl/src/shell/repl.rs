@@ -1,11 +1,11 @@
 use crate::commands::{CommandManager, LoopCondition, ShellCommand, help};
 use crate::executors;
-use crate::executors::Executor;
+use crate::executors::{Executor, configure_read_only_session, split_commands};
 use crate::shell::Result;
 use crate::shell::ShellArgs;
 use crate::shell::helper::ReplHelper;
 use colored::Colorize;
-use rsql_core::{Configuration, EditMode};
+use rsql_core::{Configuration, EditMode, restrict_file_permissions};
 use rsql_drivers::{Connection, DriverManager, Metadata};
 use rsql_formatters::writers::Output;
 use rsql_formatters::{FormatterManager, Highlighter};
@@ -14,9 +14,11 @@ use rustyline::error::ReadlineError;
 use rustyline::history::{DefaultHistory, FileHistory};
 use rustyline::{ColorMode, CompletionType, Editor};
 use std::fmt::Debug;
+use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use tokio::sync::Notify;
-use tracing::error;
+use tracing::{error, warn};
 
 /// A builder for creating a [`Shell`].
 ///
@@ -106,30 +108,78 @@ impl Shell {
         self.exited_on_readline_error = false;
         DriverManager::initialize()?;
         let mut binding = DriverManager::connect_with_metadata_cache(args.url.as_str()).await?;
-        let connection = binding.as_mut();
-        let input = if let Some(file) = &args.file {
-            Some(file.clone().contents()?)
-        } else if !args.commands.is_empty() {
-            Some(args.commands.join("\n"))
-        } else {
-            None
-        };
-
-        let exit_code = if let Some(input) = input {
-            match self
-                .evaluate(connection, &DefaultHistory::new(), input.clone())
-                .await
-            {
-                Ok(LoopCondition::Continue) => 0,
-                Ok(LoopCondition::Exit(exit_code)) => exit_code,
-                Err(_) => 1,
+        let run_result: Result<i32> = async {
+            if self.configuration.read_only {
+                configure_read_only_session(binding.as_mut(), args.url.as_str()).await?;
             }
-        } else {
-            self.repl(connection).await?
-        };
+            let inputs = if let Some(file) = &args.file {
+                Some(vec![file.clone().contents()?])
+            } else if !args.commands.is_empty() {
+                Some(args.commands.clone())
+            } else {
+                None
+            };
 
-        connection.close().await?;
+            if let Some(inputs) = inputs {
+                let mut had_error = false;
+                for input in inputs {
+                    match self
+                        .evaluate_with_recovery(
+                            &mut binding,
+                            args.url.as_str(),
+                            &DefaultHistory::new(),
+                            input,
+                        )
+                        .await
+                    {
+                        Ok((LoopCondition::Continue, input_had_error)) => {
+                            had_error |= input_had_error;
+                        }
+                        Ok((LoopCondition::Exit(exit_code), input_had_error)) => {
+                            return Ok(if exit_code == 0 && (had_error || input_had_error) {
+                                1
+                            } else {
+                                exit_code
+                            });
+                        }
+                        Err(_) => return Ok(1),
+                    }
+                }
+                Ok(i32::from(had_error))
+            } else {
+                self.repl(&mut binding, args.url.as_str()).await
+            }
+        }
+        .await;
+
+        let flush_result = self.output.flush();
+        let close_result = binding.close().await;
+        let exit_code = run_result?;
+        flush_result?;
+        close_result?;
         Ok(exit_code)
+    }
+
+    async fn recover_if_dirty(
+        connection: &mut Box<dyn Connection>,
+        url: &str,
+        read_only: bool,
+    ) -> Result<()> {
+        if !connection.is_dirty() {
+            return Ok(());
+        }
+        if connection.reset().await.is_ok() && !connection.is_dirty() {
+            if read_only {
+                configure_read_only_session(connection.as_mut(), url).await?;
+            }
+            return Ok(());
+        }
+        drop(connection.close().await);
+        *connection = DriverManager::connect_with_metadata_cache(url).await?;
+        if read_only {
+            configure_read_only_session(connection.as_mut(), url).await?;
+        }
+        Ok(())
     }
 
     fn editor(
@@ -152,24 +202,89 @@ impl Shell {
         editor.set_helper(Some(helper));
 
         if self.configuration.history {
-            check_history("load history", editor.load_history(history_file));
             editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
+            let max_history_size = if self.configuration.history_limit == 0 {
+                usize::MAX
+            } else {
+                self.configuration.history_limit
+            };
+            editor.set_max_history_size(max_history_size)?;
 
-            if self.configuration.history_limit > 0 {
-                editor.set_max_history_size(self.configuration.history_limit)?;
+            if !history_file.is_empty() {
+                check_history("load history", editor.load_history(history_file));
             }
         }
 
         Ok(editor)
     }
 
+    fn record_history_line(
+        &self,
+        editor: &mut Editor<ReplHelper, FileHistory>,
+        history_file: &str,
+        line: &str,
+    ) {
+        if !self.configuration.history {
+            return;
+        }
+        check_history(
+            "add history entry",
+            editor.add_history_entry(line).map(drop),
+        );
+        if history_file.is_empty() {
+            return;
+        }
+        let history_path = Path::new(history_file);
+        if let Err(error) = ensure_private_history_file(history_path) {
+            warn!("Failed to prepare history file: {error}");
+        } else if let Err(error) = editor.save_history(history_file) {
+            warn!("Failed to save history: {error}");
+        } else {
+            restrict_file_permissions(history_path);
+        }
+    }
+
+    async fn handle_repl_line(
+        &mut self,
+        editor: &mut Editor<ReplHelper, FileHistory>,
+        history_file: &str,
+        connection: &mut Box<dyn Connection>,
+        url: &str,
+        snapshot: &mut EditorConfigSnapshot,
+        line: &str,
+    ) -> LoopCondition {
+        let loop_condition = match &self
+            .evaluate_with_recovery(connection, url, editor.history(), line.to_string())
+            .await
+        {
+            Ok((LoopCondition::Continue, _)) => LoopCondition::Continue,
+            Ok((LoopCondition::Exit(exit_code), _)) => LoopCondition::Exit(*exit_code),
+            Err(_error) => LoopCondition::Exit(1),
+        };
+
+        if matches!(loop_condition, LoopCondition::Continue) {
+            if let Err(error) = self
+                .sync_editor(editor, history_file, connection.as_mut(), snapshot)
+                .await
+            {
+                warn!("Failed to synchronize editor state: {error}");
+            }
+        } else if let Err(error) = self.sync_editor_history(editor, history_file, snapshot) {
+            warn!("Failed to synchronize editor history: {error}");
+        }
+
+        self.record_history_line(editor, history_file, line);
+
+        loop_condition
+    }
+
     /// Run the Read-Eval-Print Loop (REPL) for the shell.
-    async fn repl(&mut self, connection: &mut dyn Connection) -> Result<i32> {
+    async fn repl(&mut self, connection: &mut Box<dyn Connection>, url: &str) -> Result<i32> {
         let history_file = match &self.configuration.history_file {
             Some(file) => String::from(file.to_string_lossy()),
             None => String::new(),
         };
-        let mut editor = self.editor(history_file.as_str(), connection)?;
+        let mut editor = self.editor(history_file.as_str(), connection.as_ref())?;
         let mut snapshot = EditorConfigSnapshot::from_config(&self.configuration);
         let mut prefetch_initial_metadata = self.configuration.smart_completions;
 
@@ -185,7 +300,7 @@ impl Shell {
                 let metadata_handle = editor
                     .helper()
                     .map(|helper| helper.completer.metadata_handle());
-                Self::prefetch_metadata_and_readline(metadata_handle, connection, || {
+                Self::prefetch_metadata_and_readline(metadata_handle, connection.as_mut(), || {
                     editor.readline(prompt.as_ref())
                 })
                 .await
@@ -196,34 +311,15 @@ impl Shell {
 
             let loop_condition = match readline {
                 Ok(line) => {
-                    let loop_condition = match &self
-                        .evaluate(connection, editor.history(), line.clone())
-                        .await
-                    {
-                        Ok(LoopCondition::Continue) => LoopCondition::Continue,
-                        Ok(LoopCondition::Exit(exit_code)) => LoopCondition::Exit(*exit_code),
-                        Err(_error) => LoopCondition::Exit(1),
-                    };
-
-                    if self.configuration.history {
-                        check_history(
-                            "add history entry",
-                            editor.add_history_entry(line.as_str()).map(drop),
-                        );
-                        editor.save_history(history_file.as_str())?;
-                    }
-
-                    if matches!(loop_condition, LoopCondition::Continue) {
-                        self.sync_editor(
-                            &mut editor,
-                            history_file.as_str(),
-                            connection,
-                            &mut snapshot,
-                        )
-                        .await?;
-                    }
-
-                    loop_condition
+                    self.handle_repl_line(
+                        &mut editor,
+                        history_file.as_str(),
+                        connection,
+                        url,
+                        &mut snapshot,
+                        line.as_str(),
+                    )
+                    .await
                 }
                 Err(error) => self.handle_readline_error(&error),
             };
@@ -303,6 +399,44 @@ impl Shell {
         read_line()
     }
 
+    fn sync_editor_history(
+        &self,
+        editor: &mut Editor<ReplHelper, FileHistory>,
+        history_file: &str,
+        snapshot: &mut EditorConfigSnapshot,
+    ) -> Result<()> {
+        if !self.configuration.history {
+            snapshot.history = false;
+            return Ok(());
+        }
+        let max_history_size = if self.configuration.history_limit == 0 {
+            usize::MAX
+        } else {
+            self.configuration.history_limit
+        };
+        if snapshot.history_loaded {
+            if !snapshot.history
+                || snapshot.history_ignore_dups != self.configuration.history_ignore_dups
+            {
+                editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
+            }
+            if !snapshot.history || snapshot.history_limit != self.configuration.history_limit {
+                editor.set_max_history_size(max_history_size)?;
+            }
+        } else {
+            editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
+            editor.set_max_history_size(max_history_size)?;
+            if !history_file.is_empty() {
+                check_history("load history", editor.load_history(history_file));
+            }
+            snapshot.history_loaded = true;
+        }
+        snapshot.history = true;
+        snapshot.history_ignore_dups = self.configuration.history_ignore_dups;
+        snapshot.history_limit = self.configuration.history_limit;
+        Ok(())
+    }
+
     async fn sync_editor(
         &self,
         editor: &mut Editor<ReplHelper, FileHistory>,
@@ -311,7 +445,13 @@ impl Shell {
         snapshot: &mut EditorConfigSnapshot,
     ) -> Result<()> {
         let metadata = if self.configuration.smart_completions {
-            Some(connection.metadata().await?)
+            match connection.metadata().await {
+                Ok(metadata) => Some(metadata),
+                Err(error) => {
+                    warn!("Failed to refresh metadata for completions: {error}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -348,29 +488,7 @@ impl Shell {
             }
             snapshot.edit_mode = self.configuration.edit_mode;
         }
-        if self.configuration.history {
-            if snapshot.history {
-                if snapshot.history_ignore_dups != self.configuration.history_ignore_dups {
-                    editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
-                }
-                if snapshot.history_limit != self.configuration.history_limit
-                    && self.configuration.history_limit > 0
-                {
-                    editor.set_max_history_size(self.configuration.history_limit)?;
-                }
-            } else {
-                if let Err(error) = editor.load_history(history_file) {
-                    tracing::debug!("Failed to load history: {error}");
-                }
-                editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
-                if self.configuration.history_limit > 0 {
-                    editor.set_max_history_size(self.configuration.history_limit)?;
-                }
-            }
-        }
-        snapshot.history = self.configuration.history;
-        snapshot.history_ignore_dups = self.configuration.history_ignore_dups;
-        snapshot.history_limit = self.configuration.history_limit;
+        self.sync_editor_history(editor, history_file, snapshot)?;
         Ok(())
     }
 
@@ -395,7 +513,7 @@ impl Shell {
             t!(
                 "error_format",
                 locale = locale,
-                error = error_string.red(),
+                error = error_string,
                 message = error_message,
             )
         );
@@ -403,86 +521,152 @@ impl Shell {
         LoopCondition::Exit(1)
     }
 
+    /// Evaluate the input line with connection recovery if a statement marks the connection dirty.
+    ///
+    /// Returns `(loop_condition, had_error)` so non-interactive callers can report a non-zero exit
+    /// code even when `bail_on_error` is `false`.
+    async fn evaluate_with_recovery(
+        &mut self,
+        connection: &mut Box<dyn Connection>,
+        url: &str,
+        history: &DefaultHistory,
+        line: String,
+    ) -> Result<(LoopCondition, bool)> {
+        let commands = split_commands(
+            line.trim(),
+            self.configuration.command_identifier.as_str(),
+            connection.dialect().as_ref(),
+        );
+        let mut had_error = false;
+
+        for command in commands {
+            let result = {
+                let mut executor = Executor::new(
+                    &mut self.configuration,
+                    &self.command_manager,
+                    &self.formatter_manager,
+                    history,
+                    connection.as_mut(),
+                    &mut self.output,
+                );
+                executor.execute_command(command.as_str()).await
+            };
+
+            match result {
+                Ok(LoopCondition::Continue) => {
+                    if let Err(recovery_err) =
+                        Self::recover_if_dirty(connection, url, self.configuration.read_only).await
+                    {
+                        self.report_execution_error(&executors::Error::IoError(
+                            recovery_err.to_string(),
+                        ));
+                        return Err(recovery_err);
+                    }
+                }
+                Ok(LoopCondition::Exit(exit_code)) => {
+                    return Ok((LoopCondition::Exit(exit_code), had_error));
+                }
+                Err(error) => {
+                    had_error = true;
+                    self.report_execution_error(&error);
+                    if self.configuration.bail_on_error {
+                        return Err(error.into());
+                    }
+                    if let Err(recovery_err) =
+                        Self::recover_if_dirty(connection, url, self.configuration.read_only).await
+                    {
+                        self.report_execution_error(&executors::Error::IoError(
+                            recovery_err.to_string(),
+                        ));
+                        return Err(recovery_err);
+                    }
+                }
+            }
+        }
+
+        Ok((LoopCondition::Continue, had_error))
+    }
+
     /// Evaluate the input line and return the loop condition.
-    #[expect(
-        clippy::print_stderr,
-        reason = "REPL writes user-facing execution errors to stderr"
-    )]
     async fn evaluate(
         &mut self,
         connection: &mut dyn Connection,
         history: &DefaultHistory,
         line: String,
     ) -> Result<LoopCondition> {
-        let mut executor = Executor::new(
-            &mut self.configuration,
-            &self.command_manager,
-            &self.formatter_manager,
-            history,
-            connection,
-            &mut self.output,
+        let commands = split_commands(
+            line.trim(),
+            self.configuration.command_identifier.as_str(),
+            connection.dialect().as_ref(),
         );
-        let result = executor.execute(line.as_str()).await;
 
-        if let Err(executors::Error::InvalidCommand { command_name }) = &result
-            && self.invalid_command_help_available(command_name.clone())?
-        {
-            return Ok(LoopCondition::Continue);
-        }
+        for command in commands {
+            let result = {
+                let mut executor = Executor::new(
+                    &mut self.configuration,
+                    &self.command_manager,
+                    &self.formatter_manager,
+                    history,
+                    connection,
+                    &mut self.output,
+                );
+                executor.execute_command(command.as_str()).await
+            };
 
-        match result {
-            Ok(loop_condition) => Ok(loop_condition),
-            Err(error) => {
-                if self.configuration.agent_mode {
-                    let message = error.to_string();
-                    let escaped = message
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                        .replace('\n', "\\n")
-                        .replace('\r', "\\r");
-                    eprintln!("{{\"error\":\"{escaped}\"}}");
-                } else {
-                    let locale = self.configuration.locale.as_str();
-                    let mut error_string = t!("error", locale = locale).to_string();
-                    let error_message = format!("{error:?}");
-                    if self.configuration.color {
-                        error_string = error_string.red().to_string();
+            match result {
+                Ok(LoopCondition::Continue) => {}
+                Ok(LoopCondition::Exit(exit_code)) => return Ok(LoopCondition::Exit(exit_code)),
+                Err(error) => {
+                    self.report_execution_error(&error);
+                    if self.configuration.bail_on_error {
+                        return Err(error.into());
                     }
-                    eprintln!(
-                        "{}",
-                        t!(
-                            "error_format",
-                            locale = locale,
-                            error = error_string.red(),
-                            message = error_message,
-                        )
-                    );
-                }
-
-                if self.configuration.bail_on_error {
-                    Err(error.into())
-                } else {
-                    Ok(LoopCondition::Continue)
                 }
             }
         }
+
+        Ok(LoopCondition::Continue)
     }
 
-    fn invalid_command_help_available(&mut self, mut invalid_command: String) -> Result<bool> {
+    #[expect(
+        clippy::print_stderr,
+        reason = "REPL writes user-facing execution errors to stderr"
+    )]
+    fn report_execution_error(&self, error: &executors::Error) {
+        if self.configuration.agent_mode {
+            eprintln!("{}", format_agent_error(error));
+        } else if let executors::Error::InvalidCommand { command_name } = error
+            && let Some(message) = self.format_invalid_command_help(command_name)
+        {
+            eprintln!("{message}");
+        } else {
+            let locale = self.configuration.locale.as_str();
+            let mut error_string = t!("error", locale = locale).to_string();
+            let error_message = format!("{error:?}");
+            if self.configuration.color {
+                error_string = error_string.red().to_string();
+            }
+            eprintln!(
+                "{}",
+                t!(
+                    "error_format",
+                    locale = locale,
+                    error = error_string,
+                    message = error_message,
+                )
+            );
+        }
+    }
+
+    fn format_invalid_command_help(&self, invalid_command: &str) -> Option<String> {
         let locale = self.configuration.locale.as_str();
         let mut help_command = help::Command.name(locale);
 
-        if self
-            .command_manager
-            .get(locale, help_command.as_str())
-            .is_none()
-        {
-            return Ok(false);
-        }
+        self.command_manager.get(locale, help_command.as_str())?;
 
         let command_identifier = &self.configuration.command_identifier;
         help_command = format!("{command_identifier}{help_command}");
-        invalid_command = format!("{command_identifier}{invalid_command}");
+        let mut invalid_command = format!("{command_identifier}{invalid_command}");
 
         if self.configuration.color {
             invalid_command = invalid_command.bold().to_string();
@@ -500,18 +684,15 @@ impl Shell {
         if self.configuration.color {
             error_string = error_string.red().to_string();
         }
-        writeln!(
-            self.output,
-            "{}",
+        Some(
             t!(
                 "error_format",
                 locale = locale,
-                error = error_string.red(),
+                error = error_string,
                 message = error_message,
             )
-        )?;
-
-        Ok(true)
+            .to_string(),
+        )
     }
 }
 
@@ -534,6 +715,53 @@ impl Drop for CancelOnDrop<'_> {
     }
 }
 
+fn ensure_private_history_file(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(crate::shell::Error::IoError(format!(
+                "Refusing to write history to symlink '{}'",
+                path.display()
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return Err(crate::shell::Error::IoError(format!(
+                        "Refusing to write history to symlink '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn format_agent_error(error: &dyn std::fmt::Display) -> String {
+    let message = error.to_string();
+    serde_json::to_string(&message).map_or_else(
+        |_| "{\"error\":\"unknown error\"}".to_string(),
+        |encoded| format!("{{\"error\":{encoded}}}"),
+    )
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "tracks independent boolean configuration flags for incremental editor reconfiguration"
@@ -544,6 +772,7 @@ struct EditorConfigSnapshot {
     theme: String,
     smart_completions: bool,
     history: bool,
+    history_loaded: bool,
     history_ignore_dups: bool,
     history_limit: usize,
 }
@@ -556,6 +785,7 @@ impl EditorConfigSnapshot {
             theme: configuration.theme.clone(),
             smart_completions: configuration.smart_completions,
             history: configuration.history,
+            history_loaded: configuration.history,
             history_ignore_dups: configuration.history_ignore_dups,
             history_limit: configuration.history_limit,
         }
@@ -694,11 +924,12 @@ mod test {
         let mut connection = MockConnection::new();
 
         let result = shell
-            .evaluate(&mut connection, &history, ".foo".to_string())
+            .evaluate(&mut connection, &history, ".nonexistent".to_string())
             .await;
 
         if bail {
             assert!(result.is_err());
+            assert_eq!(shell.output.to_string(), "");
         } else {
             assert_eq!(result?, LoopCondition::Continue);
         }
@@ -720,35 +951,66 @@ mod test {
         test_eval_invalid_command(true, CommandManager::new()).await
     }
 
+    #[tokio::test]
+    async fn test_evaluate_invalid_command_default_manager_bail() -> Result<()> {
+        test_eval_invalid_command(true, CommandManager::default()).await
+    }
+
+    #[tokio::test]
+    async fn test_evaluate_invalid_command_agent_mode_with_default_manager() {
+        let configuration = Configuration {
+            agent_mode: true,
+            bail_on_error: true,
+            ..Default::default()
+        };
+        let mut shell = ShellBuilder::default()
+            .with_configuration(configuration)
+            .with_command_manager(CommandManager::default())
+            .build();
+        let history = DefaultHistory::new();
+        let mut connection = MockConnection::new();
+
+        let result = shell
+            .evaluate(&mut connection, &history, ".nonexistent".to_string())
+            .await;
+        assert!(result.is_err());
+        assert_eq!(shell.output.to_string(), "");
+    }
+
     #[test]
-    fn test_invalid_command_help_available_returns_true() -> Result<()> {
+    fn test_format_agent_error_escapes_control_characters() {
+        let raw = "bad\tvalue\x00\x08\x0c\x1f\"quote\"\\slash\r\nline2";
+        let formatted = format_agent_error(&raw);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&formatted).expect("agent error must be valid RFC 8259 JSON");
+        assert_eq!(parsed["error"].as_str(), Some(raw));
+    }
+
+    #[test]
+    fn test_format_invalid_command_help_available() {
         let configuration = Configuration {
             color: true,
             locale: "en".to_string(),
             ..Default::default()
         };
-        let mut shell = ShellBuilder::default()
+        let shell = ShellBuilder::default()
             .with_configuration(configuration)
             .build();
 
-        let invalid_command = "foo".to_string();
-        assert!(shell.invalid_command_help_available(invalid_command)?);
-
-        let output = shell.output.to_string();
-        assert!(output.contains(".foo"));
-        assert!(output.contains(".help"));
-        Ok(())
+        let message = shell
+            .format_invalid_command_help("foo")
+            .expect("help command should be available");
+        assert!(message.contains(".foo"));
+        assert!(message.contains(".help"));
     }
 
     #[test]
-    fn test_invalid_command_help_available_returns_false() -> Result<()> {
-        let mut shell = ShellBuilder::default()
+    fn test_format_invalid_command_help_unavailable() {
+        let shell = ShellBuilder::default()
             .with_command_manager(CommandManager::new())
             .build();
-        let invalid_command = "foo".to_string();
 
-        assert!(!shell.invalid_command_help_available(invalid_command)?);
-        Ok(())
+        assert!(shell.format_invalid_command_help("foo").is_none());
     }
 
     #[tokio::test]
@@ -814,18 +1076,18 @@ mod test {
                 .is_err()
         );
 
-        // invalid_command_help_available with color=false
-        let mut no_color_shell = ShellBuilder::default()
+        // format_invalid_command_help with color=false must not emit ANSI escape codes
+        let no_color_shell = ShellBuilder::default()
             .with_configuration(Configuration {
                 color: false,
                 ..Default::default()
             })
             .build();
-        assert!(
-            no_color_shell
-                .invalid_command_help_available("foo".to_string())
-                .unwrap()
-        );
+        let msg = no_color_shell
+            .format_invalid_command_help("foo")
+            .expect("expected help message");
+        assert!(msg.contains(".foo"));
+        assert!(!msg.contains("\x1b["));
     }
 
     #[tokio::test]
@@ -1048,7 +1310,7 @@ mod test {
                 bail_on_error: true,
                 ..Default::default()
             })
-            .with_command_manager(CommandManager::new())
+            .with_command_manager(CommandManager::default())
             .build();
         let err_args = ShellArgs {
             url: format!("{driver_id}://"),
@@ -1056,10 +1318,11 @@ mod test {
             ..Default::default()
         };
         assert_eq!(err_shell.execute(&err_args).await.unwrap(), 1);
+        assert_eq!(err_shell.output.to_string(), "");
 
         // Execute commands from a file via ShellArgs::file
         let mut temp = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(&mut temp, b".exit 9\n").unwrap();
+        Write::write_all(&mut temp, b".exit 9\n").unwrap();
         let file_arg: clap_stdin::FileOrStdin<String> =
             temp.path().to_str().unwrap().parse().unwrap();
         let file_args = ShellArgs {
@@ -1376,7 +1639,7 @@ mod test {
                     locale: "en".to_string(),
                     color,
                     agent_mode: false,
-                    bail_on_error: true,
+                    bail_on_error: false,
                     ..Default::default()
                 })
                 .build();
@@ -1385,17 +1648,211 @@ mod test {
             let invalid = ".invalid_command".to_string();
             let action = shell.evaluate(&mut conn, &history, invalid.clone()).await?;
             assert_eq!(action, LoopCondition::Continue);
-            assert!(shell.output.to_string().contains(".help"));
-            shell.output.set(Box::new(crate::ClosedOutput));
+            assert_eq!(shell.output.to_string(), "");
+            let help_msg = shell
+                .format_invalid_command_help("invalid_command")
+                .expect("help command should be available");
+            assert!(help_msg.contains(".help"));
+            if !color {
+                assert!(!help_msg.contains("\x1b["));
+            }
+
+            shell.configuration.bail_on_error = true;
             assert!(
                 shell
                     .evaluate(&mut conn, &history, invalid.clone())
                     .await
                     .is_err()
             );
+            assert_eq!(shell.output.to_string(), "");
+
             shell.command_manager = CommandManager::new();
+            assert!(
+                shell
+                    .format_invalid_command_help("invalid_command")
+                    .is_none()
+            );
             assert!(shell.evaluate(&mut conn, &history, invalid).await.is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_repl_history_toggle_on_preserves_existing_file() -> Result<()> {
+        use rustyline::history::History;
+
+        let dir = tempfile::tempdir()?;
+        let history_path = dir.path().join("history.txt");
+        let history_file = history_path.to_string_lossy().into_owned();
+
+        let mut seed = DefaultHistory::new();
+        seed.add("SELECT 1;")?;
+        seed.add("SELECT 2;")?;
+        seed.save(&history_path)?;
+
+        let cfg = Configuration {
+            color: false,
+            history: false,
+            history_file: Some(history_path.clone()),
+            history_limit: 100,
+            history_ignore_dups: false,
+            ..Default::default()
+        };
+        let mut shell = ShellBuilder::default().with_configuration(cfg).build();
+        let mut conn = MockConnection::new();
+        conn.expect_metadata().returning(|| Ok(Metadata::default()));
+        let mut connection: Box<dyn Connection> = Box::new(conn);
+
+        let mut editor = shell.editor(history_file.as_str(), connection.as_ref())?;
+        let mut snapshot = EditorConfigSnapshot::from_config(&shell.configuration);
+        assert!(editor.history().is_empty());
+
+        let loop_condition = shell
+            .handle_repl_line(
+                &mut editor,
+                history_file.as_str(),
+                &mut connection,
+                "mock://",
+                &mut snapshot,
+                ".history on",
+            )
+            .await;
+        assert_eq!(loop_condition, LoopCondition::Continue);
+
+        let in_memory: Vec<String> = editor.history().iter().cloned().collect();
+        assert_eq!(in_memory, vec!["SELECT 1;", "SELECT 2;", ".history on"]);
+
+        let mut on_disk = DefaultHistory::new();
+        on_disk.load(&history_path)?;
+        let saved: Vec<String> = on_disk.iter().cloned().collect();
+        assert_eq!(saved, vec!["SELECT 1;", "SELECT 2;", ".history on"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_repl_history_toggle_off_then_on_does_not_duplicate() -> Result<()> {
+        use rustyline::history::History;
+
+        let dir = tempfile::tempdir()?;
+        let history_path = dir.path().join("history.txt");
+        let history_file = history_path.to_string_lossy().into_owned();
+
+        let mut seed = DefaultHistory::new();
+        seed.add("SELECT 1;")?;
+        seed.add("SELECT 2;")?;
+        seed.save(&history_path)?;
+
+        let cfg = Configuration {
+            color: false,
+            history: true,
+            history_file: Some(history_path.clone()),
+            history_limit: 100,
+            history_ignore_dups: false,
+            ..Default::default()
+        };
+        let mut shell = ShellBuilder::default().with_configuration(cfg).build();
+        let mut conn = MockConnection::new();
+        conn.expect_metadata().returning(|| Ok(Metadata::default()));
+        let mut connection: Box<dyn Connection> = Box::new(conn);
+
+        let mut editor = shell.editor(history_file.as_str(), connection.as_ref())?;
+        let mut snapshot = EditorConfigSnapshot::from_config(&shell.configuration);
+
+        assert_eq!(
+            shell
+                .handle_repl_line(
+                    &mut editor,
+                    history_file.as_str(),
+                    &mut connection,
+                    "mock://",
+                    &mut snapshot,
+                    ".history off",
+                )
+                .await,
+            LoopCondition::Continue
+        );
+        assert_eq!(
+            shell
+                .handle_repl_line(
+                    &mut editor,
+                    history_file.as_str(),
+                    &mut connection,
+                    "mock://",
+                    &mut snapshot,
+                    ".bail on",
+                )
+                .await,
+            LoopCondition::Continue
+        );
+        assert_eq!(
+            shell
+                .handle_repl_line(
+                    &mut editor,
+                    history_file.as_str(),
+                    &mut connection,
+                    "mock://",
+                    &mut snapshot,
+                    ".history on",
+                )
+                .await,
+            LoopCondition::Continue
+        );
+
+        let in_memory: Vec<String> = editor.history().iter().cloned().collect();
+        assert_eq!(in_memory, vec!["SELECT 1;", "SELECT 2;", ".history on"]);
+
+        let mut on_disk = DefaultHistory::new();
+        on_disk.load(&history_path)?;
+        let saved: Vec<String> = on_disk.iter().cloned().collect();
+        assert_eq!(saved, vec!["SELECT 1;", "SELECT 2;", ".history on"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_repl_history_toggle_on_and_exit_preserves_existing_file() -> Result<()> {
+        use rustyline::history::History;
+
+        let dir = tempfile::tempdir()?;
+        let history_path = dir.path().join("history.txt");
+        let history_file = history_path.to_string_lossy().into_owned();
+
+        let mut seed = DefaultHistory::new();
+        seed.add("SELECT 1;")?;
+        seed.save(&history_path)?;
+
+        let cfg = Configuration {
+            color: false,
+            history: false,
+            history_file: Some(history_path.clone()),
+            history_limit: 100,
+            history_ignore_dups: false,
+            ..Default::default()
+        };
+        let mut shell = ShellBuilder::default().with_configuration(cfg).build();
+        let mut conn = MockConnection::new();
+        conn.expect_metadata().returning(|| Ok(Metadata::default()));
+        conn.expect_close().returning(|| Ok(()));
+        let mut connection: Box<dyn Connection> = Box::new(conn);
+
+        let mut editor = shell.editor(history_file.as_str(), connection.as_ref())?;
+        let mut snapshot = EditorConfigSnapshot::from_config(&shell.configuration);
+
+        let loop_condition = shell
+            .handle_repl_line(
+                &mut editor,
+                history_file.as_str(),
+                &mut connection,
+                "mock://",
+                &mut snapshot,
+                ".history on\n.exit 0",
+            )
+            .await;
+        assert_eq!(loop_condition, LoopCondition::Exit(0));
+
+        let mut on_disk = DefaultHistory::new();
+        on_disk.load(&history_path)?;
+        let saved: Vec<String> = on_disk.iter().cloned().collect();
+        assert_eq!(saved, vec!["SELECT 1;", ".history on\n.exit 0"]);
         Ok(())
     }
 }

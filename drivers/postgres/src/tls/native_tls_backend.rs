@@ -45,19 +45,24 @@ fn parse_pem_certificates(pem_bytes: &[u8], path: &Path) -> Result<Vec<Certifica
 pub(crate) fn build_native_tls_connector(tls_config: &TlsConfig) -> Result<MakeTlsConnector> {
     let mut builder = TlsConnector::builder();
 
-    match tls_config.sslmode {
-        SslMode::Disable | SslMode::Allow | SslMode::Prefer | SslMode::Require => {
-            builder.danger_accept_invalid_certs(true);
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyCa => {
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyFull => {}
+    let verify_ca = matches!(tls_config.sslmode, SslMode::VerifyCa)
+        || (matches!(
+            tls_config.sslmode,
+            SslMode::Allow | SslMode::Prefer | SslMode::Require
+        ) && tls_config.root_cert.is_some());
+    let verify_full = tls_config.sslmode == SslMode::VerifyFull;
+
+    if verify_full {
+        // Full certificate and hostname verification.
+    } else if verify_ca {
+        builder.danger_accept_invalid_hostnames(true);
+    } else {
+        builder.danger_accept_invalid_certs(true);
+        builder.danger_accept_invalid_hostnames(true);
     }
 
     if let Some(root_path) = &tls_config.root_cert
-        && matches!(tls_config.sslmode, SslMode::VerifyCa | SslMode::VerifyFull)
+        && (verify_ca || verify_full)
     {
         let pem_bytes = std::fs::read(root_path).map_err(|error| {
             Error::connection(format!(
@@ -98,7 +103,10 @@ pub(crate) fn build_native_tls_connector(tls_config: &TlsConfig) -> Result<MakeT
 }
 
 pub(crate) async fn connect_native_tls(conn_url: &str, tls_config: &TlsConfig) -> Result<Client> {
-    let connector = build_native_tls_connector(tls_config)?;
+    let tls_cfg = tls_config.clone();
+    let connector = tokio::task::spawn_blocking(move || build_native_tls_connector(&tls_cfg))
+        .await
+        .map_err(|error| Error::connection(format!("TLS configuration task failed: {error}")))??;
     let (client, connection) = tokio_postgres::connect(conn_url, connector)
         .await
         .map_err(|error| format_connect_error(&error))?;

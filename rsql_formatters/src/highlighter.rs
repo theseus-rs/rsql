@@ -1,18 +1,76 @@
+use crate::writers::Output;
 use crate::{FormatterOptions, Result};
+#[cfg(not(target_family = "wasm"))]
 use ansi_colours::ansi256_from_rgb;
 use std::borrow::Cow;
+#[cfg(not(target_family = "wasm"))]
 use std::fmt::Write;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::{LazyLock, OnceLock};
+#[cfg(not(target_family = "wasm"))]
 use supports_color::Stream;
+#[cfg(not(target_family = "wasm"))]
 use syntect::easy::HighlightLines;
+#[cfg(not(target_family = "wasm"))]
 use syntect::highlighting::{Style, Theme, ThemeSet};
+#[cfg(not(target_family = "wasm"))]
 use syntect::parsing::{SyntaxReference, SyntaxSet};
-use syntect::util::as_24_bit_terminal_escaped;
+#[cfg(not(target_family = "wasm"))]
+use syntect::util::{LinesWithEndings, as_24_bit_terminal_escaped};
 
+#[cfg(target_family = "wasm")]
+/// No-op syntax highlighter stub for WebAssembly targets.
+#[derive(Debug)]
+pub struct Highlighter;
+
+#[cfg(target_family = "wasm")]
+impl Highlighter {
+    /// Create a new no-op highlighter.
+    #[must_use]
+    pub const fn new(_options: &FormatterOptions, _syntax_name: &str) -> Self {
+        Self
+    }
+
+    /// Create a new no-op highlighter bound to an output sink.
+    #[must_use]
+    pub const fn for_output(
+        _options: &FormatterOptions,
+        _syntax_name: &str,
+        _output: &Output,
+    ) -> Self {
+        Self
+    }
+
+    /// Always returns `false` on WebAssembly targets.
+    #[must_use]
+    #[expect(clippy::unused_self, reason = "matches the non-wasm Highlighter API")]
+    pub const fn is_active(&self) -> bool {
+        false
+    }
+
+    /// Returns `content` unchanged on WebAssembly targets.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error on WebAssembly targets.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the non-wasm Highlighter::highlight signature"
+    )]
+    #[expect(clippy::unused_self, reason = "matches the non-wasm Highlighter API")]
+    pub const fn highlight<'l>(&self, content: &'l str) -> Result<Cow<'l, str>> {
+        Ok(Cow::Borrowed(content))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 const RESET: &str = "\x1b[0m";
 
+#[cfg(not(target_family = "wasm"))]
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+#[cfg(not(target_family = "wasm"))]
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+#[cfg(not(target_family = "wasm"))]
 static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(Theme::default);
 
 /// Syntax highlighter that emits ANSI escape sequences for terminal output.
@@ -20,6 +78,7 @@ static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(Theme::default);
 /// Syntect's `SyntaxSet` and `ThemeSet` are loaded lazily on the first non-empty highlight call
 /// when color output is both enabled and supported by stdout, avoiding any deserialization cost
 /// during CLI/REPL startup or non-color runs.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 pub struct Highlighter {
     color: bool,
@@ -28,6 +87,7 @@ pub struct Highlighter {
     resolved: OnceLock<(&'static SyntaxReference, &'static Theme)>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Highlighter {
     /// Create a new highlighter.
     #[must_use]
@@ -62,13 +122,28 @@ impl Highlighter {
         })
     }
 
-    /// Returns `true` if highlighting may emit ANSI sequences.
+    /// Create a highlighter gated on both `options.color` and whether `output` supports ANSI color
+    /// sequences (disabling highlighting for file/clipboard/tee sinks).
     #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.color && supports_color::on(Stream::Stdout).is_some()
+    pub fn for_output(options: &FormatterOptions, syntax_name: &str, output: &Output) -> Self {
+        if !options.color || !output.supports_color() {
+            return Self {
+                color: false,
+                syntax_name: String::new(),
+                theme_name: String::new(),
+                resolved: OnceLock::new(),
+            };
+        }
+        Self::new(options, syntax_name)
     }
 
-    /// Highlight the content.
+    /// Returns `true` if highlighting may emit ANSI sequences.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.color
+    }
+
+    /// Highlight the content line-by-line per `syntect`'s contract.
     ///
     /// # Errors
     ///
@@ -92,19 +167,26 @@ impl Highlighter {
         has_16m: bool,
         has_256_or_basic: bool,
     ) -> Result<Cow<'l, str>> {
-        let (syntax, theme) = self.resolve();
-        let mut highlighter = HighlightLines::new(syntax, theme);
-        let ranges = highlighter.highlight_line(content, &SYNTAX_SET)?;
-
-        if has_16m {
-            let mut escaped = as_24_bit_terminal_escaped(&ranges, false);
-            escaped.push_str(RESET);
-            return Ok(escaped.into());
-        } else if has_256_or_basic {
-            return Self::as_256_color_terminal_escaped(&ranges);
+        if !has_16m && !has_256_or_basic {
+            return Ok(content.into());
         }
 
-        Ok(content.into())
+        let (syntax, theme) = self.resolve();
+        let mut highlighter = HighlightLines::new(syntax, theme);
+        let mut out = String::with_capacity(content.len().saturating_mul(2));
+
+        for line in LinesWithEndings::from(content) {
+            let ranges = highlighter.highlight_line(line, &SYNTAX_SET)?;
+
+            if has_16m {
+                out.push_str(&as_24_bit_terminal_escaped(&ranges, false));
+                out.push_str(RESET);
+            } else {
+                out.push_str(&Self::as_256_color_terminal_escaped(&ranges)?);
+            }
+        }
+
+        Ok(out.into())
     }
 
     #[expect(
@@ -154,6 +236,7 @@ mod test {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn test_highlight_empty_is_lazy_and_borrowed() -> Result<()> {
         let options = FormatterOptions {
@@ -204,6 +287,25 @@ mod test {
         let highlighted = Highlighter::as_256_color_terminal_escaped(&ranges)?;
         assert!(highlighted.contains("SELECT"));
         assert!(highlighted.ends_with(RESET));
+        Ok(())
+    }
+
+    #[test]
+    fn test_for_output_disables_color_for_non_terminal_sinks_and_multiline_works() -> Result<()> {
+        let options = FormatterOptions {
+            color: true,
+            ..Default::default()
+        };
+        let memory_output = Output::default();
+        let non_tty = Highlighter::for_output(&options, "json", &memory_output);
+        let input = "{\n  \"a\": 1\n}";
+        assert_eq!(non_tty.highlight(input)?, input);
+
+        // Multiline highlighting preserves lines and emits ANSI escapes when color mode is active
+        let forced = Highlighter::new(&options, "json");
+        let highlighted = forced.highlight_with_color_mode(input, false, true)?;
+        assert!(highlighted.contains("\x1b["));
+        assert!(highlighted.contains('\n'));
         Ok(())
     }
 }

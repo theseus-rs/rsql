@@ -10,7 +10,6 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::SystemTime;
 use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{Column, Row as PgRow, RowStream};
 use uuid::Uuid;
@@ -33,6 +32,7 @@ pub(crate) enum PgColKind {
     Float8Array,
     Text,
     InternalChar,
+    InternalCharArray,
     TextArray,
     Numeric,
     NumericArray,
@@ -64,6 +64,8 @@ impl PgColKind {
             self,
             Self::Bit
                 | Self::InternalChar
+                | Self::InternalCharArray
+                | Self::Timetz
                 | Self::BitArray
                 | Self::BoolArray
                 | Self::Int2Array
@@ -104,11 +106,10 @@ pub(crate) const fn classify_pg_type(column_type: &Type) -> (DataType, PgColKind
         Type::FLOAT8_ARRAY => (DataType::Array, PgColKind::Float8Array),
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => (DataType::Str, PgColKind::Text),
         Type::CHAR => (DataType::Str, PgColKind::InternalChar),
-        Type::TEXT_ARRAY
-        | Type::VARCHAR_ARRAY
-        | Type::CHAR_ARRAY
-        | Type::BPCHAR_ARRAY
-        | Type::NAME_ARRAY => (DataType::Array, PgColKind::TextArray),
+        Type::CHAR_ARRAY => (DataType::Array, PgColKind::InternalCharArray),
+        Type::TEXT_ARRAY | Type::VARCHAR_ARRAY | Type::BPCHAR_ARRAY | Type::NAME_ARRAY => {
+            (DataType::Array, PgColKind::TextArray)
+        }
         Type::NUMERIC => (DataType::Decimal, PgColKind::Numeric),
         Type::NUMERIC_ARRAY => (DataType::Array, PgColKind::NumericArray),
         Type::JSON | Type::JSONB => (DataType::Map, PgColKind::Json),
@@ -118,7 +119,7 @@ pub(crate) const fn classify_pg_type(column_type: &Type) -> (DataType, PgColKind
         Type::DATE => (DataType::Date, PgColKind::Date),
         Type::DATE_ARRAY => (DataType::Array, PgColKind::DateArray),
         Type::TIME => (DataType::Time, PgColKind::Time),
-        Type::TIMETZ => (DataType::Time, PgColKind::Timetz),
+        Type::TIMETZ => (DataType::Str, PgColKind::Timetz),
         Type::TIME_ARRAY => (DataType::Array, PgColKind::TimeArray),
         Type::TIMETZ_ARRAY => (DataType::Array, PgColKind::TimetzArray),
         Type::TIMESTAMP => (DataType::DateTime, PgColKind::Timestamp),
@@ -250,8 +251,9 @@ impl<'a> FromSql<'a> for NullProbe {
     }
 }
 
-/// Binary decoder for PostgreSQL `TIMETZ` (8-byte BE microseconds + 4-byte BE zone offset).
-struct RawPgTimeTz(Time);
+/// Binary decoder for PostgreSQL `TIMETZ` (8-byte BE microseconds + 4-byte BE zone offset)
+/// preserving the timezone offset and supporting `24:00:00`.
+struct RawPgTimeTz(String);
 
 impl<'a> FromSql<'a> for RawPgTimeTz {
     #[expect(
@@ -262,20 +264,47 @@ impl<'a> FromSql<'a> for RawPgTimeTz {
         _ty: &Type,
         raw: &'a [u8],
     ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        use std::fmt::Write;
         if raw.len() != 12 {
             return Err(format!("invalid TIMETZ payload length {}", raw.len()).into());
         }
         let micros_bytes: [u8; 8] = raw.get(..8).ok_or("invalid TIMETZ payload")?.try_into()?;
+        let offset_bytes: [u8; 4] = raw.get(8..12).ok_or("invalid TIMETZ payload")?.try_into()?;
         let micros = i64::from_be_bytes(micros_bytes);
-        if !(0..86_400_000_000).contains(&micros) {
+        let offset_west_secs = i32::from_be_bytes(offset_bytes);
+        if !(0..=86_400_000_000).contains(&micros) {
             return Err(format!("TIMETZ microseconds out of range: {micros}").into());
         }
-        let total_secs = micros.div_euclid(1_000_000);
-        let subsec_nanos = i32::try_from(micros.rem_euclid(1_000_000) * 1_000)?;
-        let hour = i8::try_from(total_secs.div_euclid(3_600))?;
-        let minute = i8::try_from(total_secs.rem_euclid(3_600).div_euclid(60))?;
-        let second = i8::try_from(total_secs.rem_euclid(60))?;
-        Ok(Self(Time::new(hour, minute, second, subsec_nanos)?))
+        let east_secs = -i64::from(offset_west_secs);
+        if east_secs.abs() >= 86_400 {
+            return Err(format!("TIMETZ offset out of range: {offset_west_secs}s").into());
+        }
+        let micros_u = micros.cast_unsigned();
+        let total_secs = micros_u / 1_000_000;
+        let subsec_micros = micros_u % 1_000_000;
+        let hour = total_secs / 3_600;
+        let minute = (total_secs % 3_600) / 60;
+        let second = total_secs % 60;
+
+        let sign = if east_secs >= 0 { '+' } else { '-' };
+        let abs_off = east_secs.unsigned_abs();
+        let off_h = abs_off / 3_600;
+        let off_m = (abs_off % 3_600) / 60;
+        let off_s = abs_off % 60;
+
+        let mut out = if subsec_micros == 0 {
+            format!("{hour:02}:{minute:02}:{second:02}")
+        } else {
+            let frac = format!("{subsec_micros:06}");
+            let trimmed = frac.trim_end_matches('0');
+            format!("{hour:02}:{minute:02}:{second:02}.{trimmed}")
+        };
+        if off_s == 0 {
+            write!(&mut out, "{sign}{off_h:02}:{off_m:02}")?;
+        } else {
+            write!(&mut out, "{sign}{off_h:02}:{off_m:02}:{off_s:02}")?;
+        }
+        Ok(Self(out))
     }
 
     fn accepts(ty: &Type) -> bool {
@@ -327,6 +356,8 @@ impl Row for PgRowView {
                 .map_or(ValueRef::Null, |json| ValueRef::Json(json.0))),
             PgColKind::Bit
             | PgColKind::InternalChar
+            | PgColKind::InternalCharArray
+            | PgColKind::Timetz
             | PgColKind::BitArray
             | PgColKind::BoolArray
             | PgColKind::Int2Array
@@ -377,12 +408,12 @@ impl Row for PgRowView {
             PgColKind::Time => {
                 Ok(decode_opt::<Time>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Time))
             }
-            PgColKind::Timetz => Ok(decode_opt::<RawPgTimeTz>(&self.row, index)?
-                .map_or(ValueRef::Null, |t| ValueRef::Time(t.0))),
             PgColKind::Timestamp => Ok(decode_opt::<DateTime>(&self.row, index)?
                 .map_or(ValueRef::Null, ValueRef::DateTime)),
-            PgColKind::Timestamptz => match decode_opt::<SystemTime>(&self.row, index)? {
-                Some(system_time) => Ok(ValueRef::DateTime(system_time_to_datetime(system_time)?)),
+            PgColKind::Timestamptz => match decode_opt::<jiff::Timestamp>(&self.row, index)? {
+                Some(ts) => Ok(ValueRef::DateTime(
+                    ts.to_zoned_datetime(TimeZone::UTC).datetime(),
+                )),
                 None => Ok(ValueRef::Null),
             },
             PgColKind::Oid => {
@@ -602,6 +633,12 @@ pub(crate) fn decode_extra_value(
         PgColKind::InternalChar => decode_opt::<i8>(row, idx)?.map_or(Value::Null, |byte| {
             Value::String(char::from(byte.cast_unsigned()).to_string())
         }),
+        PgColKind::InternalCharArray => decode_array_value(row, idx, |byte: i8| {
+            Value::String(char::from(byte.cast_unsigned()).to_string())
+        })?,
+        PgColKind::Timetz => {
+            decode_opt::<RawPgTimeTz>(row, idx)?.map_or(Value::Null, |t| Value::String(t.0))
+        }
         PgColKind::BitArray => {
             decode_array_value(row, idx, |v: BitVec| Value::String(bit_string(&v)))?
         }
@@ -617,21 +654,13 @@ pub(crate) fn decode_extra_value(
         PgColKind::ByteaArray => decode_array_value(row, idx, Value::Bytes)?,
         PgColKind::DateArray => decode_array_value(row, idx, Value::Date)?,
         PgColKind::TimeArray => decode_array_value(row, idx, Value::Time)?,
-        PgColKind::TimetzArray => decode_array_value(row, idx, |t: RawPgTimeTz| Value::Time(t.0))?,
+        PgColKind::TimetzArray => {
+            decode_array_value(row, idx, |t: RawPgTimeTz| Value::String(t.0))?
+        }
         PgColKind::TimestampArray => decode_array_value(row, idx, Value::DateTime)?,
-        PgColKind::TimestamptzArray => match decode_opt::<Vec<Option<SystemTime>>>(row, idx)? {
-            Some(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    match item {
-                        Some(val) => out.push(Value::DateTime(system_time_to_datetime(val)?)),
-                        None => out.push(Value::Null),
-                    }
-                }
-                Value::Array(out)
-            }
-            None => Value::Null,
-        },
+        PgColKind::TimestamptzArray => decode_array_value(row, idx, |ts: jiff::Timestamp| {
+            Value::DateTime(ts.to_zoned_datetime(TimeZone::UTC).datetime())
+        })?,
         PgColKind::OidArray => decode_array_value(row, idx, Value::U32)?,
         PgColKind::UuidArray => decode_array_value(row, idx, Value::Uuid)?,
         _ => return Ok(None),
@@ -665,12 +694,6 @@ fn decode_array_value<'r, T: FromSql<'r>>(
         }
         None => Ok(Value::Null),
     }
-}
-
-fn system_time_to_datetime(value: SystemTime) -> Result<DateTime> {
-    let timestamp =
-        jiff::Timestamp::try_from(value).map_err(|error| Error::decode(error.to_string()))?;
-    Ok(timestamp.to_zoned_datetime(TimeZone::UTC).datetime())
 }
 
 fn bit_string(value: &BitVec) -> String {
@@ -707,7 +730,7 @@ mod tests {
             (Type::BYTEA, DataType::Bytes, PgColKind::Bytea, false),
             (Type::DATE, DataType::Date, PgColKind::Date, false),
             (Type::TIME, DataType::Time, PgColKind::Time, false),
-            (Type::TIMETZ, DataType::Time, PgColKind::Timetz, false),
+            (Type::TIMETZ, DataType::Str, PgColKind::Timetz, true),
             (
                 Type::TIMESTAMP,
                 DataType::DateTime,
@@ -747,7 +770,7 @@ mod tests {
             (Type::FLOAT8_ARRAY, PgColKind::Float8Array),
             (Type::TEXT_ARRAY, PgColKind::TextArray),
             (Type::VARCHAR_ARRAY, PgColKind::TextArray),
-            (Type::CHAR_ARRAY, PgColKind::TextArray),
+            (Type::CHAR_ARRAY, PgColKind::InternalCharArray),
             (Type::BPCHAR_ARRAY, PgColKind::TextArray),
             (Type::NAME_ARRAY, PgColKind::TextArray),
             (Type::NUMERIC_ARRAY, PgColKind::NumericArray),
@@ -772,19 +795,35 @@ mod tests {
     }
 
     #[test]
-    fn test_bit_string_and_system_time() -> Result<()> {
+    #[expect(
+        clippy::big_endian_bytes,
+        reason = "PostgreSQL wire protocol transmits 64-bit timestamps in big-endian byte order"
+    )]
+    fn test_bit_string_and_timestamptz_jiff_decoding() -> Result<()> {
         let mut bits = BitVec::new();
         bits.push(true);
         bits.push(false);
         bits.push(true);
         assert_eq!(bit_string(&bits), "101");
 
-        let dt = system_time_to_datetime(SystemTime::UNIX_EPOCH)?;
-        assert_eq!(dt, DateTime::constant(1970, 1, 1, 0, 0, 0, 0));
+        // Pre-1601 PostgreSQL TIMESTAMPTZ (~500 years before PG epoch 2000-01-01) decodes cleanly
+        let year_1500_micros = -15_778_454_400_000_000i64;
+        let ts = jiff::Timestamp::from_sql(&Type::TIMESTAMPTZ, &year_1500_micros.to_be_bytes())
+            .map_err(|error| Error::decode(error.to_string()))?;
+        let dt = ts.to_zoned_datetime(TimeZone::UTC).datetime();
+        assert!(dt.year() <= 1501);
+
+        // PostgreSQL 'infinity' / '-infinity' return Err cleanly instead of panicking
+        assert!(jiff::Timestamp::from_sql(&Type::TIMESTAMPTZ, &i64::MAX.to_be_bytes()).is_err());
+        assert!(jiff::Timestamp::from_sql(&Type::TIMESTAMPTZ, &i64::MIN.to_be_bytes()).is_err());
         Ok(())
     }
 
     #[test]
+    #[expect(
+        clippy::big_endian_bytes,
+        reason = "PostgreSQL binary wire protocol encodes TIMETZ fields in big-endian byte order"
+    )]
     fn test_raw_pg_timetz_and_json_decoders() {
         assert!(RawPgTimeTz::accepts(&Type::TIMETZ));
         assert!(!RawPgTimeTz::accepts(&Type::TIME));
@@ -793,6 +832,24 @@ mod tests {
         bad_micros.extend_from_slice(&[0xffu8; 8]);
         bad_micros.extend_from_slice(&[0u8; 4]);
         assert!(RawPgTimeTz::from_sql(&Type::TIMETZ, &bad_micros).is_err());
+        let mut noon_plus5 = Vec::with_capacity(12);
+        noon_plus5.extend_from_slice(&(12i64 * 3_600 * 1_000_000).to_be_bytes());
+        noon_plus5.extend_from_slice(&(-5i32 * 3_600).to_be_bytes());
+        assert_eq!(
+            RawPgTimeTz::from_sql(&Type::TIMETZ, &noon_plus5)
+                .expect("timetz +05:00")
+                .0,
+            "12:00:00+05:00"
+        );
+        let mut midnight_24 = Vec::with_capacity(12);
+        midnight_24.extend_from_slice(&86_400_000_000i64.to_be_bytes());
+        midnight_24.extend_from_slice(&0i32.to_be_bytes());
+        assert_eq!(
+            RawPgTimeTz::from_sql(&Type::TIMETZ, &midnight_24)
+                .expect("timetz 24:00:00")
+                .0,
+            "24:00:00+00:00"
+        );
 
         assert!(RawPgJson::accepts(&Type::JSON));
         assert!(RawPgJson::accepts(&Type::JSONB));

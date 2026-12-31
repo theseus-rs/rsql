@@ -274,26 +274,139 @@ fn parse_bq_timestamp(text: &str) -> Option<Timestamp> {
             return Some(ts);
         }
     }
-    if let Ok(seconds_f64) = text.parse::<f64>()
-        && seconds_f64.is_finite()
+    parse_epoch_decimal_timestamp(text)
+}
+
+/// Parses an arbitrary-precision decimal or scientific-notation Unix epoch-seconds string
+/// (e.g. `1700000000.123456`, `1.700000000E9`, `1700000000.9999999996`, `-1.5`) without `f64`
+/// precision loss or `nanos == 1_000_000_000` overflow.
+fn parse_epoch_decimal_timestamp(raw: &str) -> Option<Timestamp> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (negative, rest) = match trimmed.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let m = rest.get(..idx)?;
+            let e = rest.get(idx + 1..)?.parse::<i32>().ok()?;
+            (m, e)
+        }
+        None => (rest, 0i32),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
     {
-        let whole_secs = seconds_f64.floor();
-        let frac = seconds_f64 - whole_secs;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Unix epoch seconds and fractional nanoseconds fit safely within i64 and i32"
-        )]
-        let secs = whole_secs as i64;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "fractional second multiplied by 1e9 is bounded to [0, 1e9)"
-        )]
-        let nanos = (frac * 1_000_000_000.0).round() as i32;
-        if let Ok(ts) = Timestamp::new(secs, nanos) {
-            return Some(ts);
+        return None;
+    }
+
+    // Represent value as digits * 10^(exp - frac_part.len()).
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let frac_len = i32::try_from(frac_part.len()).ok()?;
+    let power10 = exp.checked_sub(frac_len)?;
+
+    // Split into whole seconds digits and fractional digits (padded/shifted by power10).
+    let digits_len = i32::try_from(digits.len()).ok()?;
+    let int_digits_end = digits_len.checked_add(power10)?;
+
+    let (whole_str, frac_str): (String, String) = if int_digits_end <= 0 {
+        let leading_zeros = usize::try_from(int_digits_end.unsigned_abs()).ok()?;
+        if leading_zeros > 18 {
+            return Timestamp::new(0, 0).ok();
+        }
+        let mut f = String::with_capacity(leading_zeros + digits.len());
+        for _ in 0..leading_zeros {
+            f.push('0');
+        }
+        f.push_str(&digits);
+        ("0".to_string(), f)
+    } else if int_digits_end >= digits_len {
+        let trailing_zeros = usize::try_from(int_digits_end - digits_len).ok()?;
+        if trailing_zeros > 18 {
+            return None;
+        }
+        let mut w = digits;
+        for _ in 0..trailing_zeros {
+            w.push('0');
+        }
+        (w, String::new())
+    } else {
+        let split = usize::try_from(int_digits_end).ok()?;
+        (
+            digits.get(..split)?.to_string(),
+            digits.get(split..)?.to_string(),
+        )
+    };
+
+    let mut whole_mag = whole_str.parse::<i64>().ok()?;
+    let mut nanos: i32 = 0;
+    let frac_bytes = frac_str.as_bytes();
+    for idx in 0..9 {
+        let d = frac_bytes
+            .get(idx)
+            .copied()
+            .map_or(0, |b| i32::from(b - b'0'));
+        nanos = nanos * 10 + d;
+    }
+    if frac_bytes.get(9).is_some_and(|&b| b >= b'5') {
+        nanos += 1;
+        if nanos >= 1_000_000_000 {
+            nanos -= 1_000_000_000;
+            whole_mag = whole_mag.checked_add(1)?;
         }
     }
-    None
+
+    let (secs, final_nanos) = if negative {
+        if nanos == 0 {
+            (whole_mag.checked_neg()?, 0)
+        } else {
+            (
+                whole_mag.checked_neg()?.checked_sub(1)?,
+                1_000_000_000 - nanos,
+            )
+        }
+    } else {
+        (whole_mag, nanos)
+    };
+    Timestamp::new(secs, final_nanos).ok()
+}
+
+fn format_bq_f32(v: f32) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else {
+        v.to_string()
+    }
+}
+
+fn format_bq_f64(v: f64) -> String {
+    if v.is_nan() {
+        "NaN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "Infinity".to_string()
+        } else {
+            "-Infinity".to_string()
+        }
+    } else {
+        v.to_string()
+    }
 }
 
 /// Converts positional [`ValueRef`] parameters to `BigQuery` REST API `queryParameters` entries.
@@ -320,9 +433,16 @@ fn value_ref_to_query_parameter(value: &ValueRef<'_>) -> JsonValue {
         ValueRef::U16(v) => param_scalar("INT64", &v.to_string()),
         ValueRef::U32(v) => param_scalar("INT64", &v.to_string()),
         ValueRef::U64(_) | ValueRef::U128(_) => param_scalar("BIGNUMERIC", &value.to_string()),
-        ValueRef::F32(v) => param_scalar("FLOAT64", &v.to_string()),
-        ValueRef::F64(v) => param_scalar("FLOAT64", &v.to_string()),
-        ValueRef::Decimal(v) => param_scalar("NUMERIC", &v.to_string()),
+        ValueRef::F32(v) => param_scalar("FLOAT64", &format_bq_f32(*v)),
+        ValueRef::F64(v) => param_scalar("FLOAT64", &format_bq_f64(*v)),
+        ValueRef::Decimal(v) => param_scalar(
+            if decimal_needs_bignumeric(*v) {
+                "BIGNUMERIC"
+            } else {
+                "NUMERIC"
+            },
+            &v.to_string(),
+        ),
         ValueRef::Str(v) => param_scalar("STRING", v),
         ValueRef::Json(v) => param_scalar("JSON", v),
         ValueRef::Bytes(bytes) => param_scalar("BYTES", &STANDARD.encode(bytes)),
@@ -332,14 +452,24 @@ fn value_ref_to_query_parameter(value: &ValueRef<'_>) -> JsonValue {
         ValueRef::Timestamp(ts) => param_scalar("TIMESTAMP", &ts.to_string()),
         ValueRef::Uuid(u) => param_scalar("STRING", &u.to_string()),
         ValueRef::Array(items) => {
-            let elem_type = items
-                .first()
+            let mut elem_type = items
+                .iter()
+                .find(|item| !item.is_null())
                 .map_or("STRING", |first| bq_param_type(&first.as_ref()));
+            if elem_type == "NUMERIC"
+                && items
+                    .iter()
+                    .any(|item| matches!(item, Value::Decimal(d) if decimal_needs_bignumeric(*d)))
+            {
+                elem_type = "BIGNUMERIC";
+            }
             let array_values: Vec<JsonValue> = items
                 .iter()
                 .map(|item| match item.as_ref() {
                     ValueRef::Null => json!({}),
                     ValueRef::Bytes(bytes) => json!({ "value": STANDARD.encode(bytes) }),
+                    ValueRef::F32(v) => json!({ "value": format_bq_f32(v) }),
+                    ValueRef::F64(v) => json!({ "value": format_bq_f64(v) }),
                     other => json!({ "value": other.to_string() }),
                 })
                 .collect();
@@ -364,6 +494,10 @@ fn param_scalar(bq_type: &str, value: &str) -> JsonValue {
     })
 }
 
+const fn decimal_needs_bignumeric(value: Decimal) -> bool {
+    value.scale() > 9
+}
+
 const fn bq_param_type(value: &ValueRef<'_>) -> &'static str {
     match value {
         ValueRef::Bool(_) => "BOOL",
@@ -376,7 +510,13 @@ const fn bq_param_type(value: &ValueRef<'_>) -> &'static str {
         | ValueRef::U32(_) => "INT64",
         ValueRef::I128(_) | ValueRef::U64(_) | ValueRef::U128(_) => "BIGNUMERIC",
         ValueRef::F32(_) | ValueRef::F64(_) => "FLOAT64",
-        ValueRef::Decimal(_) => "NUMERIC",
+        ValueRef::Decimal(v) => {
+            if decimal_needs_bignumeric(*v) {
+                "BIGNUMERIC"
+            } else {
+                "NUMERIC"
+            }
+        }
         ValueRef::Bytes(_) => "BYTES",
         ValueRef::Date(_) => "DATE",
         ValueRef::Time(_) => "TIME",
@@ -664,6 +804,20 @@ mod tests {
         );
         assert_eq!(bq_param_type(&ValueRef::Json("{}")), "JSON");
         assert_eq!(bq_param_type(&ValueRef::Str("s")), "STRING");
+
+        // MEDIUM-15: Decimals with scale > 9 bind as BIGNUMERIC (scalar and inside arrays)
+        let small_dec: Decimal = "12.345678901".parse().expect("decimal");
+        let big_dec: Decimal = "12.1234567890".parse().expect("decimal");
+        assert_eq!(bq_param_type(&ValueRef::Decimal(small_dec)), "NUMERIC");
+        assert_eq!(bq_param_type(&ValueRef::Decimal(big_dec)), "BIGNUMERIC");
+        let arr_param = value_ref_to_query_parameter(&ValueRef::Array(&[
+            Value::Decimal(small_dec),
+            Value::Decimal(big_dec),
+        ]));
+        assert_eq!(
+            arr_param["parameterType"]["arrayType"]["type"],
+            json!("BIGNUMERIC")
+        );
     }
 
     #[test]

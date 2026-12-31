@@ -3,7 +3,7 @@ mod native_tls_backend;
 #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 mod rustls_backend;
 
-use rsql_driver::{Error, Result};
+use rsql_driver::{Error, Result, percent_decode};
 use std::path::PathBuf;
 use tokio_postgres::{Client, NoTls};
 use url::Url;
@@ -74,13 +74,32 @@ impl TlsConfig {
         let mut client_key = None;
 
         for (key, value) in parsed_url.query_pairs() {
-            match key.to_ascii_lowercase().as_str() {
+            let lower = key.to_ascii_lowercase();
+            match lower.as_str() {
                 "sslmode" => sslmode = SslMode::parse(&value)?,
-                "sslrootcert" if !value.is_empty() => {
+                "sslrootcert" => {
+                    if value.is_empty() {
+                        return Err(Error::invalid_url("sslrootcert cannot be empty"));
+                    }
                     root_cert = Some(PathBuf::from(value.as_ref()));
                 }
-                "sslcert" if !value.is_empty() => client_cert = Some(PathBuf::from(value.as_ref())),
-                "sslkey" if !value.is_empty() => client_key = Some(PathBuf::from(value.as_ref())),
+                "sslcert" => {
+                    if value.is_empty() {
+                        return Err(Error::invalid_url("sslcert cannot be empty"));
+                    }
+                    client_cert = Some(PathBuf::from(value.as_ref()));
+                }
+                "sslkey" => {
+                    if value.is_empty() {
+                        return Err(Error::invalid_url("sslkey cannot be empty"));
+                    }
+                    client_key = Some(PathBuf::from(value.as_ref()));
+                }
+                _ if lower.contains("ssl") || lower.contains("tls") => {
+                    return Err(Error::invalid_url(format!(
+                        "Unsupported PostgreSQL TLS parameter '{key}'; use sslmode, sslrootcert, sslcert, or sslkey"
+                    )));
+                }
                 _ => {}
             }
         }
@@ -91,12 +110,59 @@ impl TlsConfig {
             ));
         }
 
+        let has_client_files = client_cert.is_some() || client_key.is_some();
+        if has_client_files {
+            match sslmode {
+                SslMode::Disable => {
+                    return Err(Error::invalid_url(
+                        "sslcert/sslkey cannot be combined with sslmode=disable",
+                    ));
+                }
+                SslMode::Allow | SslMode::Prefer => sslmode = SslMode::Require,
+                SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => {}
+            }
+        }
+
+        if root_cert.is_some() {
+            match sslmode {
+                SslMode::Disable => {
+                    return Err(Error::invalid_url(
+                        "sslrootcert cannot be combined with sslmode=disable",
+                    ));
+                }
+                SslMode::Allow | SslMode::Prefer | SslMode::Require => {
+                    sslmode = SslMode::VerifyCa;
+                }
+                SslMode::VerifyCa | SslMode::VerifyFull => {}
+            }
+        }
+
         Ok(Self {
             sslmode,
             root_cert,
             client_cert,
             client_key,
         })
+    }
+}
+
+fn hex_nibble(nibble: u8) -> char {
+    if nibble < 10 {
+        char::from(b'0' + nibble)
+    } else {
+        char::from(b'A' + (nibble - 10))
+    }
+}
+
+fn push_rfc3986_query_component(out: &mut String, value: &str) {
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(hex_nibble(byte >> 4));
+            out.push(hex_nibble(byte & 0x0f));
+        }
     }
 }
 
@@ -109,10 +175,15 @@ pub(crate) fn sanitize_libpq_url(url: &str, sslmode: SslMode) -> Result<String> 
         url.to_string()
     };
     let mut parsed = Url::parse(&normalized)?;
-    let kept_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(key, _)| {
-            !matches!(
+    let mut kept_pairs: Vec<(String, String)> = Vec::new();
+    if let Some(raw_query) = parsed.query() {
+        for segment in raw_query.split('&') {
+            if segment.is_empty() {
+                continue;
+            }
+            let (raw_key, raw_value) = segment.split_once('=').unwrap_or((segment, ""));
+            let key = percent_decode(raw_key).into_owned();
+            if matches!(
                 key.to_ascii_lowercase().as_str(),
                 "sslmode"
                     | "sslrootcert"
@@ -121,18 +192,29 @@ pub(crate) fn sanitize_libpq_url(url: &str, sslmode: SslMode) -> Result<String> 
                     | "embedded"
                     | "version"
                     | "installation_dir"
-            )
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-
-    let mut pairs = parsed.query_pairs_mut();
-    pairs.clear();
-    for (key, value) in kept_pairs {
-        pairs.append_pair(&key, &value);
+            ) {
+                continue;
+            }
+            let value = percent_decode(raw_value).into_owned();
+            kept_pairs.push((key, value));
+        }
     }
-    pairs.append_pair("sslmode", sslmode.libpq_wire_mode());
-    drop(pairs);
+
+    let mut query = String::new();
+    for (key, value) in kept_pairs {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        push_rfc3986_query_component(&mut query, &key);
+        query.push('=');
+        push_rfc3986_query_component(&mut query, &value);
+    }
+    if !query.is_empty() {
+        query.push('&');
+    }
+    query.push_str("sslmode=");
+    query.push_str(sslmode.libpq_wire_mode());
+    parsed.set_query(Some(&query));
     Ok(parsed.into())
 }
 
@@ -422,42 +504,110 @@ mod tests {
             ("verify-full", SslMode::VerifyFull, "require", true),
         ] {
             let url = Url::parse(&format!(
-                "postgres://user@localhost/db?sslmode={mode_str}&application_name=rsql&sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/c.key&embedded=false"
+                "postgres://user@localhost/db?sslmode={mode_str}&application_name=rsql&embedded=false"
             ))?;
             let cfg = TlsConfig::from_url(&url)?;
             assert_eq!(cfg.sslmode, expected_mode);
             assert_eq!(cfg.sslmode.requires_tls(), requires);
-            assert_eq!(cfg.root_cert, Some(PathBuf::from("/ca.pem")));
-            assert_eq!(cfg.client_cert, Some(PathBuf::from("/c.pem")));
-            assert_eq!(cfg.client_key, Some(PathBuf::from("/c.key")));
 
             let sanitized = sanitize_libpq_url(url.as_str(), cfg.sslmode)?;
             assert!(sanitized.starts_with("postgresql://"));
             assert!(sanitized.contains("application_name=rsql"));
             assert!(sanitized.contains(&format!("sslmode={expected_wire}")));
-            assert!(!sanitized.contains("sslrootcert"));
-            assert!(!sanitized.contains("sslcert"));
-            assert!(!sanitized.contains("sslkey"));
             assert!(!sanitized.contains("embedded"));
         }
 
-        let bad_mode = Url::parse("postgres://localhost/db?sslmode=bogus")?;
-        assert!(matches!(
-            TlsConfig::from_url(&bad_mode).map_err(Error::into_kind),
-            Err(ErrorKind::InvalidUrl(_))
-        ));
+        // Specifying sslrootcert upgrades prefer/allow/require to verify-ca and strips cert params
+        for mode_str in ["allow", "prefer", "require", "verify-ca"] {
+            let url = Url::parse(&format!(
+                "postgres://user@localhost/db?sslmode={mode_str}&sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/c.key"
+            ))?;
+            let cfg = TlsConfig::from_url(&url)?;
+            assert_eq!(cfg.sslmode, SslMode::VerifyCa);
+            assert_eq!(cfg.root_cert, Some(PathBuf::from("/ca.pem")));
+            assert_eq!(cfg.client_cert, Some(PathBuf::from("/c.pem")));
+            assert_eq!(cfg.client_key, Some(PathBuf::from("/c.key")));
 
-        let cert_only = Url::parse("postgres://localhost/db?sslcert=/c.pem")?;
-        assert!(matches!(
-            TlsConfig::from_url(&cert_only).map_err(Error::into_kind),
-            Err(ErrorKind::InvalidUrl(_))
-        ));
+            let sanitized = sanitize_libpq_url(url.as_str(), cfg.sslmode)?;
+            assert!(sanitized.contains("sslmode=require"));
+            assert!(!sanitized.contains("sslrootcert"));
+            assert!(!sanitized.contains("sslcert"));
+            assert!(!sanitized.contains("sslkey"));
+        }
 
-        let key_only = Url::parse("postgres://localhost/db?sslkey=/c.key")?;
-        assert!(matches!(
-            TlsConfig::from_url(&key_only).map_err(Error::into_kind),
-            Err(ErrorKind::InvalidUrl(_))
-        ));
+        // Specifying client cert+key without sslrootcert upgrades prefer/allow to require
+        let mtls_default = Url::parse("postgres://user@localhost/db?sslcert=/c.pem&sslkey=/c.key")?;
+        assert_eq!(
+            TlsConfig::from_url(&mtls_default)?.sslmode,
+            SslMode::Require
+        );
+
+        // Cert options with sslmode=disable, empty cert values, and unknown ssl*/tls* keys fail closed
+        for bad_url in [
+            "postgres://localhost/db?sslmode=bogus",
+            "postgres://localhost/db?sslcert=/c.pem",
+            "postgres://localhost/db?sslkey=/c.key",
+            "postgres://localhost/db?sslmode=disable&sslrootcert=/ca.pem",
+            "postgres://localhost/db?sslmode=disable&sslcert=/c.pem&sslkey=/c.key",
+            "postgres://localhost/db?sslrootcert=",
+            "postgres://localhost/db?sslcert=&sslkey=/c.key",
+            "postgres://localhost/db?ssl-mode=require",
+            "postgres://localhost/db?ssl=true",
+            "postgres://localhost/db?tls=true",
+        ] {
+            let parsed = Url::parse(bad_url)?;
+            assert!(
+                matches!(
+                    TlsConfig::from_url(&parsed).map_err(Error::into_kind),
+                    Err(ErrorKind::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for {bad_url}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sanitize_libpq_url_uses_rfc3986_percent_encoding() -> TestResult<()> {
+        use std::str::FromStr;
+
+        let url = "postgres://user@localhost:5432/db?options=-c%20search_path%3Dapp&application_name=my%20app&password=my%20secret%2B1%252&sslmode=verify-full&sslrootcert=/ca.pem";
+        let sanitized = sanitize_libpq_url(url, SslMode::VerifyFull)?;
+        assert!(
+            !sanitized.contains('+'),
+            "RFC 3986 query encoding must never emit '+': {sanitized}"
+        );
+        assert!(
+            sanitized.contains("options=-c%20search_path%3Dapp"),
+            "options must preserve %20 and %3D: {sanitized}"
+        );
+        assert!(
+            sanitized.contains("application_name=my%20app"),
+            "application_name must keep %20: {sanitized}"
+        );
+        assert!(
+            sanitized.contains("password=my%20secret%2B1%252"),
+            "password must keep %20, %2B, and %25: {sanitized}"
+        );
+        assert!(sanitized.ends_with("&sslmode=require"));
+
+        // Verify tokio-postgres Config decodes every query parameter back verbatim.
+        let pg_cfg = tokio_postgres::Config::from_str(&sanitized)?;
+        assert_eq!(pg_cfg.get_options(), Some("-c search_path=app"));
+        assert_eq!(pg_cfg.get_application_name(), Some("my app"));
+        assert_eq!(pg_cfg.get_password(), Some(b"my secret+1%2".as_slice()));
+
+        // Literal '+' in input query string is also preserved as literal '+' (%2B), not space.
+        let literal_plus = sanitize_libpq_url(
+            "postgres://user@localhost/db?password=a+b",
+            SslMode::Disable,
+        )?;
+        assert!(
+            literal_plus.contains("password=a%2Bb"),
+            "literal '+' must encode as %2B: {literal_plus}"
+        );
+        let plus_cfg = tokio_postgres::Config::from_str(&literal_plus)?;
+        assert_eq!(plus_cfg.get_password(), Some(b"a+b".as_slice()));
         Ok(())
     }
 
@@ -856,6 +1006,129 @@ mod tests {
             client_key: Some(dir.path().join("no_key.key")),
         };
         assert!(native_tls_backend::build_native_tls_connector(&missing_key).is_err());
+
+        // sslmode=require and sslmode=prefer with an invalid/missing sslrootcert must fail
+        for mode in [SslMode::Require, SslMode::Prefer] {
+            let bad_root = TlsConfig {
+                sslmode: mode,
+                root_cert: Some(dir.path().join("missing_ca.pem")),
+                client_cert: None,
+                client_key: None,
+            };
+            assert!(native_tls_backend::build_native_tls_connector(&bad_root).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
+    #[tokio::test]
+    async fn test_rustls_require_and_prefer_verify_sslrootcert() -> TestResult<()> {
+        let pki = generate_test_pki(vec!["other.example.com".to_string()])?;
+        let acceptor = build_server_acceptor(&pki, false)?;
+        let (port, server) = spawn_mock_pg_server(Some(acceptor), 4).await?;
+
+        // sslmode=require with matching sslrootcert verifies CA (ignoring hostname) and succeeds
+        let mut ok_req = Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/db"))?;
+        ok_req
+            .query_pairs_mut()
+            .append_pair("sslmode", "require")
+            .append_pair("sslrootcert", &pki.ca_path.to_string_lossy());
+        let cfg = TlsConfig::from_url(&ok_req)?;
+        let client = rustls_backend::connect_rustls(
+            &sanitize_libpq_url(ok_req.as_str(), cfg.sslmode)?,
+            &cfg,
+        )
+        .await?;
+        drop(client);
+
+        // sslmode=require with wrong sslrootcert must reject the server certificate
+        let mut bad_req = Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/db"))?;
+        bad_req
+            .query_pairs_mut()
+            .append_pair("sslmode", "require")
+            .append_pair("sslrootcert", &pki.other_ca_path.to_string_lossy());
+        let cfg = TlsConfig::from_url(&bad_req)?;
+        assert!(
+            rustls_backend::connect_rustls(
+                &sanitize_libpq_url(bad_req.as_str(), cfg.sslmode)?,
+                &cfg
+            )
+            .await
+            .is_err()
+        );
+
+        // sslmode=prefer with matching sslrootcert succeeds
+        let mut ok_pref = Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/db"))?;
+        ok_pref
+            .query_pairs_mut()
+            .append_pair("sslmode", "prefer")
+            .append_pair("sslrootcert", &pki.ca_path.to_string_lossy());
+        let cfg = TlsConfig::from_url(&ok_pref)?;
+        let client = rustls_backend::connect_rustls(
+            &sanitize_libpq_url(ok_pref.as_str(), cfg.sslmode)?,
+            &cfg,
+        )
+        .await?;
+        drop(client);
+
+        // sslmode=prefer with wrong sslrootcert must reject the server certificate
+        let mut bad_pref = Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/db"))?;
+        bad_pref
+            .query_pairs_mut()
+            .append_pair("sslmode", "prefer")
+            .append_pair("sslrootcert", &pki.other_ca_path.to_string_lossy());
+        let cfg = TlsConfig::from_url(&bad_pref)?;
+        assert!(
+            rustls_backend::connect_rustls(
+                &sanitize_libpq_url(bad_pref.as_str(), cfg.sslmode)?,
+                &cfg
+            )
+            .await
+            .is_err()
+        );
+
+        drop(server.await);
+        Ok(())
+    }
+
+    #[cfg(feature = "tls-native-tls")]
+    #[tokio::test]
+    async fn test_native_tls_require_and_prefer_verify_sslrootcert() -> TestResult<()> {
+        let pki = generate_test_pki(vec!["other.example.com".to_string()])?;
+        let acceptor = build_server_acceptor(&pki, false)?;
+        let (port, server) = spawn_mock_pg_server(Some(acceptor), 4).await?;
+
+        for mode in ["require", "prefer"] {
+            let mut ok_url = Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/db"))?;
+            ok_url
+                .query_pairs_mut()
+                .append_pair("sslmode", mode)
+                .append_pair("sslrootcert", &pki.ca_path.to_string_lossy());
+            let cfg = TlsConfig::from_url(&ok_url)?;
+            let client = native_tls_backend::connect_native_tls(
+                &sanitize_libpq_url(ok_url.as_str(), cfg.sslmode)?,
+                &cfg,
+            )
+            .await?;
+            drop(client);
+
+            let mut bad_url = Url::parse(&format!("postgres://postgres@127.0.0.1:{port}/db"))?;
+            bad_url
+                .query_pairs_mut()
+                .append_pair("sslmode", mode)
+                .append_pair("sslrootcert", &pki.other_ca_path.to_string_lossy());
+            let cfg = TlsConfig::from_url(&bad_url)?;
+            assert!(
+                native_tls_backend::connect_native_tls(
+                    &sanitize_libpq_url(bad_url.as_str(), cfg.sslmode)?,
+                    &cfg
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        drop(server.await);
         Ok(())
     }
 

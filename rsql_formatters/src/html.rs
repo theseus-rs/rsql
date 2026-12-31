@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use rsql_drivers::{QueryResultExt, ValueRef};
+use std::borrow::Cow;
 use std::io::Write;
 
 /// A formatter for HTML.
@@ -41,7 +42,7 @@ pub(crate) async fn format_html(
         Execute(_) => return write_footer(options, results, 0, output),
     };
 
-    let highlighter = Highlighter::new(options, "html");
+    let highlighter = Highlighter::for_output(options, "html", output);
     let rows = if highlighter.is_active() {
         let mut raw_output = Output::default();
         let rows = write_html_body(&mut raw_output, options, query_result).await?;
@@ -57,6 +58,14 @@ pub(crate) async fn format_html(
     write_footer(options, results, rows, output)
 }
 
+fn sanitize_html_text(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 async fn write_html_body<W: Write>(
     sink: &mut W,
     options: &FormatterOptions,
@@ -66,15 +75,18 @@ async fn write_html_body<W: Write>(
     let mut writer = Writer::new_with_indent(sink, ' ', 2);
 
     writer.write_event(Event::Start(BytesStart::new("table")))?;
-    writer.write_event(Event::Start(BytesStart::new("thead")))?;
-    writer.write_event(Event::Start(BytesStart::new("tr")))?;
-    for column in schema.column_names() {
-        writer.write_event(Event::Start(BytesStart::new("th")))?;
-        writer.write_event(Event::Text(BytesText::new(column)))?;
-        writer.write_event(Event::End(BytesEnd::new("th")))?;
+    if options.header {
+        writer.write_event(Event::Start(BytesStart::new("thead")))?;
+        writer.write_event(Event::Start(BytesStart::new("tr")))?;
+        for column in schema.column_names() {
+            let safe_col = sanitize_html_text(column);
+            writer.write_event(Event::Start(BytesStart::new("th")))?;
+            writer.write_event(Event::Text(BytesText::new(safe_col.as_ref())))?;
+            writer.write_event(Event::End(BytesEnd::new("th")))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("tr")))?;
+        writer.write_event(Event::End(BytesEnd::new("thead")))?;
     }
-    writer.write_event(Event::End(BytesEnd::new("tr")))?;
-    writer.write_event(Event::End(BytesEnd::new("thead")))?;
 
     writer.write_event(Event::Start(BytesStart::new("tbody")))?;
 
@@ -87,20 +99,24 @@ async fn write_html_body<W: Write>(
         for idx in 0..num_cols {
             match row.get_ref(idx)? {
                 ValueRef::Null => {
-                    writer.write_event(Event::Empty(BytesStart::new("td")))?;
+                    writer.write_event(Event::Start(BytesStart::new("td")))?;
+                    writer.write_event(Event::Text(BytesText::new("")))?;
+                    writer.write_event(Event::End(BytesEnd::new("td")))?;
                 }
                 ValueRef::Str(text) | ValueRef::Json(text) => {
                     let string_value = truncate_str(text, options.max_cell_bytes);
+                    let safe_text = sanitize_html_text(string_value.as_ref());
                     writer.write_event(Event::Start(BytesStart::new("td")))?;
-                    writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;
+                    writer.write_event(Event::Text(BytesText::new(safe_text.as_ref())))?;
                     writer.write_event(Event::End(BytesEnd::new("td")))?;
                 }
                 other => {
                     scratch.clear();
                     other.write_display(&mut scratch).unwrap_or_default();
                     let string_value = truncate_str(&scratch, options.max_cell_bytes);
+                    let safe_text = sanitize_html_text(string_value.as_ref());
                     writer.write_event(Event::Start(BytesStart::new("td")))?;
-                    writer.write_event(Event::Text(BytesText::new(string_value.as_ref())))?;
+                    writer.write_event(Event::Text(BytesText::new(safe_text.as_ref())))?;
                     writer.write_event(Event::End(BytesEnd::new("td")))?;
                 }
             }
@@ -186,7 +202,7 @@ mod test {
                 </tr>
                 <tr>
                   <td>3</td>
-                  <td/>
+                  <td></td>
                 </tr>
               </tbody>
             </table>

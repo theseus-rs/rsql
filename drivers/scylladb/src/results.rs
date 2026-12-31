@@ -78,7 +78,7 @@ impl Row for ScyllaRow {
 /// one row at a time with zero upfront buffering.
 pub struct ScyllaQueryResult {
     schema: Arc<ResultSchema>,
-    stream: TypedRowStream<ScyllaNativeRow>,
+    stream: Option<TypedRowStream<ScyllaNativeRow>>,
     current: Option<ScyllaRow>,
     done: bool,
 }
@@ -99,9 +99,18 @@ impl ScyllaQueryResult {
     ) -> Self {
         Self {
             schema,
-            stream,
+            stream: Some(stream),
             current: None,
             done: false,
+        }
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self {
+            schema: ResultSchema::empty(),
+            stream: None,
+            current: None,
+            done: true,
         }
     }
 }
@@ -113,13 +122,16 @@ impl QueryResult for ScyllaQueryResult {
 
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        poll_row(
-            &mut this.stream,
-            &this.schema,
-            &mut this.current,
-            &mut this.done,
-            cx,
-        )
+        if this.done {
+            return Poll::Ready(Ok(false));
+        }
+
+        let Some(stream) = this.stream.as_mut() else {
+            this.done = true;
+            return Poll::Ready(Ok(false));
+        };
+
+        poll_row(stream, &this.schema, &mut this.current, &mut this.done, cx)
     }
 
     fn current_row(&self) -> Option<&dyn Row> {

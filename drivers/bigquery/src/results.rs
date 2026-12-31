@@ -1,20 +1,26 @@
 use crate::auth::AuthProvider;
+use crate::connection::{encode_path_segment, format_reqwest_error, sensitive_auth_header};
 use crate::convert::{ColumnSpec, TableFieldSchema};
+use reqwest::header::AUTHORIZATION;
 use rsql_driver::{
     Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
-#[derive(Debug, Deserialize)]
+const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 100;
+const MAX_RESULT_PAGES: usize = 100_000;
+
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct JobReference {
     #[serde(rename = "jobId")]
     pub(crate) job_id: String,
+    pub(crate) location: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -168,13 +174,17 @@ impl PageClient {
         job_id: String,
         page_token: Option<String>,
     ) -> Result<QueryResponse> {
+        let encoded_project = encode_path_segment(&self.project);
+        let encoded_job_id = encode_path_segment(&job_id);
         let url = format!(
-            "{}/bigquery/v2/projects/{}/queries/{job_id}",
-            self.base_url, self.project
+            "{}/bigquery/v2/projects/{encoded_project}/queries/{encoded_job_id}",
+            self.base_url
         );
         let mut request = self.client.get(&url);
         let mut query_params: Vec<(&str, String)> = Vec::new();
-        if let Some(token) = page_token {
+        if let Some(token) = page_token
+            && !token.is_empty()
+        {
             query_params.push(("pageToken", token));
         }
         if let Some(location) = &self.location {
@@ -184,20 +194,40 @@ impl PageClient {
             request = request.query(&query_params);
         }
         if let Some(header) = self.auth.authorization_header(&self.client).await? {
-            request = request.header("Authorization", header);
+            request = request.header(AUTHORIZATION, sensitive_auth_header(&header)?);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::connection::read_bounded_error_text(response).await;
             return Err(Error::io(format!("BigQuery HTTP {status}: {body}")));
         }
-        let parsed: QueryResponse = response
-            .json()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse BigQuery response: {error}")))?;
+        let parsed: QueryResponse =
+            crate::connection::read_bounded_json(response, "BigQuery response").await?;
         parsed.check_errors()?;
         Ok(parsed)
+    }
+
+    pub(crate) async fn cancel_job(self, job_id: String) {
+        let encoded_project = encode_path_segment(&self.project);
+        let encoded_job_id = encode_path_segment(&job_id);
+        let url = format!(
+            "{}/bigquery/v2/projects/{encoded_project}/jobs/{encoded_job_id}/cancel",
+            self.base_url
+        );
+        let mut request = self.client.post(&url);
+        if let Some(location) = &self.location {
+            request = request.query(&[("location", location.as_str())]);
+        }
+        if let Ok(Some(header)) = self.auth.authorization_header(&self.client).await
+            && let Ok(val) = sensitive_auth_header(&header)
+        {
+            request = request.header(AUTHORIZATION, val);
+        }
+        drop(request.send().await);
     }
 }
 
@@ -213,6 +243,9 @@ pub struct BigQueryQueryResult {
     pending_rows: VecDeque<TableRow>,
     in_flight: Option<PageFuture>,
     current: Option<BigQueryRow>,
+    seen_tokens: HashSet<String>,
+    pages_fetched: usize,
+    empty_pages: usize,
     done: bool,
 }
 
@@ -241,10 +274,13 @@ impl BigQueryQueryResult {
             specs: Arc::from(specs),
             page_client,
             job_id,
-            page_token,
+            page_token: page_token.filter(|token| !token.is_empty()),
             pending_rows: VecDeque::from(initial_rows),
             in_flight: None,
             current: None,
+            seen_tokens: HashSet::new(),
+            pages_fetched: 0,
+            empty_pages: 0,
             done: false,
         }
     }
@@ -278,13 +314,33 @@ impl QueryResult for BigQueryQueryResult {
             let fut = if let Some(fut) = this.in_flight.as_mut() {
                 fut
             } else {
-                let (Some(job_id), Some(page_token)) =
-                    (this.job_id.clone(), this.page_token.take())
-                else {
+                let Some(page_token) = this.page_token.take() else {
                     this.current = None;
                     this.done = true;
                     return Poll::Ready(Ok(false));
                 };
+                let Some(job_id) = this.job_id.clone() else {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(
+                        "BigQuery response included pageToken without jobReference",
+                    )));
+                };
+                if !this.seen_tokens.insert(page_token.clone()) {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(
+                        "BigQuery pagination returned duplicate pageToken",
+                    )));
+                }
+                this.pages_fetched = this.pages_fetched.saturating_add(1);
+                if this.pages_fetched > MAX_RESULT_PAGES {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(format!(
+                        "BigQuery result exceeded maximum page count ({MAX_RESULT_PAGES})"
+                    ))));
+                }
                 let page_client = this.page_client.clone();
                 this.in_flight.insert(Box::pin(async move {
                     let resp = page_client
@@ -304,7 +360,22 @@ impl QueryResult for BigQueryQueryResult {
                 }
                 Poll::Ready(Ok((rows, next_token))) => {
                     this.in_flight = None;
-                    this.page_token = next_token;
+                    this.page_token = next_token.filter(|token| !token.is_empty());
+                    if rows.is_empty() {
+                        this.empty_pages += 1;
+                        if this.empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES
+                            && this.page_token.is_some()
+                        {
+                            this.page_token = None;
+                            this.current = None;
+                            this.done = true;
+                            return Poll::Ready(Err(Error::io(
+                                "BigQuery returned too many consecutive empty pages".to_string(),
+                            )));
+                        }
+                    } else {
+                        this.empty_pages = 0;
+                    }
                     this.pending_rows = VecDeque::from(rows);
                 }
             }
@@ -421,7 +492,7 @@ mod tests {
             fields: Vec::new(),
         })];
         let page_client = PageClient {
-            client: reqwest::Client::new(),
+            client: crate::connection::test_http_client(),
             base_url: mock.uri(),
             project: "p1".to_string(),
             location: Some("US".to_string()),
@@ -501,7 +572,7 @@ mod tests {
             .mount(&mock)
             .await;
         let auth_client = PageClient {
-            client: reqwest::Client::new(),
+            client: crate::connection::test_http_client(),
             base_url: mock.uri(),
             project: "p1".to_string(),
             location: None,

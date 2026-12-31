@@ -19,7 +19,7 @@ async fn test_driver() -> Result {
     );
     let container = image.start().await?;
     let port = container.get_host_port_ipv4(31337).await?;
-    let database_url = format!("flightsql://flight_username:test@localhost:{port}");
+    let database_url = format!("flightsql://flight_username:test@localhost:{port}?scheme=http");
     let mut connection = rsql_driver_flightsql::Driver
         .connect(database_url.as_str())
         .await?;

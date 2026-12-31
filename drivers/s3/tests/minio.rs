@@ -134,7 +134,7 @@ async fn upload_test_file(container: &ContainerAsync<MinIO>) -> Result<String> {
         .map_err(|error| Error::io(format!("{error:?}")))?;
 
     let database_url = format!(
-        "s3://{ACCESS_KEY_ID}:{SECRET_ACCESS_KEY}@{HOST}:{port}/{BUCKET}/{file_name}?region={REGION}&scheme=http&force_path_style=true",
+        "s3://{ACCESS_KEY_ID}:{SECRET_ACCESS_KEY}@{HOST}:{port}/{BUCKET}/{file_name}?region={REGION}&scheme=http&force_path_style=true&allow_private_ips=true",
     );
     Ok(database_url)
 }

@@ -176,6 +176,7 @@ pub struct ConfigurationBuilder {
     configuration: Configuration,
     pending_theme: Option<(String, String)>,
     detect_theme: bool,
+    load_error: Option<String>,
 }
 
 impl Default for ConfigurationBuilder {
@@ -184,6 +185,7 @@ impl Default for ConfigurationBuilder {
             configuration: Configuration::default(),
             pending_theme: None,
             detect_theme: true,
+            load_error: None,
         }
     }
 }
@@ -202,10 +204,11 @@ impl ConfigurationBuilder {
             configuration,
             pending_theme: None,
             detect_theme: true,
+            load_error: None,
         }
     }
 
-    /// Returns the configured application directory, if set.
+    /// Returns the configured configuration directory without building or initializing tracing.
     #[must_use]
     pub fn config_dir(&self) -> Option<&Path> {
         self.configuration.config_dir.as_deref()
@@ -247,6 +250,13 @@ impl ConfigurationBuilder {
         self.configuration.sql_only
     }
 
+    /// Returns any configuration load or validation error recorded by [`Self::with_config`] or
+    /// [`Self::with_config_dir`].
+    #[must_use]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
     /// Controls whether automatic terminal/OS light/dark theme detection runs during [`build`](Self::build)
     /// when no fixed `shell.theme` is configured.
     #[must_use]
@@ -257,16 +267,36 @@ impl ConfigurationBuilder {
 
     /// Initialize configuration from the configuration file. The configuration file is located
     /// in the user's home directory in a hidden directory named after the program name
-    /// (e.g. `.rsql`) or in the current working directory if the home directory is not
-    /// available. The configuration file is named after the program name with a `.toml` extension
-    /// (e.g. `rsql.toml`).
+    /// (e.g. `.rsql`). The configuration file is named after the program name with a `.toml`
+    /// extension (e.g. `rsql.toml`).
+    ///
+    /// If the user's home directory is unavailable, configuration file loading is skipped and
+    /// `config_dir` remains `None`, while defaults and environment variables are still applied.
     ///
     /// If the configuration file does not exist, it is created with the default configuration.
     #[must_use]
-    pub fn with_config(self) -> Self {
-        let home_dir = home_dir().unwrap_or_else(|| env::current_dir().unwrap_or_default());
-        let config_dir = home_dir.join(format!(".{}", self.configuration.program_name));
-        self.with_config_dir(config_dir)
+    pub fn with_config(mut self) -> Self {
+        if let Some(home_dir) = home_dir() {
+            let config_dir = home_dir.join(format!(".{}", self.configuration.program_name));
+            return self.with_config_dir(config_dir);
+        }
+        warn!(
+            "Home directory is unavailable; loading configuration from defaults and environment variables only"
+        );
+        match ConfigFile::new(&self.configuration.program_name, None)
+            .and_then(|config_file| config_file.load_configuration(&mut self.configuration))
+        {
+            Ok(pending_theme) => {
+                self.pending_theme = pending_theme;
+                self.load_error = None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                warn!("Unable to load configuration: {message}");
+                self.load_error = Some(message);
+            }
+        }
+        self
     }
 
     /// Initialize configuration from a configuration file in the provided `config_dir`.
@@ -278,14 +308,17 @@ impl ConfigurationBuilder {
     pub fn with_config_dir<P: Into<PathBuf>>(mut self, config_dir: P) -> Self {
         let config_dir = config_dir.into();
         self.configuration.config_dir = Some(config_dir.clone());
-        match ConfigFile::new(&self.configuration.program_name, &config_dir)
+        match ConfigFile::new(&self.configuration.program_name, Some(config_dir))
             .and_then(|config_file| config_file.load_configuration(&mut self.configuration))
         {
             Ok(pending_theme) => {
                 self.pending_theme = pending_theme;
+                self.load_error = None;
             }
             Err(error) => {
-                warn!("Unable to load configuration: {error}");
+                let message = error.to_string();
+                warn!("Unable to load configuration: {message}");
+                self.load_error = Some(message);
             }
         }
         self
@@ -483,6 +516,10 @@ impl ConfigurationBuilder {
 
     /// Build a [`Configuration`] instance and initialize the global `tracing` subscriber
     /// (skipped during tests when `log_level` is [`LevelFilter::OFF`]).
+    ///
+    /// If loading or validating the configuration file failed, a warning is written to `stderr`
+    /// and logged once tracing is initialized. Prefer [`Self::try_build`] when configuration
+    /// errors must fail closed.
     #[must_use]
     pub fn build(mut self) -> Configuration {
         if let Some((dark_theme, light_theme)) = self.pending_theme.take() {
@@ -498,7 +535,41 @@ impl ConfigurationBuilder {
         if !cfg!(test) || self.configuration.log_level != LevelFilter::OFF {
             drop(create_subscriber(&self.configuration).try_init());
         }
+        if let Some(error) = self.load_error {
+            warn!("Unable to load configuration: {error}");
+            drop(writeln!(
+                io::stderr(),
+                "Warning: unable to load configuration: {error}"
+            ));
+        }
         self.configuration
+    }
+
+    /// Build a [`Configuration`] instance, returning an error if loading or validating the
+    /// configuration file or environment variables failed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] if [`Self::with_config`] or [`Self::with_config_dir`]
+    /// encountered a configuration parse or validation error.
+    pub fn try_build(mut self) -> Result<Configuration> {
+        if let Some(error) = self.load_error {
+            return Err(Error::Configuration(error));
+        }
+        if let Some((dark_theme, light_theme)) = self.pending_theme.take() {
+            self.configuration.theme = resolve_pending_theme(
+                self.detect_theme,
+                self.configuration.color,
+                stdout_supports_color(),
+                dark_theme,
+                light_theme,
+                detect_theme_mode,
+            );
+        }
+        if !cfg!(test) || self.configuration.log_level != LevelFilter::OFF {
+            drop(create_subscriber(&self.configuration).try_init());
+        }
+        Ok(self.configuration)
     }
 }
 
@@ -530,6 +601,24 @@ const fn stdout_supports_color() -> bool {
     false
 }
 
+/// Restricts permissions on `path` to owner-only (`0o600`) on Unix platforms when the file exists.
+#[cfg(unix)]
+pub fn restrict_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_file()
+    {
+        drop(std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(0o600),
+        ));
+    }
+}
+
+/// Restricts permissions on `path` to owner-only (`0o600`) on Unix platforms when the file exists.
+#[cfg(not(unix))]
+pub const fn restrict_file_permissions(_path: &Path) {}
+
 fn create_subscriber(
     configuration: &Configuration,
 ) -> impl tracing::Subscriber + Send + Sync + use<> {
@@ -548,21 +637,23 @@ fn create_subscriber_with_progress(
     configuration: &Configuration,
     enable_progress: bool,
 ) -> impl tracing::Subscriber + Send + Sync + use<> {
-    let file_appender = if configuration.log_level == LevelFilter::OFF {
-        None
-    } else {
-        match RollingFileAppender::builder()
-            .rotation(configuration.log_rotation.clone())
-            .filename_prefix(&configuration.program_name)
-            .build(configuration.log_dir.clone().unwrap_or_default())
-        {
-            Ok(appender) => Some(appender),
-            Err(error) => {
-                warn!("Unable to create log file appender: {error}");
-                None
+    let file_appender = configuration
+        .log_dir
+        .as_ref()
+        .filter(|_| configuration.log_level != LevelFilter::OFF)
+        .and_then(|log_dir| {
+            match RollingFileAppender::builder()
+                .rotation(configuration.log_rotation.clone())
+                .filename_prefix(&configuration.program_name)
+                .build(log_dir)
+            {
+                Ok(appender) => Some(appender),
+                Err(error) => {
+                    warn!("Unable to create log file appender: {error}");
+                    None
+                }
             }
-        }
-    };
+        });
     let log_level = if file_appender.is_some() {
         configuration.log_level
     } else {
@@ -859,41 +950,96 @@ struct RawResultsConfig {
     timer: Option<bool>,
 }
 
+const fn double_underscore_env_suffix(single_suffix: &str) -> Option<&'static str> {
+    match single_suffix.as_bytes() {
+        b"GLOBAL_LOCALE" => Some("GLOBAL__LOCALE"),
+        b"GLOBAL_BAIL_ON_ERROR" => Some("GLOBAL__BAIL_ON_ERROR"),
+        b"GLOBAL_READ_ONLY" => Some("GLOBAL__READ_ONLY"),
+        b"GLOBAL_SQL_ONLY" => Some("GLOBAL__SQL_ONLY"),
+        b"GLOBAL_TIMEOUT" => Some("GLOBAL__TIMEOUT"),
+        b"GLOBAL_COLOR" => Some("GLOBAL__COLOR"),
+        b"GLOBAL_COMMAND_IDENTIFIER" => Some("GLOBAL__COMMAND_IDENTIFIER"),
+        b"GLOBAL_ECHO" => Some("GLOBAL__ECHO"),
+        b"LOG_LEVEL" => Some("LOG__LEVEL"),
+        b"LOG_ROTATION" => Some("LOG__ROTATION"),
+        b"SHELL_EDIT_MODE" => Some("SHELL__EDIT_MODE"),
+        b"SHELL_HISTORY_ENABLED" => Some("SHELL__HISTORY__ENABLED"),
+        b"SHELL_HISTORY_IGNORE_DUPS" => Some("SHELL__HISTORY__IGNORE_DUPS"),
+        b"SHELL_HISTORY_LIMIT" => Some("SHELL__HISTORY__LIMIT"),
+        b"SHELL_SMART_COMPLETIONS" => Some("SHELL__SMART__COMPLETIONS"),
+        b"SHELL_THEME" => Some("SHELL__THEME"),
+        b"SHELL_THEME_LIGHT" => Some("SHELL__THEME__LIGHT"),
+        b"SHELL_THEME_DARK" => Some("SHELL__THEME__DARK"),
+        b"RESULTS_CHANGES" => Some("RESULTS__CHANGES"),
+        b"RESULTS_FOOTER" => Some("RESULTS__FOOTER"),
+        b"RESULTS_FORMAT" => Some("RESULTS__FORMAT"),
+        b"RESULTS_HEADER" => Some("RESULTS__HEADER"),
+        b"RESULTS_LIMIT" => Some("RESULTS__LIMIT"),
+        b"RESULTS_MAX_CELL_BYTES" => Some("RESULTS__MAX_CELL_BYTES"),
+        b"RESULTS_ROWS" => Some("RESULTS__ROWS"),
+        b"RESULTS_TIMER" => Some("RESULTS__TIMER"),
+        _ => None,
+    }
+}
+
 /// The configuration file for the application.
 #[derive(Debug)]
 struct ConfigFile {
     program_name: String,
-    config_dir: PathBuf,
+    config_dir: Option<PathBuf>,
     env_prefix: String,
     raw: RawConfigFile,
 }
 
 impl ConfigFile {
-    fn new<S: Into<String>, P: Into<PathBuf>>(program_name: S, config_dir: P) -> Result<Self> {
+    fn new<S: Into<String>>(program_name: S, config_dir: Option<PathBuf>) -> Result<Self> {
         let program_name = program_name.into();
-        let config_dir = config_dir.into();
-
-        create_dir_all(&config_dir)?;
-        let configuration_file = config_dir.join(format!("{program_name}.toml"));
-
-        // Create the configuration file if it does not exist; otherwise read and parse it directly.
-        let raw = if let Ok(mut file) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&configuration_file)
-        {
-            file.write_all(DEFAULT_CONFIG.as_bytes())?;
-            RawConfigFile::default()
-        } else {
-            let contents = read_to_string(&configuration_file)?;
-            toml::from_str(&contents)
-                .map_err(|error| Error::Configuration(format!("Invalid configuration: {error}")))?
-        };
-
-        debug!("Configuration file: {}", configuration_file.display());
-
         let env_prefix = program_name.to_uppercase().replace('-', "_");
         debug!("Configuration environment prefix: {env_prefix}");
+
+        let raw = if let Some(config_dir) = &config_dir {
+            let configuration_file = config_dir.join(format!("{program_name}.toml"));
+            let mut should_read_file = configuration_file.exists();
+            if !should_read_file {
+                let write_default = || -> io::Result<()> {
+                    create_dir_all(config_dir)?;
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&configuration_file)?;
+                    file.write_all(DEFAULT_CONFIG.as_bytes())
+                };
+                match write_default() {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        should_read_file = true;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        warn!(
+                            "Unable to create default configuration file '{}': {error}; using defaults and environment variables",
+                            configuration_file.display()
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if should_read_file {
+                debug!("Configuration file: {}", configuration_file.display());
+                let contents = read_to_string(&configuration_file)?;
+                toml::from_str(&contents).map_err(|error| {
+                    Error::Configuration(format!("Invalid configuration: {error}"))
+                })?
+            } else {
+                RawConfigFile::default()
+            }
+        } else {
+            RawConfigFile::default()
+        };
 
         Ok(Self {
             program_name,
@@ -904,7 +1050,12 @@ impl ConfigFile {
     }
 
     fn env_str(&self, key: &str) -> Option<String> {
-        env::var(format!("{}_{key}", self.env_prefix)).ok()
+        env::var(format!("{}_{key}", self.env_prefix))
+            .ok()
+            .or_else(|| {
+                let double_key = double_underscore_env_suffix(key)?;
+                env::var(format!("{}__{double_key}", self.env_prefix)).ok()
+            })
     }
 
     fn env_bool(&self, key: &str) -> Option<bool> {
@@ -945,7 +1096,9 @@ impl ConfigFile {
             .or_else(|| global.timeout.as_ref().map(RawTimeout::to_timeout_string))
         {
             let trimmed = timeout.trim();
-            if !trimmed.is_empty() {
+            if trimmed.is_empty() {
+                configuration.query_timeout = None;
+            } else {
                 let duration = parse_duration(trimmed)?;
                 configuration.query_timeout = (!duration.is_zero()).then_some(duration);
             }
@@ -971,7 +1124,7 @@ impl ConfigFile {
             .unwrap_or_else(|| "info".to_string());
         configuration.log_level = LevelFilter::from_str(log_level.as_str())?;
 
-        configuration.log_dir = Some(self.config_dir.join("logs"));
+        configuration.log_dir = self.config_dir.as_ref().map(|dir| dir.join("logs"));
 
         let log_rotation = self
             .env_str("LOG_ROTATION")
@@ -1012,10 +1165,13 @@ impl ConfigFile {
             .env_bool("SHELL_HISTORY_ENABLED")
             .or(shell.history.enabled)
             .unwrap_or(true);
-        configuration.history_file = Some(
-            self.config_dir
-                .join(format!("{}.history", self.program_name)),
-        );
+        if let Some(config_dir) = &self.config_dir {
+            let history_file = config_dir.join(format!("{}.history", self.program_name));
+            restrict_file_permissions(&history_file);
+            configuration.history_file = Some(history_file);
+        } else {
+            configuration.history_file = None;
+        }
         if let Some(history_limit) = self
             .env_usize("SHELL_HISTORY_LIMIT")
             .or(shell.history.limit)
@@ -1174,6 +1330,9 @@ fn resolve_locale_with(
     "en".to_string()
 }
 
+/// Maximum accepted duration for [`parse_duration`] (365 days), preventing timer instant
+/// overflow when adding durations to [`std::time::Instant`] or `tokio::time::Instant`.
+const MAX_PARSED_DURATION: Duration = Duration::from_hours(8760);
 /// Parses a human-friendly duration string into a [`Duration`].
 ///
 /// Supported suffixes: `ms` (milliseconds), `s` (seconds), `m` (minutes), `h` (hours).
@@ -1182,7 +1341,8 @@ fn resolve_locale_with(
 ///
 /// # Errors
 ///
-/// Returns an error if the input is empty or not a valid non-negative duration.
+/// Returns an error if the input is empty, not a valid non-negative duration, or exceeds the
+/// maximum allowed duration (365 days).
 pub fn parse_duration(input: &str) -> Result<Duration> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1191,38 +1351,49 @@ pub fn parse_duration(input: &str) -> Result<Duration> {
         ));
     }
 
-    if let Some(ms) = trimmed.strip_suffix("ms") {
+    let duration = if let Some(ms) = trimmed.strip_suffix("ms") {
         let value: u64 = ms.trim().parse().map_err(|error| {
             Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
         })?;
-        return Ok(Duration::from_millis(value));
-    }
-
-    if let Some(secs) = trimmed.strip_suffix('s') {
+        Duration::from_millis(value)
+    } else if let Some(secs) = trimmed.strip_suffix('s') {
         let value: u64 = secs.trim().parse().map_err(|error| {
             Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
         })?;
-        return Ok(Duration::from_secs(value));
-    }
-
-    if let Some(mins) = trimmed.strip_suffix('m') {
+        Duration::from_secs(value)
+    } else if let Some(mins) = trimmed.strip_suffix('m') {
         let value: u64 = mins.trim().parse().map_err(|error| {
             Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
         })?;
-        return Ok(Duration::from_secs(value.saturating_mul(60)));
-    }
-
-    if let Some(hours) = trimmed.strip_suffix('h') {
+        let secs = value.checked_mul(60).ok_or_else(|| {
+            Error::InvalidDuration(format!(
+                "Duration '{input}' exceeds maximum supported value"
+            ))
+        })?;
+        Duration::from_secs(secs)
+    } else if let Some(hours) = trimmed.strip_suffix('h') {
         let value: u64 = hours.trim().parse().map_err(|error| {
             Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
         })?;
-        return Ok(Duration::from_secs(value.saturating_mul(3600)));
-    }
+        let secs = value.checked_mul(3600).ok_or_else(|| {
+            Error::InvalidDuration(format!(
+                "Duration '{input}' exceeds maximum supported value"
+            ))
+        })?;
+        Duration::from_secs(secs)
+    } else {
+        let secs: u64 = trimmed.parse().map_err(|error| {
+            Error::InvalidDuration(format!("Invalid duration '{input}': {error}"))
+        })?;
+        Duration::from_secs(secs)
+    };
 
-    let secs: u64 = trimmed
-        .parse()
-        .map_err(|error| Error::InvalidDuration(format!("Invalid duration '{input}': {error}")))?;
-    Ok(Duration::from_secs(secs))
+    if duration > MAX_PARSED_DURATION {
+        return Err(Error::InvalidDuration(format!(
+            "Duration '{input}' exceeds maximum supported duration of 365 days"
+        )));
+    }
+    Ok(duration)
 }
 
 #[cfg(test)]
@@ -1318,6 +1489,44 @@ mod test {
                 assert!(!tracing::event_enabled!(tracing::Level::DEBUG));
                 assert!(!tracing::info_span!("connect").is_disabled());
             },
+        );
+    }
+
+    #[test]
+    fn test_subscriber_skips_log_file_in_cwd_when_log_dir_is_none() {
+        let prefix = format!("rsql-no-log-dir-test-{}", std::process::id());
+        let cwd = env::current_dir().expect("unable to read current_dir");
+        let has_matching_file = || {
+            std::fs::read_dir(&cwd)
+                .expect("unable to list current_dir")
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(&prefix))
+                })
+        };
+        assert!(!has_matching_file());
+
+        let configuration = Configuration {
+            program_name: prefix.clone(),
+            log_dir: None,
+            log_level: LevelFilter::INFO,
+            ..Configuration::default()
+        };
+        tracing::subscriber::with_default(
+            create_subscriber_with_progress(&configuration, true),
+            || {
+                assert!(!tracing::event_enabled!(tracing::Level::INFO));
+                tracing::info!("should not create rolling log file in cwd");
+                assert!(!tracing::info_span!("connect").is_disabled());
+            },
+        );
+
+        assert!(
+            !has_matching_file(),
+            "no rolling log file with prefix '{prefix}' should be created in CWD when log_dir is None"
         );
     }
 
@@ -1607,7 +1816,7 @@ timer = false
                 ),
             )
             .unwrap();
-            let cf = ConfigFile::new("app", d.path()).unwrap();
+            let cf = ConfigFile::new("app", Some(d.path().to_path_buf())).unwrap();
             let mut c = Configuration::default();
             assert_eq!(cf.load_configuration(&mut c).is_err(), expect_err);
         }
@@ -1783,7 +1992,7 @@ timer = false
     fn test_invalid_toml_and_env_locale_detection() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("bad.toml"), "not = [valid toml").unwrap();
-        assert!(ConfigFile::new("bad", dir.path()).is_err());
+        assert!(ConfigFile::new("bad", Some(dir.path().to_path_buf())).is_err());
 
         // Empty/whitespace LC_ALL and LC_MESSAGES fall through to LANG
         assert_eq!(
@@ -1926,7 +2135,7 @@ timeout = -5
 ",
         )
         .unwrap();
-        let config_file = ConfigFile::new("app", dir_neg.path()).unwrap();
+        let config_file = ConfigFile::new("app", Some(dir_neg.path().to_path_buf())).unwrap();
         let mut negative_config = Configuration::default();
         assert!(
             config_file
@@ -2150,5 +2359,16 @@ timeout = -5
                 assert!(measure_span_pb_elapsed() > Duration::ZERO);
             },
         );
+    }
+
+    #[test]
+    fn test_invalid_toml_records_load_error_and_try_build_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("broken.toml"), "[global\nread_only = true").unwrap();
+        let builder = ConfigurationBuilder::new("broken", "1.0.0").with_config_dir(dir.path());
+        assert!(builder.load_error().is_some());
+        assert_eq!(builder.program_name(), "broken");
+        assert_eq!(builder.config_dir(), Some(dir.path()));
+        assert!(builder.try_build().is_err());
     }
 }

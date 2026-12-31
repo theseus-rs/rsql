@@ -4,14 +4,15 @@ use futures_util::TryStreamExt;
 use rsql_driver::{
     BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
     StatementCache, Transaction, TypedConnection, TypedDriver, TypedTransaction, ValueRef,
-    may_invalidate_schema, temporal, validate_savepoint_name,
+    may_invalidate_schema, redact_url, temporal, validate_savepoint_name,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlx::mysql::{MySqlArguments, MySqlConnectOptions};
 use sqlx::{
-    Arguments, AssertSqlSafe, Connection as SqlxConnection, Executor, MySqlConnection,
-    Row as SqlxRow, SqlSafeStr, SqlStr,
+    Arguments, AssertSqlSafe, Connection as SqlxConnection, Executor, MySql, MySqlConnection,
+    Row as SqlxRow, SqlSafeStr, SqlStr, Statement as SqlxStatement,
 };
+use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 use url::Url;
@@ -42,12 +43,21 @@ impl TypedDriver for Driver {
 
 rsql_driver::impl_dyn_driver!(Driver);
 
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     inner: Option<MySqlConnection>,
     statement_cache: StatementCache<String, CachedMySqlStatement>,
     dirty: bool,
+    tx_desync: bool,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Driver-native `MySQL` transaction wrapping `sqlx::Transaction<'c, sqlx::MySql>`.
@@ -58,9 +68,10 @@ pub struct Connection {
 /// [`PooledConnection`](rsql_driver::PooledConnection) completes cleanup or evicts it on return.
 #[derive(Debug)]
 pub struct MySqlTransaction<'c> {
-    tx: Option<sqlx::Transaction<'c, sqlx::MySql>>,
+    tx: Option<sqlx::Transaction<'c, MySql>>,
     statement_cache: &'c mut StatementCache<String, CachedMySqlStatement>,
     dirty: &'c mut bool,
+    tx_desync: &'c mut bool,
     finished: bool,
 }
 
@@ -68,6 +79,9 @@ impl Drop for MySqlTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            if self.tx.is_none() {
+                *self.tx_desync = true;
+            }
             self.statement_cache.clear();
         }
     }
@@ -93,7 +107,7 @@ impl<'c> MySqlTransaction<'c> {
         Ok((conn, self.statement_cache))
     }
 
-    fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, sqlx::MySql>> {
+    fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, MySql>> {
         self.tx
             .take()
             .ok_or_else(|| Error::connection("MySQL transaction is already finished"))
@@ -134,25 +148,7 @@ impl TypedTransaction for MySqlTransaction<'_> {
         };
         let args = bind_mysql_params(params)?;
         let conn = self.conn_mut()?;
-        if invalidates {
-            conn.clear_cached_statements()
-                .await
-                .map_err(map_sqlx_error)?;
-            if params.is_empty() {
-                let res = sqlx::raw_sql(AssertSqlSafe(sql))
-                    .execute(conn)
-                    .await
-                    .map_err(map_sqlx_error)?;
-                return Ok(res.rows_affected());
-            }
-        }
-        let rows = sqlx::query_with(sql_str, args)
-            .persistent(!invalidates)
-            .execute(conn)
-            .await
-            .map_err(map_sqlx_error)?
-            .rows_affected();
-        Ok(rows)
+        execute_on_conn(conn, sql, sql_str, args, !params.is_empty(), invalidates).await
     }
 
     async fn query_refs<'t, 'p>(
@@ -298,23 +294,86 @@ impl TypedTransaction for MySqlTransaction<'_> {
     }
 
     async fn commit(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
-        let mut tx = self.take_tx()?;
-        *self.dirty |= tx.clear_cached_statements().await.is_err();
-        let result = tx.commit().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_sqlx_error)
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.commit().await {
+            *self.dirty = true;
+            *self.tx_desync = true;
+            self.finished = true;
+            return Err(map_sqlx_error(error));
+        }
+        self.finished = true;
+        Ok(())
     }
 
     async fn rollback(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
-        let mut tx = self.take_tx()?;
-        *self.dirty |= tx.clear_cached_statements().await.is_err();
-        let result = tx.rollback().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_sqlx_error)
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.rollback().await {
+            *self.dirty = true;
+            *self.tx_desync = true;
+            self.finished = true;
+            return Err(map_sqlx_error(error));
+        }
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Returns `true` when `error` is MySQL `ER_UNSUPPORTED_PS` (error number 1295), indicating the
+/// command cannot be prepared via `COM_STMT_PREPARE` (e.g. `BEGIN`, `SAVEPOINT`, `SHOW TABLES`,
+/// `DESCRIBE`) and must execute through the text protocol (`COM_QUERY`).
+fn is_mysql_unsupported_ps(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db_err| db_err.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+        .is_some_and(|mysql_err| mysql_err.number() == 1295)
+}
+
+async fn execute_on_conn(
+    conn: &mut MySqlConnection,
+    sql: &str,
+    sql_str: SqlStr,
+    args: MySqlArguments,
+    has_params: bool,
+    invalidates: bool,
+) -> Result<u64> {
+    if invalidates {
+        conn.clear_cached_statements()
+            .await
+            .map_err(map_sqlx_error)?;
+        if !has_params {
+            let res = sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(conn)
+                .await
+                .map_err(map_sqlx_error)?;
+            return Ok(res.rows_affected());
+        }
+    }
+    match sqlx::query_with(sql_str, args)
+        .persistent(!invalidates)
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(res) => Ok(res.rows_affected()),
+        Err(error) if !has_params && is_mysql_unsupported_ps(&error) => {
+            let res = sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(conn)
+                .await
+                .map_err(map_sqlx_error)?;
+            Ok(res.rows_affected())
+        }
+        Err(error) => Err(map_sqlx_error(error)),
     }
 }
 
@@ -327,12 +386,47 @@ async fn query_on_conn<'c>(
     cached: Option<(Arc<ResultSchema>, Arc<[MySqlColKind]>)>,
     persistent: bool,
 ) -> Result<MySqlQueryResult<'c>> {
-    let args = bind_mysql_params(params)?;
     if !persistent {
         conn.clear_cached_statements()
             .await
             .map_err(map_sqlx_error)?;
     }
+
+    let args = bind_mysql_params(params)?;
+    let prepared_meta = if cached.is_none() {
+        match conn.prepare(sql.clone()).await {
+            Ok(stmt) => {
+                let meta = build_schema_and_decoders(stmt.columns(), None);
+                if !persistent {
+                    drop(conn.clear_cached_statements().await);
+                }
+                Some(meta)
+            }
+            Err(err) if params.is_empty() && is_mysql_unsupported_ps(&err) => {
+                let mut stream = sqlx::raw_sql(sql).fetch(conn);
+                let first_row = stream.try_next().await.map_err(map_sqlx_error)?;
+                return if let Some(row) = first_row {
+                    let (schema, decoders) = build_schema_and_decoders(row.columns(), None);
+                    Ok(MySqlQueryResult::new(
+                        schema,
+                        decoders,
+                        Some(row),
+                        Some(stream),
+                    ))
+                } else {
+                    Ok(MySqlQueryResult::new(
+                        ResultSchema::empty(),
+                        Arc::from([]),
+                        None,
+                        None,
+                    ))
+                };
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
         .fetch(conn);
@@ -366,9 +460,185 @@ async fn query_on_conn<'c>(
             Some(stream),
         ))
     } else {
-        let (schema, decoders) = cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+        let (schema, decoders) = cached
+            .or(prepared_meta)
+            .unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+        if persistent
+            && !decoders.is_empty()
+            && let Some(key) = cache_key
+        {
+            cache.insert(
+                key.to_string(),
+                CachedMySqlStatement {
+                    sql,
+                    schema: Arc::clone(&schema),
+                    decoders: Arc::clone(&decoders),
+                },
+            );
+        }
         Ok(MySqlQueryResult::new(schema, decoders, None, None))
     }
+}
+
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
+fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[cfg(feature = "tls-rustls-aws-lc-rs")]
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            #[cfg(all(not(feature = "tls-rustls-aws-lc-rs"), feature = "tls-rustls-ring"))]
+            #[expect(
+                deprecated,
+                reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+            )]
+            let provider = rustls::crypto::ring::default_provider();
+            drop(provider.install_default());
+        }
+    });
+}
+
+fn canonicalize_mysql_sslmode(value: &str) -> Result<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "disabled" | "disable" => Ok("DISABLED"),
+        "preferred" | "prefer" => Ok("PREFERRED"),
+        "required" | "require" => Ok("REQUIRED"),
+        "verify_ca" | "verify-ca" => Ok("VERIFY_CA"),
+        "verify_identity" | "verify-identity" | "verify_full" | "verify-full" => {
+            Ok("VERIFY_IDENTITY")
+        }
+        _ => Err(Error::invalid_url(format!(
+            "Unsupported MySQL ssl-mode '{value}'; expected DISABLED, PREFERRED, REQUIRED, VERIFY_CA, or VERIFY_IDENTITY"
+        ))),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "normalizes and validates all MySQL TLS query parameters together"
+)]
+fn normalize_sqlx_mysql_url(raw_url: &str) -> Result<String> {
+    let mut parsed = Url::parse(raw_url).map_err(|error| Error::invalid_url(error.to_string()))?;
+    if parsed.query().is_none() {
+        return Ok(raw_url.to_string());
+    }
+    let mut ssl_mode: Option<&'static str> = None;
+    let mut has_ssl_ca = false;
+    let mut has_ssl_cert = false;
+    let mut has_ssl_key = false;
+    let mut kept: Vec<(String, String)> = Vec::new();
+
+    for (k, v) in parsed.query_pairs() {
+        let lower = k.to_ascii_lowercase();
+        match lower.as_str() {
+            "ssl-mode" | "sslmode" | "ssl_mode" => {
+                ssl_mode = Some(canonicalize_mysql_sslmode(v.as_ref())?);
+            }
+            "ssl-ca" | "ssl_ca" | "sslca" | "sslrootcert" | "ssl-root-cert" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url("MySQL ssl-ca cannot be empty"));
+                }
+                has_ssl_ca = true;
+                kept.push(("ssl-ca".to_string(), v.into_owned()));
+            }
+            "ssl-cert" | "ssl_cert" | "sslcert" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url("MySQL ssl-cert cannot be empty"));
+                }
+                has_ssl_cert = true;
+                kept.push(("ssl-cert".to_string(), v.into_owned()));
+            }
+            "ssl-key" | "ssl_key" | "sslkey" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url("MySQL ssl-key cannot be empty"));
+                }
+                has_ssl_key = true;
+                kept.push(("ssl-key".to_string(), v.into_owned()));
+            }
+            "tls-sni-servername" | "tls_sni_servername" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url(
+                        "MySQL tls-sni-servername cannot be empty",
+                    ));
+                }
+                kept.push(("tls-sni-servername".to_string(), v.into_owned()));
+            }
+            _ if lower.contains("ssl") || lower.contains("tls") => {
+                return Err(Error::invalid_url(format!(
+                    "Unsupported MySQL TLS parameter '{k}'; use ssl-mode, ssl-ca, ssl-cert, ssl-key, or tls-sni-servername"
+                )));
+            }
+            _ => kept.push((k.into_owned(), v.into_owned())),
+        }
+    }
+
+    if has_ssl_cert != has_ssl_key {
+        return Err(Error::invalid_url(
+            "MySQL ssl-cert and ssl-key must both be specified together",
+        ));
+    }
+    let has_ssl_client_files = has_ssl_cert || has_ssl_key;
+
+    if has_ssl_client_files {
+        match ssl_mode {
+            Some("DISABLED") => {
+                return Err(Error::invalid_url(
+                    "MySQL ssl-cert/ssl-key cannot be combined with ssl-mode=DISABLED",
+                ));
+            }
+            None | Some("PREFERRED") => {
+                ssl_mode = Some("REQUIRED");
+            }
+            Some(_) => {}
+        }
+    }
+
+    if has_ssl_ca {
+        match ssl_mode {
+            Some("DISABLED") => {
+                return Err(Error::invalid_url(
+                    "MySQL ssl-ca cannot be combined with ssl-mode=DISABLED",
+                ));
+            }
+            None | Some("PREFERRED" | "REQUIRED") => {
+                ssl_mode = Some("VERIFY_CA");
+            }
+            Some(_) => {}
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "tls-native-tls",
+        feature = "tls-rustls-aws-lc-rs",
+        feature = "tls-rustls-ring"
+    )))]
+    if has_ssl_ca
+        || has_ssl_client_files
+        || matches!(ssl_mode, Some("REQUIRED" | "VERIFY_CA" | "VERIFY_IDENTITY"))
+    {
+        return Err(Error::connection(
+            "TLS options were specified for this MySQL connection, but rsql_driver_mysql was built without a tls-* feature",
+        ));
+    }
+    #[cfg(any(
+        feature = "tls-native-tls",
+        feature = "tls-rustls-aws-lc-rs",
+        feature = "tls-rustls-ring"
+    ))]
+    let _ = has_ssl_client_files;
+
+    if let Some(mode) = ssl_mode {
+        kept.push(("ssl-mode".to_string(), mode.to_string()));
+    }
+
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut pairs = parsed.query_pairs_mut();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    Ok(parsed.into())
 }
 
 impl Connection {
@@ -377,7 +647,12 @@ impl Connection {
     /// # Errors
     /// Returns an error if the connection to the database fails.
     pub async fn new(url: &str, _password: Option<String>) -> Result<Self> {
-        let options = MySqlConnectOptions::from_str(url).map_err(Error::connection_from)?;
+        #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
+        ensure_rustls_crypto_provider();
+
+        let normalized_url = normalize_sqlx_mysql_url(url)?;
+        let options =
+            MySqlConnectOptions::from_str(&normalized_url).map_err(Error::connection_from)?;
         let connection = MySqlConnection::connect_with(&options)
             .await
             .map_err(Error::connection_from)?;
@@ -387,6 +662,7 @@ impl Connection {
             inner: Some(connection),
             statement_cache: StatementCache::default(),
             dirty: false,
+            tx_desync: false,
         })
     }
 
@@ -404,6 +680,7 @@ impl Connection {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
             dirty: &mut self.dirty,
+            tx_desync: &mut self.tx_desync,
             finished: false,
         })
     }
@@ -470,25 +747,7 @@ impl TypedConnection for Connection {
         };
         let args = bind_mysql_params(params)?;
         let conn = self.conn_mut()?;
-        if invalidates {
-            conn.clear_cached_statements()
-                .await
-                .map_err(map_sqlx_error)?;
-            if params.is_empty() {
-                let res = sqlx::raw_sql(AssertSqlSafe(sql))
-                    .execute(conn)
-                    .await
-                    .map_err(map_sqlx_error)?;
-                return Ok(res.rows_affected());
-            }
-        }
-        let rows = sqlx::query_with(sql_str, args)
-            .persistent(!invalidates)
-            .execute(conn)
-            .await
-            .map_err(map_sqlx_error)?
-            .rows_affected();
-        Ok(rows)
+        execute_on_conn(conn, sql, sql_str, args, !params.is_empty(), invalidates).await
     }
 
     async fn query_refs<'c, 'p>(
@@ -614,7 +873,7 @@ impl TypedConnection for Connection {
     }
 
     fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.tx_desync || self.inner.is_none()
     }
 
     fn mark_dirty(&mut self) {
@@ -623,8 +882,18 @@ impl TypedConnection for Connection {
 
     async fn reset(&mut self) -> Result<()> {
         self.statement_cache.clear();
+        if self.tx_desync {
+            return Err(Error::connection(
+                "MySQL transaction state is desynchronized; evicting connection",
+            ));
+        }
         let conn = self.conn_mut()?;
+        conn.flush().await.map_err(map_sqlx_error)?;
         conn.clear_cached_statements()
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut *conn)
             .await
             .map_err(map_sqlx_error)?;
         conn.ping().await.map_err(map_sqlx_error)?;
@@ -660,7 +929,12 @@ pub(crate) fn map_sqlx_error(error: sqlx::Error) -> Error {
     match error {
         sqlx::Error::Database(db_err) => {
             let sqlstate = db_err.code().map(std::borrow::Cow::into_owned);
-            let retryable = matches!(sqlstate.as_deref(), Some("40001" | "HY000"));
+            let retryable = db_err
+                .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .map_or_else(
+                    || matches!(sqlstate.as_deref(), Some("40001" | "1205" | "1213")),
+                    |mysql_err| matches!(mysql_err.number(), 1205 | 1213),
+                );
             Error::query_with_state(db_err.message().to_string(), sqlstate, retryable)
         }
         sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Tls(_) => {
@@ -689,9 +963,25 @@ fn bind_mysql_params(params: &[ValueRef<'_>]) -> Result<MySqlArguments> {
             ValueRef::Str(v) | ValueRef::Json(v) => args.add(*v),
             ValueRef::Bytes(v) => args.add(*v),
             ValueRef::Decimal(v) => args.add(*v),
-            ValueRef::Date(v) => args.add(temporal::date(*v)?),
+            ValueRef::Date(v) => {
+                let year = i32::from(v.year());
+                if !(0..=9999).contains(&year) {
+                    return Err(Error::conversion(format!(
+                        "date year {year} out of MySQL range (0..=9999): {v}"
+                    )));
+                }
+                args.add(temporal::date(*v)?)
+            }
             ValueRef::Time(v) => args.add(temporal::time(*v)?),
-            ValueRef::DateTime(v) => args.add(temporal::datetime(*v)?),
+            ValueRef::DateTime(v) => {
+                let year = i32::from(v.year());
+                if !(0..=9999).contains(&year) {
+                    return Err(Error::conversion(format!(
+                        "datetime year {year} out of MySQL range (0..=9999): {v}"
+                    )));
+                }
+                args.add(temporal::datetime(*v)?)
+            }
             ValueRef::Timestamp(ts) => args.add(temporal::timestamp(*ts)?),
             ValueRef::Map(_) | ValueRef::Array(_) => {
                 let json = serde_json::to_string(value).map_err(|error| {
@@ -757,11 +1047,24 @@ mod tests {
 
     fn closed_connection() -> Connection {
         Connection {
-            url: "mysql://user:pass@localhost:3306/testdb".to_string(),
+            url: "mysql://user:supersecret@localhost:3306/testdb".to_string(),
             inner: None,
             statement_cache: StatementCache::default(),
             dirty: false,
+            tx_desync: false,
         }
+    }
+
+    #[test]
+    fn test_connection_debug_redacts_password_and_pre1970_timestamp() -> Result<()> {
+        let conn = closed_connection();
+        let debug = format!("{conn:?}");
+        assert!(debug.contains("Connection"));
+        assert!(!debug.contains("supersecret"));
+
+        let pre1970 = jiff::Timestamp::from_str("1969-12-31T23:59:59.500Z")?;
+        let _args = bind_mysql_params(&[ValueRef::Timestamp(pre1970)])?;
+        Ok(())
     }
 
     #[test]
@@ -824,11 +1127,25 @@ mod tests {
         assert_eq!(mapped.sqlstate(), Some("40001"));
         assert_eq!(mapped.to_string(), "deadlock");
 
-        let retryable_hy000 = sqlx::Error::Database(Box::new(MockDbError {
-            message: "lock wait timeout".to_string(),
+        // Generic HY000 errors must NOT be blindly marked retryable; only specific transient
+        // MySQL vendor codes like 1205 (lock wait timeout) and 1213 (deadlock) are retryable.
+        let non_retryable_hy000 = sqlx::Error::Database(Box::new(MockDbError {
+            message: "general error".to_string(),
             code: Some("HY000".to_string()),
         }));
-        assert!(map_sqlx_error(retryable_hy000).is_retryable());
+        assert!(!map_sqlx_error(non_retryable_hy000).is_retryable());
+
+        let retryable_1205 = sqlx::Error::Database(Box::new(MockDbError {
+            message: "Lock wait timeout exceeded".to_string(),
+            code: Some("1205".to_string()),
+        }));
+        assert!(map_sqlx_error(retryable_1205).is_retryable());
+
+        let retryable_1213 = sqlx::Error::Database(Box::new(MockDbError {
+            message: "Deadlock found when trying to get lock".to_string(),
+            code: Some("1213".to_string()),
+        }));
+        assert!(map_sqlx_error(retryable_1213).is_retryable());
 
         let non_retryable = sqlx::Error::Database(Box::new(MockDbError {
             message: "table not found".to_string(),
@@ -922,7 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn test_closed_connection_and_cache_paths() -> Result<()> {
         let mut conn = closed_connection();
-        assert_eq!(conn.url(), "mysql://user:pass@localhost:3306/testdb");
+        assert_eq!(conn.url(), "mysql://user:supersecret@localhost:3306/testdb");
         assert!(format!("{conn:?}").contains("Connection"));
         assert!(conn.dialect().is_delimited_identifier_start('`'));
         assert!(!conn.is_healthy().await);
@@ -1007,8 +1324,10 @@ mod tests {
                 .map_err(Error::into_kind),
             Err(RsqlErrorKind::Connection(_))
         ));
-        assert!(!conn.is_dirty());
+        assert!(!conn.dirty);
+        assert!(conn.is_dirty());
         conn.mark_dirty();
+        assert!(conn.dirty);
         assert!(conn.is_dirty());
         assert!(matches!(
             conn.begin().await.map_err(Error::into_kind),
@@ -1063,11 +1382,13 @@ mod tests {
     #[test]
     fn test_finished_transaction_rejects_reuse() {
         let mut dirty = false;
+        let mut tx_desync = false;
         let mut cache = StatementCache::new(1);
         let mut tx = MySqlTransaction {
             tx: None,
             statement_cache: &mut cache,
             dirty: &mut dirty,
+            tx_desync: &mut tx_desync,
             finished: true,
         };
         assert!(tx.conn_mut().is_err());
@@ -1075,5 +1396,251 @@ mod tests {
         assert!(tx.take_tx().is_err());
         drop(tx);
         assert!(!dirty);
+        assert!(!tx_desync);
+    }
+
+    #[test]
+    fn test_mysql_bind_rejects_out_of_range_dates() {
+        let neg_date = jiff::civil::date(-5, 1, 1);
+        let err =
+            bind_mysql_params(&[ValueRef::Date(neg_date)]).expect_err("negative year must fail");
+        assert!(matches!(err.kind(), RsqlErrorKind::ConversionError(_)));
+
+        let neg_dt = jiff::civil::datetime(-1, 6, 15, 12, 0, 0, 0);
+        let err = bind_mysql_params(&[ValueRef::DateTime(neg_dt)])
+            .expect_err("negative year datetime fails");
+        assert!(matches!(err.kind(), RsqlErrorKind::ConversionError(_)));
+
+        let valid_date = jiff::civil::date(2025, 3, 15);
+        assert!(bind_mysql_params(&[ValueRef::Date(valid_date)]).is_ok());
+    }
+
+    #[test]
+    fn test_mysql_tls_url_normalization_and_hardening() -> Result<()> {
+        let normalized = normalize_sqlx_mysql_url("mysql://u:p@host/db?SSL-MODE=verify_identity")?;
+        assert!(normalized.contains("ssl-mode=VERIFY_IDENTITY"));
+
+        let upgraded =
+            normalize_sqlx_mysql_url("mysql://u:p@host/db?ssl_mode=REQUIRED&sslCa=/etc/ca.pem")?;
+        assert!(upgraded.contains("ssl-mode=VERIFY_CA"));
+        assert!(upgraded.contains("ssl-ca=%2Fetc%2Fca.pem"));
+
+        assert!(normalize_sqlx_mysql_url("mysql://u:p@host/db?ssl=true").is_err());
+        assert!(normalize_sqlx_mysql_url("mysql://u:p@host/db?tls=true").is_err());
+        assert!(
+            normalize_sqlx_mysql_url("mysql://u:p@host/db?ssl-mode=DISABLED&ssl-ca=/etc/ca.pem")
+                .is_err()
+        );
+        // MEDIUM-11: allow tls-sni-servername, require ssl-cert/ssl-key pairing & TLS mode
+        let sni = normalize_sqlx_mysql_url(
+            "mysql://u:p@host/db?ssl-mode=VERIFY_IDENTITY&tls-sni-servername=db.example.com",
+        )?;
+        assert!(sni.contains("tls-sni-servername=db.example.com"));
+        let mtls = normalize_sqlx_mysql_url("mysql://u:p@host/db?ssl-cert=/c.pem&ssl-key=/c.key")?;
+        assert!(mtls.contains("ssl-mode=REQUIRED"));
+        assert!(normalize_sqlx_mysql_url("mysql://u:p@host/db?ssl-cert=/c.pem").is_err());
+        assert!(normalize_sqlx_mysql_url("mysql://u:p@host/db?ssl-key=/c.key").is_err());
+        assert!(
+            normalize_sqlx_mysql_url(
+                "mysql://u:p@host/db?ssl-mode=DISABLED&ssl-cert=/c.pem&ssl-key=/c.key"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    fn write_mysql_packet(
+        stream: &mut std::net::TcpStream,
+        seq: u8,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        let len = payload.len();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test MySQL wire packets are small (< 1 KiB)"
+        )]
+        let header = [
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            seq,
+        ];
+        stream.write_all(&header)?;
+        stream.write_all(payload)?;
+        stream.flush()
+    }
+
+    fn read_mysql_packet(stream: &mut std::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+        let len =
+            usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload)?;
+        Ok((header[3], payload))
+    }
+
+    type MockMySqlCommandLog = Vec<(u8, String)>;
+
+    fn spawn_mock_mysql_unsupported_ps_server()
+    -> std::io::Result<(u16, std::thread::JoinHandle<MockMySqlCommandLog>)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let handle = std::thread::spawn(move || {
+            let mut commands: Vec<(u8, String)> = Vec::new();
+            let Ok((mut stream, _)) = listener.accept() else {
+                return commands;
+            };
+            // Minimal MySQL 8.0 HandshakeV10 (protocol 41, secure connection, plugin auth).
+            let mut handshake = Vec::new();
+            handshake.push(10); // protocol version
+            handshake.extend_from_slice(b"8.0.36-mock\0");
+            handshake.extend_from_slice(&[1, 0, 0, 0]); // connection id
+            handshake.extend_from_slice(b"12345678"); // auth-plugin-data-part-1
+            handshake.push(0); // filler
+            handshake.extend_from_slice(&[0x01, 0xa2]); // lower capability flags
+            handshake.push(0x2d); // utf8mb4 charset
+            handshake.extend_from_slice(&[0x02, 0x00]); // status flags (autocommit)
+            handshake.extend_from_slice(&[0x08, 0x00]); // upper capability flags (CLIENT_PLUGIN_AUTH)
+            handshake.push(21); // auth-plugin-data length
+            handshake.extend_from_slice(&[0u8; 10]); // reserved
+            handshake.extend_from_slice(b"123456789012\0"); // auth-plugin-data-part-2
+            handshake.extend_from_slice(b"mysql_native_password\0");
+            if write_mysql_packet(&mut stream, 0, &handshake).is_err() {
+                return commands;
+            }
+            // Read HandshakeResponse41 and reply OK.
+            if read_mysql_packet(&mut stream).is_err() {
+                return commands;
+            }
+            let ok_pkt = [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+            if write_mysql_packet(&mut stream, 2, &ok_pkt).is_err() {
+                return commands;
+            }
+            let mut in_tx = false;
+            while let Ok((seq, payload)) = read_mysql_packet(&mut stream) {
+                let Some((&cmd, body)) = payload.split_first() else {
+                    break;
+                };
+                if cmd == 0x01 {
+                    // COM_QUIT
+                    break;
+                }
+                let sql = String::from_utf8_lossy(body).into_owned();
+                commands.push((cmd, sql.clone()));
+                match cmd {
+                    0x03 | 0x0e => {
+                        // COM_QUERY or COM_PING -> OK (affected_rows = 3 for START TRANSACTION)
+                        if cmd == 0x03 {
+                            if sql.eq_ignore_ascii_case("BEGIN") {
+                                in_tx = true;
+                            } else if sql.eq_ignore_ascii_case("COMMIT")
+                                || sql.eq_ignore_ascii_case("ROLLBACK")
+                            {
+                                in_tx = false;
+                            }
+                        }
+                        let affected = if sql == "START TRANSACTION" { 3 } else { 0 };
+                        let status_low = if in_tx { 0x03 } else { 0x02 };
+                        let ok = [0x00, affected, 0x00, status_low, 0x00, 0x00, 0x00];
+                        if write_mysql_packet(&mut stream, seq.wrapping_add(1), &ok).is_err() {
+                            break;
+                        }
+                    }
+                    0x16 => {
+                        // COM_STMT_PREPARE -> ER_UNSUPPORTED_PS (1295 = 0x050f) for supported test
+                        // commands, or ER_NO_SUCH_TABLE (1146 = 0x047a) otherwise.
+                        let mut err = Vec::new();
+                        err.push(0xff);
+                        if matches!(
+                            sql.as_str(),
+                            "START TRANSACTION" | "SAVEPOINT sp_test" | "SHOW TABLES WHERE a = ?"
+                        ) {
+                            err.extend_from_slice(&[0x0f, 0x05]);
+                            err.extend_from_slice(b"#HY000");
+                            err.extend_from_slice(
+                                b"This command is not supported in the prepared statement protocol yet",
+                            );
+                        } else {
+                            err.extend_from_slice(&[0x7a, 0x04]);
+                            err.extend_from_slice(b"#42S02");
+                            err.extend_from_slice(b"Table does not exist");
+                        }
+                        if write_mysql_packet(&mut stream, seq.wrapping_add(1), &err).is_err() {
+                            break;
+                        }
+                    }
+                    _ => {
+                        if write_mysql_packet(&mut stream, seq.wrapping_add(1), &ok_pkt).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            commands
+        });
+        Ok((port, handle))
+    }
+
+    #[tokio::test]
+    async fn test_execute_refs_falls_back_to_text_protocol_on_er_unsupported_ps()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (port, server) = spawn_mock_mysql_unsupported_ps_server()?;
+        let url = format!("mysql://root@127.0.0.1:{port}/testdb?ssl-mode=DISABLED");
+        let mut conn = Connection::new(&url, None).await?;
+
+        // Connection::execute_refs falls back to COM_QUERY on ER_UNSUPPORTED_PS (1295) when
+        // params are empty.
+        let affected = conn.execute_refs("START TRANSACTION", &[]).await?;
+        assert_eq!(affected, 3);
+
+        // Non-empty params must NOT fall back to raw_sql on ER_UNSUPPORTED_PS.
+        let param_err = conn
+            .execute_refs("SHOW TABLES WHERE a = ?", &[ValueRef::I32(1)])
+            .await
+            .expect_err("parameterized ER_UNSUPPORTED_PS must fail");
+        assert_eq!(param_err.sqlstate(), Some("HY000"));
+
+        // Unrelated database errors (e.g. 1146 / 42S02) must NOT fall back to raw_sql.
+        let missing_err = conn
+            .execute_refs("DELETE FROM missing_table", &[])
+            .await
+            .expect_err("42S02 must fail without fallback");
+        assert_eq!(missing_err.sqlstate(), Some("42S02"));
+
+        // MySqlTransaction::execute_refs also falls back to COM_QUERY on ER_UNSUPPORTED_PS.
+        let mut tx = conn.begin_transaction().await?;
+        assert_eq!(tx.execute_refs("SAVEPOINT sp_test", &[]).await?, 0);
+        tx.commit().await?;
+
+        conn.close().await?;
+        let recorded = server.join().expect("mock mysql server thread");
+        assert!(
+            recorded
+                .iter()
+                .any(|(cmd, sql)| *cmd == 0x03 && sql == "START TRANSACTION"),
+            "expected COM_QUERY fallback for START TRANSACTION: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(cmd, sql)| *cmd == 0x03 && sql == "SAVEPOINT sp_test"),
+            "expected COM_QUERY fallback for SAVEPOINT sp_test: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(cmd, sql)| *cmd == 0x03 && sql == "DELETE FROM missing_table"),
+            "must not issue COM_QUERY fallback on 42S02: {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(cmd, sql)| *cmd == 0x03 && sql == "SHOW TABLES WHERE a = ?"),
+            "must not issue COM_QUERY fallback when params are non-empty: {recorded:?}"
+        );
+        Ok(())
     }
 }

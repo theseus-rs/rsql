@@ -5,7 +5,14 @@ categories = ["command-line-utilities", "database"]
 description = "Command-line SQL interface for databases, files, and cloud data sources"
 documentation = "https://theseus-rs.github.io/rsql/rsql_cli/"
 edition.workspace = true
-exclude = ["docs/*", "resources/*", "create-demos.sh", "oranda.json"]
+exclude = [
+    "docs/*",
+    "resources/demo.*",
+    "resources/*.jpg",
+    "resources/*.png",
+    "create-demos.sh",
+    "oranda.json",
+]
 keywords.workspace = true
 license.workspace = true
 name = "rsql_cli"
@@ -31,7 +38,6 @@ axoupdater = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 colored = { workspace = true }
-dotenvy = { workspace = true }
 inquire = { workspace = true }
 os_info = { workspace = true }
 rsql_core = { path = "../rsql_core", version = "0.21.0" }

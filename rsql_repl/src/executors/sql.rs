@@ -47,14 +47,72 @@ impl<'a> SqlExecutor<'a> {
         };
 
         let mut options = self.configuration.get_formatter_options();
-
         let limit = self.configuration.results_limit;
-        let mut results =
-            Self::execute_sql(self.configuration, self.connection, sql, limit).await?;
-        options.elapsed = start.elapsed();
-        formatter
-            .format(&options, &mut results, self.output)
-            .await?;
+        let active_timeout = self
+            .configuration
+            .query_timeout
+            .filter(|duration| !duration.is_zero());
+        let deadline =
+            active_timeout.and_then(|duration| tokio::time::Instant::now().checked_add(duration));
+
+        let outcome: Result<()> = {
+            let run_query = async {
+                let mut results = Self::execute_sql_with_deadline(
+                    self.configuration,
+                    self.connection,
+                    sql,
+                    limit,
+                    active_timeout,
+                    deadline,
+                )
+                .await?;
+
+                options.elapsed = start.elapsed();
+                match (active_timeout, deadline) {
+                    (Some(timeout), Some(deadline)) => tokio::time::timeout_at(
+                        deadline,
+                        formatter.format(&options, &mut results, self.output),
+                    )
+                    .await
+                    .map_err(|_elapsed| Error::QueryTimeout { timeout })??,
+                    _ => {
+                        formatter
+                            .format(&options, &mut results, self.output)
+                            .await?;
+                    }
+                }
+                Ok(())
+            };
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let ctrl_c = async {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        Err(Error::DriverError(rsql_drivers::Error::cancelled(
+                            "Query cancelled by Ctrl+C",
+                        )))
+                    } else {
+                        std::future::pending().await
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    res = run_query => res,
+                    res = ctrl_c => res,
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            run_query.await
+        };
+        if matches!(outcome, Err(Error::QueryTimeout { .. }))
+            || matches!(
+                &outcome,
+                Err(Error::DriverError(err))
+                    if matches!(err.kind(), rsql_drivers::ErrorKind::Cancelled(_))
+            )
+        {
+            self.connection.mark_dirty();
+        }
+        outcome?;
         Ok(LoopCondition::Continue)
     }
 
@@ -62,12 +120,37 @@ impl<'a> SqlExecutor<'a> {
     ///
     /// This function is split out so that it can be instrumented and a visual progress indicator
     /// can be shown without leaving artifacts in the output when the results are formatted.
-    #[instrument(skip(configuration, connection, sql, limit))]
+    #[cfg(test)]
     async fn execute_sql<'c>(
         configuration: &Configuration,
         connection: &'c mut dyn Connection,
         sql: &str,
         limit: usize,
+    ) -> Result<Results<'c>> {
+        let active_timeout = configuration
+            .query_timeout
+            .filter(|duration| !duration.is_zero());
+        let deadline =
+            active_timeout.and_then(|duration| tokio::time::Instant::now().checked_add(duration));
+        Self::execute_sql_with_deadline(
+            configuration,
+            connection,
+            sql,
+            limit,
+            active_timeout,
+            deadline,
+        )
+        .await
+    }
+
+    #[instrument(skip(configuration, connection, sql, limit, timeout, deadline))]
+    async fn execute_sql_with_deadline<'c>(
+        configuration: &Configuration,
+        connection: &'c mut dyn Connection,
+        sql: &str,
+        limit: usize,
+        timeout: Option<std::time::Duration>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Results<'c>> {
         Span::current().pb_set_style(&ProgressStyle::with_template(
             "{span_child_prefix}{spinner}",
@@ -85,9 +168,9 @@ impl<'a> SqlExecutor<'a> {
         let is_select = matches!(statement_metadata, StatementMetadata::Query);
 
         let results = if is_select {
-            let query_results = match configuration.query_timeout {
-                Some(timeout) if !timeout.is_zero() => {
-                    tokio::time::timeout(timeout, connection.query(sql, ()))
+            let query_results = match (timeout, deadline) {
+                (Some(timeout), Some(deadline)) => {
+                    tokio::time::timeout_at(deadline, connection.query(sql, ()))
                         .await
                         .map_err(|_elapsed| Error::QueryTimeout { timeout })??
                 }
@@ -101,9 +184,9 @@ impl<'a> SqlExecutor<'a> {
                 Results::Query(Box::pin(limit_query_result))
             }
         } else {
-            let rows_affected = match configuration.query_timeout {
-                Some(timeout) if !timeout.is_zero() => {
-                    tokio::time::timeout(timeout, connection.execute(sql, ()))
+            let rows_affected = match (timeout, deadline) {
+                (Some(timeout), Some(deadline)) => {
+                    tokio::time::timeout_at(deadline, connection.execute(sql, ()))
                         .await
                         .map_err(|_elapsed| Error::QueryTimeout { timeout })??
                 }
@@ -167,6 +250,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "format-psql")]
     #[tokio::test]
     async fn test_execute() -> Result<()> {
         let configuration = Configuration::default();
@@ -290,5 +374,61 @@ mod tests {
         let result = SqlExecutor::execute_sql(&configuration, connection, "SELECT 1", 10).await?;
         assert!(result.is_query());
         Ok(())
+    }
+
+    #[cfg(feature = "format-json")]
+    #[tokio::test]
+    async fn test_execute_timeout_triggers_during_streaming_and_marks_connection_dirty() {
+        use rsql_drivers::{ColumnInfo, QueryResult, ResultSchema, Row};
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        #[derive(Debug)]
+        struct PendingStreamResult {
+            schema: Arc<ResultSchema>,
+        }
+
+        impl QueryResult for PendingStreamResult {
+            fn schema(&self) -> &Arc<ResultSchema> {
+                &self.schema
+            }
+
+            fn poll_advance(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<rsql_drivers::Result<bool>> {
+                Poll::Pending
+            }
+
+            fn current_row(&self) -> Option<&dyn Row> {
+                None
+            }
+        }
+
+        let configuration = Configuration {
+            results_format: "json".to_string(),
+            query_timeout: Some(std::time::Duration::from_millis(15)),
+            ..Default::default()
+        };
+        let formatter_manager = FormatterManager::default();
+        let mut connection = MockConnection::new();
+        connection
+            .expect_parse_sql()
+            .returning(|_| StatementMetadata::Query);
+        connection.expect_query().returning(|_, _| {
+            let schema = ResultSchema::new(vec![ColumnInfo::new("id")]);
+            Ok(Box::pin(PendingStreamResult { schema }))
+        });
+        let mut output = Output::default();
+
+        let result = {
+            let conn: &mut dyn Connection = &mut connection;
+            let mut executor =
+                SqlExecutor::new(&configuration, &formatter_manager, conn, &mut output);
+            executor.execute("SELECT id FROM slow_stream").await
+        };
+        assert!(matches!(result, Err(Error::QueryTimeout { .. })));
+        assert!(connection.is_dirty());
     }
 }

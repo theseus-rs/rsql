@@ -21,7 +21,7 @@ async fn mock_database_url() -> (MockServer, String) {
         )
         .mount(&server)
         .await;
-    let database_url = format!("{}/users.csv", server.uri());
+    let database_url = format!("{}/users.csv?allow_private_ips=true", server.uri());
     (server, database_url)
 }
 

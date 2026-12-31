@@ -21,7 +21,7 @@ async fn mock_database_url() -> (MockServer, String) {
         )
         .mount(&server)
         .await;
-    let database_url = format!("{}/users.csv", server.uri());
+    let database_url = format!("{}/users.csv?allow_private_ips=true", server.uri());
     (server, database_url)
 }
 
@@ -29,8 +29,12 @@ async fn mock_database_url() -> (MockServer, String) {
 async fn test_driver_connect() -> Result<()> {
     DriverManager::add(Arc::new(rsql_driver_csv::Driver))?;
     let (_server, database_url) = mock_database_url().await;
+    // The https driver rejects plain http:// URLs.
     let driver = rsql_driver_https::Driver;
-    let mut connection = driver.connect(&database_url).await?;
+    assert!(driver.connect(&database_url).await.is_err());
+
+    // The shared HTTP connection path connects cleanly with allow_private_ips=true.
+    let mut connection = rsql_driver_https::connect_http(&database_url).await?;
     assert!(connection.url().contains("separator=%2C"));
     connection.close().await?;
     Ok(())
@@ -40,8 +44,7 @@ async fn test_driver_connect() -> Result<()> {
 async fn test_connection_interface() -> Result<()> {
     DriverManager::add(Arc::new(rsql_driver_csv::Driver))?;
     let (_server, database_url) = mock_database_url().await;
-    let driver = rsql_driver_https::Driver;
-    let mut connection = driver.connect(&database_url).await?;
+    let mut connection = rsql_driver_https::connect_http(&database_url).await?;
 
     let mut query_result = connection
         .query("SELECT id, name FROM users ORDER BY id", ())

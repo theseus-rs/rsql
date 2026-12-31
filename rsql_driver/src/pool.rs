@@ -388,11 +388,7 @@ impl<C> PoolInner<C> {
     }
 
     #[cfg(target_family = "wasm")]
-    fn ensure_reaper_started(self: &Arc<Self>)
-    where
-        C: PoolableConnection,
-    {
-    }
+    const fn ensure_reaper_started(self: &Arc<Self>) {}
 
     async fn reap_idle(&self) -> usize
     where
@@ -588,12 +584,22 @@ impl<C: PoolableConnection> Drop for PooledConnection<C> {
 }
 
 /// Generic, zero-boxing async connection pool for a concrete [`TypedDriver`].
-#[derive(Debug)]
 pub struct Pool<D: TypedDriver> {
     driver: Arc<D>,
     url: Arc<str>,
     inner: Arc<PoolInner<D::Connection>>,
     after_connect: Option<AfterConnect<D::Connection>>,
+}
+
+impl<D: TypedDriver> Debug for Pool<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("driver", &self.driver)
+            .field("url", &crate::redact_url(&self.url))
+            .field("inner", &self.inner)
+            .field("after_connect", &self.after_connect)
+            .finish()
+    }
 }
 
 impl<D: TypedDriver> Clone for Pool<D> {
@@ -688,12 +694,23 @@ impl<D: TypedDriver> Pool<D> {
 }
 
 /// Dyn-erased URL-based async connection pool working with any registered [`Driver`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DynPool {
     driver: Arc<dyn Driver>,
     url: Arc<str>,
     inner: Arc<PoolInner<Box<dyn Connection>>>,
     after_connect: Option<AfterConnect<dyn Connection>>,
+}
+
+impl Debug for DynPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynPool")
+            .field("driver", &self.driver)
+            .field("url", &crate::redact_url(&self.url))
+            .field("inner", &self.inner)
+            .field("after_connect", &self.after_connect)
+            .finish()
+    }
 }
 
 impl DynPool {
@@ -2217,5 +2234,44 @@ mod tests {
         inner.return_entry(IdleEntry::new(2));
         assert_eq!(inner.pop_idle().unwrap().conn, 1);
         assert!(inner.pop_idle().is_none());
+    }
+
+    #[test]
+    fn test_pool_and_dyn_pool_debug_redacts_credentials() {
+        let driver = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let secret_url =
+            "postgresql://alice:SuperSecretPw@db.example.com:5432/app?access_token=TokSecret123";
+        let pool = Pool::new(
+            driver,
+            secret_url,
+            PoolConfig {
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let pool_dbg = format!("{pool:?}");
+        assert!(pool_dbg.contains("Pool"));
+        assert!(!pool_dbg.contains("SuperSecretPw"));
+        assert!(!pool_dbg.contains("TokSecret123"));
+        assert!(pool_dbg.contains("alice:***@db.example.com:5432/app?access_token=***"));
+
+        let mut mock_driver = MockDriver::new();
+        mock_driver.expect_identifier().returning(|| "mock");
+        let dyn_pool = DynPool::new(
+            Arc::new(mock_driver),
+            "jdbc:h2:mem:test;USER=sa;PASSWORD=JdbcSecretPw",
+            PoolConfig {
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let dyn_dbg = format!("{dyn_pool:?}");
+        assert!(dyn_dbg.contains("DynPool"));
+        assert!(!dyn_dbg.contains("JdbcSecretPw"));
+        assert!(dyn_dbg.contains("PASSWORD=***"));
     }
 }

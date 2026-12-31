@@ -32,6 +32,11 @@ impl ColumnKind {
     pub(crate) fn from_trino_type(raw_type: &str) -> Self {
         let lower = raw_type.trim().to_ascii_lowercase();
         let base = lower.split('(').next().unwrap_or(&lower).trim();
+        match base {
+            "array" => return Self::Array,
+            "map" | "row" => return Self::Map,
+            _ => {}
+        }
         if lower.contains("with time zone") {
             return Self::Text;
         }
@@ -51,8 +56,6 @@ impl ColumnKind {
             "timestamp" => Self::Timestamp,
             "uuid" => Self::Uuid,
             "json" => Self::Json,
-            "array" => Self::Array,
-            "map" | "row" => Self::Map,
             _ => Self::Text,
         }
     }
@@ -281,8 +284,12 @@ fn parse_f64(value: &serde_json::Value) -> Result<f64> {
 }
 
 /// Formats a [`ValueRef`] as a typed Trino SQL literal for `EXECUTE stmt USING ...`.
-pub(crate) fn format_sql_literal(value: &ValueRef<'_>) -> String {
-    match value {
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers all ValueRef variants with Trino typed literal formatting"
+)]
+pub(crate) fn format_sql_literal(value: &ValueRef<'_>) -> Result<String> {
+    let literal = match value {
         ValueRef::Null => "NULL".to_string(),
         ValueRef::Bool(b) => {
             if *b {
@@ -295,12 +302,28 @@ pub(crate) fn format_sql_literal(value: &ValueRef<'_>) -> String {
         ValueRef::I16(v) => format!("SMALLINT '{v}'"),
         ValueRef::I32(v) => v.to_string(),
         ValueRef::I64(v) => format!("BIGINT '{v}'"),
-        ValueRef::I128(v) => format!("DECIMAL '{v}'"),
+        ValueRef::I128(v) => {
+            let rendered = v.to_string();
+            if v.unsigned_abs().to_string().len() > 38 {
+                return Err(Error::conversion(format!(
+                    "i128 value {rendered} exceeds Trino DECIMAL(38) precision"
+                )));
+            }
+            format!("DECIMAL '{rendered}'")
+        }
         ValueRef::U8(v) => v.to_string(),
         ValueRef::U16(v) => v.to_string(),
         ValueRef::U32(v) => format!("BIGINT '{v}'"),
         ValueRef::U64(v) => format!("DECIMAL '{v}'"),
-        ValueRef::U128(v) => format!("DECIMAL '{v}'"),
+        ValueRef::U128(v) => {
+            let rendered = v.to_string();
+            if rendered.len() > 38 {
+                return Err(Error::conversion(format!(
+                    "u128 value {rendered} exceeds Trino DECIMAL(38) precision"
+                )));
+            }
+            format!("DECIMAL '{rendered}'")
+        }
         ValueRef::F32(v) => {
             if v.is_nan() {
                 "CAST(nan() AS REAL)".to_string()
@@ -352,25 +375,26 @@ pub(crate) fn format_sql_literal(value: &ValueRef<'_>) -> String {
             let formatted: Vec<String> = items
                 .iter()
                 .map(|item| format_sql_literal(&item.as_ref()))
-                .collect();
+                .collect::<Result<_>>()?;
             format!("ARRAY[{}]", formatted.join(", "))
         }
         ValueRef::Map(entries) => {
             let keys: Vec<String> = entries
                 .keys()
                 .map(|k| format_sql_literal(&k.as_ref()))
-                .collect();
+                .collect::<Result<_>>()?;
             let vals: Vec<String> = entries
                 .values()
                 .map(|v| format_sql_literal(&v.as_ref()))
-                .collect();
+                .collect::<Result<_>>()?;
             format!(
                 "MAP(ARRAY[{}], ARRAY[{}])",
                 keys.join(", "),
                 vals.join(", ")
             )
         }
-    }
+    };
+    Ok(literal)
 }
 
 fn hex_nibble(nibble: u8) -> char {
@@ -415,8 +439,17 @@ mod tests {
             ("uuid", ColumnKind::Uuid, DataType::Uuid),
             ("json", ColumnKind::Json, DataType::Str),
             ("array(varchar)", ColumnKind::Array, DataType::Array),
+            (
+                "array(timestamp(3) with time zone)",
+                ColumnKind::Array,
+                DataType::Array,
+            ),
             ("map(varchar, integer)", ColumnKind::Map, DataType::Map),
-            ("row(a integer, b varchar)", ColumnKind::Map, DataType::Map),
+            (
+                "row(ts timestamp with time zone)",
+                ColumnKind::Map,
+                DataType::Map,
+            ),
             ("ipaddress", ColumnKind::Text, DataType::Str),
         ];
 
@@ -573,90 +606,93 @@ mod tests {
     }
 
     #[test]
-    fn test_format_sql_literal_all_variants() {
+    fn test_format_sql_literal_all_variants() -> Result<()> {
         let mut map = IndexMap::new();
         map.insert(Value::String("k".to_string()), Value::I32(1));
         let arr = [Value::I32(1), Value::String("o'brien".to_string())];
 
-        assert_eq!(format_sql_literal(&ValueRef::Null), "NULL");
-        assert_eq!(format_sql_literal(&ValueRef::Bool(true)), "TRUE");
-        assert_eq!(format_sql_literal(&ValueRef::Bool(false)), "FALSE");
-        assert_eq!(format_sql_literal(&ValueRef::I8(-1)), "TINYINT '-1'");
-        assert_eq!(format_sql_literal(&ValueRef::I16(-2)), "SMALLINT '-2'");
-        assert_eq!(format_sql_literal(&ValueRef::I32(3)), "3");
-        assert_eq!(format_sql_literal(&ValueRef::I64(4)), "BIGINT '4'");
-        assert_eq!(format_sql_literal(&ValueRef::I128(5)), "DECIMAL '5'");
-        assert_eq!(format_sql_literal(&ValueRef::U8(1)), "1");
-        assert_eq!(format_sql_literal(&ValueRef::U16(2)), "2");
-        assert_eq!(format_sql_literal(&ValueRef::U32(3)), "BIGINT '3'");
-        assert_eq!(format_sql_literal(&ValueRef::U64(4)), "DECIMAL '4'");
-        assert_eq!(format_sql_literal(&ValueRef::U128(5)), "DECIMAL '5'");
-        assert_eq!(format_sql_literal(&ValueRef::F32(1.5)), "REAL '1.5'");
+        assert_eq!(format_sql_literal(&ValueRef::Null)?, "NULL");
+        assert_eq!(format_sql_literal(&ValueRef::Bool(true))?, "TRUE");
+        assert_eq!(format_sql_literal(&ValueRef::Bool(false))?, "FALSE");
+        assert_eq!(format_sql_literal(&ValueRef::I8(-1))?, "TINYINT '-1'");
+        assert_eq!(format_sql_literal(&ValueRef::I16(-2))?, "SMALLINT '-2'");
+        assert_eq!(format_sql_literal(&ValueRef::I32(3))?, "3");
+        assert_eq!(format_sql_literal(&ValueRef::I64(4))?, "BIGINT '4'");
+        assert_eq!(format_sql_literal(&ValueRef::I128(5))?, "DECIMAL '5'");
+        assert_eq!(format_sql_literal(&ValueRef::U8(1))?, "1");
+        assert_eq!(format_sql_literal(&ValueRef::U16(2))?, "2");
+        assert_eq!(format_sql_literal(&ValueRef::U32(3))?, "BIGINT '3'");
+        assert_eq!(format_sql_literal(&ValueRef::U64(4))?, "DECIMAL '4'");
+        assert_eq!(format_sql_literal(&ValueRef::U128(5))?, "DECIMAL '5'");
+        assert!(format_sql_literal(&ValueRef::I128(i128::MAX)).is_err());
+        assert!(format_sql_literal(&ValueRef::U128(u128::MAX)).is_err());
+        assert_eq!(format_sql_literal(&ValueRef::F32(1.5))?, "REAL '1.5'");
         assert_eq!(
-            format_sql_literal(&ValueRef::F32(f32::NAN)),
+            format_sql_literal(&ValueRef::F32(f32::NAN))?,
             "CAST(nan() AS REAL)"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::F32(f32::INFINITY)),
+            format_sql_literal(&ValueRef::F32(f32::INFINITY))?,
             "CAST(infinity() AS REAL)"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::F32(f32::NEG_INFINITY)),
+            format_sql_literal(&ValueRef::F32(f32::NEG_INFINITY))?,
             "CAST(-infinity() AS REAL)"
         );
-        assert_eq!(format_sql_literal(&ValueRef::F64(2.5)), "DOUBLE '2.5'");
-        assert_eq!(format_sql_literal(&ValueRef::F64(f64::NAN)), "nan()");
+        assert_eq!(format_sql_literal(&ValueRef::F64(2.5))?, "DOUBLE '2.5'");
+        assert_eq!(format_sql_literal(&ValueRef::F64(f64::NAN))?, "nan()");
         assert_eq!(
-            format_sql_literal(&ValueRef::F64(f64::INFINITY)),
+            format_sql_literal(&ValueRef::F64(f64::INFINITY))?,
             "infinity()"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::F64(f64::NEG_INFINITY)),
+            format_sql_literal(&ValueRef::F64(f64::NEG_INFINITY))?,
             "-infinity()"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Decimal(Decimal::new(123, 2))),
+            format_sql_literal(&ValueRef::Decimal(Decimal::new(123, 2)))?,
             "DECIMAL '1.23'"
         );
-        assert_eq!(format_sql_literal(&ValueRef::Str("a'b")), "'a''b'");
+        assert_eq!(format_sql_literal(&ValueRef::Str("a'b"))?, "'a''b'");
         assert_eq!(
-            format_sql_literal(&ValueRef::Json("{\"a\":1}")),
+            format_sql_literal(&ValueRef::Json("{\"a\":1}"))?,
             "JSON '{\"a\":1}'"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Bytes(&[0xde, 0xad, 0x09])),
+            format_sql_literal(&ValueRef::Bytes(&[0xde, 0xad, 0x09]))?,
             "X'dead09'"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Date(Date::constant(2026, 1, 2))),
+            format_sql_literal(&ValueRef::Date(Date::constant(2026, 1, 2)))?,
             "DATE '2026-01-02'"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Time(Time::constant(1, 2, 3, 0))),
+            format_sql_literal(&ValueRef::Time(Time::constant(1, 2, 3, 0)))?,
             "TIME '01:02:03'"
         );
         assert_eq!(
             format_sql_literal(&ValueRef::DateTime(DateTime::constant(
                 2026, 1, 2, 3, 4, 5, 0
-            ))),
+            )))?,
             "TIMESTAMP '2026-01-02 03:04:05'"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Timestamp(jiff::Timestamp::UNIX_EPOCH)),
+            format_sql_literal(&ValueRef::Timestamp(jiff::Timestamp::UNIX_EPOCH))?,
             "from_iso8601_timestamp('1970-01-01T00:00:00Z')"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Uuid(Uuid::nil())),
+            format_sql_literal(&ValueRef::Uuid(Uuid::nil()))?,
             "UUID '00000000-0000-0000-0000-000000000000'"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Array(&arr)),
+            format_sql_literal(&ValueRef::Array(&arr))?,
             "ARRAY[1, 'o''brien']"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Map(&map)),
+            format_sql_literal(&ValueRef::Map(&map))?,
             "MAP(ARRAY['k'], ARRAY[1])"
         );
+        Ok(())
     }
 
     #[test]

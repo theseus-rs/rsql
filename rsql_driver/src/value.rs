@@ -1,3 +1,4 @@
+use crate::error::{Error, Result as DriverResult};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use indexmap::IndexMap;
@@ -8,8 +9,6 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use uuid::Uuid;
 
-#[cfg(feature = "format")]
-use crate::error::{Error, Result as DriverResult};
 #[cfg(feature = "format")]
 use icu::calendar::Date as IcuDate;
 #[cfg(feature = "format")]
@@ -1316,6 +1315,33 @@ impl<'a> From<ValueRef<'a>> for Value {
     }
 }
 
+/// Converts a [`jiff::Timestamp`] into non-negative `(seconds, subsec_nanos)` pairs suitable for
+/// `chrono::DateTime::from_timestamp` and similar UTC epoch APIs.
+///
+/// Handles pre-1970 timestamps where [`jiff::Timestamp::subsec_nanosecond`] is negative by
+/// borrowing one second (`secs - 1`) and normalizing nanoseconds into `0..1_000_000_000`.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::ConversionError`](crate::ErrorKind::ConversionError) if `seconds` would
+/// underflow `i64::MIN` or if the normalized nanosecond component is out of range.
+pub fn timestamp_to_utc_secs_and_nanos(ts: Timestamp) -> DriverResult<(i64, u32)> {
+    let subsec = ts.subsec_nanosecond();
+    if subsec < 0 {
+        let secs = ts
+            .as_second()
+            .checked_sub(1)
+            .ok_or_else(|| Error::conversion(format!("timestamp out of range: {ts}")))?;
+        let nanos = u32::try_from(1_000_000_000i32 + subsec)
+            .map_err(|error| Error::conversion(format!("invalid timestamp nanos: {error}")))?;
+        Ok((secs, nanos))
+    } else {
+        let nanos = u32::try_from(subsec)
+            .map_err(|error| Error::conversion(format!("invalid timestamp nanos: {error}")))?;
+        Ok((ts.as_second(), nanos))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,6 +1391,33 @@ mod tests {
         let vref = orig.as_ref();
         assert_eq!(vref.as_str(), Some("zero-copy"));
         assert_eq!(vref.to_owned(), orig);
+    }
+
+    #[test]
+    fn test_timestamp_to_utc_secs_and_nanos() -> Result<()> {
+        let cases = [
+            ("1969-12-31T23:59:59.500Z", -1i64, 500_000_000u32),
+            ("1969-12-31T23:59:59.999999999Z", -1i64, 999_999_999u32),
+            ("1969-12-31T23:59:59Z", -1i64, 0u32),
+            ("1960-01-01T00:00:00.001Z", -315_619_200i64, 1_000_000u32),
+            ("1970-01-01T00:00:00Z", 0i64, 0u32),
+            ("1970-01-01T00:00:00.500Z", 0i64, 500_000_000u32),
+            (
+                "2025-03-15T09:08:07.123456789Z",
+                1_742_029_687i64,
+                123_456_789u32,
+            ),
+        ];
+        for (iso, expected_secs, expected_nanos) in cases {
+            let ts = Timestamp::from_str(iso)?;
+            let (secs, nanos) = timestamp_to_utc_secs_and_nanos(ts)?;
+            assert_eq!(
+                (secs, nanos),
+                (expected_secs, expected_nanos),
+                "mismatch for {iso}"
+            );
+        }
+        Ok(())
     }
 
     #[cfg(feature = "format")]

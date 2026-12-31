@@ -21,25 +21,25 @@ rsql_driver = { path = "../rsql_driver", version = "0.21.0", features = ["full"]
 rsql_driver_arrow = { path = "../drivers/arrow", optional = true, version = "0.21.0" }
 rsql_driver_athena = { path = "../drivers/athena", optional = true, version = "0.21.0" }
 rsql_driver_avro = { path = "../drivers/avro", optional = true, version = "0.21.0" }
-rsql_driver_bigquery = { path = "../drivers/bigquery", optional = true, version = "0.21.0" }
+rsql_driver_bigquery = { path = "../drivers/bigquery", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_brotli = { path = "../drivers/brotli", optional = true, version = "0.21.0" }
 rsql_driver_bzip2 = { path = "../drivers/bzip2", optional = true, version = "0.21.0" }
 rsql_driver_cassandra = { path = "../drivers/cassandra", default-features = false, optional = true, version = "0.21.0" }
-rsql_driver_clickhouse = { path = "../drivers/clickhouse", optional = true, version = "0.21.0" }
+rsql_driver_clickhouse = { path = "../drivers/clickhouse", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_cockroachdb = { path = "../drivers/cockroachdb", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_cratedb = { path = "../drivers/cratedb", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_csv = { path = "../drivers/csv", optional = true, version = "0.21.0" }
-rsql_driver_databricks = { path = "../drivers/databricks", optional = true, version = "0.21.0" }
+rsql_driver_databricks = { path = "../drivers/databricks", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_delimited = { path = "../drivers/delimited", optional = true, version = "0.21.0" }
 rsql_driver_duckdb = { path = "../drivers/duckdb", optional = true, version = "0.21.0" }
 rsql_driver_dynamodb = { path = "../drivers/dynamodb", optional = true, version = "0.21.0" }
 rsql_driver_excel = { path = "../drivers/excel", optional = true, version = "0.21.0" }
 rsql_driver_file = { path = "../drivers/file", optional = true, version = "0.21.0" }
-rsql_driver_flightsql = { path = "../drivers/flightsql", optional = true, version = "0.21.0" }
+rsql_driver_flightsql = { path = "../drivers/flightsql", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_fwf = { path = "../drivers/fwf", optional = true, version = "0.21.0" }
 rsql_driver_gzip = { path = "../drivers/gzip", optional = true, version = "0.21.0" }
 rsql_driver_h2 = { path = "../drivers/h2", default-features = false, optional = true, version = "0.21.0" }
-rsql_driver_http = { path = "../drivers/http", optional = true, version = "0.21.0" }
+rsql_driver_http = { path = "../drivers/http", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_https = { path = "../drivers/https", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_jdbc = { path = "../drivers/jdbc", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_json = { path = "../drivers/json", optional = true, version = "0.21.0" }
@@ -56,10 +56,10 @@ rsql_driver_redshift = { path = "../drivers/redshift", default-features = false,
 rsql_driver_rusqlite = { path = "../drivers/rusqlite", optional = true, version = "0.21.0" }
 rsql_driver_s3 = { path = "../drivers/s3", optional = true, version = "0.21.0" }
 rsql_driver_scylladb = { path = "../drivers/scylladb", default-features = false, optional = true, version = "0.21.0" }
-rsql_driver_snowflake = { path = "../drivers/snowflake", optional = true, version = "0.21.0" }
+rsql_driver_snowflake = { path = "../drivers/snowflake", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_sqlite = { path = "../drivers/sqlite", default-features = false, optional = true, version = "0.21.0" }
-rsql_driver_sqlserver = { path = "../drivers/sqlserver", optional = true, version = "0.21.0" }
-rsql_driver_trino = { path = "../drivers/trino", optional = true, version = "0.21.0" }
+rsql_driver_sqlserver = { path = "../drivers/sqlserver", default-features = false, optional = true, version = "0.21.0" }
+rsql_driver_trino = { path = "../drivers/trino", default-features = false, optional = true, version = "0.21.0" }
 rsql_driver_tsv = { path = "../drivers/tsv", optional = true, version = "0.21.0" }
 rsql_driver_xml = { path = "../drivers/xml", optional = true, version = "0.21.0" }
 rsql_driver_xz = { path = "../drivers/xz", optional = true, version = "0.21.0" }
@@ -136,54 +136,10 @@ all = [
     "driver-yaml",
     "driver-zstd",
 ]
-all-wasm = [
-    "driver-arrow",
-    # "driver-athena",
-    "driver-avro",
-    # "driver-bigquery",
-    "driver-brotli",
-    "driver-bzip2",
-    # "driver-cassandra",
-    # "driver-cockroachdb",
-    # "driver-cratedb",
-    "driver-csv",
-    # "driver-databricks",
-    "driver-delimited",
-    # "driver-duckdb",
-    # "driver-dynamodb",
-    "driver-excel",
-    "driver-file",
-    #"driver-flightsql",
-    "driver-fwf",
-    "driver-gzip",
-    "driver-h2",
-    # "driver-http",
-    # "driver-https",
-    "driver-jdbc",
-    "driver-json",
-    "driver-jsonl",
-    "driver-lz4",
-    # "driver-mariadb",
-    # "driver-mysql",
-    "driver-ods",
-    "driver-orc",
-    "driver-parquet",
-    # "driver-postgres",
-    # "driver-postgresql",
-    # "driver-redshift",
-    # "driver-rusqlite",
-    # "driver-s3",
-    # "driver-scylladb",
-    # "driver-snowflake",
-    # "driver-sqlite",
-    # "driver-sqlserver",
-    # "driver-trino",
-    "driver-tsv",
-    "driver-xml",
-    "driver-xz",
-    "driver-yaml",
-    "driver-zstd",
-]
+# Drivers requiring native C libraries (lz4-sys, liblzma-sys, zstd-sys, bzip2-sys),
+# local filesystem/tempfile access, Polars/Mio native networking, or JVM execution are
+# excluded so `wasm32-unknown-unknown` builds cleanly.
+all-wasm = []
 default = []
 driver-arrow = ["dep:rsql_driver_arrow"]
 driver-athena = ["dep:rsql_driver_athena"]
@@ -233,50 +189,74 @@ driver-xz = ["dep:rsql_driver_xz"]
 driver-yaml = ["dep:rsql_driver_yaml"]
 driver-zstd = ["dep:rsql_driver_zstd"]
 tls-native-tls = [
+    "rsql_driver_bigquery?/tls-native-tls",
     "rsql_driver_cassandra?/tls-native-tls",
+    "rsql_driver_clickhouse?/tls-native-tls",
     "rsql_driver_cockroachdb?/tls-native-tls",
     "rsql_driver_cratedb?/tls-native-tls",
+    "rsql_driver_databricks?/tls-native-tls",
+    "rsql_driver_flightsql?/tls-native-tls",
     "rsql_driver_h2?/tls-native-tls",
-    "rsql_driver_jdbc?/tls-native-tls",
+    "rsql_driver_http?/tls-native-tls",
     "rsql_driver_https?/tls-native-tls",
+    "rsql_driver_jdbc?/tls-native-tls",
     "rsql_driver_mariadb?/tls-native-tls",
     "rsql_driver_mysql?/tls-native-tls",
     "rsql_driver_postgres?/tls-native-tls",
     "rsql_driver_postgresql?/tls-native-tls",
     "rsql_driver_redshift?/tls-native-tls",
     "rsql_driver_scylladb?/tls-native-tls",
+    "rsql_driver_snowflake?/tls-native-tls",
     "rsql_driver_sqlite?/tls-native-tls",
+    "rsql_driver_sqlserver?/tls-native-tls",
+    "rsql_driver_trino?/tls-native-tls",
 ]
 tls-rustls = ["tls-rustls-ring"]
 tls-rustls-aws-lc-rs = [
+    "rsql_driver_bigquery?/tls-rustls-aws-lc-rs",
     "rsql_driver_cassandra?/tls-rustls-aws-lc-rs",
+    "rsql_driver_clickhouse?/tls-rustls-aws-lc-rs",
     "rsql_driver_cockroachdb?/tls-rustls-aws-lc-rs",
     "rsql_driver_cratedb?/tls-rustls-aws-lc-rs",
+    "rsql_driver_databricks?/tls-rustls-aws-lc-rs",
+    "rsql_driver_flightsql?/tls-rustls-aws-lc-rs",
     "rsql_driver_h2?/tls-rustls-aws-lc-rs",
-    "rsql_driver_jdbc?/tls-rustls-aws-lc-rs",
+    "rsql_driver_http?/tls-rustls-aws-lc-rs",
     "rsql_driver_https?/tls-rustls-aws-lc-rs",
+    "rsql_driver_jdbc?/tls-rustls-aws-lc-rs",
     "rsql_driver_mariadb?/tls-rustls-aws-lc-rs",
     "rsql_driver_mysql?/tls-rustls-aws-lc-rs",
     "rsql_driver_postgres?/tls-rustls-aws-lc-rs",
     "rsql_driver_postgresql?/tls-rustls-aws-lc-rs",
     "rsql_driver_redshift?/tls-rustls-aws-lc-rs",
     "rsql_driver_scylladb?/tls-rustls-aws-lc-rs",
+    "rsql_driver_snowflake?/tls-rustls-aws-lc-rs",
     "rsql_driver_sqlite?/tls-rustls-aws-lc-rs",
+    "rsql_driver_sqlserver?/tls-rustls-aws-lc-rs",
+    "rsql_driver_trino?/tls-rustls-aws-lc-rs",
 ]
 tls-rustls-ring = [
+    "rsql_driver_bigquery?/tls-rustls-ring",
     "rsql_driver_cassandra?/tls-rustls-ring",
+    "rsql_driver_clickhouse?/tls-rustls-ring",
     "rsql_driver_cockroachdb?/tls-rustls-ring",
     "rsql_driver_cratedb?/tls-rustls-ring",
+    "rsql_driver_databricks?/tls-rustls-ring",
+    "rsql_driver_flightsql?/tls-rustls-ring",
     "rsql_driver_h2?/tls-rustls-ring",
-    "rsql_driver_jdbc?/tls-rustls-ring",
+    "rsql_driver_http?/tls-rustls-ring",
     "rsql_driver_https?/tls-rustls-ring",
+    "rsql_driver_jdbc?/tls-rustls-ring",
     "rsql_driver_mariadb?/tls-rustls-ring",
     "rsql_driver_mysql?/tls-rustls-ring",
     "rsql_driver_postgres?/tls-rustls-ring",
     "rsql_driver_postgresql?/tls-rustls-ring",
     "rsql_driver_redshift?/tls-rustls-ring",
     "rsql_driver_scylladb?/tls-rustls-ring",
+    "rsql_driver_snowflake?/tls-rustls-ring",
     "rsql_driver_sqlite?/tls-rustls-ring",
+    "rsql_driver_sqlserver?/tls-rustls-ring",
+    "rsql_driver_trino?/tls-rustls-ring",
 ]
 
 [package.metadata.docs.rs]

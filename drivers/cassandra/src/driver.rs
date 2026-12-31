@@ -1,6 +1,7 @@
 use file_type::FileType;
 use rsql_driver::{
-    Error, Metadata, Result, StatementMetadata, TypedConnection, TypedDriver, ValueRef,
+    Error, Metadata, Result, Statement, StatementMetadata, TypedConnection, TypedDriver, ValueRef,
+    redact_url,
 };
 use rsql_driver_scylladb::{Connection as ScyllaConnection, ScyllaQueryResult};
 use std::sync::Arc;
@@ -79,6 +80,55 @@ impl TypedConnection for Connection {
         self.inner.query_refs(sql, params).await
     }
 
+    async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
+    where
+        'c: 'p,
+    {
+        self.inner.prepare(sql).await
+    }
+
+    async fn execute_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<u64>
+    where
+        'c: 'p,
+    {
+        self.inner.execute_prepared_refs(stmt, params).await
+    }
+
+    async fn query_prepared_refs<'c, 'p>(
+        &'c mut self,
+        stmt: &'p Statement,
+        params: &'p [ValueRef<'p>],
+    ) -> Result<Self::QueryResult<'c>>
+    where
+        'c: 'p,
+    {
+        self.inner.query_prepared_refs(stmt, params).await
+    }
+
+    async fn is_healthy(&mut self) -> bool {
+        self.inner.is_healthy().await
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
+        self.inner.close()
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.inner.is_dirty()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.inner.mark_dirty();
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        self.inner.reset().await
+    }
+
     async fn metadata(&mut self) -> Result<Arc<Metadata>> {
         self.inner.metadata().await
     }
@@ -91,7 +141,7 @@ impl TypedConnection for Connection {
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
-            .field("url", &self.url)
+            .field("url", &redact_url(&self.url))
             .field("inner", &self.inner)
             .finish()
     }

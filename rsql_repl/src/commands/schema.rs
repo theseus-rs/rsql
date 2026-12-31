@@ -5,7 +5,7 @@ use rsql_drivers::{Catalog, Column, ForeignKey, Index, PrimaryKey, Schema, Table
 use rsql_formatters::Highlighter;
 use rust_i18n::t;
 use serde::Serialize;
-use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect};
+use sqlparser::dialect::{BigQueryDialect, ClickHouseDialect, Dialect, MsSqlDialect, MySqlDialect};
 
 /// Export the current schema (or a single table/view) as JSON or SQL DDL.
 #[derive(Debug, Default)]
@@ -150,6 +150,10 @@ pub(crate) fn is_json_format(format: &str) -> bool {
 /// `Send`-safe SQL dialect quoting and pagination style extracted from a [`Dialect`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DialectStyle {
+    /// `BigQuery` backtick quoting (escaping `` ` `` as `` \` ``) with `LIMIT`.
+    BigQuery,
+    /// `ClickHouse` double-quote quoting (escaping `\` and `"`) with `LIMIT`.
+    ClickHouse,
     /// `MySQL`/`MariaDB` backtick quoting with `LIMIT`.
     MySql,
     /// SQL Server bracket quoting with `TOP`.
@@ -162,10 +166,17 @@ impl DialectStyle {
     /// Extracts the [`DialectStyle`] from a `sqlparser` [`Dialect`].
     #[must_use]
     pub(crate) fn from_dialect(dialect: &dyn Dialect) -> Self {
-        if dialect.is::<MySqlDialect>() {
-            Self::MySql
+        if dialect.is::<BigQueryDialect>() {
+            Self::BigQuery
+        } else if dialect.is::<ClickHouseDialect>() {
+            Self::ClickHouse
         } else if dialect.is::<MsSqlDialect>() {
             Self::MsSql
+        } else if dialect.is::<MySqlDialect>()
+            || (dialect.is_delimited_identifier_start('`')
+                && !dialect.is_delimited_identifier_start('"'))
+        {
+            Self::MySql
         } else {
             Self::Standard
         }
@@ -175,9 +186,38 @@ impl DialectStyle {
     #[must_use]
     pub(crate) fn quote_identifier(self, identifier: &str) -> String {
         match self {
+            Self::BigQuery => format!("`{}`", identifier.replace('\\', "\\\\").replace('`', "\\`")),
+            Self::ClickHouse => {
+                format!(
+                    "\"{}\"",
+                    identifier.replace('\\', "\\\\").replace('"', "\\\"")
+                )
+            }
             Self::MySql => format!("`{}`", identifier.replace('`', "``")),
             Self::MsSql => format!("[{}]", identifier.replace(']', "]]")),
             Self::Standard => format!("\"{}\"", identifier.replace('"', "\"\"")),
+        }
+    }
+
+    /// Formats a table reference, qualifying it with `schema_name` when appropriate for the
+    /// dialect and schema (for example, non-default schemas or `BigQuery` datasets).
+    #[must_use]
+    pub(crate) fn qualify_table(self, schema_name: Option<&str>, table_name: &str) -> String {
+        let quoted_table = self.quote_identifier(table_name);
+        let Some(schema) = schema_name.filter(|s| !s.is_empty()) else {
+            return quoted_table;
+        };
+        let should_qualify = match self {
+            Self::BigQuery => true,
+            Self::ClickHouse | Self::MySql | Self::MsSql | Self::Standard => !matches!(
+                schema.to_ascii_lowercase().as_str(),
+                "default" | "main" | "public" | "dynamodb" | "polars"
+            ),
+        };
+        if should_qualify {
+            format!("{}.{quoted_table}", self.quote_identifier(schema))
+        } else {
+            quoted_table
         }
     }
 
@@ -286,10 +326,21 @@ pub(crate) fn render_ddl(dialect: &dyn Dialect, tables: &[&Table], views: &[&Vie
             })
             .collect::<Vec<_>>()
             .join(", ");
-        blocks.push(format!("-- VIEW {} ({cols})", view.name()));
+        let comment_body = sanitize_sql_line_comment(&format!("{} ({cols})", view.name()));
+        blocks.push(format!("-- VIEW {comment_body}"));
     }
 
     blocks.join("\n\n")
+}
+
+fn sanitize_sql_line_comment(input: &str) -> String {
+    input
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -380,18 +431,19 @@ impl ShellCommand for Command {
                     tables: tables.into_iter().map(TableExport::from).collect(),
                     views: views.into_iter().map(ViewExport::from).collect(),
                 };
-                let json = if configuration.results_format == "columnar" {
+                let json = if matches!(configuration.results_format.as_str(), "columnar" | "jsonl")
+                {
                     serde_json::to_string(&export)?
                 } else {
                     serde_json::to_string_pretty(&export)?
                 };
-                let highlighter = Highlighter::new(&formatter_options, "json");
+                let highlighter = Highlighter::for_output(&formatter_options, "json", output);
                 writeln!(output, "{}", highlighter.highlight(&json)?)?;
             }
             ExportMode::Ddl => {
                 let ddl = render_ddl(dialect.as_ref(), &tables, &views);
                 if !ddl.is_empty() {
-                    let highlighter = Highlighter::new(&formatter_options, "sql");
+                    let highlighter = Highlighter::for_output(&formatter_options, "sql", output);
                     writeln!(output, "{}", highlighter.highlight(&ddl)?)?;
                 }
             }
@@ -656,5 +708,27 @@ mod tests {
                     .is_err()
             );
         }
+
+        // BigQuery identifier quoting escapes backslashes and backticks with backslashes
+        let bq = DialectStyle::from_dialect(&BigQueryDialect {});
+        assert_eq!(bq.quote_identifier("a`b\\c"), "`a\\`b\\\\c`");
+        assert_eq!(
+            bq.qualify_table(Some("my_dataset"), "events"),
+            "`my_dataset`.`events`"
+        );
+
+        // Synthetic "polars" schema (used by Polars-backed file drivers) must not be qualified
+        assert_eq!(
+            DialectStyle::Standard.qualify_table(Some("polars"), "users"),
+            r#""users""#
+        );
+        assert_eq!(
+            DialectStyle::Standard.qualify_table(Some("POLARS"), "users"),
+            r#""users""#
+        );
+        assert_eq!(
+            DialectStyle::Standard.qualify_table(Some("analytics"), "users"),
+            r#""analytics"."users""#
+        );
     }
 }

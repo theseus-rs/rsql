@@ -16,9 +16,15 @@ workspace = true
 [dependencies]
 file_type = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
-rsql_driver_https = { path = "../https", version = "0.21.0" }
+rsql_driver_https = { path = "../https", version = "0.21.0", default-features = false }
 
 [dev-dependencies]
 rsql_driver_csv = { path = "../csv", version = "0.21.0" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 wiremock = { workspace = true }
+
+[features]
+default = ["tls-native-tls"]
+tls-native-tls = ["rsql_driver_https/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["rsql_driver_https/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["rsql_driver_https/tls-rustls-ring"]

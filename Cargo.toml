@@ -35,7 +35,10 @@ version = "0.21.0"
 ansi_colours = "1.2.3"
 arboard = "3.7.0"
 arrow-array = "60.3.0"
+arrow-cast = "60.3.0"
 arrow-flight = "60.3.0"
+arrow-ipc = "60.3.0"
+arrow-schema = "60.3.0"
 async-trait = "0.1.96"
 axoupdater = "0.10.3"
 aws-credential-types = { version = "1.4.0", features = ["hardcoded-credentials"] }
@@ -43,6 +46,8 @@ aws-config = { version = "1.15.1", features = ["behavior-version-latest"] }
 aws-sdk-athena = { version = "1.140.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-dynamodb = { version = "1.146.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1.168.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+aws-smithy-http-client = { version = "1.6.2", default-features = false, features = ["default-client", "rt-tokio", "rustls-aws-lc"] }
+aws-smithy-runtime-api = { version = "1.23.1", default-features = false, features = ["client", "http-1x"] }
 base64 = "0.23.1"
 bigdecimal = "0.4.11"
 # tokio-postgres supports bit-vec through 0.9.
@@ -62,7 +67,6 @@ crossterm = { version = "0.29.0", default-features = false, features = ["events"
 csv = "1.4.0"
 dark-light = "3.0.0"
 dirs = "7.0.0"
-dotenvy = "0.15.7"
 duckdb = "1.20001.0"
 env_logger = { version = "0.11.13", default-features = false }
 expectrl = "0.9.0"
@@ -83,12 +87,13 @@ jiff-icu = "1.0.1"
 jwt-simple = { version = "0.15.6", default-features = false }
 keyring = "4.2.0"
 keyring-core = "1.1.1"
+libc = "0.2.192"
 liblzma = { version = "0.4.9", features = ["static"] }
 lz4 = "1.28.1"
 native-tls = "0.2.18"
 orc-rust = { version = "0.9.0", default-features = false }
 os_info = "3.15.0"
-polars = { version = "0.55.2", default-features = false, features = ["dtype-categorical"] }
+polars = { version = "0.55.2", default-features = false, features = ["dtype-categorical", "dtype-u8", "dtype-u16"] }
 polars-sql = "0.55.2"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.19"
@@ -114,7 +119,7 @@ send_wrapper = "0.6.0"
 serde = "1.0.230"
 serde_json = "1.0.158"
 serde-saphyr = "3.2.0"
-scylla = { version = "1.10.0", default-features = false, features = ["bigdecimal-04", "chrono-04", "num-bigint-04", "rustls-023", "unstable-client-routes"] }
+scylla = { version = "1.10.0", default-features = false, features = ["bigdecimal-04", "chrono-04", "num-bigint-04", "unstable-client-routes"] }
 sha2 = "0.11.3"
 smallvec = "2.0.0"
 sqlx = "0.9.1"
@@ -148,6 +153,7 @@ url = "2.5.9"
 uuid = "1.30.1"
 winres = "0.1.12"
 wiremock = "0.6.5"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 zstd = "0.14.6"
 
 [workspace.lints.rust]

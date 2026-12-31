@@ -5,6 +5,7 @@ use rsql_driver::{
 };
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tiberius::{ColumnData, ColumnType, QueryItem, QueryStream, Row as TiberiusRow};
 use uuid::Uuid;
@@ -283,6 +284,16 @@ pub struct SqlServerQueryResult<'c> {
     stream: QueryStream<'c>,
     current: Option<SqlServerRow>,
     done: bool,
+    needs_cancel: Arc<AtomicBool>,
+    poisoned: Arc<AtomicBool>,
+}
+
+impl Drop for SqlServerQueryResult<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.needs_cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl std::fmt::Debug for SqlServerQueryResult<'_> {
@@ -299,6 +310,8 @@ impl<'c> SqlServerQueryResult<'c> {
         schema: Arc<ResultSchema>,
         col_kinds: Arc<[SqlServerColKind]>,
         stream: QueryStream<'c>,
+        needs_cancel: Arc<AtomicBool>,
+        poisoned: Arc<AtomicBool>,
     ) -> Self {
         Self {
             schema,
@@ -306,6 +319,8 @@ impl<'c> SqlServerQueryResult<'c> {
             stream,
             current: None,
             done: false,
+            needs_cancel,
+            poisoned,
         }
     }
 }
@@ -331,7 +346,10 @@ impl QueryResult for SqlServerQueryResult<'_> {
                 Some(Err(error)) => {
                     this.current = None;
                     this.done = true;
-                    return Poll::Ready(Err(crate::driver::map_tiberius_error(error)));
+                    if crate::driver::is_connection_poisoning_error(&error) {
+                        this.poisoned.store(true, Ordering::Release);
+                    }
+                    return Poll::Ready(Err(crate::driver::map_tiberius_error(&error)));
                 }
                 Some(Ok(QueryItem::Metadata(_))) => {}
                 Some(Ok(QueryItem::Row(row))) => {
@@ -413,9 +431,7 @@ fn decode_cell(row: &TiberiusRow, kind: SqlServerColKind, index: usize) -> Resul
         SqlServerColKind::DateTimeOffset => {
             let value: Option<chrono::DateTime<chrono::FixedOffset>> =
                 row.try_get(index).map_err(Error::decode_from)?;
-            value.map_or(Ok(ValueRef::Null), |dt| {
-                naive_datetime_to_value_ref(dt.naive_utc())
-            })
+            value.map_or(Ok(ValueRef::Null), fixed_offset_to_timestamp_ref)
         }
         SqlServerColKind::Xml
         | SqlServerColKind::IntVar
@@ -496,41 +512,53 @@ fn decode_column_data(row: &TiberiusRow, index: usize) -> Result<ValueRef<'_>> {
         ColumnData::DateTimeOffset(_) => {
             let value: Option<chrono::DateTime<chrono::FixedOffset>> =
                 row.try_get(index).map_err(Error::decode_from)?;
-            value.map_or(Ok(ValueRef::Null), |dt| {
-                naive_datetime_to_value_ref(dt.naive_utc())
-            })
+            value.map_or(Ok(ValueRef::Null), fixed_offset_to_timestamp_ref)
         }
     }
 }
 
 fn naive_date_to_value_ref<'a>(value: chrono::NaiveDate) -> Result<ValueRef<'a>> {
-    let year = i16::try_from(value.year())?;
-    let month = i8::try_from(value.month())?;
-    let day = i8::try_from(value.day())?;
-    Ok(ValueRef::Date(jiff::civil::date(year, month, day)))
+    let year = i16::try_from(value.year()).map_err(|error| Error::decode(error.to_string()))?;
+    let month = i8::try_from(value.month()).map_err(|error| Error::decode(error.to_string()))?;
+    let day = i8::try_from(value.day()).map_err(|error| Error::decode(error.to_string()))?;
+    let date = jiff::civil::Date::new(year, month, day)
+        .map_err(|error| Error::decode(error.to_string()))?;
+    Ok(ValueRef::Date(date))
 }
 
 fn naive_time_to_value_ref<'a>(value: chrono::NaiveTime) -> Result<ValueRef<'a>> {
-    let hour = i8::try_from(value.hour())?;
-    let minute = i8::try_from(value.minute())?;
-    let second = i8::try_from(value.second())?;
-    let nanosecond = i32::try_from(value.nanosecond())?;
-    Ok(ValueRef::Time(jiff::civil::time(
-        hour, minute, second, nanosecond,
-    )))
+    let hour = i8::try_from(value.hour()).map_err(|error| Error::decode(error.to_string()))?;
+    let minute = i8::try_from(value.minute()).map_err(|error| Error::decode(error.to_string()))?;
+    let second = i8::try_from(value.second()).map_err(|error| Error::decode(error.to_string()))?;
+    let nanosecond =
+        i32::try_from(value.nanosecond()).map_err(|error| Error::decode(error.to_string()))?;
+    let time = jiff::civil::Time::new(hour, minute, second, nanosecond)
+        .map_err(|error| Error::decode(error.to_string()))?;
+    Ok(ValueRef::Time(time))
 }
 
 fn naive_datetime_to_value_ref<'a>(value: chrono::NaiveDateTime) -> Result<ValueRef<'a>> {
-    let year = i16::try_from(value.year())?;
-    let month = i8::try_from(value.month())?;
-    let day = i8::try_from(value.day())?;
-    let hour = i8::try_from(value.hour())?;
-    let minute = i8::try_from(value.minute())?;
-    let second = i8::try_from(value.second())?;
-    let nanosecond = i32::try_from(value.nanosecond())?;
-    Ok(ValueRef::DateTime(jiff::civil::datetime(
-        year, month, day, hour, minute, second, nanosecond,
-    )))
+    let year = i16::try_from(value.year()).map_err(|error| Error::decode(error.to_string()))?;
+    let month = i8::try_from(value.month()).map_err(|error| Error::decode(error.to_string()))?;
+    let day = i8::try_from(value.day()).map_err(|error| Error::decode(error.to_string()))?;
+    let hour = i8::try_from(value.hour()).map_err(|error| Error::decode(error.to_string()))?;
+    let minute = i8::try_from(value.minute()).map_err(|error| Error::decode(error.to_string()))?;
+    let second = i8::try_from(value.second()).map_err(|error| Error::decode(error.to_string()))?;
+    let nanosecond =
+        i32::try_from(value.nanosecond()).map_err(|error| Error::decode(error.to_string()))?;
+    let datetime = jiff::civil::DateTime::new(year, month, day, hour, minute, second, nanosecond)
+        .map_err(|error| Error::decode(error.to_string()))?;
+    Ok(ValueRef::DateTime(datetime))
+}
+
+fn fixed_offset_to_timestamp_ref<'a>(
+    value: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<ValueRef<'a>> {
+    let secs = value.timestamp();
+    let nanos = i32::try_from(value.timestamp_subsec_nanos())
+        .map_err(|error| Error::decode(error.to_string()))?;
+    let ts = jiff::Timestamp::new(secs, nanos).map_err(|error| Error::decode(error.to_string()))?;
+    Ok(ValueRef::Timestamp(ts))
 }
 
 #[cfg(test)]
@@ -847,7 +875,7 @@ mod tests {
         assert!(matches!(row.get_ref(7)?, ValueRef::Date(_)));
         assert!(matches!(row.get_ref(8)?, ValueRef::Time(_)));
         assert!(matches!(row.get_ref(9)?, ValueRef::DateTime(_)));
-        assert!(matches!(row.get_ref(10)?, ValueRef::DateTime(_)));
+        assert!(matches!(row.get_ref(10)?, ValueRef::Timestamp(_)));
         for null_idx in 11..=17 {
             assert_eq!(row.get_ref(null_idx)?, ValueRef::Null);
         }
@@ -1005,7 +1033,7 @@ mod tests {
         ));
         assert!(matches!(
             decode_column_data(&tiberius_row, 5)?,
-            ValueRef::DateTime(_)
+            ValueRef::Timestamp(_)
         ));
         for null_idx in 6..=9 {
             assert_eq!(decode_column_data(&tiberius_row, null_idx)?, ValueRef::Null);
@@ -1015,22 +1043,56 @@ mod tests {
 
     #[test]
     fn test_naive_temporal_helpers() -> Result<()> {
-        let d = chrono::NaiveDate::from_ymd_opt(2025, 2, 10).unwrap();
-        let t = chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500).unwrap();
-        assert_eq!(
-            naive_date_to_value_ref(d)?,
-            ValueRef::Date(jiff::civil::date(2025, 2, 10))
-        );
-        assert_eq!(
-            naive_time_to_value_ref(t)?,
-            ValueRef::Time(jiff::civil::time(8, 15, 30, 500))
-        );
-        assert_eq!(
-            naive_datetime_to_value_ref(chrono::NaiveDateTime::new(d, t))?,
-            ValueRef::DateTime(jiff::civil::datetime(2025, 2, 10, 8, 15, 30, 500))
-        );
-        let invalid = chrono::NaiveDate::from_ymd_opt(40_000, 1, 1).unwrap();
-        assert!(naive_date_to_value_ref(invalid).is_err());
+        if let Some(d) = chrono::NaiveDate::from_ymd_opt(2025, 2, 10) {
+            assert_eq!(
+                naive_date_to_value_ref(d)?,
+                ValueRef::Date(jiff::civil::date(2025, 2, 10))
+            );
+        }
+        if let Some(t) = chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500) {
+            assert_eq!(
+                naive_time_to_value_ref(t)?,
+                ValueRef::Time(jiff::civil::time(8, 15, 30, 500))
+            );
+        }
+        if let (Some(d), Some(t)) = (
+            chrono::NaiveDate::from_ymd_opt(2025, 2, 10),
+            chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500),
+        ) {
+            assert_eq!(
+                naive_datetime_to_value_ref(chrono::NaiveDateTime::new(d, t))?,
+                ValueRef::DateTime(jiff::civil::datetime(2025, 2, 10, 8, 15, 30, 500))
+            );
+        }
+        if let Some(d) = chrono::NaiveDate::from_ymd_opt(40_000, 1, 1) {
+            assert!(naive_date_to_value_ref(d).is_err());
+        }
+        // Out-of-range jiff years that fit in i16 and leap-second nanoseconds must return Decode errors without panicking.
+        for bad_year in [10_000, -10_000] {
+            let d = chrono::NaiveDate::from_ymd_opt(bad_year, 1, 1).expect("valid chrono year");
+            assert!(matches!(
+                naive_date_to_value_ref(d).map_err(Error::into_kind),
+                Err(rsql_driver::ErrorKind::Decode(_))
+            ));
+            let t = chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("midnight");
+            assert!(matches!(
+                naive_datetime_to_value_ref(chrono::NaiveDateTime::new(d, t))
+                    .map_err(Error::into_kind),
+                Err(rsql_driver::ErrorKind::Decode(_))
+            ));
+        }
+        let leap_time =
+            chrono::NaiveTime::from_hms_nano_opt(23, 59, 59, 1_000_000_000).expect("leap second");
+        assert!(matches!(
+            naive_time_to_value_ref(leap_time).map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Decode(_))
+        ));
+        let valid_date = chrono::NaiveDate::from_ymd_opt(2025, 2, 10).expect("valid date");
+        assert!(matches!(
+            naive_datetime_to_value_ref(chrono::NaiveDateTime::new(valid_date, leap_time))
+                .map_err(Error::into_kind),
+            Err(rsql_driver::ErrorKind::Decode(_))
+        ));
         Ok(())
     }
 

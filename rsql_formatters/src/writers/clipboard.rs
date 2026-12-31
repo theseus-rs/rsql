@@ -9,16 +9,30 @@ use std::string::FromUtf8Error;
 pub struct ClipboardWriter {
     clipboard: Option<Clipboard>,
     buffer: Vec<u8>,
+    dirty: bool,
 }
 
 impl ClipboardWriter {
     /// Creates a new [`ClipboardWriter`] using the given `clipboard` handle and initial `buffer`.
     #[must_use]
     pub const fn new(clipboard: Clipboard, buffer: Vec<u8>) -> Self {
+        let dirty = !buffer.is_empty();
         Self {
             clipboard: Some(clipboard),
             buffer,
+            dirty,
         }
+    }
+
+    /// Creates a new [`ClipboardWriter`] by initializing the system clipboard, returning an error
+    /// if the clipboard is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system clipboard cannot be initialized.
+    pub fn try_new() -> Result<Self> {
+        let clipboard = Clipboard::new().map_err(io::Error::other)?;
+        Ok(Self::new(clipboard, Vec::new()))
     }
 
     /// Returns the buffered bytes as a slice.
@@ -42,6 +56,7 @@ impl Default for ClipboardWriter {
         Self {
             clipboard: Clipboard::new().ok(),
             buffer: Vec::new(),
+            dirty: false,
         }
     }
 }
@@ -64,19 +79,35 @@ impl Display for ClipboardWriter {
 
 impl Write for ClipboardWriter {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.buffer.write(buf)
+        let written = self.buffer.write(buf)?;
+        if written > 0 {
+            self.dirty = true;
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> Result<()> {
         self.buffer.flush()?;
-        let data = String::from_utf8(self.buffer.clone())
+        if !self.dirty {
+            return Ok(());
+        }
+        let data = std::str::from_utf8(&self.buffer)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         self.clipboard
             .as_mut()
             .ok_or_else(|| io::Error::other("Clipboard is unavailable"))?
             .set_text(data)
             .map_err(io::Error::other)?;
+        self.dirty = false;
         Ok(())
+    }
+}
+
+impl Drop for ClipboardWriter {
+    fn drop(&mut self) {
+        if self.dirty {
+            drop(self.flush());
+        }
     }
 }
 
@@ -91,6 +122,7 @@ mod tests {
         let mut writer = ClipboardWriter {
             clipboard: None,
             buffer: vec![0xff],
+            dirty: true,
         };
         assert!(writer.as_utf8().is_err());
         assert_eq!(format!("{writer:?}"), "ClipboardWriter: �");
@@ -103,6 +135,7 @@ mod tests {
         let mut writer = ClipboardWriter {
             clipboard: None,
             buffer: Vec::new(),
+            dirty: false,
         };
         writer.write_all(b"text").expect("write to buffer");
         assert_eq!(writer.as_utf8().as_deref().ok(), Some("text"));
@@ -110,6 +143,13 @@ mod tests {
             writer.flush().map_err(|error| error.kind()),
             Err(io::ErrorKind::Other)
         );
+
+        let mut clean_writer = ClipboardWriter {
+            clipboard: None,
+            buffer: b"stale".to_vec(),
+            dirty: false,
+        };
+        assert!(clean_writer.flush().is_ok());
 
         let default_writer = ClipboardWriter::default();
         assert_eq!(default_writer.as_slice(), b"");

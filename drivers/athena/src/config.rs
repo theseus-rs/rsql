@@ -2,7 +2,7 @@ use aws_config::Region;
 use aws_credential_types::Credentials;
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
-use url::Url;
+use url::{Host, Url};
 
 pub(crate) const DEFAULT_CATALOG: &str = "AwsDataCatalog";
 
@@ -18,6 +18,10 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "URL option parsing and ambient-credential validation stay cohesive in one constructor"
+    )]
     pub(crate) fn from_url(url: &str) -> Result<Self> {
         let parsed = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         if parsed.scheme() != "athena" {
@@ -56,6 +60,7 @@ impl Config {
         let mut output_location: Option<String> = None;
         let mut session_token: Option<String> = None;
         let mut http_scheme: Option<String> = None;
+        let mut use_ambient_credentials: Option<bool> = None;
 
         for (name, value) in parsed.query_pairs() {
             let value = value.into_owned();
@@ -68,6 +73,22 @@ impl Config {
                     set_non_empty_once(&mut output_location, value, "output_location")?;
                 }
                 "session_token" => set_non_empty_once(&mut session_token, value, "session_token")?,
+                "use_ambient_credentials" => {
+                    let parsed_flag = match value.to_ascii_lowercase().as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err(Error::invalid_url(format!(
+                                "invalid use_ambient_credentials value '{value}'; expected true or false"
+                            )));
+                        }
+                    };
+                    if use_ambient_credentials.replace(parsed_flag).is_some() {
+                        return Err(Error::invalid_url(
+                            "use_ambient_credentials may only be specified once".to_string(),
+                        ));
+                    }
+                }
                 "scheme" => {
                     if value != "http" && value != "https" {
                         return Err(Error::invalid_url(format!(
@@ -84,6 +105,13 @@ impl Config {
             }
         }
 
+        if session_token.is_some() && username.is_none() {
+            return Err(Error::invalid_url(
+                "Athena session_token requires explicit access_key_id and secret_access_key in URL"
+                    .to_string(),
+            ));
+        }
+
         let credentials = match (username, password) {
             (Some(access_key), Some(secret_key)) => Some(Credentials::from_keys(
                 access_key,
@@ -93,15 +121,43 @@ impl Config {
             _ => None,
         };
 
+        if let Some(region_str) = &region {
+            validate_aws_region(region_str)?;
+        }
+
+        if credentials.is_none() && use_ambient_credentials == Some(false) {
+            return Err(Error::invalid_url(
+                "Athena use_ambient_credentials=false requires explicit access_key_id and secret_access_key in URL",
+            ));
+        }
+
+        let use_ambient = use_ambient_credentials.unwrap_or(false);
         let endpoint_url = if let Some(scheme) = http_scheme {
             let host = parsed.host().ok_or_else(|| {
                 Error::invalid_url("Athena URL with scheme requires a host".to_string())
             })?;
+            if credentials.is_none() {
+                if scheme == "http" && !is_loopback_host(&host) {
+                    return Err(Error::invalid_url(
+                        "Refusing to send ambient AWS credentials over cleartext HTTP to a non-loopback Athena endpoint; provide explicit URL credentials or use scheme=https",
+                    ));
+                }
+                if !use_ambient && !is_trusted_aws_host(&host) {
+                    return Err(Error::invalid_url(
+                        "Refusing to send ambient AWS credentials to non-AWS Athena endpoint; provide explicit URL credentials or pass ?use_ambient_credentials=true",
+                    ));
+                }
+            }
             let port = parsed
                 .port()
                 .unwrap_or(if scheme == "http" { 80 } else { 443 });
             Some(format!("{scheme}://{host}:{port}"))
         } else if let Some(host) = parsed.host() {
+            if credentials.is_none() && !use_ambient && !is_trusted_aws_host(&host) {
+                return Err(Error::invalid_url(
+                    "Refusing to send ambient AWS credentials to non-AWS Athena endpoint; provide explicit URL credentials or pass ?use_ambient_credentials=true",
+                ));
+            }
             let port = parsed.port().unwrap_or(443);
             Some(format!("https://{host}:{port}"))
         } else {
@@ -120,6 +176,65 @@ impl Config {
     }
 }
 
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+        Host::Domain(domain) => {
+            if let Ok(ip) = domain.parse::<std::net::IpAddr>() {
+                return ip.is_loopback();
+            }
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            normalized == "localhost" || normalized.ends_with(".localhost")
+        }
+    }
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn validate_aws_region(region: &str) -> Result<()> {
+    if !is_valid_dns_label(region) {
+        return Err(Error::invalid_url(format!(
+            "Invalid Athena AWS region '{region}'; expected a single lowercase DNS label (1..=63 ASCII [a-z0-9-])"
+        )));
+    }
+    Ok(())
+}
+
+fn is_trusted_aws_host(host: &Host<&str>) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    if let Host::Domain(domain) = host {
+        let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+        let rest = normalized
+            .strip_suffix(".amazonaws.com")
+            .or_else(|| normalized.strip_suffix(".amazonaws.com.cn"))
+            .or_else(|| normalized.strip_suffix(".api.aws"));
+        if let Some(prefix) = rest {
+            let labels: Vec<&str> = prefix.split('.').collect();
+            return match labels.as_slice() {
+                ["athena" | "athena-fips", region] => is_valid_dns_label(region),
+                [vpce_prefix @ .., "athena", region, "vpce"]
+                    if !vpce_prefix.is_empty()
+                        && vpce_prefix.iter().all(|l| is_valid_dns_label(l)) =>
+                {
+                    is_valid_dns_label(region)
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
 fn set_once(target: &mut Option<String>, value: String, name: &str) -> Result<()> {
     if target.replace(value).is_some() {
         return Err(Error::invalid_url(format!(
@@ -206,10 +321,45 @@ mod tests {
             "athena://localhost?workgroup=",
             "athena://localhost?output_location=",
             "athena://localhost?session_token=",
+            "athena://localhost?session_token=orphan_tok",
             "athena://localhost?unknown=1",
             "athena:///%FF",
+            "athena://attacker.example.com?scheme=http&region=us-east-1",
+            "athena://attacker.example.com?scheme=http&region=us-east-1&use_ambient_credentials=true",
+            "athena://attacker.example.com?region=us-east-1",
+            "athena://evil.execute-api.us-east-1.amazonaws.com?region=us-east-1",
+            "athena://ec2-1-2-3-4.compute-1.amazonaws.com?region=us-east-1",
+            "athena:///db?region=us-east-1.attacker",
+            "athena:///db?region=-bad",
+            "athena://localhost?use_ambient_credentials=maybe",
+            "athena://localhost?use_ambient_credentials=true&use_ambient_credentials=false",
+            "athena:///analytics?region=us-east-1&use_ambient_credentials=false",
+            "athena:///analytics?region=us-east-1&use_ambient_credentials=0",
+            "athena://localhost:5000/analytics?region=us-east-1&scheme=http&use_ambient_credentials=false",
+            "athena://127.0.0.1:5000/analytics?region=us-east-1&scheme=http&use_ambient_credentials=0",
+            "athena://athena.us-east-1.amazonaws.com/analytics?use_ambient_credentials=false",
         ] {
             assert!(Config::from_url(url).is_err(), "expected error for {url}");
         }
+        assert!(
+            Config::from_url(
+                "athena://attacker.example.com?region=us-east-1&use_ambient_credentials=true"
+            )
+            .is_ok()
+        );
+        assert!(
+            Config::from_url(
+                "athena://ak:sk@127.0.0.1:5000/analytics?region=us-east-1&scheme=http&use_ambient_credentials=false"
+            )
+            .is_ok()
+        );
+        assert!(
+            Config::from_url(
+                "athena://ak:sk@athena.us-east-1.amazonaws.com/analytics?use_ambient_credentials=0"
+            )
+            .is_ok()
+        );
+        assert!(Config::from_url("athena://athena-fips.us-east-1.amazonaws.com").is_ok());
+        assert!(Config::from_url("athena://vpce-1234.athena.us-east-1.vpce.amazonaws.com").is_ok());
     }
 }

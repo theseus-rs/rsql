@@ -6,7 +6,7 @@ use rsql_driver::{
     BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
     StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver, TypedTransaction,
     Value, ValueRef, convert_to_numbered_placeholders, default_match_statement,
-    may_invalidate_schema, temporal,
+    may_invalidate_schema, percent_decode, redact_url, temporal,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
@@ -14,15 +14,17 @@ use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgConnectOptions, PgTypeInfo};
 use sqlx::{
     Arguments, AssertSqlSafe, Connection as SqlxConnection, Encode, Executor, PgConnection,
-    Postgres, Row as SqlxRow, SqlSafeStr, SqlStr, Type as SqlxType,
+    Postgres, Row as SqlxRow, SqlSafeStr, SqlStr, Statement as SqlxStatement, Type as SqlxType,
 };
-use std::collections::HashMap;
+use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::debug;
 use url::Url;
 
 const POSTGRESQL_EMBEDDED_VERSION: &str = "=18.6.1";
+static POSTGRESQL_SETUP_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Debug)]
 struct CachedPgStatement {
@@ -44,20 +46,31 @@ impl TypedDriver for Driver {
 
     async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
-        let password = parsed_url.password().map(ToString::to_string);
+        let password = parsed_url
+            .password()
+            .map(|pw| percent_decode(pw).into_owned());
         Connection::new(url, password).await
     }
 }
 
 rsql_driver::impl_dyn_driver!(Driver);
 
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     postgresql: Option<PostgreSQL>,
     inner: Option<PgConnection>,
     statement_cache: StatementCache<String, CachedPgStatement>,
     dirty: bool,
+    tx_desync: bool,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Driver-native `PostgreSQL` transaction wrapping `sqlx::Transaction<'c, sqlx::Postgres>`.
@@ -71,6 +84,7 @@ pub struct PostgreSqlTransaction<'c> {
     tx: Option<sqlx::Transaction<'c, Postgres>>,
     statement_cache: &'c mut StatementCache<String, CachedPgStatement>,
     dirty: &'c mut bool,
+    tx_desync: &'c mut bool,
     finished: bool,
 }
 
@@ -78,6 +92,9 @@ impl Drop for PostgreSqlTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            if self.tx.is_none() {
+                *self.tx_desync = true;
+            }
             self.statement_cache.clear();
         }
     }
@@ -217,14 +234,22 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
             .describe(sql_str.clone())
             .await
             .map_err(map_sqlx_error)?;
+        let has_params = desc.parameters().is_some_and(|p| match p {
+            sqlx::Either::Left(types) => !types.is_empty(),
+            sqlx::Either::Right(count) => count > 0,
+        });
         let (schema, decoders, has_extras) =
             build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
-        if invalidates {
+        if invalidates || has_params {
+            // `PgConnection::describe` caches an untyped (`&[]`) prepared statement in `sqlx`'s
+            // statement cache keyed only by SQL text; clear it when the statement has parameters
+            // so later `query_with` / `execute` calls prepare with real bound `PgTypeInfo` types.
             conn.clear_cached_statements()
                 .await
                 .map_err(map_sqlx_error)?;
-        } else {
+        }
+        if !invalidates && !has_params {
             self.statement_cache.insert(
                 rewritten.as_ref().to_string(),
                 CachedPgStatement {
@@ -319,23 +344,39 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
     }
 
     async fn commit(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
-        let mut tx = self.take_tx()?;
-        *self.dirty |= tx.clear_cached_statements().await.is_err();
-        let result = tx.commit().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_sqlx_error)
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.commit().await {
+            *self.dirty = true;
+            *self.tx_desync = true;
+            self.finished = true;
+            return Err(map_sqlx_error(error));
+        }
+        self.finished = true;
+        Ok(())
     }
 
     async fn rollback(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
-        let mut tx = self.take_tx()?;
-        *self.dirty |= tx.clear_cached_statements().await.is_err();
-        let result = tx.rollback().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_sqlx_error)
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.rollback().await {
+            *self.dirty = true;
+            *self.tx_desync = true;
+            self.finished = true;
+            return Err(map_sqlx_error(error));
+        }
+        self.finished = true;
+        Ok(())
     }
 }
 
@@ -348,19 +389,17 @@ async fn query_on_conn<'c>(
     cached: Option<(Arc<ResultSchema>, Arc<[PgColKind]>, bool)>,
     persistent: bool,
 ) -> Result<PostgreSqlQueryResult<'c>> {
-    let args = bind_pg_params(params)?;
+    let (args, param_types) = bind_pg_params_with_types(params)?;
     if !persistent {
         conn.clear_cached_statements()
             .await
             .map_err(map_sqlx_error)?;
     }
-    let mut stream = sqlx::query_with(sql.clone(), args)
-        .persistent(persistent)
-        .fetch(conn);
     if persistent
         && cached.as_ref().is_some_and(|c| !c.1.is_empty())
         && let Some((schema, decoders, has_extras)) = cached
     {
+        let stream = sqlx::query_with(sql, args).persistent(true).fetch(conn);
         return Ok(PostgreSqlQueryResult::new(
             schema,
             decoders,
@@ -369,6 +408,35 @@ async fn query_on_conn<'c>(
             Some(stream),
         ));
     }
+    // Prepare with the real bound parameter types before executing uncached persistent queries:
+    // - Parse/syntax/missing-table errors propagate immediately instead of being swallowed and
+    //   masked by `25P02` inside manual `BEGIN` transactions.
+    // - Typed parameter OIDs never poison `sqlx`'s cache or fail untyped expressions (`42P18`)
+    //   inside transactions.
+    // - 0-row SELECTs preserve full column metadata both inside and outside transactions, and the
+    //   subsequent `query_with` reuses the prepared statement from `sqlx`'s in-memory cache.
+    let prepared_meta = if cached.is_none() && persistent {
+        let stmt = conn
+            .prepare_with(sql.clone(), &param_types)
+            .await
+            .map_err(map_sqlx_error)?;
+        let expected_params = stmt.parameters().map_or(0, |p| match p {
+            sqlx::Either::Left(types) => types.len(),
+            sqlx::Either::Right(count) => count,
+        });
+        if expected_params == params.len() {
+            Some(build_schema_and_decoders(stmt.columns(), None))
+        } else {
+            drop(conn.clear_cached_statements().await);
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut stream = sqlx::query_with(sql.clone(), args)
+        .persistent(persistent)
+        .fetch(conn);
     let first_row = stream.try_next().await.map_err(map_sqlx_error)?;
 
     if let Some(row) = first_row {
@@ -395,28 +463,511 @@ async fn query_on_conn<'c>(
             Some(stream),
         ))
     } else {
-        let (schema, decoders, has_extras) =
-            cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([]), false));
+        let (schema, decoders, has_extras) = cached
+            .or(prepared_meta)
+            .unwrap_or_else(|| (ResultSchema::empty(), Arc::from([]), false));
+        if persistent
+            && !decoders.is_empty()
+            && let Some(key) = cache_key
+        {
+            cache.insert(
+                key.to_string(),
+                CachedPgStatement {
+                    sql,
+                    schema: Arc::clone(&schema),
+                    decoders: Arc::clone(&decoders),
+                    has_extras,
+                },
+            );
+        }
         Ok(PostgreSqlQueryResult::new(
             schema, decoders, has_extras, None, None,
         ))
     }
 }
 
-fn embedded_settings(
-    url: &str,
-    parameters: &HashMap<String, String>,
-    password: Option<String>,
-) -> Result<Settings> {
-    let mut settings = Settings::from_url(url).map_err(Error::io_from)?;
-    if !parameters.contains_key("version") {
-        settings.version =
-            VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION).map_err(Error::io_from)?;
+fn hex_nibble(nibble: u8) -> char {
+    if nibble < 10 {
+        char::from(b'0' + nibble)
+    } else {
+        char::from(b'A' + (nibble - 10))
     }
-    if let Some(password) = password {
-        settings.password = password;
+}
+
+fn percent_encode_non_alphanumeric(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(hex_nibble(byte >> 4));
+            out.push(hex_nibble(byte & 0x0f));
+        }
     }
+    out
+}
+
+fn escape_percent_for_url_userinfo(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains('%') {
+        std::borrow::Cow::Owned(value.replace('%', "%25"))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// Redacts any occurrence of the raw connection `url` from an error message produced by
+/// `postgresql_embedded`.
+#[must_use]
+pub fn sanitize_embedded_error(raw_url: &str, error: &impl fmt::Display) -> String {
+    sanitize_embedded_error_with_secrets(raw_url, None, None, error)
+}
+
+/// Redacts occurrences of raw/derived URLs and embedded credentials (both raw and percent-encoded)
+/// from an error message produced during embedded `PostgreSQL` startup, bootstrap, or connect.
+#[must_use]
+pub fn sanitize_embedded_error_with_secrets(
+    raw_url: &str,
+    database_url: Option<&str>,
+    password: Option<&str>,
+    error: &impl fmt::Display,
+) -> String {
+    let mut msg = error.to_string();
+    if !raw_url.is_empty() && msg.contains(raw_url) {
+        msg = msg.replace(raw_url, &redact_url(raw_url));
+    }
+    if let Some(db_url) = database_url
+        && !db_url.is_empty()
+    {
+        if msg.contains(db_url) {
+            msg = msg.replace(db_url, &redact_url(db_url));
+        }
+        if let Ok(parsed) = Url::parse(db_url)
+            && let Some(encoded_pw) = parsed.password()
+            && !encoded_pw.is_empty()
+            && msg.contains(encoded_pw)
+        {
+            msg = msg.replace(encoded_pw, "***");
+        }
+    }
+    if let Some(pw) = password
+        && !pw.is_empty()
+    {
+        // Redact longest percent-encoded forms before shorter/raw forms so a shorter prefix
+        // (e.g. `100%`) cannot partially match a longer encoded form (`100%25`) and leave `25`.
+        let non_alnum_encoded = percent_encode_non_alphanumeric(pw);
+        if !non_alnum_encoded.is_empty() && msg.contains(&non_alnum_encoded) {
+            msg = msg.replace(&non_alnum_encoded, "***");
+        }
+        if let Ok(mut tmp) = Url::parse("postgresql://postgres@localhost/postgres") {
+            let escaped_pw = escape_percent_for_url_userinfo(pw);
+            if tmp.set_password(Some(escaped_pw.as_ref())).is_ok()
+                && let Some(encoded_pw) = tmp.password()
+                && !encoded_pw.is_empty()
+                && msg.contains(encoded_pw)
+            {
+                msg = msg.replace(encoded_pw, "***");
+            }
+            if tmp.set_password(Some(pw)).is_ok()
+                && let Some(encoded_pw) = tmp.password()
+                && !encoded_pw.is_empty()
+                && msg.contains(encoded_pw)
+            {
+                msg = msg.replace(encoded_pw, "***");
+            }
+        }
+        if msg.contains(pw) {
+            msg = msg.replace(pw, "***");
+        }
+    }
+    msg
+}
+
+/// Stops an embedded `PostgreSQL` instance asynchronously and drops its handle on a blocking
+/// thread so `PostgreSQL::drop` never blocks a Tokio async worker thread.
+pub async fn stop_and_drop_embedded(postgresql: PostgreSQL) {
+    drop(postgresql.stop().await);
+    drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+}
+
+/// Builds safe [`postgresql_embedded::Settings`] from an allowlist of URL parameters.
+///
+/// Rejects dangerous embedded parameters (`releases_url`, `installation_dir`,
+/// `trust_installation_dir`, `data_dir`, `password_file`, `socket_dir`, `configuration.*`,
+/// `temporary`, etc.) that could cause RCE, SSRF, or arbitrary file deletion.
+///
+/// # Errors
+/// Returns [`rsql_driver::ErrorKind::InvalidUrl`] if any unsupported or invalid parameter is
+/// provided.
+pub fn build_embedded_settings(parsed_url: &Url, password: Option<String>) -> Result<Settings> {
+    let default_version = VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION)
+        .map_err(|error| Error::io(error.to_string()))?;
+    let mut settings = Settings {
+        version: default_version,
+        ..Settings::default()
+    };
+
+    if !parsed_url.username().is_empty() {
+        settings.username = percent_decode(parsed_url.username()).into_owned();
+    }
+    if let Some(port) = parsed_url.port() {
+        settings.port = port;
+    }
+
+    let mut query_password: Option<String> = None;
+    for (key, value) in parsed_url.query_pairs() {
+        match key.as_ref() {
+            "embedded" => {}
+            "version" => {
+                settings.version = VersionReq::from_str(value.as_ref()).map_err(|error| {
+                    Error::invalid_url(format!(
+                        "Invalid embedded PostgreSQL version '{value}': {error}"
+                    ))
+                })?;
+            }
+            "port" => {
+                settings.port = value.parse::<u16>().map_err(|error| {
+                    Error::invalid_url(format!(
+                        "Invalid embedded PostgreSQL port '{value}': {error}"
+                    ))
+                })?;
+            }
+            "username" | "user" => {
+                if value.is_empty() {
+                    return Err(Error::invalid_url(
+                        "Embedded PostgreSQL username cannot be empty",
+                    ));
+                }
+                settings.username = value.into_owned();
+            }
+            "password" => {
+                query_password = Some(value.into_owned());
+            }
+            "timeout" => {
+                let secs = value.parse::<u64>().map_err(|error| {
+                    Error::invalid_url(format!(
+                        "Invalid embedded PostgreSQL timeout '{value}': {error}"
+                    ))
+                })?;
+                settings.timeout = Some(Duration::from_secs(secs));
+            }
+            other => {
+                return Err(Error::invalid_url(format!(
+                    "Unsupported embedded PostgreSQL parameter '{other}'"
+                )));
+            }
+        }
+    }
+
+    if let Some(pw) = password.or(query_password) {
+        settings.password = pw;
+    }
+    if settings.username.contains('\0') {
+        return Err(Error::invalid_url(
+            "Embedded PostgreSQL username cannot contain NUL bytes",
+        ));
+    }
+    if settings.password.contains('\0') {
+        return Err(Error::invalid_url(
+            "Embedded PostgreSQL password cannot contain NUL bytes",
+        ));
+    }
+
     Ok(settings)
+}
+
+/// Constructs a properly percent-encoded `PostgreSQL` bootstrap URL connecting as the default
+/// `postgres` superuser to the `postgres` maintenance database.
+///
+/// # Errors
+/// Returns an error if the embedded host/port/password cannot form a valid `PostgreSQL` URL.
+pub fn build_embedded_bootstrap_url(settings: &Settings) -> Result<String> {
+    let mut url = Url::parse(&format!(
+        "postgresql://postgres@{}:{}/postgres?sslmode=disable",
+        settings.host, settings.port
+    ))?;
+    let escaped_password = escape_percent_for_url_userinfo(&settings.password);
+    url.set_password(Some(escaped_password.as_ref()))
+        .map_err(|()| Error::invalid_url("Invalid embedded PostgreSQL password"))?;
+    Ok(url.into())
+}
+
+/// Constructs a properly percent-encoded PostgreSQL connection URL for an embedded server.
+///
+/// # Errors
+/// Returns an error if the embedded host/port/credentials cannot form a valid PostgreSQL URL.
+pub fn build_embedded_database_url(settings: &Settings, database_name: &str) -> Result<String> {
+    let mut url = Url::parse(&format!(
+        "postgresql://{}:{}/{database_name}",
+        settings.host, settings.port
+    ))?;
+    let escaped_username = escape_percent_for_url_userinfo(&settings.username);
+    let escaped_password = escape_percent_for_url_userinfo(&settings.password);
+    url.set_username(escaped_username.as_ref())
+        .map_err(|()| Error::invalid_url("Invalid embedded PostgreSQL username"))?;
+    url.set_password(Some(escaped_password.as_ref()))
+        .map_err(|()| Error::invalid_url("Invalid embedded PostgreSQL password"))?;
+    Ok(url.into())
+}
+
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
+fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[cfg(feature = "tls-rustls-aws-lc-rs")]
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            #[cfg(all(not(feature = "tls-rustls-aws-lc-rs"), feature = "tls-rustls-ring"))]
+            #[expect(
+                deprecated,
+                reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+            )]
+            let provider = rustls::crypto::ring::default_provider();
+            drop(provider.install_default());
+        }
+    });
+}
+
+fn canonicalize_pg_query_key(key: &str) -> Result<Option<String>> {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "sslmode" | "ssl-mode" | "ssl_mode" => Ok(Some("sslmode".to_string())),
+        "sslrootcert" | "ssl-root-cert" | "ssl_root_cert" | "ssl-ca" | "ssl_ca" | "sslca" => {
+            Ok(Some("sslrootcert".to_string()))
+        }
+        "sslcert" | "ssl-cert" | "ssl_cert" => Ok(Some("sslcert".to_string())),
+        "sslkey" | "ssl-key" | "ssl_key" => Ok(Some("sslkey".to_string())),
+        "statement-cache-capacity"
+        | "host"
+        | "hostaddr"
+        | "port"
+        | "dbname"
+        | "user"
+        | "password"
+        | "application_name"
+        | "options" => Ok(Some(lower)),
+        _ if lower.starts_with("options[") && lower.ends_with(']') => Ok(Some(key.to_string())),
+        _ if lower.contains("ssl") || lower.contains("tls") => Err(Error::invalid_url(format!(
+            "Unsupported PostgreSQL TLS parameter '{key}'; use sslmode, sslrootcert, sslcert, or sslkey"
+        ))),
+        _ => Ok(None),
+    }
+}
+
+fn canonicalize_pg_sslmode(value: &str) -> Result<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "disable" => Ok("disable"),
+        "prefer" => Ok("prefer"),
+        "require" => Ok("require"),
+        "verify-ca" | "verify_ca" => Ok("verify-ca"),
+        "verify-full" | "verify_full" => Ok("verify-full"),
+        "allow" => Err(Error::invalid_url(
+            "PostgreSQL sslmode=allow is not supported; use prefer, require, verify-ca, verify-full, or disable",
+        )),
+        _ => Err(Error::invalid_url(format!(
+            "Unsupported PostgreSQL sslmode '{value}'; expected disable, prefer, require, verify-ca, or verify-full"
+        ))),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sanitizes and validates all PostgreSQL TLS query parameters together"
+)]
+fn sanitize_sqlx_pg_url(raw_url: &str) -> Result<String> {
+    let mut parsed = Url::parse(raw_url)?;
+    if parsed.query().is_none() {
+        return Ok(raw_url.to_string());
+    }
+    let mut sslmode: Option<&'static str> = None;
+    let mut has_ssl_root_cert = false;
+    let mut has_ssl_cert = false;
+    let mut has_ssl_key = false;
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        let Some(canonical_key) = canonicalize_pg_query_key(k.as_ref())? else {
+            continue;
+        };
+        match canonical_key.as_str() {
+            "sslmode" => {
+                sslmode = Some(canonicalize_pg_sslmode(v.as_ref())?);
+            }
+            "sslrootcert" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url("PostgreSQL sslrootcert cannot be empty"));
+                }
+                has_ssl_root_cert = true;
+                kept.push((canonical_key, v.into_owned()));
+            }
+            "sslcert" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url("PostgreSQL sslcert cannot be empty"));
+                }
+                has_ssl_cert = true;
+                kept.push((canonical_key, v.into_owned()));
+            }
+            "sslkey" => {
+                if v.is_empty() {
+                    return Err(Error::invalid_url("PostgreSQL sslkey cannot be empty"));
+                }
+                has_ssl_key = true;
+                kept.push((canonical_key, v.into_owned()));
+            }
+            _ => kept.push((canonical_key, v.into_owned())),
+        }
+    }
+
+    if has_ssl_cert != has_ssl_key {
+        return Err(Error::invalid_url(
+            "PostgreSQL sslcert and sslkey must both be specified together",
+        ));
+    }
+    let has_ssl_client_files = has_ssl_cert || has_ssl_key;
+
+    if has_ssl_client_files {
+        match sslmode {
+            Some("disable") => {
+                return Err(Error::invalid_url(
+                    "PostgreSQL sslcert/sslkey cannot be combined with sslmode=disable",
+                ));
+            }
+            None | Some("prefer") => {
+                sslmode = Some("require");
+            }
+            Some(_) => {}
+        }
+    }
+
+    if has_ssl_root_cert {
+        match sslmode {
+            Some("disable") => {
+                return Err(Error::invalid_url(
+                    "PostgreSQL sslrootcert cannot be combined with sslmode=disable",
+                ));
+            }
+            None | Some("prefer" | "require") => {
+                sslmode = Some("verify-ca");
+            }
+            Some(_) => {}
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "tls-native-tls",
+        feature = "tls-rustls-aws-lc-rs",
+        feature = "tls-rustls-ring"
+    )))]
+    if has_ssl_root_cert
+        || has_ssl_client_files
+        || matches!(sslmode, Some("require" | "verify-ca" | "verify-full"))
+    {
+        return Err(Error::connection(
+            "TLS options were specified for this PostgreSQL connection, but rsql_driver_postgresql was built without a tls-* feature",
+        ));
+    }
+    #[cfg(any(
+        feature = "tls-native-tls",
+        feature = "tls-rustls-aws-lc-rs",
+        feature = "tls-rustls-ring"
+    ))]
+    let _ = has_ssl_client_files;
+
+    if let Some(mode) = sslmode {
+        kept.push(("sslmode".to_string(), mode.to_string()));
+    }
+
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut pairs = parsed.query_pairs_mut();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    Ok(parsed.into())
+}
+
+async fn bootstrap_embedded_database(settings: &Settings, raw_url: &str) -> Result<()> {
+    let bootstrap_url = build_embedded_bootstrap_url(settings)?;
+    let opts = PgConnectOptions::from_str(&bootstrap_url).map_err(|error| {
+        Error::connection(sanitize_embedded_error_with_secrets(
+            raw_url,
+            Some(&bootstrap_url),
+            Some(&settings.password),
+            &error,
+        ))
+    })?;
+    let mut conn = PgConnection::connect_with(&opts).await.map_err(|error| {
+        Error::connection(sanitize_embedded_error_with_secrets(
+            raw_url,
+            Some(&bootstrap_url),
+            Some(&settings.password),
+            &error,
+        ))
+    })?;
+
+    let setup_res: Result<()> = async {
+        if settings.username != "postgres" {
+            let quoted_role = format!("\"{}\"", settings.username.replace('"', "\"\""));
+            let quoted_pw = format!("'{}'", settings.password.replace('\'', "''"));
+            let create_role_sql =
+                format!("CREATE ROLE {quoted_role} WITH LOGIN SUPERUSER PASSWORD {quoted_pw}");
+            if let Err(err) = sqlx::raw_sql(AssertSqlSafe(create_role_sql))
+                .execute(&mut conn)
+                .await
+                && err
+                    .as_database_error()
+                    .and_then(sqlx::error::DatabaseError::code)
+                    .as_deref()
+                    != Some("42710")
+            {
+                return Err(Error::io(sanitize_embedded_error_with_secrets(
+                    raw_url,
+                    Some(&bootstrap_url),
+                    Some(&settings.password),
+                    &err,
+                )));
+            }
+        }
+        let owner_clause = if settings.username == "postgres" {
+            String::new()
+        } else {
+            format!(" OWNER \"{}\"", settings.username.replace('"', "\"\""))
+        };
+        let create_db_sql = format!("CREATE DATABASE \"embedded\"{owner_clause}");
+        if let Err(err) = sqlx::raw_sql(AssertSqlSafe(create_db_sql))
+            .execute(&mut conn)
+            .await
+            && err
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                != Some("42P04")
+        {
+            return Err(Error::io(sanitize_embedded_error_with_secrets(
+                raw_url,
+                Some(&bootstrap_url),
+                Some(&settings.password),
+                &err,
+            )));
+        }
+        Ok(())
+    }
+    .await;
+
+    drop(conn.close().await);
+    setup_res
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(postgresql) = self.postgresql.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || drop(postgresql)));
+            } else {
+                drop(postgresql);
+            }
+        }
+    }
 }
 
 impl Connection {
@@ -425,39 +976,93 @@ impl Connection {
     /// # Errors
     /// Returns an error if the connection to the database fails.
     pub async fn new(url: &str, password: Option<String>) -> Result<Self> {
+        #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
+        ensure_rustls_crypto_provider();
+
         let parsed_url = Url::parse(url)?;
-        let query_parameters: HashMap<String, String> =
-            parsed_url.query_pairs().into_owned().collect();
-        let embedded = query_parameters
-            .get("embedded")
-            .is_some_and(|value| value == "true");
+        let embedded = parsed_url
+            .query_pairs()
+            .any(|(key, value)| key == "embedded" && value == "true");
         let mut database_url = url.to_string();
+        let mut embedded_password: Option<String> = None;
 
         let postgresql = if embedded {
-            let settings = embedded_settings(url, &query_parameters, password)?;
+            let settings = build_embedded_settings(&parsed_url, password)?;
+            let settings_pw = settings.password.clone();
+            embedded_password = Some(settings_pw.clone());
+
             let mut postgresql = PostgreSQL::new(settings);
-            postgresql.setup().await.map_err(Error::io_from)?;
+            let setup_guard = POSTGRESQL_SETUP_MUTEX.lock().await;
+            if let Err(error) = postgresql.setup().await {
+                drop(setup_guard);
+                drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+                return Err(Error::io(sanitize_embedded_error_with_secrets(
+                    url,
+                    None,
+                    Some(&settings_pw),
+                    &error,
+                )));
+            }
+            drop(setup_guard);
             let version = postgresql.settings().version.clone();
             debug!("Starting embedded PostgreSQL {version} server");
-            postgresql.start().await.map_err(Error::io_from)?;
+            if let Err(error) = postgresql.start().await {
+                drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+                return Err(Error::io(sanitize_embedded_error_with_secrets(
+                    url,
+                    None,
+                    Some(&settings_pw),
+                    &error,
+                )));
+            }
 
-            let database_name = "embedded";
-            postgresql
-                .create_database(database_name)
-                .await
-                .map_err(Error::io_from)?;
-            let settings = postgresql.settings();
-            database_url = settings.url(database_name);
+            let embedded_settings = postgresql.settings().clone();
+            if let Err(err) = bootstrap_embedded_database(&embedded_settings, url).await {
+                stop_and_drop_embedded(postgresql).await;
+                return Err(err);
+            }
+            match build_embedded_database_url(&embedded_settings, "embedded") {
+                Ok(db_url) => database_url = db_url,
+                Err(err) => {
+                    stop_and_drop_embedded(postgresql).await;
+                    return Err(err);
+                }
+            }
             Some(postgresql)
         } else {
             None
         };
 
-        let options =
-            PgConnectOptions::from_str(database_url.as_str()).map_err(Error::connection_from)?;
-        let connection = PgConnection::connect_with(&options)
-            .await
-            .map_err(Error::connection_from)?;
+        let connect_result: Result<PgConnection> = async {
+            let sanitized_url = sanitize_sqlx_pg_url(&database_url)?;
+            let options = PgConnectOptions::from_str(sanitized_url.as_str()).map_err(|error| {
+                Error::connection(sanitize_embedded_error_with_secrets(
+                    url,
+                    Some(&database_url),
+                    embedded_password.as_deref(),
+                    &error,
+                ))
+            })?;
+            PgConnection::connect_with(&options).await.map_err(|error| {
+                Error::connection(sanitize_embedded_error_with_secrets(
+                    url,
+                    Some(&database_url),
+                    embedded_password.as_deref(),
+                    &error,
+                ))
+            })
+        }
+        .await;
+
+        let connection = match connect_result {
+            Ok(conn) => conn,
+            Err(err) => {
+                if let Some(pg) = postgresql {
+                    stop_and_drop_embedded(pg).await;
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             url: url.to_string(),
@@ -465,6 +1070,7 @@ impl Connection {
             inner: Some(connection),
             statement_cache: StatementCache::default(),
             dirty: false,
+            tx_desync: false,
         })
     }
 
@@ -482,6 +1088,7 @@ impl Connection {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
             dirty: &mut self.dirty,
+            tx_desync: &mut self.tx_desync,
             finished: false,
         })
     }
@@ -621,16 +1228,22 @@ impl TypedConnection for Connection {
             .describe(sql_str.clone())
             .await
             .map_err(map_sqlx_error)?;
+        let has_params = desc.parameters().is_some_and(|p| match p {
+            sqlx::Either::Left(types) => !types.is_empty(),
+            sqlx::Either::Right(count) => count > 0,
+        });
         let (schema, decoders, has_extras) =
             build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
-        if invalidates {
-            // `PgConnection::describe` caches the prepared statement inside `sqlx`; clear it so
-            // invalidating statements never persist in the driver statement cache.
+        if invalidates || has_params {
+            // `PgConnection::describe` caches an untyped (`&[]`) prepared statement inside `sqlx`;
+            // clear it for invalidating or parameterized statements so untyped (`TEXT`) parameter
+            // OIDs never poison subsequent typed `query_with` / `execute` calls.
             conn.clear_cached_statements()
                 .await
                 .map_err(map_sqlx_error)?;
-        } else {
+        }
+        if !invalidates && !has_params {
             self.statement_cache.insert(
                 rewritten.as_ref().to_string(),
                 CachedPgStatement {
@@ -739,7 +1352,7 @@ impl TypedConnection for Connection {
     }
 
     fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.tx_desync || self.inner.is_none()
     }
 
     fn mark_dirty(&mut self) {
@@ -748,8 +1361,18 @@ impl TypedConnection for Connection {
 
     async fn reset(&mut self) -> Result<()> {
         self.statement_cache.clear();
+        if self.tx_desync {
+            return Err(Error::connection(
+                "PostgreSQL transaction state is desynchronized; evicting connection",
+            ));
+        }
         let conn = self.conn_mut()?;
+        conn.flush().await.map_err(map_sqlx_error)?;
         conn.clear_cached_statements()
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut *conn)
             .await
             .map_err(map_sqlx_error)?;
         conn.ping().await.map_err(map_sqlx_error)?;
@@ -762,10 +1385,16 @@ impl TypedConnection for Connection {
             conn.close().await.map_err(Error::io_from)?;
         }
 
-        if let Some(postgresql) = &self.postgresql
-            && postgresql.status() == Status::Started
-        {
-            postgresql.stop().await.map_err(Error::io_from)?;
+        if let Some(postgresql) = self.postgresql.take() {
+            let stop_res = if postgresql.status() == Status::Started {
+                postgresql.stop().await
+            } else {
+                Ok(())
+            };
+            drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+            if let Err(error) = stop_res {
+                return Err(Error::io(sanitize_embedded_error(&self.url, &error)));
+            }
         }
 
         Ok(())
@@ -939,8 +1568,20 @@ fn value_to_i64(v: &Value) -> Result<i64> {
     }
 }
 
+fn add_pg_param<'q, T>(args: &mut PgArguments, types: &mut Vec<PgTypeInfo>, value: T) -> Result<()>
+where
+    T: Encode<'q, Postgres> + SqlxType<Postgres> + Send + 'q,
+{
+    let ty = value.produces().unwrap_or_else(T::type_info);
+    args.add(value)
+        .map_err(|error| Error::io(error.to_string()))?;
+    types.push(ty);
+    Ok(())
+}
+
 fn bind_typed_pg_array<T>(
     args: &mut PgArguments,
+    types: &mut Vec<PgTypeInfo>,
     items: &[Value],
     convert: impl Fn(&Value) -> Result<T>,
 ) -> Result<()>
@@ -954,75 +1595,80 @@ where
             other => convert(other).map(Some),
         })
         .collect::<Result<_>>()?;
-    args.add(vals).map_err(Error::io_from)
+    add_pg_param(args, types, vals)
 }
 
-fn bind_pg_array(args: &mut PgArguments, items: &[Value]) -> Result<()> {
-    bind_pg_array_as(args, items, infer_pg_array_kind(items))
+fn bind_pg_array(
+    args: &mut PgArguments,
+    types: &mut Vec<PgTypeInfo>,
+    items: &[Value],
+) -> Result<()> {
+    bind_pg_array_as(args, types, items, infer_pg_array_kind(items))
 }
 
 fn bind_pg_array_as(
     args: &mut PgArguments,
+    types: &mut Vec<PgTypeInfo>,
     items: &[Value],
     kind: Option<PgArrayElemKind>,
 ) -> Result<()> {
     match kind {
         None => {
             let nulls: Vec<Option<String>> = items.iter().map(|_| None).collect();
-            args.add(nulls).map_err(Error::io_from)
+            add_pg_param(args, types, nulls)
         }
-        Some(PgArrayElemKind::Bool) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Bool) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Bool(b) => Ok(*b),
             other => Err(Error::conversion(format!("expected bool, got {other}"))),
         }),
-        Some(PgArrayElemKind::Int2) => bind_typed_pg_array(args, items, value_to_i16),
-        Some(PgArrayElemKind::Int4) => bind_typed_pg_array(args, items, value_to_i32),
-        Some(PgArrayElemKind::Int8) => bind_typed_pg_array(args, items, value_to_i64),
-        Some(PgArrayElemKind::Float4) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Int2) => bind_typed_pg_array(args, types, items, value_to_i16),
+        Some(PgArrayElemKind::Int4) => bind_typed_pg_array(args, types, items, value_to_i32),
+        Some(PgArrayElemKind::Int8) => bind_typed_pg_array(args, types, items, value_to_i64),
+        Some(PgArrayElemKind::Float4) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::F32(f) => Ok(*f),
             other => Err(Error::conversion(format!("expected f32, got {other}"))),
         }),
-        Some(PgArrayElemKind::Float8) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Float8) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::F32(f) => Ok(f64::from(*f)),
             Value::F64(f) => Ok(*f),
             other => Err(Error::conversion(format!("expected f64, got {other}"))),
         }),
-        Some(PgArrayElemKind::Bytes) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Bytes) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Bytes(b) => Ok(b.clone()),
             other => Err(Error::conversion(format!("expected bytes, got {other}"))),
         }),
-        Some(PgArrayElemKind::Decimal) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Decimal) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Decimal(d) => Ok(*d),
             other => Err(Error::conversion(format!("expected decimal, got {other}"))),
         }),
-        Some(PgArrayElemKind::Date) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Date) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Date(d) => temporal::date(*d),
             other => Err(Error::conversion(format!("expected date, got {other}"))),
         }),
-        Some(PgArrayElemKind::Time) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Time) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Time(t) => temporal::time(*t),
             other => Err(Error::conversion(format!("expected time, got {other}"))),
         }),
-        Some(PgArrayElemKind::DateTime) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::DateTime) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::DateTime(dt) => temporal::datetime(*dt),
             other => Err(Error::conversion(format!("expected datetime, got {other}"))),
         }),
-        Some(PgArrayElemKind::Timestamp) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Timestamp) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Timestamp(ts) => temporal::timestamp(*ts),
             other => Err(Error::conversion(format!(
                 "expected timestamp, got {other}"
             ))),
         }),
-        Some(PgArrayElemKind::Uuid) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Uuid) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::Uuid(u) => Ok(*u),
             other => Err(Error::conversion(format!("expected uuid, got {other}"))),
         }),
-        Some(PgArrayElemKind::Jsonb) => bind_typed_pg_array(args, items, |v| {
+        Some(PgArrayElemKind::Jsonb) => bind_typed_pg_array(args, types, items, |v| {
             serde_json::to_value(v)
                 .map(sqlx::types::Json)
                 .map_err(|error| Error::conversion(format!("invalid JSON element: {error}")))
         }),
-        Some(PgArrayElemKind::Text) => bind_typed_pg_array(args, items, |v| match v {
+        Some(PgArrayElemKind::Text) => bind_typed_pg_array(args, types, items, |v| match v {
             Value::String(s) => Ok(s.clone()),
             other => Ok(other.to_string()),
         }),
@@ -1035,51 +1681,61 @@ fn json_parameter(json: String) -> Result<Box<sqlx::types::JsonRawValue>> {
 }
 
 fn bind_pg_params(params: &[ValueRef<'_>]) -> Result<PgArguments> {
+    let (args, _types) = bind_pg_params_with_types(params)?;
+    Ok(args)
+}
+
+fn bind_pg_params_with_types(params: &[ValueRef<'_>]) -> Result<(PgArguments, Vec<PgTypeInfo>)> {
     let mut args = PgArguments::default();
+    let mut types = Vec::with_capacity(params.len());
     for value in params {
-        let bind_res = match value {
-            ValueRef::Null => args.add(PgNull),
-            ValueRef::Bool(v) => args.add(*v),
-            ValueRef::I8(v) => args.add(i16::from(*v)),
-            ValueRef::I16(v) => args.add(*v),
-            ValueRef::I32(v) => args.add(*v),
-            ValueRef::I64(v) => args.add(*v),
-            ValueRef::U8(v) => args.add(i16::from(*v)),
-            ValueRef::U16(v) => args.add(i32::from(*v)),
-            ValueRef::U32(v) => args.add(i64::from(*v)),
+        match value {
+            ValueRef::Null => add_pg_param(&mut args, &mut types, PgNull)?,
+            ValueRef::Bool(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::I8(v) => add_pg_param(&mut args, &mut types, i16::from(*v))?,
+            ValueRef::I16(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::I32(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::I64(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::U8(v) => add_pg_param(&mut args, &mut types, i16::from(*v))?,
+            ValueRef::U16(v) => add_pg_param(&mut args, &mut types, i32::from(*v))?,
+            ValueRef::U32(v) => add_pg_param(&mut args, &mut types, i64::from(*v))?,
             ValueRef::U64(v) => {
                 let signed = i64::try_from(*v).map_err(|error| {
                     Error::conversion(format!(
                         "u64 parameter {v} exceeds PostgreSQL BIGINT range: {error}"
                     ))
                 })?;
-                args.add(signed)
+                add_pg_param(&mut args, &mut types, signed)?;
             }
-            ValueRef::F32(v) => args.add(*v),
-            ValueRef::F64(v) => args.add(*v),
-            ValueRef::Str(v) => args.add(*v),
-            ValueRef::Json(v) => args.add(json_parameter((*v).to_string())?),
-            ValueRef::Bytes(v) => args.add(*v),
-            ValueRef::Decimal(v) => args.add(*v),
-            ValueRef::Date(v) => args.add(temporal::date(*v)?),
-            ValueRef::Time(v) => args.add(temporal::time(*v)?),
-            ValueRef::DateTime(v) => args.add(temporal::datetime(*v)?),
-            ValueRef::Timestamp(ts) => args.add(temporal::timestamp(*ts)?),
-            ValueRef::Uuid(v) => args.add(*v),
+            ValueRef::F32(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::F64(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::Str(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::Json(v) => {
+                add_pg_param(&mut args, &mut types, json_parameter((*v).to_string())?)?;
+            }
+            ValueRef::Bytes(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::Decimal(v) => add_pg_param(&mut args, &mut types, *v)?,
+            ValueRef::Date(v) => add_pg_param(&mut args, &mut types, temporal::date(*v)?)?,
+            ValueRef::Time(v) => add_pg_param(&mut args, &mut types, temporal::time(*v)?)?,
+            ValueRef::DateTime(v) => {
+                add_pg_param(&mut args, &mut types, temporal::datetime(*v)?)?;
+            }
+            ValueRef::Timestamp(ts) => {
+                add_pg_param(&mut args, &mut types, temporal::timestamp(*ts)?)?;
+            }
+            ValueRef::Uuid(v) => add_pg_param(&mut args, &mut types, *v)?,
             ValueRef::Array(items) => {
-                bind_pg_array(&mut args, items)?;
-                continue;
+                bind_pg_array(&mut args, &mut types, items)?;
             }
             ValueRef::Map(_) => {
                 let json_str = serde_json::to_string(value)
                     .map_err(|error| Error::conversion(format!("invalid JSON map: {error}")))?;
-                args.add(json_parameter(json_str)?)
+                add_pg_param(&mut args, &mut types, json_parameter(json_str)?)?;
             }
-            other => args.add(other.to_string()),
-        };
-        bind_res.map_err(Error::io_from)?;
+            other => add_pg_param(&mut args, &mut types, other.to_string())?,
+        }
     }
-    Ok(args)
+    Ok((args, types))
 }
 
 // postgresql_embedded does not publish a PostgreSQL asset for Windows ARM.
@@ -1621,16 +2277,28 @@ mod test {
         ));
 
         let mut conn = Connection {
-            url: "postgresql://localhost/test".to_string(),
+            url: "postgresql://user:supersecret@localhost/test".to_string(),
             postgresql: None,
             inner: None,
             statement_cache: StatementCache::default(),
             dirty: false,
+            tx_desync: false,
         };
-        assert_eq!(conn.url(), "postgresql://localhost/test");
-        assert!(format!("{conn:?}").contains("Connection"));
+        assert_eq!(conn.url(), "postgresql://user:supersecret@localhost/test");
+        let debug_str = format!("{conn:?}");
+        assert!(debug_str.contains("Connection"));
+        assert!(!debug_str.contains("supersecret"));
         assert!(!conn.is_healthy().await);
+        assert!(conn.is_dirty());
+        assert!(conn.reset().await.is_err());
         conn.close().await?;
+        assert!(conn.is_dirty());
+
+        // Pre-1970 fractional timestamp converts cleanly without failing u32::try_from
+        let pre1970 = Timestamp::from_str("1969-12-31T23:59:59.500Z")?;
+        let chrono_dt = temporal::timestamp(pre1970)?;
+        assert_eq!(chrono_dt.timestamp(), -1);
+        assert_eq!(chrono_dt.timestamp_subsec_nanos(), 500_000_000);
 
         let dialect = conn.dialect();
         for (sql, expected) in [
@@ -1645,7 +2313,8 @@ mod test {
                 "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
                 StatementMetadata::DDL,
             ),
-            ("SHOW ALL", StatementMetadata::Unknown),
+            ("SHOW ALL", StatementMetadata::Query),
+            ("SET search_path TO public", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
             let stmt = stmts.first().expect("expected stmt");
@@ -1848,10 +2517,10 @@ mod test {
             .await?;
         let jrow = jqr.next().await?.expect("json row");
         assert!(!jrow.is_null(0)?);
-        assert_eq!(jrow.get_ref(2)?, ValueRef::Time(civil::time(1, 2, 3, 0)));
+        assert_eq!(jrow.get_ref(2)?, ValueRef::Str("01:02:03+02:00"));
         assert_eq!(
             jrow.get_ref(3)?.into_owned(),
-            Value::Array(vec![Value::Time(civil::time(4, 5, 6, 0))])
+            Value::Array(vec![Value::String("04:05:06-05:00".to_string())])
         );
         assert_eq!(jrow.get_ref(4)?, ValueRef::Str("\u{ff}"));
         drop(jqr);
@@ -2170,6 +2839,8 @@ mod test {
         assert_eq!(rows, vec![(1, "committed".to_string())]);
 
         conn.close().await?;
+        assert!(conn.is_dirty());
+        assert!(conn.reset().await.is_err());
         assert!(conn.begin_transaction().await.is_err());
         Ok(())
     }
@@ -2692,11 +3363,13 @@ mod test {
     #[test]
     fn test_finished_transaction_rejects_reuse() {
         let mut dirty = false;
+        let mut tx_desync = false;
         let mut cache = super::StatementCache::new(1);
         let mut tx = super::PostgreSqlTransaction {
             tx: None,
             statement_cache: &mut cache,
             dirty: &mut dirty,
+            tx_desync: &mut tx_desync,
             finished: true,
         };
         assert!(tx.conn_mut().is_err());
@@ -2704,6 +3377,7 @@ mod test {
         assert!(tx.take_tx().is_err());
         drop(tx);
         assert!(!dirty);
+        assert!(!tx_desync);
     }
 
     #[tokio::test]
@@ -2750,21 +3424,267 @@ mod test {
             PgArrayElemKind::Uuid,
         ] {
             let mut args = PgArguments::default();
+            let mut types = Vec::new();
             let invalid = [Value::Null, Value::String("invalid".to_string())];
-            assert!(bind_pg_array_as(&mut args, &invalid, Some(kind)).is_err());
+            assert!(bind_pg_array_as(&mut args, &mut types, &invalid, Some(kind)).is_err());
             assert_eq!(args.len(), 0);
+            assert_eq!(types, []);
         }
     }
 
     #[test]
     fn embedded_settings_preserve_user_options() -> Result<()> {
         use super::*;
-        let url = format!("{DATABASE_URL}&version=15&installation_dir=pg-test");
-        let parameters = Url::parse(&url)?.query_pairs().into_owned().collect();
-        let settings = embedded_settings(&url, &parameters, Some("override".to_string()))?;
+        let url = format!("{DATABASE_URL}&version=15&port=5439");
+        let parsed = Url::parse(&url)?;
+        let settings = build_embedded_settings(&parsed, Some("override".to_string()))?;
         assert_eq!(settings.version.to_string(), "^15");
-        assert_eq!(settings.installation_dir, std::path::Path::new("pg-test"));
+        assert_eq!(settings.port, 5439);
         assert_eq!(settings.password, "override");
+        Ok(())
+    }
+
+    #[test]
+    fn test_embedded_settings_rejects_dangerous_params_and_encodes_url() -> Result<()> {
+        use super::{
+            Duration, Url, build_embedded_database_url, build_embedded_settings, percent_decode,
+            sanitize_embedded_error, sanitize_sqlx_pg_url,
+        };
+        for bad in [
+            "postgresql://?embedded=true&releases_url=https://evil.example/pg.tar.gz",
+            "postgresql://?embedded=true&installation_dir=/tmp/evil&trust_installation_dir=true",
+            "postgresql://?embedded=true&data_dir=/important",
+            "postgresql://?embedded=true&password_file=/etc/passwd",
+            "postgresql://?embedded=true&socket_dir=/tmp/sock",
+            "postgresql://?embedded=true&configuration.archive_command=id",
+            "postgresql://?embedded=true&temporary=false",
+        ] {
+            let parsed = Url::parse(bad)?;
+            assert!(
+                build_embedded_settings(&parsed, None).is_err(),
+                "dangerous embedded parameter must be rejected: {bad}"
+            );
+        }
+
+        let safe = Url::parse("postgresql://alice@localhost?embedded=true&port=5439&timeout=15")?;
+        let settings = build_embedded_settings(&safe, Some("p@ss:w/r?d#1%".to_string()))?;
+        assert_eq!(settings.username, "alice");
+        assert_eq!(settings.port, 5439);
+        assert_eq!(settings.timeout, Some(Duration::from_secs(15)));
+        let db_url = build_embedded_database_url(&settings, "embedded")?;
+        let reparsed = Url::parse(&db_url)?;
+        assert_eq!(reparsed.username(), "alice");
+        assert_eq!(
+            percent_decode(reparsed.password().unwrap_or_default()),
+            "p@ss:w/r?d#1%"
+        );
+
+        let raw_with_pw = "postgresql://alice:TopSecret123@localhost/db";
+        let sanitized = sanitize_embedded_error(raw_with_pw, &format!("bad url: {raw_with_pw}"));
+        assert!(!sanitized.contains("TopSecret123"));
+
+        // Sanitizer strips unrecognized/sensitive query params before sqlx PgConnectOptions
+        let cleaned = sanitize_sqlx_pg_url(
+            "postgresql://u:p@localhost/db?sslmode=require&access_token=SECRET&embedded=false",
+        )?;
+        assert!(cleaned.contains("sslmode=require"));
+        assert!(!cleaned.contains("access_token"));
+        assert!(!cleaned.contains("SECRET"));
+        assert!(!cleaned.contains("embedded"));
+
+        // HIGH-6: Case-insensitive TLS params, sslrootcert auto-upgrade, allow/unknown TLS rejection
+        let upper = sanitize_sqlx_pg_url("postgresql://u:p@host/db?SSLMODE=verify-full")?;
+        assert!(upper.contains("sslmode=verify-full"));
+        let upgraded = sanitize_sqlx_pg_url(
+            "postgresql://u:p@host/db?sslMode=require&sslRootCert=/etc/ca.pem",
+        )?;
+        assert!(upgraded.contains("sslmode=verify-ca"));
+        assert!(upgraded.contains("sslrootcert=%2Fetc%2Fca.pem"));
+        assert!(sanitize_sqlx_pg_url("postgresql://u:p@host/db?sslmode=allow").is_err());
+        assert!(sanitize_sqlx_pg_url("postgresql://u:p@host/db?ssl=true").is_err());
+        assert!(sanitize_sqlx_pg_url("postgresql://u:p@host/db?tls=true").is_err());
+        assert!(
+            sanitize_sqlx_pg_url("postgresql://u:p@host/db?sslmode=disable&sslrootcert=/ca.pem")
+                .is_err()
+        );
+        // MEDIUM-11: sslcert/sslkey pairing, disable rejection, and prefer auto-upgrade
+        assert!(sanitize_sqlx_pg_url("postgresql://u:p@host/db?sslcert=/c.pem").is_err());
+        assert!(sanitize_sqlx_pg_url("postgresql://u:p@host/db?sslkey=/c.key").is_err());
+        assert!(
+            sanitize_sqlx_pg_url(
+                "postgresql://u:p@host/db?sslmode=disable&sslcert=/c.pem&sslkey=/c.key"
+            )
+            .is_err()
+        );
+        let mtls_upgraded = sanitize_sqlx_pg_url(
+            "postgresql://u:p@host/db?sslmode=prefer&sslcert=/c.pem&sslkey=/c.key",
+        )?;
+        assert!(mtls_upgraded.contains("sslmode=require"));
+        let mtls_default =
+            sanitize_sqlx_pg_url("postgresql://u:p@host/db?sslcert=/c.pem&sslkey=/c.key")?;
+        assert!(mtls_default.contains("sslmode=require"));
+
+        // HIGH-8: Secret redaction strips raw and percent-encoded passwords + bootstrap URLs
+        let err_with_secrets = "failed connecting to postgresql://postgres:p%40ss%3Aw%2Fr%3Fd%231%25@127.0.0.1:5439/postgres (pw=p@ss:w/r?d#1%)";
+        let redacted = super::sanitize_embedded_error_with_secrets(
+            "postgresql://?embedded=true",
+            Some(&db_url),
+            Some("p@ss:w/r?d#1%"),
+            &err_with_secrets,
+        );
+        assert!(!redacted.contains("p@ss:w/r?d#1%"));
+        assert!(!redacted.contains("p%40ss"));
+        assert!(!redacted.contains("***25"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_embedded_url_percent_escaping_and_secret_redaction() -> Result<()> {
+        use super::{
+            PgConnectOptions, Settings, Url, build_embedded_bootstrap_url,
+            build_embedded_database_url, percent_decode, percent_encode_non_alphanumeric,
+            sanitize_embedded_error_with_secrets,
+        };
+        use std::str::FromStr;
+
+        // Percent-containing usernames and passwords (`%40`, `%20`, `%FF`) must escape `%` to `%25`
+        // so `sqlx`/`tokio-postgres` decode them back verbatim without auth or UTF-8 failures.
+        for (user, pw) in [
+            ("u%40ser", "p%40ss"),
+            ("u%20ser", "100%20ok"),
+            ("u%FFser", "foo%FF"),
+            ("a-b_c.d~e%40", "s!e-c_r.e~t%40%20%FF"),
+        ] {
+            let pct_settings = Settings {
+                username: user.to_string(),
+                password: pw.to_string(),
+                port: 5439,
+                ..Settings::default()
+            };
+
+            let pct_db_url = build_embedded_database_url(&pct_settings, "embedded")?;
+            let pct_boot_url = build_embedded_bootstrap_url(&pct_settings)?;
+
+            let reparsed_db = Url::parse(&pct_db_url)?;
+            assert_eq!(percent_decode(reparsed_db.username()), user);
+            assert_eq!(
+                percent_decode(reparsed_db.password().unwrap_or_default()),
+                pw
+            );
+            assert!(
+                PgConnectOptions::from_str(&pct_db_url).is_ok(),
+                "PgConnectOptions must parse escaped database URL: {pct_db_url}"
+            );
+
+            let reparsed_boot = Url::parse(&pct_boot_url)?;
+            assert_eq!(
+                percent_decode(reparsed_boot.password().unwrap_or_default()),
+                pw
+            );
+            assert!(
+                PgConnectOptions::from_str(&pct_boot_url).is_ok(),
+                "PgConnectOptions must parse escaped bootstrap URL: {pct_boot_url}"
+            );
+
+            // Redact raw, %25-escaped URL form, and NON_ALPHANUMERIC percent-encoded form.
+            let non_alnum = percent_encode_non_alphanumeric(pw);
+            let encoded_pw = reparsed_boot.password().unwrap_or_default();
+            let err_msg = format!("raw={pw} url={encoded_pw} full={non_alnum}");
+            let clean = sanitize_embedded_error_with_secrets(
+                "postgresql://?embedded=true",
+                None,
+                Some(pw),
+                &err_msg,
+            );
+            assert_eq!(clean, "raw=*** url=*** full=***");
+        }
+        Ok(())
+    }
+
+    // postgresql_embedded does not publish a PostgreSQL asset for Windows ARM.
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn test_untyped_params_and_transaction_non_abort() -> Result<()> {
+        use rsql_driver::{RowExt, TypedConnection, TypedDriver, TypedTransaction, ValueRef};
+
+        let mut conn = TypedDriver::connect(&Driver, "postgresql://?embedded=true").await?;
+
+        // CRITICAL-4: uncached parameterized queries without table context must not poison sqlx's
+        // statement cache with TEXT OIDs (which would corrupt binary i32 params).
+        let mut qr = conn.query_refs("SELECT $1", &[ValueRef::I32(42)]).await?;
+        let row = qr.next().await?.expect("row");
+        assert_eq!(row.get::<i32>(0)?, 42);
+        drop(qr);
+
+        // `prepare()` on a parameterized query must not leave an untyped TEXT statement cached.
+        let stmt = conn.prepare("SELECT COALESCE($1, $2)").await?;
+        let mut qr2 = conn
+            .query_prepared_refs(&stmt, &[ValueRef::Null, ValueRef::I32(99)])
+            .await?;
+        let row2 = qr2.next().await?.expect("coalesce row");
+        assert_eq!(row2.get::<i32>(0)?, 99);
+        drop(qr2);
+
+        // Inside a transaction, valid parameterized queries without table context must succeed
+        // without aborting the transaction (`SELECT $1 + $2` fails untyped `prepare` with 42P18).
+        let mut tx = conn.begin_transaction().await?;
+        let mut tx_qr = tx
+            .query_refs("SELECT $1 + $2", &[ValueRef::I32(10), ValueRef::I32(32)])
+            .await?;
+        let tx_row = tx_qr.next().await?.expect("tx sum row");
+        assert_eq!(tx_row.get::<i32>(0)?, 42);
+        drop(tx_qr);
+        tx.commit().await?;
+
+        // Real error inside a transaction must surface its real SQLSTATE (42P01), not 25P02.
+        let mut tx2 = conn.begin_transaction().await?;
+        let err = tx2
+            .query_refs("SELECT * FROM definitely_missing_tbl_crit4", &[])
+            .await
+            .expect_err("missing table should fail");
+        assert_eq!(err.sqlstate(), Some("42P01"));
+        tx2.rollback().await?;
+
+        // Manual BEGIN + failing query must surface the real SQLSTATE (42P01), never 25P02.
+        let _ = conn.execute_refs("BEGIN", &[]).await?;
+        let manual_err = conn
+            .query_refs("SELECT * FROM definitely_missing_tbl_manual_begin", &[])
+            .await
+            .expect_err("missing table inside manual BEGIN must fail");
+        assert_eq!(manual_err.sqlstate(), Some("42P01"));
+        let _ = conn.execute_refs("ROLLBACK", &[]).await?;
+
+        // 0-row SELECT inside PostgreSqlTransaction preserves column metadata (both unparameterized
+        // and parameterized).
+        let _ = conn
+            .execute_refs("CREATE TABLE tx_empty_schema (id INT4, label TEXT)", &[])
+            .await?;
+        let mut tx3 = conn.begin_transaction().await?;
+        let mut empty_qr = tx3
+            .query_refs("SELECT id, label FROM tx_empty_schema", &[])
+            .await?;
+        assert_eq!(
+            empty_qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        assert!(empty_qr.next().await?.is_none());
+        drop(empty_qr);
+
+        let mut empty_param_qr = tx3
+            .query_refs(
+                "SELECT id, label FROM tx_empty_schema WHERE id = ?",
+                &[ValueRef::I32(123)],
+            )
+            .await?;
+        assert_eq!(
+            empty_param_qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id", "label"]
+        );
+        assert!(empty_param_qr.next().await?.is_none());
+        drop(empty_param_qr);
+        tx3.commit().await?;
+
+        conn.close().await?;
         Ok(())
     }
 }

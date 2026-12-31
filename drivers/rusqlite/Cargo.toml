@@ -19,7 +19,7 @@ rsql_driver_sqlite = { path = "../sqlite", default-features = false, version = "
 rusqlite = { workspace = true, features = ["bundled-full"] }
 smallvec = { workspace = true }
 sqlparser = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 url = { workspace = true }
 
 [dev-dependencies]

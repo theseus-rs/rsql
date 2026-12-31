@@ -19,13 +19,12 @@ file_type = { workspace = true }
 indexmap = { workspace = true }
 jiff = { workspace = true }
 percent-encoding = { workspace = true }
-reqwest = { workspace = true, features = [
+reqwest = { workspace = true, default-features = false, features = [
     "charset",
     "gzip",
     "http2",
     "json",
     "query",
-    "rustls",
     "system-proxy",
 ] }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
@@ -33,14 +32,23 @@ rust_decimal = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sqlparser = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 url = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rustls = { workspace = true, features = ["ring"], optional = true }
 
 [dev-dependencies]
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 uuid = { workspace = true }
 wiremock = { workspace = true }
+
+[features]
+default = ["tls-native-tls"]
+tls-native-tls = ["reqwest/native-tls"]
+tls-rustls-aws-lc-rs = ["reqwest/rustls"]
+tls-rustls-ring = ["dep:rustls", "reqwest/rustls-no-provider"]
 
 [package.metadata.docs.rs]
 features = []

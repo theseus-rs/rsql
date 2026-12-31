@@ -3,11 +3,14 @@ use crate::convert::{cql_type_to_data_type, type_name, value_refs_to_cql};
 use crate::results::ScyllaQueryResult;
 use file_type::FileType;
 use rsql_driver::{
-    ColumnInfo, Error, Metadata, Result, ResultSchema, Statement, StatementMetadata,
-    TypedConnection, TypedDriver, ValueRef,
+    ColumnInfo, Error, Metadata, Result, ResultSchema, Statement, StatementCache,
+    StatementMetadata, TypedConnection, TypedDriver, ValueRef,
 };
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 use rustls::pki_types::pem::PemObject;
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 use rustls::{ClientConfig, RootCertStore};
 use scylla::client::caching_session::CachingSession;
 use scylla::client::client_routes::{ClientRoutesConfig, ClientRoutesProxy};
@@ -19,10 +22,9 @@ use scylla::errors::{
     PrepareError, RequestAttemptError, RequestError, UseKeyspaceError,
 };
 use scylla::statement::prepared::PreparedStatement;
-use scylla::statement::unprepared::Statement as CqlStatement;
 use scylla::value::Row;
-use std::borrow::Cow;
 use std::future::Future;
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -51,7 +53,37 @@ rsql_driver::impl_dyn_driver!(Driver);
 
 pub struct Connection {
     url: String,
+    initial_keyspace: Option<String>,
     pub(crate) session: Option<CachingSession>,
+    prepared_cache: StatementCache<(Option<Arc<str>>, String), PreparedStatement>,
+    dirty: bool,
+    session_corrupted: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum KeyspaceResetAction<'a> {
+    NoChange,
+    Restore(&'a str, bool),
+    UnrecoverableFromUnset,
+}
+
+fn keyspace_has_drifted(initial_keyspace: Option<&str>, current_keyspace: Option<&str>) -> bool {
+    current_keyspace != initial_keyspace
+}
+
+fn plan_keyspace_reset<'a>(
+    initial_keyspace: Option<&'a str>,
+    current_keyspace: Option<&str>,
+) -> KeyspaceResetAction<'a> {
+    if !keyspace_has_drifted(initial_keyspace, current_keyspace) {
+        return KeyspaceResetAction::NoChange;
+    }
+    match initial_keyspace {
+        Some(initial) => {
+            KeyspaceResetAction::Restore(initial, keyspace_needs_case_sensitivity(initial))
+        }
+        None => KeyspaceResetAction::UnrecoverableFromUnset,
+    }
 }
 
 impl Connection {
@@ -63,9 +95,27 @@ impl Connection {
     pub async fn new(url: &str) -> Result<Self> {
         let config = Config::from_url(url)?;
         let session = Box::pin(build_session(&config)).await?;
+        let initial_keyspace = session
+            .get_keyspace()
+            .map(|ks| ks.as_str().to_string())
+            .or(config.keyspace);
         Ok(Self {
             url: url.to_string(),
+            initial_keyspace,
             session: Some(CachingSession::from(session, PREPARED_CACHE_CAPACITY)),
+            prepared_cache: StatementCache::new(PREPARED_CACHE_CAPACITY),
+            dirty: false,
+            session_corrupted: false,
+        })
+    }
+
+    fn has_keyspace_drift(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            let current = session.get_session().get_keyspace();
+            keyspace_has_drifted(
+                self.initial_keyspace.as_deref(),
+                current.as_ref().map(|ks| ks.as_str()),
+            )
         })
     }
 
@@ -76,7 +126,7 @@ impl Connection {
     }
 
     async fn use_keyspace(
-        &self,
+        &mut self,
         keyspace: &str,
         case_sensitive: bool,
         params: &[ValueRef<'_>],
@@ -84,27 +134,69 @@ impl Connection {
         if !params.is_empty() {
             return Err(Error::query("USE does not accept bound parameters"));
         }
-        let session = self.session()?;
-        session
+        let previous = self
+            .session()?
+            .get_session()
+            .get_keyspace()
+            .map(|ks| ks.as_str().to_string());
+        let result = self
+            .session()?
             .get_session()
             .use_keyspace(keyspace, case_sensitive)
-            .await
-            .map_err(|error| map_use_keyspace_error(&error))?;
-        Ok(0)
+            .await;
+        match result {
+            Ok(()) => {
+                self.prepared_cache.clear();
+                Ok(0)
+            }
+            Err(error) => {
+                // `scylla::Session::use_keyspace` mutates the session's target keyspace before
+                // verifying it; attempt to restore the previous keyspace or mark the session
+                // corrupted so pools evict it.
+                let restored = if let Some(prev) = previous
+                    && let Ok(session) = self.session()
+                {
+                    session
+                        .get_session()
+                        .use_keyspace(&prev, true)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if !restored {
+                    self.session_corrupted = true;
+                }
+                self.prepared_cache.clear();
+                Err(map_use_keyspace_error(&error))
+            }
+        }
     }
 
-    async fn prepare_statement(&self, sql: &str) -> Result<PreparedStatement> {
+    async fn prepare_statement(&mut self, sql: &str) -> Result<PreparedStatement> {
+        let cache_key = {
+            let session = self.session()?;
+            let keyspace = session
+                .get_session()
+                .get_keyspace()
+                .map(|ks| Arc::<str>::from(ks.as_str()));
+            (keyspace, sql.to_string())
+        };
+        if let Some(prepared) = self.prepared_cache.get(&cache_key) {
+            return Ok(prepared.clone());
+        }
         let session = self.session()?;
-        let cache_key = Self::keyspace_cache_key(session, sql);
-        let statement = CqlStatement::new(cache_key.as_ref());
-        session
-            .add_prepared_statement(&statement)
+        let prepared = session
+            .get_session()
+            .prepare(sql)
             .await
-            .map_err(|error| map_prepare_error(&error))
+            .map_err(|error| map_prepare_error(&error))?;
+        self.prepared_cache.insert(cache_key, prepared.clone());
+        Ok(prepared)
     }
 
     async fn prepare_refs(
-        &self,
+        &mut self,
         sql: &str,
         params: &[ValueRef<'_>],
     ) -> Result<(PreparedStatement, Vec<Option<scylla::value::CqlValue>>)> {
@@ -118,9 +210,9 @@ impl Connection {
         Ok((prepared, values))
     }
 
-    async fn execute_prepared_cql(&self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
-        let session = self.session()?;
+    async fn execute_prepared_cql(&mut self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
         let (prepared, values) = self.prepare_refs(sql, params).await?;
+        let session = self.session()?;
         session
             .get_session()
             .execute_unpaged(&prepared, &values)
@@ -130,21 +222,14 @@ impl Connection {
     }
 
     async fn query_prepared_cql(
-        &self,
+        &mut self,
         sql: &str,
         params: &[ValueRef<'_>],
     ) -> Result<ScyllaQueryResult> {
-        let session = self.session()?;
         let (prepared, values) = self.prepare_refs(sql, params).await?;
+        let session = self.session()?;
         let pager = session.get_session().execute_iter(prepared, &values).await;
         Self::pager_to_result(pager)
-    }
-
-    fn keyspace_cache_key<'a>(session: &CachingSession, sql: &'a str) -> Cow<'a, str> {
-        match session.get_session().get_keyspace() {
-            Some(keyspace) => Cow::Owned(format!("/* rsql:keyspace={keyspace} */ {sql}")),
-            None => Cow::Borrowed(sql),
-        }
     }
 
     fn pager_to_result(
@@ -188,6 +273,7 @@ impl TypedConnection for Connection {
             return self.use_keyspace(&keyspace, case_sensitive, params).await;
         }
 
+        let is_ddl = classify_cql(sql) == StatementMetadata::DDL;
         if params.is_empty() {
             let session = self.session()?;
             session
@@ -195,9 +281,16 @@ impl TypedConnection for Connection {
                 .query_unpaged(sql, ())
                 .await
                 .map_err(|error| map_execution_error(&error))?;
+            if is_ddl {
+                self.prepared_cache.clear();
+            }
             Ok(0)
         } else {
-            self.execute_prepared_cql(sql, params).await
+            let rows = self.execute_prepared_cql(sql, params).await?;
+            if is_ddl {
+                self.prepared_cache.clear();
+            }
+            Ok(rows)
         }
     }
 
@@ -209,13 +302,23 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        if params.is_empty() {
+        if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
+            let _ = self.use_keyspace(&keyspace, case_sensitive, params).await?;
+            return Ok(ScyllaQueryResult::empty());
+        }
+
+        let is_ddl = classify_cql(sql) == StatementMetadata::DDL;
+        let res = if params.is_empty() {
             let session = self.session()?;
             let pager = session.get_session().query_iter(sql, ()).await;
             Self::pager_to_result(pager)
         } else {
             self.query_prepared_cql(sql, params).await
+        };
+        if is_ddl {
+            self.prepared_cache.clear();
         }
+        res
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -252,7 +355,12 @@ impl TypedConnection for Connection {
         if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
             return self.use_keyspace(&keyspace, case_sensitive, params).await;
         }
-        self.execute_prepared_cql(sql, params).await
+        let is_ddl = classify_cql(sql) == StatementMetadata::DDL;
+        let rows = self.execute_prepared_cql(sql, params).await?;
+        if is_ddl {
+            self.prepared_cache.clear();
+        }
+        Ok(rows)
     }
 
     async fn query_prepared_refs<'c, 'p>(
@@ -263,10 +371,75 @@ impl TypedConnection for Connection {
     where
         'c: 'p,
     {
-        self.query_prepared_cql(stmt.effective_sql(), params).await
+        let sql = stmt.effective_sql();
+        if let Some((keyspace, case_sensitive)) = parse_use_keyspace(sql) {
+            let _ = self.use_keyspace(&keyspace, case_sensitive, params).await?;
+            return Ok(ScyllaQueryResult::empty());
+        }
+        let is_ddl = classify_cql(sql) == StatementMetadata::DDL;
+        let res = self.query_prepared_cql(sql, params).await;
+        if is_ddl {
+            self.prepared_cache.clear();
+        }
+        res
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty || self.session_corrupted || self.session.is_none() || self.has_keyspace_drift()
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        self.prepared_cache.clear();
+        if self.session_corrupted {
+            return Err(Error::connection(
+                "ScyllaDB connection session state is corrupted and cannot be reused",
+            ));
+        }
+        let current_keyspace = self
+            .session()?
+            .get_session()
+            .get_keyspace()
+            .map(|ks| ks.as_str().to_string());
+        let initial_keyspace = self.initial_keyspace.clone();
+        match plan_keyspace_reset(initial_keyspace.as_deref(), current_keyspace.as_deref()) {
+            KeyspaceResetAction::NoChange => {}
+            KeyspaceResetAction::Restore(initial, case_sensitive) => {
+                if let Err(error) = self
+                    .session()?
+                    .get_session()
+                    .use_keyspace(initial, case_sensitive)
+                    .await
+                {
+                    self.session_corrupted = true;
+                    return Err(map_use_keyspace_error(&error));
+                }
+            }
+            KeyspaceResetAction::UnrecoverableFromUnset => {
+                // CQL has no statement to clear an active session keyspace back to unset;
+                // mark the session corrupted so pools evict it rather than leaking keyspace state.
+                self.session_corrupted = true;
+                return Err(Error::connection(
+                    "ScyllaDB connection keyspace was changed from unset and cannot be reset",
+                ));
+            }
+        }
+        self.session()?
+            .get_session()
+            .query_unpaged("SELECT key FROM system.local", ())
+            .await
+            .map_err(|error| map_execution_error(&error))?;
+        self.dirty = false;
+        Ok(())
     }
 
     async fn is_healthy(&mut self) -> bool {
+        if self.session_corrupted {
+            return false;
+        }
         let Some(session) = &self.session else {
             return false;
         };
@@ -278,6 +451,7 @@ impl TypedConnection for Connection {
     }
 
     fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
+        self.prepared_cache.clear();
         drop(self.session.take());
         std::future::ready(Ok(()))
     }
@@ -409,9 +583,11 @@ pub(crate) fn map_new_session_error(error: &NewSessionError) -> Error {
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
-            .field("url", &self.url)
+            .field("url", &rsql_driver::redact_url(&self.url))
+            .field("dirty", &self.dirty)
+            .field("session_corrupted", &self.session_corrupted)
             .field("session", &"<ScyllaDB session>")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -424,6 +600,90 @@ fn client_routes(ids: &[String]) -> Result<ClientRoutesConfig> {
     ClientRoutesConfig::new(proxies).map_err(|error| Error::invalid_url(error.to_string()))
 }
 
+fn is_cql_reserved_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "add"
+            | "allow"
+            | "alter"
+            | "and"
+            | "any"
+            | "apply"
+            | "asc"
+            | "authorize"
+            | "batch"
+            | "begin"
+            | "by"
+            | "columnfamily"
+            | "create"
+            | "delete"
+            | "desc"
+            | "describe"
+            | "distinct"
+            | "drop"
+            | "entries"
+            | "execute"
+            | "exists"
+            | "from"
+            | "full"
+            | "grant"
+            | "group"
+            | "if"
+            | "in"
+            | "index"
+            | "infinity"
+            | "insert"
+            | "into"
+            | "is"
+            | "key"
+            | "keyspace"
+            | "limit"
+            | "materialized"
+            | "modify"
+            | "nan"
+            | "norecursive"
+            | "not"
+            | "null"
+            | "of"
+            | "on"
+            | "or"
+            | "order"
+            | "primary"
+            | "rename"
+            | "replace"
+            | "revoke"
+            | "schema"
+            | "select"
+            | "set"
+            | "table"
+            | "to"
+            | "token"
+            | "truncate"
+            | "unlogged"
+            | "unset"
+            | "update"
+            | "use"
+            | "using"
+            | "view"
+            | "where"
+            | "with"
+    )
+}
+
+fn keyspace_needs_case_sensitivity(keyspace: &str) -> bool {
+    let mut bytes = keyspace.bytes();
+    let Some(first) = bytes.next() else {
+        return true;
+    };
+    if !first.is_ascii_lowercase() {
+        return true;
+    }
+    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return true;
+    }
+    is_cql_reserved_keyword(keyspace)
+}
+
 async fn build_session(config: &Config) -> Result<Session> {
     if config.client_routes.is_empty() {
         let mut builder = SessionBuilder::new().known_nodes(&config.nodes);
@@ -434,10 +694,25 @@ async fn build_session(config: &Config) -> Result<Session> {
             builder = builder.prefer_datacenter(datacenter.clone());
         }
         if let Some(keyspace) = &config.keyspace {
-            builder = builder.use_keyspace(keyspace, false);
+            builder = builder.use_keyspace(keyspace, keyspace_needs_case_sensitivity(keyspace));
         }
         if config.ssl_mode == SslMode::VerifyFull {
-            builder = builder.tls_context(Some(build_tls_config(config)?));
+            #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
+            {
+                let cfg = config.clone();
+                let tls_config = tokio::task::spawn_blocking(move || build_tls_config(&cfg))
+                    .await
+                    .map_err(|error| {
+                        Error::io(format!("TLS configuration task failed: {error}"))
+                    })??;
+                builder = builder.tls_context(Some(tls_config));
+            }
+            #[cfg(not(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring")))]
+            {
+                return Err(Error::connection(
+                    "TLS requested (sslmode=verify-full) but rsql_driver_scylladb was compiled without a TLS feature; enable tls-native-tls, tls-rustls-aws-lc-rs, or tls-rustls-ring",
+                ));
+            }
         }
         Box::pin(builder.build())
             .await
@@ -452,7 +727,7 @@ async fn build_session(config: &Config) -> Result<Session> {
             builder = builder.prefer_datacenter(datacenter.clone());
         }
         if let Some(keyspace) = &config.keyspace {
-            builder = builder.use_keyspace(keyspace, false);
+            builder = builder.use_keyspace(keyspace, keyspace_needs_case_sensitivity(keyspace));
         }
         Box::pin(builder.build())
             .await
@@ -460,6 +735,7 @@ async fn build_session(config: &Config) -> Result<Session> {
     }
 }
 
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 fn native_certificates(
     native: rustls_native_certs::CertificateResult,
 ) -> Result<Vec<CertificateDer<'static>>> {
@@ -472,6 +748,7 @@ fn native_certificates(
     Ok(native.certs)
 }
 
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     let certificates = if let Some(ca_file) = &config.ssl_ca {
@@ -515,6 +792,7 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(client_config))
 }
 
+#[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
 fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     CertificateDer::pem_file_iter(path)
         .map_err(|error| {
@@ -527,19 +805,12 @@ fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
         .map_err(Error::io_from)
 }
 
-#[cfg(any(
-    feature = "tls-native-tls",
-    feature = "tls-rustls-aws-lc-rs",
-    not(feature = "tls-rustls-ring")
-))]
+#[cfg(feature = "tls-rustls-aws-lc-rs")]
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
-#[cfg(all(
-    not(any(feature = "tls-native-tls", feature = "tls-rustls-aws-lc-rs")),
-    feature = "tls-rustls-ring"
-))]
+#[cfg(all(not(feature = "tls-rustls-aws-lc-rs"), feature = "tls-rustls-ring"))]
 #[expect(
     deprecated,
     reason = "tls-rustls-ring explicitly selects the ring crypto provider"
@@ -560,11 +831,11 @@ pub(crate) fn classify_cql(sql: &str) -> StatementMetadata {
 fn first_keyword(sql: &str) -> Option<String> {
     let remaining = strip_leading_comments(sql)?;
     let end = remaining
-        .find(|character: char| !character.is_ascii_alphabetic())
+        .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
         .unwrap_or(remaining.len());
     remaining
         .get(..end)
-        .filter(|word| !word.is_empty())
+        .filter(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic()))
         .map(str::to_ascii_uppercase)
 }
 
@@ -582,23 +853,79 @@ fn strip_leading_comments(sql: &str) -> Option<&str> {
     Some(remaining)
 }
 
+fn is_valid_cql_unquoted_identifier(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn strip_trailing_cql_comments_and_semicolons(mut rest: &str) -> Option<&str> {
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some("");
+        }
+        if let Some(after) = rest.strip_prefix(';') {
+            rest = after;
+        } else if rest.starts_with("--") || rest.starts_with("//") {
+            if let Some((_, next_line)) = rest.split_once('\n') {
+                rest = next_line;
+            } else {
+                return Some("");
+            }
+        } else {
+            let comment = rest.strip_prefix("/*")?;
+            let (_, after) = comment.split_once("*/")?;
+            rest = after;
+        }
+    }
+}
+
 fn parse_use_keyspace(sql: &str) -> Option<(String, bool)> {
     let remaining = strip_leading_comments(sql)?;
-    let identifier = remaining
-        .get(3..)
-        .filter(|_| first_keyword(remaining).as_deref() == Some("USE"))?
-        .trim()
-        .trim_end_matches(';')
-        .trim();
-    if let Some(quoted) = identifier
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-    {
-        Some((quoted.replace("\"\"", "\""), true))
-    } else if identifier.is_empty() {
-        None
+    if first_keyword(remaining).as_deref() != Some("USE") {
+        return None;
+    }
+    let after_use = remaining.get(3..)?.trim_start();
+    if let Some(rest) = after_use.strip_prefix('"') {
+        let mut unescaped = String::new();
+        let bytes = rest.as_bytes();
+        let mut idx = 0usize;
+        let mut close_end = None;
+        while let Some(&b) = bytes.get(idx) {
+            if b == b'"' {
+                if bytes.get(idx + 1) == Some(&b'"') {
+                    unescaped.push('"');
+                    idx += 2;
+                    continue;
+                }
+                close_end = Some(idx + 1);
+                break;
+            }
+            let ch = rest.get(idx..)?.chars().next()?;
+            unescaped.push(ch);
+            idx += ch.len_utf8();
+        }
+        let end = close_end?;
+        if unescaped.is_empty() {
+            return None;
+        }
+        let trailing = rest.get(end..)?;
+        strip_trailing_cql_comments_and_semicolons(trailing)?;
+        Some((unescaped, true))
     } else {
-        Some((identifier.to_string(), false))
+        let end = after_use
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(after_use.len());
+        let ident = after_use.get(..end)?;
+        if !is_valid_cql_unquoted_identifier(ident) {
+            return None;
+        }
+        let trailing = after_use.get(end..)?;
+        strip_trailing_cql_comments_and_semicolons(trailing)?;
+        Some((ident.to_ascii_lowercase(), false))
     }
 }
 
@@ -634,15 +961,31 @@ mod tests {
             Some(("analytics".to_string(), false))
         );
         assert_eq!(
-            parse_use_keyspace("USE \"Analytics\""),
+            parse_use_keyspace("USE MyKeyspace -- trailing comment"),
+            Some(("mykeyspace".to_string(), false))
+        );
+        assert_eq!(
+            parse_use_keyspace("USE \"Analytics\" /* comment */ ;"),
             Some(("Analytics".to_string(), true))
         );
         assert_eq!(
             parse_use_keyspace("/* USE ignored */ USE analytics"),
             Some(("analytics".to_string(), false))
         );
+        assert_eq!(parse_use_keyspace("USE1 analytics"), None);
+        assert_eq!(parse_use_keyspace("USE_FOO analytics"), None);
+        assert_eq!(parse_use_keyspace("USE bad extra"), None);
+        assert!(matches!(
+            classify_cql("USE1 foo"),
+            StatementMetadata::Unknown
+        ));
+        assert!(matches!(
+            classify_cql("USE_FOO bar"),
+            StatementMetadata::Unknown
+        ));
     }
 
+    #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[test]
     fn rejects_invalid_tls_files() -> Result<()> {
         let config =
@@ -653,6 +996,7 @@ mod tests {
 
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[test]
     fn loads_tls_and_mtls_pem_files() -> TestResult {
         let rcgen::CertifiedKey { cert, signing_key } =
@@ -718,6 +1062,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
     #[test]
     fn test_tls_config_edge_cases() -> TestResult {
         assert!(native_certificates(rustls_native_certs::CertificateResult::default()).is_err());
@@ -799,6 +1144,7 @@ mod tests {
         );
 
         // Standard builder with user, password, datacenter, keyspace, and TLS hitting refused port
+        // (or failing closed when compiled without TLS features).
         let rcgen::CertifiedKey { cert, .. } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
         let dir = tempfile::tempdir()?;
@@ -809,7 +1155,15 @@ mod tests {
             .append_pair("datacenter", "dc1")
             .append_pair("sslmode", "verify-full")
             .append_pair("ssl_ca", &ca.to_string_lossy());
-        assert!(Connection::new(url.as_str()).await.is_err());
+        let tls_result = Connection::new(url.as_str()).await;
+        assert!(tls_result.is_err());
+        #[cfg(not(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring")))]
+        assert!(
+            tls_result
+                .expect_err("TLS without feature must fail")
+                .to_string()
+                .contains("compiled without a TLS feature")
+        );
 
         // Client routes builder with user, password, datacenter, keyspace hitting refused port
         let route_url =
@@ -829,7 +1183,11 @@ mod tests {
     async fn test_closed_connection_lifecycle_and_errors() -> Result<()> {
         let mut conn = Connection {
             url: "scylladb://localhost:9042/ks".to_string(),
+            initial_keyspace: Some("ks".to_string()),
             session: None,
+            prepared_cache: StatementCache::new(PREPARED_CACHE_CAPACITY),
+            dirty: false,
+            session_corrupted: false,
         };
         assert_eq!(conn.url(), "scylladb://localhost:9042/ks");
         assert!(format!("{conn:?}").contains("Connection"));
@@ -1199,5 +1557,87 @@ mod tests {
     #[test]
     fn empty_proxy_list_is_invalid() {
         assert!(client_routes(&[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_dirty_corrupted_and_keyspace_drift_state_transitions() {
+        assert!(!keyspace_has_drifted(None, None));
+        assert!(keyspace_has_drifted(None, Some("other_ks")));
+        assert!(!keyspace_has_drifted(Some("ks"), Some("ks")));
+        assert!(keyspace_has_drifted(Some("ks"), Some("other_ks")));
+        assert!(keyspace_has_drifted(Some("ks"), None));
+        assert!(keyspace_has_drifted(Some("MyKs"), Some("myks")));
+
+        assert_eq!(
+            plan_keyspace_reset(None, None),
+            KeyspaceResetAction::NoChange
+        );
+        assert_eq!(
+            plan_keyspace_reset(Some("ks"), Some("ks")),
+            KeyspaceResetAction::NoChange
+        );
+        assert_eq!(
+            plan_keyspace_reset(Some("ks"), Some("other_ks")),
+            KeyspaceResetAction::Restore("ks", false)
+        );
+        assert_eq!(
+            plan_keyspace_reset(Some("MyKs"), Some("other_ks")),
+            KeyspaceResetAction::Restore("MyKs", true)
+        );
+        assert_eq!(
+            plan_keyspace_reset(Some("select"), Some("other_ks")),
+            KeyspaceResetAction::Restore("select", true)
+        );
+        assert_eq!(
+            plan_keyspace_reset(None, Some("other_ks")),
+            KeyspaceResetAction::UnrecoverableFromUnset
+        );
+
+        let mut conn = Connection {
+            url: "scylladb://localhost:9042/ks".to_string(),
+            initial_keyspace: Some("ks".to_string()),
+            session: None,
+            prepared_cache: StatementCache::new(PREPARED_CACHE_CAPACITY),
+            dirty: false,
+            session_corrupted: false,
+        };
+        // A closed connection (`session: None`) must always report `is_dirty() == true` so pools
+        // run `reset()` and evict it rather than re-queuing a dead connection.
+        assert!(!conn.dirty);
+        assert!(!conn.session_corrupted);
+        assert!(!conn.has_keyspace_drift());
+        assert!(conn.is_dirty());
+        assert!(!conn.is_healthy().await);
+
+        // Recoverable `dirty` marks the connection dirty so pools call `reset()`, and `reset()`
+        // does NOT short-circuit as corrupted — it proceeds to the session check (which reports
+        // closed here because there is no live session).
+        conn.mark_dirty();
+        assert!(conn.dirty);
+        assert!(conn.is_dirty());
+        assert!(!conn.session_corrupted);
+        let err = conn
+            .reset()
+            .await
+            .expect_err("closed connection reset must fail");
+        assert!(
+            err.to_string().contains("closed"),
+            "recoverable dirty should reach session restore/probe, got: {err}"
+        );
+
+        // Unrecoverable `session_corrupted` short-circuits both `is_dirty`, `is_healthy`, and
+        // `reset()` before touching the session.
+        conn.dirty = false;
+        conn.session_corrupted = true;
+        assert!(conn.is_dirty());
+        assert!(!conn.is_healthy().await);
+        let corrupted_err = conn
+            .reset()
+            .await
+            .expect_err("corrupted connection reset must fail");
+        assert!(
+            corrupted_err.to_string().contains("corrupted"),
+            "corrupted session must fail immediately, got: {corrupted_err}"
+        );
     }
 }

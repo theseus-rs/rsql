@@ -4,10 +4,10 @@ use crate::error::Result;
 use crate::footer::write_footer;
 use crate::formatter::FormatterOptions;
 use crate::highlighter::Highlighter;
-use crate::truncate::TruncatedValueRef;
+use crate::truncate::{TruncatedValueRef, deduplicate_column_names};
 use crate::writers::Output;
 use async_trait::async_trait;
-use rsql_drivers::{QueryResultExt, ResultSchema, Row};
+use rsql_drivers::{QueryResultExt, Row};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -32,7 +32,7 @@ impl crate::Formatter for Formatter {
 }
 
 struct StreamingYamlRow<'a> {
-    schema: &'a ResultSchema,
+    column_names: &'a [String],
     row: &'a dyn Row,
     max_cell_bytes: usize,
 }
@@ -42,11 +42,11 @@ impl Serialize for StreamingYamlRow<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(self.schema.len()))?;
-        for (idx, col) in self.schema.columns().iter().enumerate() {
+        let mut map = serializer.serialize_map(Some(self.column_names.len()))?;
+        for (idx, col_name) in self.column_names.iter().enumerate() {
             let val = self.row.get_ref(idx).map_err(serde::ser::Error::custom)?;
             map.serialize_entry(
-                col.name(),
+                col_name.as_str(),
                 &TruncatedValueRef::new(val, self.max_cell_bytes),
             )?;
         }
@@ -65,14 +65,15 @@ pub(crate) async fn format_yaml(
     };
 
     let schema = std::sync::Arc::clone(query_result.schema());
-    let highlighter = Highlighter::new(options, "yaml");
+    let column_names = deduplicate_column_names(schema.column_names());
+    let highlighter = Highlighter::for_output(options, "yaml", output);
     let highlight = highlighter.is_active();
     let mut rows: u64 = 0;
 
     // Stream each row as a 1-element YAML sequence (`- key: val\n  ...`) so peak RAM stays O(1)!
     while let Some(row) = query_result.next().await? {
         let item = [StreamingYamlRow {
-            schema: &schema,
+            column_names: &column_names,
             row,
             max_cell_bytes: options.max_cell_bytes,
         }];
@@ -83,6 +84,14 @@ pub(crate) async fn format_yaml(
             write!(output, "{yaml}")?;
         }
         rows += 1;
+    }
+
+    if rows == 0 {
+        if highlight {
+            write!(output, "{}", highlighter.highlight("[]\n")?)?;
+        } else {
+            writeln!(output, "[]")?;
+        }
     }
 
     write_footer(options, results, rows, output)
@@ -150,6 +159,31 @@ mod test {
             3 rows (9ns)
         "};
         assert_eq!(output, expected);
+
+        // MEDIUM-25: duplicate column names are deduplicated & 0-row emits []
+        let mut dup_qr = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string(), "id".to_string(), "id_2".to_string()],
+            vec![vec![Value::I64(1), Value::I64(2), Value::I64(3)]],
+        )));
+        let no_footer = FormatterOptions {
+            color: false,
+            footer: false,
+            ..Default::default()
+        };
+        let dup_out = &mut Output::default();
+        formatter.format(&no_footer, &mut dup_qr, dup_out).await?;
+        let parsed: serde_json::Value = serde_saphyr::from_str(&dup_out.to_string())?;
+        assert_eq!(parsed, serde_json::json!([{"id": 1, "id_3": 2, "id_2": 3}]));
+
+        let mut empty_qr = Query(Box::pin(MemoryQueryResult::new(
+            vec!["id".to_string()],
+            vec![],
+        )));
+        let empty_out = &mut Output::default();
+        formatter
+            .format(&no_footer, &mut empty_qr, empty_out)
+            .await?;
+        assert_eq!(empty_out.to_string().replace("\r\n", "\n"), "[]\n");
         Ok(())
     }
 }

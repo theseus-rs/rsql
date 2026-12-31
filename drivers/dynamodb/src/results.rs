@@ -4,11 +4,15 @@ use indexmap::IndexMap;
 use rsql_driver::{
     Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
-use std::collections::{HashMap, VecDeque};
+use rust_decimal::Decimal;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+
+const MAX_EMPTY_SCAN_PAGES: usize = 100;
+const MAX_STATEMENT_PAGES: usize = 10_000;
 
 type DynamoItem = HashMap<String, AttributeValue>;
 type PageFuture = Pin<Box<dyn Future<Output = Result<(Vec<DynamoItem>, Option<String>)>> + Send>>;
@@ -84,6 +88,11 @@ impl Row for DynamoDbRow {
 }
 
 /// Streaming `DynamoDB` query result that fetches subsequent pages lazily via `next_token`.
+///
+/// Because `DynamoDB` items are schemaless and [`QueryResult::schema`] is fixed before streaming
+/// starts, the column list is inferred from the initially scanned page(s) (controlled by the
+/// `?scan_schema_pages=<N>` URL option, defaulting to `1`). Attributes that appear for the first
+/// time on later lazily-fetched pages are not retroactively added to the schema.
 pub struct DynamoDbQueryResult {
     schema: Arc<ResultSchema>,
     client: Client,
@@ -91,8 +100,11 @@ pub struct DynamoDbQueryResult {
     params: Vec<AttributeValue>,
     pending_items: VecDeque<DynamoItem>,
     next_token: Option<String>,
+    seen_tokens: HashSet<String>,
+    pages_fetched: usize,
     in_flight: Option<PageFuture>,
     current: Option<DynamoDbRow>,
+    empty_pages: usize,
     done: bool,
 }
 
@@ -108,6 +120,7 @@ impl std::fmt::Debug for DynamoDbQueryResult {
 }
 
 impl DynamoDbQueryResult {
+    #[cfg(test)]
     pub(crate) fn new(
         schema: Arc<ResultSchema>,
         client: Client,
@@ -116,15 +129,49 @@ impl DynamoDbQueryResult {
         initial_items: Vec<DynamoItem>,
         next_token: Option<String>,
     ) -> Self {
+        let filtered_token = next_token.filter(|t| !t.is_empty());
+        let mut seen_tokens = HashSet::new();
+        if let Some(token) = &filtered_token {
+            seen_tokens.insert(token.clone());
+        }
+        Self::with_pagination_state(
+            schema,
+            client,
+            sql,
+            params,
+            initial_items,
+            filtered_token,
+            seen_tokens,
+            1,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding pagination state from Connection::query_refs"
+    )]
+    pub(crate) fn with_pagination_state(
+        schema: Arc<ResultSchema>,
+        client: Client,
+        sql: String,
+        params: Vec<AttributeValue>,
+        initial_items: Vec<DynamoItem>,
+        next_token: Option<String>,
+        seen_tokens: HashSet<String>,
+        pages_fetched: usize,
+    ) -> Self {
         Self {
             schema,
             client,
             sql,
             params,
             pending_items: VecDeque::from(initial_items),
-            next_token,
+            next_token: next_token.filter(|t| !t.is_empty()),
+            seen_tokens,
+            pages_fetched,
             in_flight: None,
             current: None,
+            empty_pages: 0,
             done: false,
         }
     }
@@ -159,6 +206,14 @@ impl QueryResult for DynamoDbQueryResult {
                     this.done = true;
                     return Poll::Ready(Ok(false));
                 };
+                this.pages_fetched += 1;
+                if this.pages_fetched > MAX_STATEMENT_PAGES {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(format!(
+                        "DynamoDB ExecuteStatement exceeded maximum page limit ({MAX_STATEMENT_PAGES})"
+                    ))));
+                }
                 let client = this.client.clone();
                 let sql = this.sql.clone();
                 let params = this.params.clone();
@@ -186,7 +241,31 @@ impl QueryResult for DynamoDbQueryResult {
                 }
                 Poll::Ready(Ok((items, next_token))) => {
                     this.in_flight = None;
-                    this.next_token = next_token;
+                    let filtered = next_token.filter(|t| !t.is_empty());
+                    if let Some(token) = &filtered
+                        && !this.seen_tokens.insert(token.clone())
+                    {
+                        this.next_token = None;
+                        this.current = None;
+                        this.done = true;
+                        return Poll::Ready(Err(Error::io(
+                            "DynamoDB ExecuteStatement returned a repeated pagination token",
+                        )));
+                    }
+                    this.next_token = filtered;
+                    if items.is_empty() && this.next_token.is_some() {
+                        this.empty_pages += 1;
+                        if this.empty_pages >= MAX_EMPTY_SCAN_PAGES {
+                            this.next_token = None;
+                            this.current = None;
+                            this.done = true;
+                            return Poll::Ready(Err(Error::io(
+                                "DynamoDB ExecuteStatement returned too many consecutive empty pages",
+                            )));
+                        }
+                    } else {
+                        this.empty_pages = 0;
+                    }
                     this.pending_items = VecDeque::from(items);
                 }
             }
@@ -287,19 +366,24 @@ fn convert_to_value(column_name: &str, attribute: &AttributeValue) -> Result<Val
 }
 
 fn parse_number_ref<'a>(value: &str) -> Result<ValueRef<'a>> {
-    if value.contains(['.', 'e', 'E']) {
-        let parsed: f64 = value.parse().map_err(|error| {
-            Error::decode(format!("invalid DynamoDB number '{value}': {error}"))
-        })?;
-        Ok(ValueRef::F64(parsed))
-    } else if let Ok(parsed) = value.parse::<i128>() {
-        Ok(ValueRef::I128(parsed))
-    } else {
-        let parsed: f64 = value.parse().map_err(|error| {
-            Error::decode(format!("invalid DynamoDB number '{value}': {error}"))
-        })?;
-        Ok(ValueRef::F64(parsed))
+    if !value.contains(['.', 'e', 'E'])
+        && let Ok(parsed) = value.parse::<i128>()
+    {
+        return Ok(ValueRef::I128(parsed));
     }
+    if let Ok(decimal) = Decimal::from_str_exact(value).or_else(|_| Decimal::from_scientific(value))
+    {
+        return Ok(ValueRef::Decimal(decimal));
+    }
+    let parsed: f64 = value
+        .parse()
+        .map_err(|error| Error::decode(format!("invalid DynamoDB number '{value}': {error}")))?;
+    if !parsed.is_finite() {
+        return Err(Error::decode(format!(
+            "invalid non-finite DynamoDB number '{value}'"
+        )));
+    }
+    Ok(ValueRef::F64(parsed))
 }
 
 #[cfg(test)]
@@ -374,15 +458,15 @@ mod tests {
         );
         assert_eq!(
             convert_to_value_ref("n_float", &AttributeValue::N("3.25".to_string()))?,
-            ValueRef::F64(3.25)
+            ValueRef::Decimal(Decimal::new(325, 2))
         );
         assert_eq!(
             convert_to_value_ref("n_sci_pos", &AttributeValue::N("1E+5".to_string()))?,
-            ValueRef::F64(100_000.0)
+            ValueRef::Decimal(Decimal::from(100_000))
         );
         assert_eq!(
             convert_to_value_ref("n_sci_neg", &AttributeValue::N("5e-3".to_string()))?,
-            ValueRef::F64(0.005)
+            ValueRef::Decimal(Decimal::new(5, 3))
         );
         assert!(matches!(
             convert_to_value_ref(
@@ -391,6 +475,8 @@ mod tests {
             )?,
             ValueRef::F64(_)
         ));
+        assert!(convert_to_value_ref("n_nan", &AttributeValue::N("NaN".to_string())).is_err());
+        assert!(convert_to_value_ref("n_inf", &AttributeValue::N("inf".to_string())).is_err());
         assert!(convert_to_value_ref("n_bad_int", &AttributeValue::N("abc".to_string())).is_err());
         assert!(
             convert_to_value_ref("n_bad_float", &AttributeValue::N("1.2.3".to_string())).is_err()
@@ -405,7 +491,7 @@ mod tests {
         let ns = AttributeValue::Ns(vec!["10".to_string(), "2.5".to_string()]);
         assert_eq!(
             convert_to_value("ns", &ns)?,
-            Value::Array(vec![Value::I128(10), Value::F64(2.5)])
+            Value::Array(vec![Value::I128(10), Value::Decimal(Decimal::new(25, 1))])
         );
         assert!(convert_to_value("ns_bad", &AttributeValue::Ns(vec!["x".to_string()])).is_err());
         assert!(

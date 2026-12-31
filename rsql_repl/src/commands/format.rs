@@ -156,6 +156,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "format-ascii")]
     #[tokio::test]
     async fn test_execute_set_ascii() -> Result<()> {
         let configuration = &mut Configuration {
@@ -179,6 +180,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "format-unicode")]
     #[tokio::test]
     async fn test_execute_set_unicode() -> Result<()> {
         let configuration = &mut Configuration {

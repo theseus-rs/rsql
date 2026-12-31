@@ -1,15 +1,8 @@
 use indoc::indoc;
-use regex::Regex;
 use rsql_driver::{
     Catalog, Column, Connection, ConnectionExt, ForeignKey, Index, Metadata, PrimaryKey,
     QueryResultExt, Result, Schema, Table, ValueRef, View,
 };
-use std::sync::LazyLock;
-
-static INDEX_COLUMNS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    #[expect(clippy::expect_used, reason = "static regex pattern is valid")]
-    Regex::new(r"\((.*?)\)").expect("valid index columns regex")
-});
 
 pub(crate) async fn get_metadata(connection: &mut dyn Connection) -> Result<Metadata> {
     let mut metadata = Metadata::with_dialect(connection.dialect());
@@ -148,19 +141,24 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
 async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! { r"
             SELECT
-                table_name,
-                column_name,
-                data_type,
-                is_nullable,
-                column_default
+                c.table_name,
+                c.column_name,
+                c.data_type,
+                c.is_nullable,
+                c.column_default
             FROM
-                information_schema.columns
+                information_schema.columns c
+                JOIN information_schema.tables t
+                    ON c.table_catalog = t.table_catalog
+                    AND c.table_schema = t.table_schema
+                    AND c.table_name = t.table_name
             WHERE
-                table_catalog = current_database()
-                AND table_schema = current_schema()
+                c.table_catalog = current_database()
+                AND c.table_schema = current_schema()
+                AND t.table_type = 'BASE TABLE'
             ORDER BY
-                table_name,
-                ordinal_position
+                c.table_name,
+                c.ordinal_position
         "};
     let mut query_result = connection.query(sql, ()).await?;
 
@@ -196,6 +194,202 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
     Ok(())
 }
 
+fn find_first_unquoted_paren(sql: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_index_columns(sql: &str) -> Vec<String> {
+    let Some(open) = find_first_unquoted_paren(sql) else {
+        return Vec::new();
+    };
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut end = None;
+    let bytes = sql.as_bytes();
+    let mut i = open;
+    while let Some(&b) = bytes.get(i) {
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let Some(close) = end else {
+        return Vec::new();
+    };
+    let Some(inner) = sql.get(open + 1..close) else {
+        return Vec::new();
+    };
+    let mut columns = Vec::new();
+    let mut part_start = 0usize;
+    depth = 0;
+    in_single = false;
+    in_double = false;
+    let inner_bytes = inner.as_bytes();
+    let mut j = 0;
+    while let Some(&b) = inner_bytes.get(j) {
+        if in_single {
+            if b == b'\'' {
+                if inner_bytes.get(j + 1) == Some(&b'\'') {
+                    j += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == b'"' {
+                if inner_bytes.get(j + 1) == Some(&b'"') {
+                    j += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    if let Some(segment) = inner.get(part_start..j) {
+                        let col = clean_index_column_token(segment);
+                        if !col.is_empty() {
+                            columns.push(col);
+                        }
+                    }
+                    part_start = j + 1;
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    if let Some(tail) = inner.get(part_start..) {
+        let last = clean_index_column_token(tail);
+        if !last.is_empty() {
+            columns.push(last);
+        }
+    }
+    columns
+}
+
+fn strip_trailing_ascii_keyword<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
+    let trimmed = s.trim_end();
+    if trimmed.len() <= keyword.len() {
+        return None;
+    }
+    let split = trimmed.len() - keyword.len();
+    let suffix = trimmed.get(split..)?;
+    if !suffix.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let prefix = trimmed.get(..split)?;
+    let last_char = prefix.chars().next_back()?;
+    last_char.is_whitespace().then(|| prefix.trim_end())
+}
+
+fn clean_index_column_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(stripped) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = stripped.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    out.push('"');
+                } else {
+                    return out;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    let mut current = trimmed;
+    loop {
+        if let Some(rest) = strip_trailing_ascii_keyword(current, "FIRST")
+            .and_then(|r| strip_trailing_ascii_keyword(r, "NULLS"))
+        {
+            current = rest;
+            continue;
+        }
+        if let Some(rest) = strip_trailing_ascii_keyword(current, "LAST")
+            .and_then(|r| strip_trailing_ascii_keyword(r, "NULLS"))
+        {
+            current = rest;
+            continue;
+        }
+        if let Some(rest) = strip_trailing_ascii_keyword(current, "ASC")
+            .or_else(|| strip_trailing_ascii_keyword(current, "DESC"))
+        {
+            current = rest;
+            continue;
+        }
+        break;
+    }
+    current.to_string()
+}
+
 async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! {r"
             SELECT
@@ -205,6 +399,9 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
                 is_unique
             FROM
                 duckdb_indexes()
+            WHERE
+                database_name = current_database()
+                AND schema_name = current_schema()
             ORDER BY
                 table_name,
                 index_name
@@ -219,7 +416,6 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
             continue;
         };
 
-        let mut columns: Vec<String> = Vec::new();
         let sql_owned;
         let sql_str = if let Some(s) = sql_ref.as_str() {
             s
@@ -227,12 +423,7 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
             sql_owned = sql_ref.to_string();
             sql_owned.as_str()
         };
-        for matched in INDEX_COLUMNS_REGEX
-            .captures_iter(sql_str)
-            .filter_map(|capture| capture.get(1))
-        {
-            columns.extend(matched.as_str().split(", ").map(str::to_owned));
-        }
+        let columns = parse_index_columns(sql_str);
 
         let table = if let Some(name) = table_name_ref.as_str() {
             schema.get_mut(name)
@@ -259,7 +450,10 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
                 information_schema.table_constraints tc
                 JOIN information_schema.key_column_usage kcu
                     ON tc.constraint_name = kcu.constraint_name
+                    AND tc.constraint_catalog = kcu.constraint_catalog
+                    AND tc.table_catalog = kcu.table_catalog
                     AND tc.table_schema = kcu.table_schema
+                    AND tc.table_name = kcu.table_name
             WHERE
                 tc.constraint_type = 'PRIMARY KEY'
                 AND tc.table_catalog = current_database()
@@ -271,30 +465,37 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
         "};
     let mut query_result = connection.query(sql, ()).await?;
 
+    let mut pending: Vec<(String, String, Vec<String>)> = Vec::new();
     while let Some(row) = query_result.next().await? {
-        let table_name_ref = row.get_ref(0)?;
-        let table = if let Some(name) = table_name_ref.as_str() {
-            schema.get_mut(name)
-        } else {
-            let owned = table_name_ref.to_string();
-            schema.get_mut(&owned)
-        };
-        let Some(table) = table else {
-            continue;
-        };
-
-        if table.primary_key().is_some() {
-            continue;
-        }
-
+        let table_name = row.get_ref(0)?.to_string();
         let constraint_name = row.get_ref(1)?.to_string();
         let column_name = row.get_ref(2)?.to_string();
-        let pk = PrimaryKey::new(constraint_name, vec![column_name], false);
-        table.set_primary_key(pk);
+
+        if let Some((_, _, cols)) = pending
+            .iter_mut()
+            .find(|(t, c, _)| *t == table_name && *c == constraint_name)
+        {
+            if !cols.contains(&column_name) {
+                cols.push(column_name);
+            }
+        } else {
+            pending.push((table_name, constraint_name, vec![column_name]));
+        }
+    }
+
+    for (table_name, constraint_name, columns) in pending {
+        if let Some(table) = schema.get_mut(&table_name)
+            && table.primary_key().is_none()
+        {
+            let pk = PrimaryKey::new(constraint_name, columns, false);
+            table.set_primary_key(pk);
+        }
     }
 
     Ok(())
 }
+
+type PendingFk = (String, String, Vec<String>, String, Vec<String>);
 
 async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! {r"
@@ -302,16 +503,25 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
                 kcu.table_name,
                 kcu.constraint_name,
                 kcu.column_name,
-                ccu.table_name AS referenced_table_name,
-                ccu.column_name AS referenced_column_name
+                rcu.table_name AS referenced_table_name,
+                rcu.column_name AS referenced_column_name
             FROM
                 information_schema.table_constraints tc
                 JOIN information_schema.key_column_usage kcu
                     ON tc.constraint_name = kcu.constraint_name
+                    AND tc.constraint_catalog = kcu.constraint_catalog
+                    AND tc.table_catalog = kcu.table_catalog
                     AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage ccu
-                    ON ccu.constraint_name = tc.constraint_name
-                    AND ccu.table_schema = tc.table_schema
+                    AND tc.table_name = kcu.table_name
+                JOIN information_schema.referential_constraints rc
+                    ON rc.constraint_name = tc.constraint_name
+                    AND rc.constraint_catalog = tc.constraint_catalog
+                    AND rc.constraint_schema = tc.table_schema
+                JOIN information_schema.key_column_usage rcu
+                    ON rcu.constraint_name = rc.unique_constraint_name
+                    AND rcu.constraint_catalog = rc.unique_constraint_catalog
+                    AND rcu.constraint_schema = rc.unique_constraint_schema
+                    AND rcu.ordinal_position = COALESCE(kcu.position_in_unique_constraint, kcu.ordinal_position)
             WHERE
                 tc.constraint_type = 'FOREIGN KEY'
                 AND tc.table_catalog = current_database()
@@ -323,43 +533,44 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
         "};
     let mut query_result = connection.query(sql, ()).await?;
 
+    let mut pending: Vec<PendingFk> = Vec::new();
     while let Some(row) = query_result.next().await? {
-        let table_name_ref = row.get_ref(0)?;
-        let table = if let Some(name) = table_name_ref.as_str() {
-            schema.get_mut(name)
-        } else {
-            let owned = table_name_ref.to_string();
-            schema.get_mut(&owned)
-        };
-        let Some(table) = table else {
-            continue;
-        };
-
-        let constraint_name_ref = row.get_ref(1)?;
-        let exists = if let Some(name) = constraint_name_ref.as_str() {
-            table.get_foreign_key(name).is_some()
-        } else {
-            table
-                .get_foreign_key(constraint_name_ref.to_string())
-                .is_some()
-        };
-        if exists {
-            continue;
-        }
-
-        let constraint_name = constraint_name_ref.to_string();
+        let table_name = row.get_ref(0)?.to_string();
+        let constraint_name = row.get_ref(1)?.to_string();
         let column_name = row.get_ref(2)?.to_string();
         let referenced_table = row.get_ref(3)?.to_string();
         let referenced_column = row.get_ref(4)?.to_string();
 
-        let fk = ForeignKey::new(
-            constraint_name,
-            vec![column_name],
-            referenced_table,
-            vec![referenced_column],
-            false,
-        );
-        table.add_foreign_key(fk);
+        if let Some((_, _, cols, _, ref_cols)) = pending
+            .iter_mut()
+            .find(|(t, c, _, _, _)| *t == table_name && *c == constraint_name)
+        {
+            cols.push(column_name);
+            ref_cols.push(referenced_column);
+        } else {
+            pending.push((
+                table_name,
+                constraint_name,
+                vec![column_name],
+                referenced_table,
+                vec![referenced_column],
+            ));
+        }
+    }
+
+    for (table_name, constraint_name, columns, referenced_table, referenced_columns) in pending {
+        if let Some(table) = schema.get_mut(&table_name)
+            && table.get_foreign_key(&constraint_name).is_none()
+        {
+            let fk = ForeignKey::new(
+                constraint_name,
+                columns,
+                referenced_table,
+                referenced_columns,
+                false,
+            );
+            table.add_foreign_key(fk);
+        }
     }
 
     Ok(())
@@ -515,8 +726,33 @@ mod test {
 
         let children = schema.get("children").expect("children");
         let pk = children.primary_key().expect("pk");
-        assert_eq!(pk.columns(), &["id".to_string()]);
+        assert_eq!(pk.columns(), &["id".to_string(), "sub_id".to_string()]);
         assert_eq!(children.foreign_keys().len(), 1);
+
+        // Composite foreign key preserves all columns in aligned order
+        let _ = connection
+            .execute(
+                "CREATE TABLE comp_parent (a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+                (),
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                "CREATE TABLE comp_child (x INTEGER, y INTEGER, FOREIGN KEY (x, y) REFERENCES comp_parent(a, b))",
+                (),
+            )
+            .await?;
+        let meta2 = connection.metadata().await?;
+        let schema2 = meta2
+            .current_catalog()
+            .and_then(|c| c.current_schema())
+            .expect("schema2");
+        let comp_child = schema2.get("comp_child").expect("comp_child");
+        assert_eq!(comp_child.foreign_keys().len(), 1);
+        let fk = comp_child.foreign_keys().next().expect("fk");
+        assert_eq!(fk.columns(), &["x".to_string(), "y".to_string()]);
+        assert_eq!(fk.referenced_table(), "comp_parent");
+        assert_eq!(fk.referenced_columns(), &["a".to_string(), "b".to_string()]);
 
         let view = schema.get_view("parent_summary").expect("view");
         assert_eq!(view.columns().len(), 3);
@@ -709,5 +945,15 @@ mod test {
         let view = schema.get_view("2").expect("view 2");
         assert_eq!(view.columns().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_index_columns_quoted_parens_and_sort_modifiers() {
+        assert_eq!(
+            parse_index_columns(
+                r#"CREATE INDEX "idx(1)" ON "tbl(a)" (col1 DESC NULLS LAST, "col(2)" ASC NULLS FIRST, col3 asc)"#
+            ),
+            vec!["col1", "col(2)", "col3"]
+        );
     }
 }

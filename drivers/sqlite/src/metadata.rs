@@ -64,7 +64,7 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
                 p.dflt_value AS default_value
             FROM
                 sqlite_master m
-                LEFT OUTER JOIN pragma_table_info((m.name)) p ON m.name <> p.name
+                JOIN pragma_table_info(m.name) p
             WHERE
                 m.type = 'view'
             ORDER BY
@@ -119,7 +119,7 @@ async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -
                 p.dflt_value AS default_value
             FROM
                 sqlite_master m
-                LEFT OUTER JOIN pragma_table_info((m.name)) p ON m.name <> p.name
+                JOIN pragma_table_info(m.name) p
             WHERE
                 m.type = 'table'
             ORDER BY
@@ -177,10 +177,7 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
                 pragma_index_info(il.name) AS ii
             WHERE
                 m.type = 'table'
-            GROUP BY
-                m.tbl_name,
-                il.name,
-                ii.name
+                AND ii.name IS NOT NULL
             ORDER BY
                 index_name,
                 il.seq,
@@ -191,7 +188,11 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
         let index_name_ref = row.get_ref(1)?;
-        let column_name = row.get_ref(2)?.to_string();
+        let column_name_ref = row.get_ref(2)?;
+        if column_name_ref.is_null() {
+            continue;
+        }
+        let column_name = column_name_ref.to_string();
         let unique_ref = row.get_ref(3)?;
         let unique = unique_ref
             .as_i64()
@@ -254,30 +255,70 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
     Ok(())
 }
 
+type SqliteFkEntry = (String, Vec<(i64, String, Option<String>)>);
+
 async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
-    for table in schema.tables_mut() {
-        let table_name = table.name().to_owned();
-        let sql = "SELECT * FROM pragma_foreign_key_list(?)";
+    let table_names: Vec<String> = schema.tables().map(|t| t.name().to_string()).collect();
+
+    for table_name in table_names {
+        let sql = r#"SELECT id, seq, "table", "from", "to" FROM pragma_foreign_key_list(?) ORDER BY id, seq"#;
         let mut query_result = connection.query(sql, (&table_name,)).await?;
+        let mut grouped: std::collections::BTreeMap<i64, SqliteFkEntry> =
+            std::collections::BTreeMap::new();
 
         while let Some(row) = query_result.next().await? {
-            let id = row.get_ref(0)?.to_string();
+            let id_ref = row.get_ref(0)?;
+            let id = id_ref
+                .as_i64()
+                .unwrap_or_else(|| id_ref.to_string().parse().unwrap_or(0));
+            let seq_ref = row.get_ref(1)?;
+            let seq = seq_ref
+                .as_i64()
+                .unwrap_or_else(|| seq_ref.to_string().parse().unwrap_or(0));
             let referenced_table = row.get_ref(2)?.to_string();
             let from_column = row.get_ref(3)?.to_string();
-            let to_column = row.get_ref(4)?.to_string();
+            let to_ref = row.get_ref(4)?;
+            let to_column = (!to_ref.is_null()).then(|| to_ref.to_string());
 
-            let fk_name = format!("{table_name}_{from_column}_fk_{id}");
-
-            let fk = ForeignKey::new(
-                fk_name,
-                vec![from_column],
-                referenced_table,
-                vec![to_column],
-                false,
-            );
-            table.add_foreign_key(fk);
+            let entry = grouped
+                .entry(id)
+                .or_insert_with(|| (referenced_table, Vec::new()));
+            entry.1.push((seq, from_column, to_column));
         }
         drop(query_result);
+
+        let mut built_fks = Vec::with_capacity(grouped.len());
+        for (id, (referenced_table, mut cols)) in grouped {
+            cols.sort_by_key(|(seq, _, _)| *seq);
+            let ref_pk_cols: Vec<String> = schema
+                .get(&referenced_table)
+                .and_then(Table::primary_key)
+                .map_or_default(|pk| pk.columns().to_vec());
+
+            let mut local_cols = Vec::with_capacity(cols.len());
+            let mut ref_cols = Vec::with_capacity(cols.len());
+            for (idx, (_, from_col, to_col_opt)) in cols.into_iter().enumerate() {
+                local_cols.push(from_col);
+                let resolved_to = to_col_opt
+                    .or_else(|| ref_pk_cols.get(idx).cloned())
+                    .unwrap_or_default();
+                ref_cols.push(resolved_to);
+            }
+            let fk_name = format!("{table_name}_{}_fk_{id}", local_cols.join("_"));
+            built_fks.push(ForeignKey::new(
+                fk_name,
+                local_cols,
+                referenced_table,
+                ref_cols,
+                false,
+            ));
+        }
+
+        if let Some(table) = schema.get_mut(&table_name) {
+            for fk in built_fks {
+                table.add_foreign_key(fk);
+            }
+        }
     }
 
     Ok(())
@@ -485,6 +526,88 @@ mod test {
             Some(&["email".to_string(), "user_id".to_string()][..])
         );
         assert_eq!(members.foreign_keys().count(), 1);
+
+        connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_composite_fk_null_to_column_and_same_name_column() -> Result<()> {
+        let driver = crate::Driver;
+        let mut connection = driver.connect(DATABASE_URL).await?;
+
+        // Table & view with a column having the exact same name as the table/view
+        let _ = connection
+            .execute(
+                "CREATE TABLE tag (tag TEXT NOT NULL PRIMARY KEY, description TEXT)",
+                (),
+            )
+            .await?;
+        let _ = connection
+            .execute("CREATE VIEW item AS SELECT tag AS item FROM tag", ())
+            .await?;
+
+        // Composite PK and composite FK (plus FK omitting target column list -> NULL `to`)
+        let _ = connection
+            .execute(
+                r"
+                    CREATE TABLE parent_comp (
+                        tenant_id INTEGER NOT NULL,
+                        parent_id INTEGER NOT NULL,
+                        PRIMARY KEY (tenant_id, parent_id)
+                    )
+                ",
+                (),
+            )
+            .await?;
+        let _ = connection
+            .execute(
+                r"
+                    CREATE TABLE child_comp (
+                        id INTEGER NOT NULL PRIMARY KEY,
+                        tenant_id INTEGER NOT NULL,
+                        parent_id INTEGER NOT NULL,
+                        tag_ref TEXT REFERENCES tag,
+                        FOREIGN KEY (tenant_id, parent_id) REFERENCES parent_comp (tenant_id, parent_id)
+                    )
+                ",
+                (),
+            )
+            .await?;
+
+        let metadata = connection.metadata().await?;
+        let schema = metadata
+            .current_catalog()
+            .and_then(Catalog::current_schema)
+            .expect("main schema");
+
+        // Column named same as table & view must NOT be dropped
+        let tag_table = schema.get("tag").expect("tag table");
+        assert!(tag_table.get_column("tag").is_some());
+        assert_eq!(tag_table.columns().len(), 2);
+
+        let item_view = schema.get_view("item").expect("item view");
+        assert!(item_view.get_column("item").is_some());
+
+        // Composite FK is grouped into one ForeignKey with both columns in order
+        let child = schema.get("child_comp").expect("child_comp table");
+        let fks: Vec<&ForeignKey> = child.foreign_keys().collect();
+        assert_eq!(fks.len(), 2);
+
+        let comp_fk = fks
+            .iter()
+            .find(|fk| fk.referenced_table() == "parent_comp")
+            .expect("composite FK to parent_comp");
+        assert_eq!(comp_fk.columns(), &["tenant_id", "parent_id"]);
+        assert_eq!(comp_fk.referenced_columns(), &["tenant_id", "parent_id"]);
+
+        // Omitted `to` column resolves to referenced table's PK instead of literal "null"
+        let tag_fk = fks
+            .iter()
+            .find(|fk| fk.referenced_table() == "tag")
+            .expect("FK to tag");
+        assert_eq!(tag_fk.columns(), &["tag_ref"]);
+        assert_eq!(tag_fk.referenced_columns(), &["tag"]);
 
         connection.close().await?;
         Ok(())

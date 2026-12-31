@@ -1,10 +1,13 @@
+use crate::connection::{encode_path_segment, format_reqwest_error, sensitive_bearer_header};
 use crate::convert::{ColumnKind, decode_owned, decode_value_ref};
+use reqwest::header::AUTHORIZATION;
 use rsql_driver::{
     Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -40,6 +43,7 @@ pub(crate) struct ResultManifest {
     pub(crate) schema: Option<ManifestSchema>,
     pub(crate) total_chunk_count: Option<u64>,
     pub(crate) total_row_count: Option<u64>,
+    pub(crate) truncated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,11 +169,20 @@ impl Row for DatabricksRow {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ChunkClient {
     pub(crate) client: reqwest::Client,
     pub(crate) base_url: String,
     pub(crate) token: Option<String>,
+}
+
+impl fmt::Debug for ChunkClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkClient")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ChunkClient {
@@ -178,28 +191,47 @@ impl ChunkClient {
         statement_id: String,
         chunk_index: u64,
     ) -> Result<ResultData> {
+        let encoded_id = encode_path_segment(&statement_id);
         let url = format!(
-            "{}/api/2.0/sql/statements/{statement_id}/result/chunks/{chunk_index}",
+            "{}/api/2.0/sql/statements/{encoded_id}/result/chunks/{chunk_index}",
             self.base_url
         );
         let mut request = self.client.get(&url);
         if let Some(token) = &self.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+            request = request.header(AUTHORIZATION, sensitive_bearer_header(token)?);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::connection::read_bounded_error_text(response).await;
             return Err(Error::io(format!("Databricks HTTP {status}: {body}")));
         }
-        response
-            .json::<ResultData>()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse Databricks chunk: {error}")))
+        crate::connection::read_bounded_json(response, "Databricks chunk").await
+    }
+
+    pub(crate) async fn cancel_statement(self, statement_id: String) {
+        let encoded_id = encode_path_segment(&statement_id);
+        let url = format!(
+            "{}/api/2.0/sql/statements/{encoded_id}/cancel",
+            self.base_url
+        );
+        let mut request = self.client.post(&url);
+        if let Some(token) = &self.token
+            && let Ok(val) = sensitive_bearer_header(token)
+        {
+            request = request.header(AUTHORIZATION, val);
+        }
+        drop(request.send().await);
     }
 }
 
 type ChunkFuture = Pin<Box<dyn Future<Output = Result<(Vec<Vec<JsonValue>>, Option<u64>)>> + Send>>;
+
+const MAX_RESULT_CHUNKS: u64 = 100_000;
+const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 16;
 
 /// Streaming Databricks query result that fetches subsequent inline result chunks lazily on demand.
 pub struct DatabricksQueryResult {
@@ -208,15 +240,17 @@ pub struct DatabricksQueryResult {
     chunk_client: ChunkClient,
     statement_id: Option<String>,
     next_chunk_index: Option<u64>,
-    total_chunk_count: u64,
+    total_chunk_count: Option<u64>,
+    chunks_fetched: u64,
+    consecutive_empty_chunks: usize,
     pending_rows: VecDeque<Vec<JsonValue>>,
     in_flight: Option<ChunkFuture>,
     current: Option<DatabricksRow>,
     done: bool,
 }
 
-impl std::fmt::Debug for DatabricksQueryResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for DatabricksQueryResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DatabricksQueryResult")
             .field("schema", &self.schema)
             .field("pending_rows", &self.pending_rows.len())
@@ -234,7 +268,7 @@ impl DatabricksQueryResult {
         statement_id: Option<String>,
         initial_rows: Vec<Vec<JsonValue>>,
         next_chunk_index: Option<u64>,
-        total_chunk_count: u64,
+        total_chunk_count: Option<u64>,
     ) -> Self {
         Self {
             schema,
@@ -243,11 +277,78 @@ impl DatabricksQueryResult {
             statement_id,
             next_chunk_index,
             total_chunk_count,
+            chunks_fetched: 0,
+            consecutive_empty_chunks: 0,
             pending_rows: VecDeque::from(initial_rows),
             in_flight: None,
             current: None,
             done: false,
         }
+    }
+    fn start_chunk_fetch(&mut self) -> Result<bool> {
+        let (Some(statement_id), Some(chunk_index)) =
+            (self.statement_id.clone(), self.next_chunk_index.take())
+        else {
+            self.current = None;
+            self.done = true;
+            return Ok(false);
+        };
+        if chunk_index == 0 {
+            self.current = None;
+            self.done = true;
+            return Err(Error::io(
+                "Databricks result pagination attempted to re-fetch initial chunk 0".to_string(),
+            ));
+        }
+        if self
+            .total_chunk_count
+            .is_some_and(|total| chunk_index >= total)
+        {
+            self.current = None;
+            self.done = true;
+            return Ok(false);
+        }
+        if chunk_index >= MAX_RESULT_CHUNKS {
+            self.current = None;
+            self.done = true;
+            return Err(Error::io(format!(
+                "Databricks result chunk index {chunk_index} exceeded maximum limit ({MAX_RESULT_CHUNKS})"
+            )));
+        }
+        self.chunks_fetched = self.chunks_fetched.saturating_add(1);
+        if self.chunks_fetched > MAX_RESULT_CHUNKS {
+            self.current = None;
+            self.done = true;
+            return Err(Error::io(format!(
+                "Databricks result exceeded maximum chunk count ({MAX_RESULT_CHUNKS})"
+            )));
+        }
+        let chunk_client = self.chunk_client.clone();
+        let total = self.total_chunk_count;
+        self.in_flight = Some(Box::pin(async move {
+            let chunk = chunk_client.fetch_chunk(statement_id, chunk_index).await?;
+            let next = match chunk.next_chunk_index {
+                Some(explicit_next) => {
+                    if explicit_next <= chunk_index {
+                        return Err(Error::io(format!(
+                            "Databricks chunk pagination did not advance (chunk {chunk_index} -> {explicit_next})"
+                        )));
+                    }
+                    if total.is_some_and(|t| explicit_next >= t) {
+                        None
+                    } else {
+                        Some(explicit_next)
+                    }
+                }
+                None => total.and_then(|t| {
+                    chunk_index
+                        .checked_add(1)
+                        .filter(|&candidate| candidate < t)
+                }),
+            };
+            Ok((chunk.data_array, next))
+        }));
+        Ok(true)
     }
 }
 
@@ -276,31 +377,15 @@ impl QueryResult for DatabricksQueryResult {
                 return Poll::Ready(Ok(true));
             }
 
-            let fut = if let Some(fut) = this.in_flight.as_mut() {
-                fut
-            } else {
-                let (Some(statement_id), Some(chunk_index)) =
-                    (this.statement_id.clone(), this.next_chunk_index.take())
-                else {
-                    this.current = None;
-                    this.done = true;
-                    return Poll::Ready(Ok(false));
-                };
-                if this.total_chunk_count > 0 && chunk_index >= this.total_chunk_count {
-                    this.current = None;
-                    this.done = true;
-                    return Poll::Ready(Ok(false));
+            if this.in_flight.is_none() {
+                match this.start_chunk_fetch() {
+                    Ok(true) => {}
+                    Ok(false) => return Poll::Ready(Ok(false)),
+                    Err(error) => return Poll::Ready(Err(error)),
                 }
-                let chunk_client = this.chunk_client.clone();
-                let total = this.total_chunk_count;
-                this.in_flight.insert(Box::pin(async move {
-                    let chunk = chunk_client.fetch_chunk(statement_id, chunk_index).await?;
-                    let next = chunk.next_chunk_index.or_else(|| {
-                        let candidate = chunk_index + 1;
-                        (candidate < total).then_some(candidate)
-                    });
-                    Ok((chunk.data_array, next))
-                }))
+            }
+            let Some(fut) = this.in_flight.as_mut() else {
+                return Poll::Ready(Ok(false));
             };
 
             match fut.as_mut().poll(cx) {
@@ -313,6 +398,19 @@ impl QueryResult for DatabricksQueryResult {
                 }
                 Poll::Ready(Ok((rows, next_idx))) => {
                     this.in_flight = None;
+                    if rows.is_empty() {
+                        this.consecutive_empty_chunks += 1;
+                        if this.consecutive_empty_chunks > MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                            this.current = None;
+                            this.done = true;
+                            return Poll::Ready(Err(Error::io(
+                                "Databricks result exceeded maximum consecutive empty chunks"
+                                    .to_string(),
+                            )));
+                        }
+                    } else {
+                        this.consecutive_empty_chunks = 0;
+                    }
                     this.next_chunk_index = next_idx;
                     this.pending_rows = VecDeque::from(rows);
                 }
@@ -398,7 +496,7 @@ mod tests {
 
         let schema = ResultSchema::from_names(["id"]);
         let chunk_client = ChunkClient {
-            client: reqwest::Client::new(),
+            client: crate::connection::test_http_client(),
             base_url: mock.uri(),
             token: Some("tok".to_string()),
         };
@@ -410,7 +508,7 @@ mod tests {
             Some("stmt1".to_string()),
             vec![vec![json!("1")]],
             Some(1),
-            2,
+            Some(2),
         );
         assert!(format!("{qr:?}").contains("DatabricksQueryResult"));
         assert!(qr.current_row().is_none());
@@ -429,7 +527,7 @@ mod tests {
             Some("stmt_err".to_string()),
             Vec::new(),
             Some(1),
-            2,
+            Some(2),
         );
         assert!(failing.next().await.is_err());
         assert!(failing.next().await?.is_none());
@@ -494,7 +592,7 @@ mod tests {
             .await;
 
         let chunk_client = ChunkClient {
-            client: reqwest::Client::new(),
+            client: crate::connection::test_http_client(),
             base_url: mock.uri(),
             token: None,
         };
@@ -510,14 +608,27 @@ mod tests {
         let mut past_end = DatabricksQueryResult::new(
             ResultSchema::from_names(["id"]),
             vec![ColumnKind::Long],
-            chunk_client,
+            chunk_client.clone(),
             Some("s1".to_string()),
             Vec::new(),
             Some(2),
-            2,
+            Some(2),
         );
         assert!(past_end.next().await?.is_none());
         assert!(past_end.next().await?.is_none());
+
+        // chunk_index >= MAX_RESULT_CHUNKS while total_chunk_count exceeds MAX_RESULT_CHUNKS
+        // must fail with an error rather than silently returning clean EOF.
+        let mut overflow = DatabricksQueryResult::new(
+            ResultSchema::from_names(["id"]),
+            vec![ColumnKind::Long],
+            chunk_client,
+            Some("s1".to_string()),
+            Vec::new(),
+            Some(MAX_RESULT_CHUNKS),
+            Some(MAX_RESULT_CHUNKS + 10),
+        );
+        assert!(overflow.next().await.is_err());
         Ok(())
     }
 }

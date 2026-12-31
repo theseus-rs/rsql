@@ -1,6 +1,6 @@
 use crate::connection::{MethodCache, invoke_cached, java_string, jdbc_error};
 use ristretto_vm::{Reference, VM, Value as JavaValue};
-use rsql_driver::{Result, Value, ValueRef};
+use rsql_driver::{Result, Value, ValueRef, timestamp_to_utc_secs_and_nanos};
 
 pub(crate) async fn bind_array(
     vm: &VM,
@@ -115,11 +115,30 @@ pub(crate) async fn boxed_value_ref(vm: &VM, value: &ValueRef<'_>) -> Result<Jav
                 .await
                 .map_err(jdbc_error);
         }
-        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) | ValueRef::Timestamp(_) => {
+        ValueRef::Timestamp(ts) => {
+            let (secs, nanos) = timestamp_to_utc_secs_and_nanos(*ts)?;
+            let instant = vm
+                .try_invoke(
+                    "java.time.Instant",
+                    "ofEpochSecond(JJ)Ljava/time/Instant;",
+                    &[JavaValue::Long(secs), JavaValue::Long(i64::from(nanos))],
+                )
+                .await
+                .map_err(jdbc_error)?;
+            return vm
+                .try_invoke(
+                    "java.sql.Timestamp",
+                    "from(Ljava/time/Instant;)Ljava/sql/Timestamp;",
+                    &[instant],
+                )
+                .await
+                .map_err(jdbc_error);
+        }
+        ValueRef::Date(_) | ValueRef::Time(_) | ValueRef::DateTime(_) => {
             let (class, method, formatted) = match value {
                 ValueRef::Date(_) => (
-                    "java.sql.Date",
-                    "valueOf(Ljava/lang/String;)Ljava/sql/Date;",
+                    "java.time.LocalDate",
+                    "parse(Ljava/lang/CharSequence;)Ljava/time/LocalDate;",
                     value.to_string(),
                 ),
                 ValueRef::Time(_) => (
@@ -127,15 +146,10 @@ pub(crate) async fn boxed_value_ref(vm: &VM, value: &ValueRef<'_>) -> Result<Jav
                     "parse(Ljava/lang/CharSequence;)Ljava/time/LocalTime;",
                     value.to_string(),
                 ),
-                ValueRef::Timestamp(_) => (
-                    "java.sql.Timestamp",
-                    "valueOf(Ljava/lang/String;)Ljava/sql/Timestamp;",
-                    value.to_string().trim_end_matches('Z').replace('T', " "),
-                ),
                 _ => (
-                    "java.sql.Timestamp",
-                    "valueOf(Ljava/lang/String;)Ljava/sql/Timestamp;",
-                    value.to_string().replace('T', " "),
+                    "java.time.LocalDateTime",
+                    "parse(Ljava/lang/CharSequence;)Ljava/time/LocalDateTime;",
+                    value.to_string(),
                 ),
             };
             return vm
@@ -207,7 +221,7 @@ mod tests {
             Value::Date("2024-02-29".parse()?),
             Value::Time("12:34:56".parse()?),
             Value::DateTime("2024-02-29T12:34:56".parse()?),
-            Value::Timestamp("2024-02-29T12:34:56Z".parse()?),
+            Value::Timestamp("2024-02-29T12:34:56.789Z".parse()?),
             Value::Decimal("12.34".parse().expect("decimal")),
         ];
         for value in &values {
@@ -248,6 +262,66 @@ mod tests {
                 .map_err(jdbc_error)?,
             "[Ljava/lang/Object;"
         );
+
+        // Verify ValueRef::Timestamp preserves exact UTC epoch instant even in non-UTC JVM timezone
+        verify_utc_timestamp_boxing(&vm).await?;
+        Ok(())
+    }
+
+    async fn verify_utc_timestamp_boxing(vm: &VM) -> Result<()> {
+        let tz_name = java_string(vm, "America/New_York").await?;
+        let ny_tz = vm
+            .try_invoke(
+                "java.util.TimeZone",
+                "getTimeZone(Ljava/lang/String;)Ljava/util/TimeZone;",
+                &[tz_name],
+            )
+            .await
+            .map_err(jdbc_error)?;
+        let _ = vm
+            .invoke(
+                "java.util.TimeZone",
+                "setDefault(Ljava/util/TimeZone;)V",
+                &[ny_tz],
+            )
+            .await
+            .map_err(jdbc_error)?;
+
+        for raw_ts in ["2024-06-15T12:34:56.789123456Z", "1969-12-31T23:59:59.500Z"] {
+            let ts = raw_ts.parse()?;
+            let (expected_secs, expected_nanos) = timestamp_to_utc_secs_and_nanos(ts)?;
+            let boxed = boxed_value_ref(vm, &ValueRef::Timestamp(ts)).await?;
+            let instant = vm
+                .try_invoke(
+                    "java.sql.Timestamp",
+                    "toInstant()Ljava/time/Instant;",
+                    &[boxed],
+                )
+                .await
+                .map_err(jdbc_error)?;
+            let actual_secs = vm
+                .try_invoke(
+                    "java.time.Instant",
+                    "getEpochSecond()J",
+                    std::slice::from_ref(&instant),
+                )
+                .await
+                .map_err(jdbc_error)?
+                .as_i64()
+                .map_err(jdbc_error)?;
+            let actual_nanos = vm
+                .try_invoke("java.time.Instant", "getNano()I", &[instant])
+                .await
+                .map_err(jdbc_error)?
+                .as_i32()
+                .map_err(jdbc_error)?;
+            assert_eq!(actual_secs, expected_secs, "secs mismatch for {raw_ts}");
+            assert_eq!(
+                actual_nanos,
+                i32::try_from(expected_nanos)?,
+                "nanos mismatch for {raw_ts}"
+            );
+        }
         Ok(())
     }
 }

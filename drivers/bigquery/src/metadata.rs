@@ -1,4 +1,5 @@
 use crate::Connection;
+use crate::connection::encode_path_segment;
 use crate::results::TableSchema;
 use rsql_driver::{Catalog, Column, Error, Metadata, Result, Schema, Table, TypedConnection, View};
 use serde::Deserialize;
@@ -74,27 +75,54 @@ pub(crate) async fn get_metadata(connection: &Connection) -> Result<Metadata> {
     Ok(metadata)
 }
 
+const MAX_METADATA_PAGES: usize = 10_000;
+const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 16;
+
 async fn list_datasets(connection: &Connection) -> Result<Vec<String>> {
+    let encoded_project = encode_path_segment(connection.project());
     let url = format!(
-        "{}/bigquery/v2/projects/{}/datasets",
-        connection.base_url(),
-        connection.project()
+        "{}/bigquery/v2/projects/{encoded_project}/datasets",
+        connection.base_url()
     );
     let mut names = Vec::new();
     let mut page_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    let mut consecutive_empty = 0usize;
 
     loop {
+        pages += 1;
+        if pages > MAX_METADATA_PAGES {
+            return Err(Error::io(format!(
+                "BigQuery dataset listing exceeded maximum page limit ({MAX_METADATA_PAGES})"
+            )));
+        }
         let mut query = Vec::new();
         if let Some(token) = &page_token {
             query.push(("pageToken", token.as_str()));
         }
         let response: DatasetListResponse = connection.get_json(&url, &query).await?;
+        if response.datasets.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_PAGES {
+                return Err(Error::io(
+                    "BigQuery dataset listing exceeded maximum consecutive empty pages".to_string(),
+                ));
+            }
+        } else {
+            consecutive_empty = 0;
+        }
         for entry in response.datasets {
             names.push(entry.dataset_reference.dataset_id);
         }
         if let Some(next) = response.next_page_token
             && !next.is_empty()
         {
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::io(
+                    "BigQuery dataset listing returned a repeated pagination token".to_string(),
+                ));
+            }
             page_token = Some(next);
         } else {
             break;
@@ -104,39 +132,70 @@ async fn list_datasets(connection: &Connection) -> Result<Vec<String>> {
     Ok(names)
 }
 
-async fn populate_dataset(
-    connection: &Connection,
-    dataset_id: &str,
-    schema: &mut Schema,
-) -> Result<()> {
-    let list_url = format!(
-        "{}/bigquery/v2/projects/{}/datasets/{dataset_id}/tables",
-        connection.base_url(),
-        connection.project()
-    );
+async fn list_tables(connection: &Connection, list_url: &str) -> Result<Vec<TableListEntry>> {
     let mut entries = Vec::new();
     let mut page_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    let mut consecutive_empty = 0usize;
 
     loop {
+        pages += 1;
+        if pages > MAX_METADATA_PAGES {
+            return Err(Error::io(format!(
+                "BigQuery table listing exceeded maximum page limit ({MAX_METADATA_PAGES})"
+            )));
+        }
         let mut query = Vec::new();
         if let Some(token) = &page_token {
             query.push(("pageToken", token.as_str()));
         }
-        let response: TableListResponse = connection.get_json(&list_url, &query).await?;
+        let response: TableListResponse = connection.get_json(list_url, &query).await?;
+        if response.tables.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_PAGES {
+                return Err(Error::io(
+                    "BigQuery table listing exceeded maximum consecutive empty pages".to_string(),
+                ));
+            }
+        } else {
+            consecutive_empty = 0;
+        }
         entries.extend(response.tables);
         if let Some(next) = response.next_page_token
             && !next.is_empty()
         {
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::io(
+                    "BigQuery table listing returned a repeated pagination token".to_string(),
+                ));
+            }
             page_token = Some(next);
         } else {
             break;
         }
     }
+    Ok(entries)
+}
+
+async fn populate_dataset(
+    connection: &Connection,
+    dataset_id: &str,
+    schema: &mut Schema,
+) -> Result<()> {
+    let encoded_project = encode_path_segment(connection.project());
+    let encoded_dataset = encode_path_segment(dataset_id);
+    let list_url = format!(
+        "{}/bigquery/v2/projects/{encoded_project}/datasets/{encoded_dataset}/tables",
+        connection.base_url()
+    );
+    let mut entries = list_tables(connection, &list_url).await?;
     entries.sort_unstable_by(|a, b| a.table_reference.table_id.cmp(&b.table_reference.table_id));
 
     for entry in entries {
         let table_id = entry.table_reference.table_id;
-        let table_url = format!("{list_url}/{table_id}");
+        let encoded_table = encode_path_segment(&table_id);
+        let table_url = format!("{list_url}/{encoded_table}");
         let resource: TableResource =
             connection
                 .get_json(&table_url, &[])

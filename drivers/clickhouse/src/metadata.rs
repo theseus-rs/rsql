@@ -18,18 +18,81 @@ async fn retrieve_databases(
     connection: &mut dyn Connection,
     metadata: &mut Metadata,
 ) -> Result<()> {
-    let query = "SELECT name FROM system.databases ORDER BY name";
+    let query = "SELECT name, name = currentDatabase() FROM system.databases ORDER BY name";
     let mut result = connection.query(query, ()).await?;
 
     while let Some(row) = result.next().await? {
         if let Ok(ValueRef::Str(name)) = row.get_ref(0) {
-            let mut catalog = Catalog::new(name, name == "default");
+            let is_current = match row.get_ref(1) {
+                Ok(ValueRef::Bool(v)) => v,
+                Ok(ValueRef::U8(v)) => v != 0,
+                Ok(ValueRef::I64(v)) => v != 0,
+                _ => name == "default",
+            };
+            let mut catalog = Catalog::new(name, is_current);
             catalog.add(Schema::new("default", true));
             metadata.add(catalog);
         }
     }
 
     Ok(())
+}
+
+fn is_view_engine(engine: &str) -> bool {
+    matches!(
+        engine,
+        "View" | "MaterializedView" | "LiveView" | "WindowView"
+    )
+}
+
+fn split_top_level_commas(expr: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut active_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let bytes = expr.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(&b) = bytes.get(idx) {
+        if let Some(quote) = active_quote {
+            if b == b'\\' && idx + 1 < bytes.len() {
+                idx += 2;
+                continue;
+            }
+            if b == quote {
+                if bytes.get(idx + 1) == Some(&quote) {
+                    idx += 2;
+                    continue;
+                }
+                active_quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'`' | b'"' => active_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if let Some(slice) = expr.get(start..idx) {
+                    let trimmed = slice.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    if let Some(tail) = expr.get(start..) {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    parts
 }
 
 async fn retrieve_tables_and_views(
@@ -64,27 +127,25 @@ async fn retrieve_tables_and_views(
             continue;
         };
 
+        if is_view_engine(engine) {
+            schema.add_view(View::new(name));
+            continue;
+        }
+
         let mut table = Table::new(name);
         if let Ok(ValueRef::Str(pk_expr)) = primary_key_expr {
-            let pk_columns: Vec<String> = pk_expr
-                .split(',')
-                .map(|col| col.trim().to_string())
-                .filter(|col| !col.is_empty())
-                .collect();
+            let pk_columns = split_top_level_commas(pk_expr);
             if !pk_columns.is_empty() {
                 table.set_primary_key(PrimaryKey::new(
                     "PRIMARY".to_string(),
                     pk_columns.clone(),
                     false,
                 ));
-                table.add_index(Index::new("PRIMARY".to_string(), pk_columns, true));
+                // ClickHouse MergeTree primary keys are sparse ordering indexes, not uniqueness constraints.
+                table.add_index(Index::new("PRIMARY".to_string(), pk_columns, false));
             }
         }
         schema.add(table);
-
-        if engine == "View" {
-            schema.add_view(View::new(name));
-        }
     }
 
     Ok(())
@@ -107,7 +168,8 @@ async fn retrieve_columns(connection: &mut dyn Connection, metadata: &mut Metada
             Ok(ValueRef::Str(type_string)) => type_string,
             _ => "String",
         };
-        let is_nullable = data_type.starts_with("Nullable(");
+        let is_nullable =
+            data_type.starts_with("Nullable(") || data_type.starts_with("LowCardinality(Nullable(");
         let default_value = match row.get_ref(4) {
             Ok(ValueRef::Str(default_expr)) if !default_expr.is_empty() => Some(default_expr),
             _ => None,
@@ -180,10 +242,13 @@ mod tests {
 
     fn databases_payload() -> Vec<u8> {
         let mut out = Vec::new();
-        write_header(&mut out, &[("name", "Nullable(String)")]);
+        write_header(&mut out, &[("name", "Nullable(String)"), ("cur", "UInt8")]);
         write_nullable_str(&mut out, Some("analytics"));
+        out.push(0);
         write_nullable_str(&mut out, Some("default"));
+        out.push(1);
         write_nullable_str(&mut out, None);
+        out.push(0);
         out
     }
 
