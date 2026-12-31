@@ -1,7 +1,11 @@
 # footer
 
-The `.footer` command controls whether rsql displays a footer after query results. The footer typically shows summary
-information such as row counts, execution time, and other metadata. By default, the footer is displayed.
+The `.footer` command controls whether rsql displays a footer after query results. The footer
+typically shows summary information such as row counts (including a `(truncated)` indicator when
+more rows existed beyond [`.limit`](../limit/index.md)) and execution time. By default, the footer
+is displayed in interactive sessions and disabled in [agent mode](../../chapter1/llm-agents.md).
+The `columnar` format never emits a plain-text footer, encoding `row_count`, `truncated`, and
+optional `elapsed_ms` directly in JSON instead.
 
 ## Usage
 

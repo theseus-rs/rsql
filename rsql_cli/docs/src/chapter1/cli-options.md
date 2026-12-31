@@ -53,7 +53,8 @@ session.
   `--footer`, enables `--bail`, disables `.system`, sets a `4096`-byte default cell truncation cap
   (unless `--max-cell-bytes` is explicitly set), emits structured JSON errors to `stderr`, and
   suppresses the interactive welcome banner and update check. Pass `--agent no` to disable agent
-  mode.
+  mode. See [Using rsql with LLM Agents](./llm-agents.md) for a complete guide to agent detection,
+  guardrails, and token-efficient workflows.
 - **`--color` precedence:** Because `--color` defaults to `auto`, it always overrides `global.color`
   in `rsql.toml` when invoking the `rsql` CLI:
   - `auto` (default): enables color when stdout supports color (e.g., an interactive terminal) and
@@ -133,6 +134,10 @@ Common examples:
 | Environment Variable | Corresponding `rsql.toml` Key | Example Value |
 |----------------------|-------------------------------|---------------|
 | `RSQL_GLOBAL_LOCALE` | `[global] locale` | `de` |
+| `RSQL_GLOBAL_BAIL_ON_ERROR` | `[global] bail_on_error` | `true` |
+| `RSQL_GLOBAL_READ_ONLY` | `[global] read_only` | `true` |
+| `RSQL_GLOBAL_SQL_ONLY` | `[global] sql_only` | `true` |
+| `RSQL_GLOBAL_TIMEOUT` | `[global] timeout` | `30s` |
 | `RSQL_GLOBAL_ECHO` | `[global] echo` | `true`, `prompt`, `false` |
 | `RSQL_LOG_LEVEL` | `[log] level` | `debug`, `info`, `off` |
 | `RSQL_LOG_ROTATION` | `[log] rotation` | `daily`, `hourly`, `never` |
@@ -147,6 +152,7 @@ Common examples:
 | `RSQL_RESULTS_CHANGES` | `[results] changes` | `true` |
 | `RSQL_RESULTS_TIMER` | `[results] timer` | `false` |
 | `RSQL_RESULTS_LIMIT` | `[results] limit` | `0` |
+| `RSQL_RESULTS_MAX_CELL_BYTES` | `[results] max_cell_bytes` | `4096` |
 
 ## Configuration Precedence
 
@@ -154,13 +160,21 @@ Settings are resolved in the following order (later sources override earlier one
 
 1. Built-in default configuration
 2. `~/.rsql/rsql.toml` (or `%USERPROFILE%\.rsql\rsql.toml` on Windows)
-3. `RSQL_*` environment variables (from the environment or `.env`)
-4. CLI flags and dedicated environment variables (`DATABASE_URL`, `COLOR`, `DISABLE_UPDATE_CHECK`)
-5. Interactive dot-commands executed during the session (such as `.format`, `.limit`, `.color`,
+3. `RSQL_*` configuration environment variables (from the environment or `.env`)
+4. Agent-mode and non-interactive defaults when active (`format = "json"`, `footer = false`,
+   `bail_on_error = true`, `max_cell_bytes = 4096` when otherwise `0`, and no color under
+   `--color auto`), unless overridden by a profile or CLI flag
+5. Named profile settings (`--profile` / `RSQL_PROFILE`, loaded from `rsql.toml` and
+   `profiles.toml`, with `profiles.toml` taking precedence)
+6. Explicit CLI flags and flag-bound environment variables (`DATABASE_URL`, `COLOR`, `RSQL_AGENT`,
+   `RSQL_PROFILE`, `RSQL_GLOBAL_BAIL_ON_ERROR`, `RSQL_GLOBAL_READ_ONLY`, `RSQL_GLOBAL_SQL_ONLY`,
+   `RSQL_GLOBAL_TIMEOUT`, `RSQL_RESULTS_MAX_CELL_BYTES`, `DISABLE_UPDATE_CHECK`)
+7. Interactive dot-commands executed during the session (such as `.format`, `.limit`, `.color`,
    `.footer`)
 
 ## Related
 
+- [Using rsql with LLM Agents](./llm-agents.md)
 - [Configuration File (rsql.toml)](../appendix/rsql-toml.md)
 - [Output Formats & Themes](./formats-and-themes.md)
 - [Interactive REPL & Scripting](./repl-and-scripting.md)

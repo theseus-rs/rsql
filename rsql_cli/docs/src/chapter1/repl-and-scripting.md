@@ -118,10 +118,13 @@ rsql -u "csv://people.csv" -- ".bail on" ".format jsonl" ".footer off" "SELECT *
 
 ### Error Handling & Exit Codes
 
-- **Continue vs. fail fast:** By default, `rsql` prints an error to stderr and continues executing
-  subsequent statements. Enable [`.bail on`](../chapter2/bail/index.md) (or set
-  `bail_on_error = true` in `rsql.toml`) in scripts so `rsql` aborts immediately with exit code `1`
-  on the first error.
+- **Continue vs. fail fast:** In interactive REPL sessions, `rsql` prints errors to `stderr` and
+  continues by default. In non-interactive runs (`-f`/`--file` or `-- <COMMANDS>...`) and in
+  [agent mode](./llm-agents.md), `--bail` defaults to `true` so `rsql` exits immediately with
+  status code `1` on the first error. Pass `--bail false` (or use [`.bail off`](../chapter2/bail/index.md))
+  if you want a script to continue past errors.
+- **Structured errors in agent mode:** When agent mode is active, execution errors are written to
+  `stderr` as single-line JSON (`{"error":"..."}`).
 - **Custom exit codes:** Use [`.exit <code>`](../chapter2/exit/index.md) (for example, `.exit 0`
   or `.exit 2`) to terminate execution and return a specific status code to the calling shell or CI
   pipeline.
@@ -153,8 +156,12 @@ pipes, redirection, globs, or shell builtins, invoke a shell explicitly:
 .system sh -c "ls -1 *.csv | sort"
 ```
 
+`.system` is automatically disabled in [agent mode](./llm-agents.md) and when `--sql-only` is
+enabled.
+
 ## Related
 
+- [Using rsql with LLM Agents](./llm-agents.md)
 - [CLI Options & Environment Variables](./cli-options.md)
 - [Output Formats & Themes](./formats-and-themes.md)
 - [Commands Reference](../chapter2/index.md)

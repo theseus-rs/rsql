@@ -29,6 +29,7 @@ Export SQL DDL for a single table even while using JSON output:
 
 ## Related
 
+- [Using rsql with LLM Agents](../../chapter1/llm-agents.md)
 - [describe](../describe/index.md)
 - [profile](../profile/index.md)
 - [sample](../sample/index.md)

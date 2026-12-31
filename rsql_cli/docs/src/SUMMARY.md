@@ -8,6 +8,7 @@
     - [CLI Options & Environment Variables](chapter1/cli-options.md)
     - [Output Formats & Themes](chapter1/formats-and-themes.md)
     - [Interactive REPL & Scripting](chapter1/repl-and-scripting.md)
+    - [Using rsql with LLM Agents](chapter1/llm-agents.md)
 
 - [Commands](chapter2/index.md)
     - [bail](chapter2/bail/index.md)

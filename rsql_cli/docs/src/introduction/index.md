@@ -21,16 +21,18 @@ total), including:
 - **Compression formats:** Brotli, Bzip2, Gzip, LZ4, XZ, and Zstandard, automatically decompressed
   and delegated to the underlying data driver.
 
-Query results can be rendered in **14 output formats** (`psql`, `unicode`, `ascii`, `plain`,
-`sqlite`, `expanded`, `markdown`, `html`, `csv`, `tsv`, `json`, `jsonl`, `xml`, and `yaml`) with
-syntax highlighting and customizable themes. The CLI is also localized in **100+ locales (114
-languages)** for commands, messages, and number formatting.
+Query results can be rendered in **15 output formats** (`psql`, `unicode`, `ascii`, `plain`,
+`sqlite`, `expanded`, `markdown`, `html`, `csv`, `tsv`, `json`, `jsonl`, `columnar`, `xml`, and
+`yaml`) with syntax highlighting and customizable themes. The CLI is also localized in **100+
+locales (114 languages)** for commands, messages, and number formatting.
 
 ## Why use rsql?
 
 - **Unified SQL interface:** Query databases, local files, compressed archives, and remote services
   with a consistent SQL workflow.
-- **Automation:** Integrate cleanly with shell scripts, pipes, `.env` files, and CI/CD pipelines.
+- **Automation & AI Agents:** Integrate cleanly with shell scripts, pipes, `.env` files, CI/CD
+  pipelines, and [LLM coding agents](../chapter1/llm-agents.md) with automatic agent detection,
+  read-only guardrails, OS-keystore connection profiles, and compact `columnar` JSON output.
 - **Productivity:** Interactive REPL with smart SQL completions, command history, inline hints,
   Emacs/Vi editing modes, and syntax highlighting.
 - **Portability:** Prebuilt binaries for Linux, macOS, and Windows across multiple CPU
@@ -44,6 +46,8 @@ languages)** for commands, messages, and number formatting.
   switching tools.
 - When you want to automate data tasks in scripts or CI/CD pipelines.
 - When you need a lightweight, installable SQL client for local or remote databases.
+- When you want to give an LLM or AI coding agent safe, token-efficient SQL access to databases and
+  data files (see [Using rsql with LLM Agents](../chapter1/llm-agents.md)).
 - When you want to explore, analyze, or export data in human-readable or machine-readable formats.
 
 Continue to [Getting Started](../chapter1/index.md) to install `rsql`, run your first query, and

@@ -1,7 +1,8 @@
 # Output Formats & Themes
 
-`rsql` provides **14 output formats** for interactive exploration, documentation, and data export,
-along with **7 built-in syntax-highlighting themes** and automatic dark/light terminal detection.
+`rsql` provides **15 output formats** for interactive exploration, documentation, data export, and
+LLM agent workflows, along with **7 built-in syntax-highlighting themes** and automatic dark/light
+terminal detection.
 
 ## Output Formats
 
@@ -31,6 +32,7 @@ during a session.
 
 | Format | Description | Best For |
 |--------|-------------|----------|
+| `columnar` | Compact JSON object with `columns`, array-of-arrays `rows`, `row_count`, `truncated`, and optional `elapsed_ms` (never emits a plain-text footer). | LLM agents and token-efficient API/scripting workflows. |
 | `csv` | Comma-separated values (non-numeric fields quoted). | Spreadsheets and data pipelines. |
 | `tsv` | Tab-separated values. | Unix text processing (`awk`, `cut`) and spreadsheets. |
 | `json` | Pretty-printed JSON array of row objects (syntax-highlighted when color is enabled). | Scripting with `jq` and API workflows. |
@@ -69,6 +71,12 @@ name | Grace Hopper
 {"id":2,"name":"Grace Hopper"}
 ```
 
+**`columnar`** (compact JSON with columns declared once and explicit truncation metadata):
+
+```json
+{"columns":["id","name"],"rows":[[1,"Ada Lovelace"],[2,"Grace Hopper"]],"row_count":2,"truncated":false,"elapsed_ms":1}
+```
+
 ## Piping Machine-Readable Formats
 
 By default, `rsql` prints a summary footer (such as `2 rows (1ms)`) after every result set, even
@@ -87,6 +95,10 @@ rsql -u "csv://people.csv" -- ".format csv" ".footer off" ".output export.csv" "
 
 Tips for clean pipelines:
 
+- Prefer `--format columnar` when you want valid JSON with `row_count` and `"truncated"` metadata
+  in a single document—`columnar` never appends a plain-text footer even when `--footer` is `true`.
+- In [agent mode](./llm-agents.md), `rsql` automatically switches to `json` with `--footer false`
+  and disables ANSI color under `--color auto`.
 - Add `--header false` (or `.header off`) if you want `csv`/`tsv` rows without a header row.
 - With the default `--color auto`, ANSI color codes are automatically disabled when stdout is piped
   or redirected. If you force color elsewhere, pass `--color never` to guarantee plain text.
@@ -94,7 +106,7 @@ Tips for clean pipelines:
 ## Syntax Highlighting & Themes
 
 `rsql` uses [`syntect`](https://github.com/trishume/syntect) to syntax-highlight SQL input in the
-REPL and structured result formats (`json`, `jsonl`, `html`, `xml`, `yaml`). When stdout reports
+REPL and structured result formats (`columnar`, `json`, `jsonl`, `html`, `xml`, `yaml`). When stdout reports
 truecolor support, 24-bit ANSI escape sequences are used; otherwise `rsql` falls back to 256-color
 ANSI escapes.
 
@@ -142,6 +154,7 @@ theme = "base16-ocean.dark"
 
 ## Related
 
+- [Using rsql with LLM Agents](./llm-agents.md)
 - [`.format` command](../chapter2/format/index.md)
 - [`.footer` command](../chapter2/footer/index.md)
 - [`.header` command](../chapter2/header/index.md)

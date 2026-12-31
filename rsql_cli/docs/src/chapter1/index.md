@@ -16,12 +16,16 @@ query, and learn how to configure and automate the CLI efficiently.
      `RSQL_*` overrides, or customize persistent defaults in the
      [Configuration File](../appendix/rsql-toml.md).
 4. **Choose output formats and themes**
-   - Explore all 14 output formats, piping machine-readable results, and built-in color themes in
+   - Explore all 15 output formats, piping machine-readable results, and built-in color themes in
      [Output Formats & Themes](./formats-and-themes.md).
 5. **Master the REPL and scripting**
    - Learn about Emacs/Vi key bindings, smart SQL completions, non-interactive scripts, and exit
      codes in [Interactive REPL & Scripting](./repl-and-scripting.md).
-6. **Set your locale**
+6. **Use rsql with LLM and AI coding agents**
+   - Learn about automatic agent detection, read-only guardrails, OS-keystore named profiles,
+     `columnar` JSON output, and one-shot schema discovery in
+     [Using rsql with LLM Agents](./llm-agents.md).
+7. **Set your locale**
    - Use the `.locale` command to switch between 114 supported languages. See
      [Supported Locales](../appendix/supported-locales.md).
 
@@ -31,6 +35,8 @@ query, and learn how to configure and automate the CLI efficiently.
 - **Disable footers when piping machine-readable formats** (`--footer false` or `.footer off`) so
   tools like `jq` or CSV parsers receive clean output.
 - **Enable `.bail on` in scripts and CI** so execution stops immediately on the first error.
+- **Use named profiles and `--read-only` for LLM agents** so credentials stay in the OS keystore
+  and queries stay safely bounded (see [Using rsql with LLM Agents](./llm-agents.md)).
 - **Check the [FAQ & Tips](../appendix/index.md#faq--tips--tricks)** for troubleshooting and
   advanced usage.
 

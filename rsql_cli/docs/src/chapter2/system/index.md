@@ -48,6 +48,10 @@ Run a local script with arguments:
 
 ## Troubleshooting
 
+- **Disabled in agent mode and `--sql-only` mode:** `.system` is automatically blocked when
+  [agent mode](../../chapter1/llm-agents.md) is active (`--agent yes` or auto-detected AI coding
+  agent) or when `--sql-only` is enabled. Pass `--agent no` if you intentionally need `.system`
+  from inside an agent environment.
 - **Shell syntax fails (pipes, redirects, `*`, `cd`, etc.):** `.system` does not wrap commands in a
   shell. Pass the pipeline to `sh -c "..."` (Linux/macOS) or `cmd /C "..."` (Windows).
 - **Exit status behavior:** `.system` writes both stdout and stderr to the current output
@@ -59,8 +63,9 @@ Run a local script with arguments:
 ## Related
 
 - For output redirection, see [output](../output/index.md) and [tee](../tee/index.md).
-- For scripting, see [read](../read/index.md), [sleep](../sleep/index.md), and
-  [Interactive REPL & Scripting](../../chapter1/repl-and-scripting.md).
+- For scripting and agent guardrails, see [read](../read/index.md), [sleep](../sleep/index.md),
+  [Interactive REPL & Scripting](../../chapter1/repl-and-scripting.md), and
+  [Using rsql with LLM Agents](../../chapter1/llm-agents.md).
 
 ## Demonstration
 
