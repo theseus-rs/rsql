@@ -27,6 +27,7 @@ rsql --url "csv://sales.csv" --format json --footer false -- ".sample sales 10"
 
 ## Related
 
+- [Using rsql with LLM Agents](../../chapter1/llm-agents.md)
 - [profile](../profile/index.md)
 - [schema](../schema/index.md)
 - [describe](../describe/index.md)

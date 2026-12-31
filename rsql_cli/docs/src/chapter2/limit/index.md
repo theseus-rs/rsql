@@ -1,8 +1,14 @@
 # limit
 
-The `.limit` command sets the maximum number of rows displayed for query results in rsql. This is useful for controlling
-output size, especially when working with large datasets or when you want to preview data without overwhelming your
-terminal.
+The `.limit` command sets the maximum number of rows displayed for query results in rsql (default
+`100`). This is useful for controlling output size, especially when working with large datasets or
+protecting LLM context budgets.
+
+When a query produces more rows than the active limit, `rsql` signals truncation explicitly:
+
+- Formats with a summary footer append `(truncated)` to the row count (for example,
+  `100 rows (truncated) (2ms)`).
+- The `columnar` JSON format sets `"truncated": true` in its output object.
 
 ## Usage
 
@@ -43,7 +49,8 @@ Set row limit to 10:
 
 ## Related
 
-- See the `limit` option in [rsql.toml configuration](../../appendix/rsql-toml.md).
+- See the `limit` and `max_cell_bytes` options in [rsql.toml configuration](../../appendix/rsql-toml.md)
+  and [Using rsql with LLM Agents](../../chapter1/llm-agents.md).
 - For output customization, see [format](../format/index.md), [header](../header/index.md),
   and [footer](../footer/index.md).
 

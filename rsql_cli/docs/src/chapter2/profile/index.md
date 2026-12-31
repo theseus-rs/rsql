@@ -31,6 +31,7 @@ Profile the `users` table showing up to 10 top values per low-cardinality column
 
 ## Related
 
+- [Using rsql with LLM Agents](../../chapter1/llm-agents.md)
 - [schema](../schema/index.md)
 - [sample](../sample/index.md)
 - [describe](../describe/index.md)

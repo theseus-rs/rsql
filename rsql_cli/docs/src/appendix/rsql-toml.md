@@ -109,6 +109,24 @@ mode (or when appearance cannot be detected).
 #   false - continue processing after the first error
 bail_on_error = false
 
+# Restrict execution to read-only SQL statements.
+#
+# Possible values:
+#   true  - allow only read-only SQL statements
+#   false - allow all SQL statements
+read_only = false
+
+# Disable REPL dot-commands so only SQL statements can be executed.
+#
+# Possible values:
+#   true  - disable dot-commands
+#   false - allow dot-commands
+sql_only = false
+
+# Optional per-statement execution timeout (e.g., "30s", "500ms", "2m").
+# 0 or unset disables the timeout.
+#timeout = "30s"
+
 # Indicate if color should be used in the output.
 # Note: the CLI `--color` option (default: auto) overrides this value.
 #
@@ -232,6 +250,7 @@ footer = true
 #
 # Possible values:
 #   "ascii"    - ASCII characters to draw a table
+#   "columnar" - Compact columnar JSON with row count and truncation metadata
 #   "csv"      - Comma Separated Values (CSV)
 #   "expanded" - PostgreSQL expanded vertical record layout
 #   "html"     - HyperText Markup Language (HTML)
@@ -257,6 +276,9 @@ header = true
 # The maximum number of rows to display. 0 means no limit.
 limit = 100
 
+# The maximum byte length for individual cell values. 0 means no limit.
+max_cell_bytes = 0
+
 # Indicate if rows returned should be displayed.
 #
 # Possible values:
@@ -271,6 +293,29 @@ rows = true
 #   false - disable timer
 timer = true
 ```
+
+## Named Profiles (`profiles.toml` and `[profiles.<name>]`)
+
+Named connection profiles can be managed with `rsql profile` (stored in `~/.rsql/profiles.toml`
+with secrets kept in the OS keystore) or declared manually in `rsql.toml` under
+`[profiles.<name>]`. If a profile name appears in both files, `profiles.toml` takes precedence:
+
+```toml
+[profiles.analytics]
+url = "postgresql://ro_user:${secret}@db.example.com:5432/analytics"
+description = "Read-only analytics replica"
+format = "columnar"
+limit = 100
+max_cell_bytes = 4096
+bail_on_error = true
+read_only = true
+timeout = "30s"
+has_secret = true
+```
+
+See [CLI Options & Environment Variables](../chapter1/cli-options.md#named-profiles--os-keystore)
+and [Using rsql with LLM Agents](../chapter1/llm-agents.md#credential-hygiene-with-named-profiles)
+for setup and secret management details.
 
 ## Troubleshooting Configuration
 
