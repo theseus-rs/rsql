@@ -39,7 +39,9 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
     drop(query_result);
 
     for mut catalog in catalogs {
-        retrieve_schemas(connection, &mut catalog).await?;
+        if catalog.current() {
+            retrieve_schemas(connection, &mut catalog).await?;
+        }
         metadata.add(catalog);
     }
 
@@ -729,7 +731,10 @@ mod test {
             let result = if sql.contains("current_catalog") {
                 mock_pg_result(
                     &["catalog_name", "current_catalog"],
-                    vec![vec![Value::String("mydb".to_string()), Value::Bool(true)]],
+                    vec![
+                        vec![Value::String("mydb".to_string()), Value::Bool(true)],
+                        vec![Value::String("otherdb".to_string()), Value::Bool(false)],
+                    ],
                 )
             } else if sql.contains("current_schema") && sql.contains("information_schema.schemata")
             {
@@ -755,6 +760,8 @@ mod test {
         });
 
         let metadata = get_metadata(&mut mock).await?;
+        let other_catalog = metadata.get("otherdb").expect("non-current catalog");
+        assert_eq!(other_catalog.schemas().len(), 0);
         let schema = metadata.current_catalog().and_then(Catalog::current_schema);
         assert!(schema.is_some());
         if let Some(schema) = schema {

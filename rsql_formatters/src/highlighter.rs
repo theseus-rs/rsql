@@ -2,7 +2,7 @@ use crate::{Error, FormatterOptions, Result};
 use ansi_colours::ansi256_from_rgb;
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use supports_color::Stream;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Style, Theme, ThemeSet};
@@ -17,13 +17,15 @@ static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(Theme::default);
 
 /// Syntax highlighter that emits ANSI escape sequences for terminal output.
 ///
-/// Syntect's `SyntaxSet` and `ThemeSet` are loaded once per process via `LazyLock` and skipped
-/// completely when `options.color` is `false`.
+/// Syntect's `SyntaxSet` and `ThemeSet` are loaded lazily on the first non-empty highlight call
+/// when color output is both enabled and supported by stdout, avoiding any deserialization cost
+/// during CLI/REPL startup or non-color runs.
 #[derive(Debug)]
 pub struct Highlighter {
     color: bool,
-    syntax: Option<&'static SyntaxReference>,
-    theme: Option<&'static Theme>,
+    syntax_name: String,
+    theme_name: String,
+    resolved: OnceLock<(&'static SyntaxReference, &'static Theme)>,
 }
 
 impl Highlighter {
@@ -33,24 +35,31 @@ impl Highlighter {
         if !options.color {
             return Self {
                 color: false,
-                syntax: None,
-                theme: None,
+                syntax_name: String::new(),
+                theme_name: String::new(),
+                resolved: OnceLock::new(),
             };
         }
 
-        let syntax = SYNTAX_SET
-            .find_syntax_by_extension(syntax_name)
-            .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-        let theme = THEME_SET
-            .themes
-            .get(options.theme.as_str())
-            .unwrap_or(&DEFAULT_THEME);
-
         Self {
             color: true,
-            syntax: Some(syntax),
-            theme: Some(theme),
+            syntax_name: syntax_name.to_string(),
+            theme_name: options.theme.clone(),
+            resolved: OnceLock::new(),
         }
+    }
+
+    fn resolve(&self) -> (&'static SyntaxReference, &'static Theme) {
+        *self.resolved.get_or_init(|| {
+            let syntax = SYNTAX_SET
+                .find_syntax_by_extension(self.syntax_name.as_str())
+                .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+            let theme = THEME_SET
+                .themes
+                .get(self.theme_name.as_str())
+                .unwrap_or(&DEFAULT_THEME);
+            (syntax, theme)
+        })
     }
 
     /// Returns `true` if highlighting may emit ANSI sequences.
@@ -65,28 +74,35 @@ impl Highlighter {
     ///
     /// Returns an error if the content cannot be highlighted.
     pub fn highlight<'l>(&self, content: &'l str) -> Result<Cow<'l, str>> {
-        if !self.color {
+        if !self.color || content.is_empty() {
             return Ok(content.into());
         }
 
-        let (Some(syntax), Some(theme)) = (self.syntax, self.theme) else {
+        let Some(level) = supports_color::on(Stream::Stdout) else {
             return Ok(content.into());
         };
 
-        let Some(color_level) = supports_color::on(Stream::Stdout) else {
-            return Ok(content.into());
-        };
+        let has_256_or_basic = level.has_256 || level.has_basic;
+        self.highlight_with_color_mode(content, level.has_16m, has_256_or_basic)
+    }
 
+    fn highlight_with_color_mode<'l>(
+        &self,
+        content: &'l str,
+        has_16m: bool,
+        has_256_or_basic: bool,
+    ) -> Result<Cow<'l, str>> {
+        let (syntax, theme) = self.resolve();
         let mut highlighter = HighlightLines::new(syntax, theme);
         let ranges: Vec<(Style, &str)> = highlighter
             .highlight_line(content, &SYNTAX_SET)
             .map_err(|error| Error::IoError(error.to_string()))?;
 
-        if color_level.has_16m {
+        if has_16m {
             let mut escaped = as_24_bit_terminal_escaped(&ranges, false);
             escaped.push_str(RESET);
             return Ok(escaped.into());
-        } else if color_level.has_256 || color_level.has_basic {
+        } else if has_256_or_basic {
             return Self::as_256_color_terminal_escaped(&ranges);
         }
 
@@ -137,6 +153,50 @@ mod test {
         let line = "SELECT";
         let highlighted = helper.highlight(line)?;
         assert!(highlighted.contains(line));
+        Ok(())
+    }
+
+    #[test]
+    fn test_highlight_empty_is_lazy_and_borrowed() -> Result<()> {
+        let options = FormatterOptions {
+            color: true,
+            ..Default::default()
+        };
+        let helper = Highlighter::new(&options, "sql");
+        assert!(helper.resolved.get().is_none());
+        let highlighted = helper.highlight("")?;
+        assert_eq!(highlighted, "");
+        assert!(helper.resolved.get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_highlight_with_color_levels_and_lazy_resolve() -> Result<()> {
+        let options = FormatterOptions {
+            color: true,
+            theme: "Solarized (dark)".to_string(),
+            ..Default::default()
+        };
+        let helper = Highlighter::new(&options, "sql");
+        assert!(helper.resolved.get().is_none());
+
+        let truecolor_output = helper.highlight_with_color_mode("SELECT 1", true, true)?;
+        assert!(helper.resolved.get().is_some());
+        assert!(truecolor_output.contains("SELECT"));
+        assert!(truecolor_output.ends_with(RESET));
+
+        let fallback_options = FormatterOptions {
+            color: true,
+            theme: "nonexistent-theme".to_string(),
+            ..Default::default()
+        };
+        let fallback_helper = Highlighter::new(&fallback_options, "unknown_ext");
+        let ansi256_output = fallback_helper.highlight_with_color_mode("SELECT 1", false, true)?;
+        assert!(ansi256_output.contains("SELECT"));
+        assert!(ansi256_output.ends_with(RESET));
+
+        let plain = fallback_helper.highlight_with_color_mode("SELECT 1", false, false)?;
+        assert_eq!(plain, "SELECT 1");
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 use std::matches;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use rsql_core::Configuration;
 use rsql_drivers::{Metadata, Table};
@@ -193,28 +193,44 @@ impl Default for Suggestion {
 
 #[derive(Debug)]
 pub struct ReplCompleter {
-    metadata: Arc<Metadata>,
+    metadata: Arc<RwLock<Arc<Metadata>>>,
     smart_completions: bool,
 }
 
 impl ReplCompleter {
-    pub const fn with_config(configuration: &Configuration, metadata: Arc<Metadata>) -> Self {
+    pub fn with_config(configuration: &Configuration, metadata: Arc<Metadata>) -> Self {
         let mut completer = Self::new(metadata);
         completer.smart_completions = configuration.smart_completions;
         completer
     }
 
-    pub const fn new(metadata: Arc<Metadata>) -> Self {
+    pub fn new(metadata: Arc<Metadata>) -> Self {
         Self {
-            metadata,
+            metadata: Arc::new(RwLock::new(metadata)),
             smart_completions: true,
         }
     }
 
-    pub(crate) fn set_metadata(&mut self, metadata: Arc<Metadata>) {
-        if !Arc::ptr_eq(&self.metadata, &metadata) {
-            self.metadata = metadata;
+    pub(crate) fn metadata_handle(&self) -> Arc<RwLock<Arc<Metadata>>> {
+        Arc::clone(&self.metadata)
+    }
+
+    pub(crate) fn set_metadata(&self, metadata: Arc<Metadata>) {
+        let mut guard = self
+            .metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&guard, &metadata) {
+            *guard = metadata;
         }
+    }
+
+    fn current_metadata(&self) -> Arc<Metadata> {
+        let guard = self
+            .metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&guard)
     }
 
     pub(crate) const fn set_smart_completions(&mut self, smart_completions: bool) {
@@ -223,7 +239,10 @@ impl ReplCompleter {
 
     /// identifies table names and aliases in `tokens`
     /// returns vector of tuples with `Table` and optional alias String.
-    fn tables_in_query(&self, tokens: &[TokenWithSpan]) -> Vec<(&Table, Option<String>)> {
+    fn tables_in_query<'m>(
+        metadata: &'m Metadata,
+        tokens: &[TokenWithSpan],
+    ) -> Vec<(&'m Table, Option<String>)> {
         let tokens_no_location: Vec<_> = tokens
             .iter()
             .filter_map(|token| {
@@ -259,7 +278,7 @@ impl ReplCompleter {
 
         debug!("Table aliases found: {:?}", table_aliases);
 
-        self.metadata
+        metadata
             .current_catalog_schema()
             .map_or_default(|schema| {
                 tokens_no_location
@@ -392,7 +411,7 @@ impl ReplCompleter {
     }
 
     fn matches_for_token(
-        &self,
+        metadata: &Metadata,
         token_at_cursor: &TokenWithSpan,
         tables: &[(&Table, Option<String>)],
         suggestion: Suggestion,
@@ -404,10 +423,8 @@ impl ReplCompleter {
                 .filter(|c| c.replacement().starts_with(&starts_with))
                 .cloned()
                 .collect(),
-            Suggestion::Table(starts_with) => self
-                .metadata
-                .current_catalog_schema()
-                .map_or_default(|schema| {
+            Suggestion::Table(starts_with) => {
+                metadata.current_catalog_schema().map_or_default(|schema| {
                     schema
                         .tables()
                         .filter(|table| table.name().starts_with(starts_with.trim()))
@@ -416,7 +433,8 @@ impl ReplCompleter {
                             replacement: table.name().to_string(),
                         })
                         .collect()
-                }),
+                })
+            }
             Suggestion::TableColumn(table_name) => tables
                 .iter()
                 .find(|(table, _)| table.name() == table_name)
@@ -449,7 +467,7 @@ impl ReplCompleter {
                     replacement: table_alias,
                 })
                 .collect(),
-            Suggestion::Schema => self.metadata.current_catalog().map_or_default(|catalog| {
+            Suggestion::Schema => metadata.current_catalog().map_or_default(|catalog| {
                 catalog
                     .schemas()
                     .map(|schema| Pair {
@@ -462,13 +480,13 @@ impl ReplCompleter {
     }
 
     fn get_completions(
-        &self,
+        metadata: &Metadata,
         token_at_cursor: &TokenWithSpan,
         tokens: &[TokenWithSpan],
     ) -> Vec<Pair> {
-        let tables = self.tables_in_query(tokens);
+        let tables = Self::tables_in_query(metadata, tokens);
         let suggestion = Self::suggest_type(tokens, token_at_cursor, &tables);
-        self.matches_for_token(token_at_cursor, &tables, suggestion)
+        Self::matches_for_token(metadata, token_at_cursor, &tables, suggestion)
     }
 }
 
@@ -497,7 +515,8 @@ impl Completer for ReplCompleter {
 
         let cursor_location = u64::try_from(pos).unwrap_or(0);
         debug!("looking for completions line: {line}, pos: {cursor_location}");
-        let dialect = self.metadata.dialect();
+        let metadata = self.current_metadata();
+        let dialect = metadata.dialect();
         let tokens: Vec<_> = Tokenizer::new(dialect.as_ref(), line)
             .tokenize_with_location()
             .unwrap_or_default();
@@ -518,7 +537,7 @@ impl Completer for ReplCompleter {
             },
         ))
         .unwrap_or(pos);
-        let candidates = self.get_completions(&token_at_cursor, &tokens);
+        let candidates = Self::get_completions(&metadata, &token_at_cursor, &tokens);
 
         Ok((start, candidates))
     }
@@ -882,5 +901,26 @@ mod test {
         let _ = completer
             .complete("SELECT unknown FROM users JOIN orders", 14, &ctx)
             .unwrap();
+    }
+
+    #[test]
+    fn test_metadata_handle_and_set_metadata() {
+        let initial = Arc::new(Metadata::default());
+        let completer = ReplCompleter::new(Arc::clone(&initial));
+        let handle = completer.metadata_handle();
+        assert!(Arc::ptr_eq(&handle.read().unwrap(), &initial));
+
+        // Same Arc is a no-op
+        completer.set_metadata(Arc::clone(&initial));
+        assert!(Arc::ptr_eq(&handle.read().unwrap(), &initial));
+
+        // Replacing metadata updates shared handle and completions
+        let updated = create_mock_metadata();
+        completer.set_metadata(Arc::clone(&updated));
+        assert!(Arc::ptr_eq(&handle.read().unwrap(), &updated));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let (_, candidates) = completer.complete("SELECT * FROM ", 14, &ctx).unwrap();
+        assert!(candidates.iter().any(|c| c.replacement() == "users"));
     }
 }

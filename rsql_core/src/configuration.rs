@@ -1,26 +1,154 @@
+use crate::theme::detect_theme_mode;
 use crate::{Error, Result};
-use config::{Config, FileFormat};
 use dirs::home_dir;
 use indicatif::ProgressStyle;
 use rsql_formatters::FormatterOptions;
+use serde::Deserialize;
+use std::cell::Cell;
 use std::env;
-use std::fs::{OpenOptions, create_dir_all};
+use std::fs::{OpenOptions, create_dir_all, read_to_string};
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
 use tracing::{debug, warn};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_indicatif::IndicatifLayer;
-use tracing_indicatif::filter::IndicatifFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::filter_fn;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, Filter, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
 pub(crate) static DEFAULT_CONFIG: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/resources/rsql.toml"));
+
+const DEFAULT_DARK_THEME: &str = "Solarized (dark)";
+const DEFAULT_LIGHT_THEME: &str = "Solarized (light)";
+const THEME_DETECTION_TIMEOUT: Duration = Duration::from_millis(15);
+
+static GLOBAL_PROGRESS_SUPPRESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static LOCAL_PROGRESS_SUPPRESSIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard that suppresses terminal progress bars across all threads until dropped.
+///
+/// Used while an interactive line editor owns the terminal so concurrent background
+/// tracing spans cannot overwrite the active prompt. File logging is unaffected.
+#[derive(Debug)]
+pub struct ProgressGuard {
+    counter: &'static AtomicUsize,
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Suppresses terminal progress indicators across all threads until the returned guard
+/// is dropped.
+///
+/// Tracing events and spans continue to be recorded to the configured log file.
+#[must_use]
+pub fn suppress_progress() -> ProgressGuard {
+    GLOBAL_PROGRESS_SUPPRESSIONS.fetch_add(1, Ordering::AcqRel);
+    ProgressGuard {
+        counter: &GLOBAL_PROGRESS_SUPPRESSIONS,
+    }
+}
+
+/// RAII guard that suppresses terminal progress bars on the current thread until dropped.
+///
+/// File logging is unaffected. This guard is intentionally `!Send` so thread-local
+/// suppression counts always stay balanced on the originating thread.
+#[derive(Debug)]
+pub struct LocalProgressGuard {
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl Drop for LocalProgressGuard {
+    fn drop(&mut self) {
+        LOCAL_PROGRESS_SUPPRESSIONS.with(|count| {
+            count.set(count.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Suppresses terminal progress indicators for spans created on the current thread
+/// until the returned guard is dropped.
+///
+/// Tracing events and spans continue to be recorded to the configured log file.
+#[must_use]
+pub fn suppress_local_progress() -> LocalProgressGuard {
+    LOCAL_PROGRESS_SUPPRESSIONS.with(|count| {
+        count.set(count.get().saturating_add(1));
+    });
+    LocalProgressGuard {
+        _not_send: PhantomData,
+    }
+}
+
+/// Returns `true` if terminal progress indicators are currently suppressed globally or on
+/// the current thread.
+#[must_use]
+pub fn is_progress_suppressed() -> bool {
+    GLOBAL_PROGRESS_SUPPRESSIONS.load(Ordering::Acquire) > 0
+        || LOCAL_PROGRESS_SUPPRESSIONS.with(|count| count.get() > 0)
+}
+
+#[derive(Debug)]
+struct ProgressFilter {
+    global_suppressions: &'static AtomicUsize,
+}
+
+impl ProgressFilter {
+    const fn new(global_suppressions: &'static AtomicUsize) -> Self {
+        Self {
+            global_suppressions,
+        }
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.global_suppressions.load(Ordering::Acquire) > 0
+            || LOCAL_PROGRESS_SUPPRESSIONS.with(|count| count.get() > 0)
+    }
+}
+
+impl<S: tracing::Subscriber> Filter<S> for ProgressFilter {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, _: &Context<'_, S>) -> bool {
+        if !meta.is_span() || self.is_suppressed() {
+            return false;
+        }
+        if meta.fields().field("indicatif.pb_show").is_some() {
+            return true;
+        }
+        if meta.fields().field("indicatif.pb_hide").is_some() {
+            return false;
+        }
+        true
+    }
+
+    fn callsite_enabled(&self, meta: &'static tracing::Metadata<'static>) -> Interest {
+        if !meta.is_span() {
+            return Interest::never();
+        }
+        if meta.fields().field("indicatif.pb_hide").is_some()
+            && meta.fields().field("indicatif.pb_show").is_none()
+        {
+            return Interest::never();
+        }
+        // Span progress suppression is toggled dynamically (e.g. during interactive readline
+        // and on background threads), so callsites must re-check `enabled` per span.
+        Interest::sometimes()
+    }
+}
 
 /// A builder for creating a [`Configuration`] instance.
 ///
@@ -38,9 +166,21 @@ pub(crate) static DEFAULT_CONFIG: &str =
 /// assert_eq!(configuration.results_format, "json");
 /// assert_eq!(configuration.results_limit, 50);
 /// ```
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigurationBuilder {
     configuration: Configuration,
+    pending_theme: Option<(String, String)>,
+    detect_theme: bool,
+}
+
+impl Default for ConfigurationBuilder {
+    fn default() -> Self {
+        Self {
+            configuration: Configuration::default(),
+            pending_theme: None,
+            detect_theme: true,
+        }
+    }
 }
 
 impl ConfigurationBuilder {
@@ -53,7 +193,61 @@ impl ConfigurationBuilder {
         configuration.program_name = program_name;
         configuration.version = version;
 
-        Self { configuration }
+        Self {
+            configuration,
+            pending_theme: None,
+            detect_theme: true,
+        }
+    }
+
+    /// Returns the configured application directory, if set.
+    #[must_use]
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.configuration.config_dir.as_deref()
+    }
+
+    /// Returns the configured program name.
+    #[must_use]
+    pub const fn program_name(&self) -> &str {
+        self.configuration.program_name.as_str()
+    }
+
+    /// Returns the configured results format.
+    #[must_use]
+    pub const fn results_format(&self) -> &str {
+        self.configuration.results_format.as_str()
+    }
+
+    /// Returns the configured command identifier prefix.
+    #[must_use]
+    pub const fn command_identifier(&self) -> &str {
+        self.configuration.command_identifier.as_str()
+    }
+
+    /// Returns the configured echo mode.
+    #[must_use]
+    pub const fn echo(&self) -> &EchoMode {
+        &self.configuration.echo
+    }
+
+    /// Returns whether automatic light/dark theme detection is enabled.
+    #[must_use]
+    pub const fn detect_theme(&self) -> bool {
+        self.detect_theme
+    }
+
+    /// Returns whether non-SQL dot-commands are disabled.
+    #[must_use]
+    pub const fn sql_only(&self) -> bool {
+        self.configuration.sql_only
+    }
+
+    /// Controls whether automatic terminal/OS light/dark theme detection runs during [`build`](Self::build)
+    /// when no fixed `shell.theme` is configured.
+    #[must_use]
+    pub const fn with_theme_detection(mut self, detect_theme: bool) -> Self {
+        self.detect_theme = detect_theme;
+        self
     }
 
     /// Initialize configuration from the configuration file. The configuration file is located
@@ -79,10 +273,15 @@ impl ConfigurationBuilder {
     pub fn with_config_dir<P: Into<PathBuf>>(mut self, config_dir: P) -> Self {
         let config_dir = config_dir.into();
         self.configuration.config_dir = Some(config_dir.clone());
-        if let Err(error) = ConfigFile::new(&self.configuration.program_name, &config_dir)
+        match ConfigFile::new(&self.configuration.program_name, &config_dir)
             .and_then(|config_file| config_file.load_configuration(&mut self.configuration))
         {
-            warn!("Unable to load configuration: {error}");
+            Ok(pending_theme) => {
+                self.pending_theme = pending_theme;
+            }
+            Err(error) => {
+                warn!("Unable to load configuration: {error}");
+            }
         }
         self
     }
@@ -189,6 +388,7 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn with_theme<S: Into<String>>(mut self, theme: S) -> Self {
         self.configuration.theme = theme.into();
+        self.pending_theme = None;
         self
     }
 
@@ -279,12 +479,50 @@ impl ConfigurationBuilder {
     /// Build a [`Configuration`] instance and initialize the global `tracing` subscriber
     /// (skipped during tests when `log_level` is [`LevelFilter::OFF`]).
     #[must_use]
-    pub fn build(self) -> Configuration {
+    pub fn build(mut self) -> Configuration {
+        if let Some((dark_theme, light_theme)) = self.pending_theme.take() {
+            self.configuration.theme = resolve_pending_theme(
+                self.detect_theme,
+                self.configuration.color,
+                stdout_supports_color(),
+                dark_theme,
+                light_theme,
+                detect_theme_mode,
+            );
+        }
         if !cfg!(test) || self.configuration.log_level != LevelFilter::OFF {
             drop(create_subscriber(&self.configuration).try_init());
         }
         self.configuration
     }
+}
+
+fn resolve_pending_theme(
+    detect_theme: bool,
+    color: bool,
+    stdout_color: bool,
+    dark_theme: String,
+    light_theme: String,
+    detect: fn(Duration) -> dark_light::Mode,
+) -> String {
+    if detect_theme && color && stdout_color {
+        match detect(THEME_DETECTION_TIMEOUT) {
+            dark_light::Mode::Light => light_theme,
+            dark_light::Mode::Dark | dark_light::Mode::Unspecified => dark_theme,
+        }
+    } else {
+        dark_theme
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn stdout_supports_color() -> bool {
+    supports_color::on(supports_color::Stream::Stdout).is_some()
+}
+
+#[cfg(target_family = "wasm")]
+const fn stdout_supports_color() -> bool {
+    false
 }
 
 fn create_subscriber(
@@ -334,7 +572,7 @@ fn create_subscriber_with_progress(
             .with_max_progress_bars(7, None)
             // Progress bars consume spans, not events. Enabling events here would activate
             // expensive dependency diagnostics, including Ristretto's per-instruction tracing.
-            .with_filter(IndicatifFilter::new(true))
+            .with_filter(ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS))
     });
     tracing_subscriber::registry()
         .with(log_layer)
@@ -504,12 +742,121 @@ impl Configuration {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawConfigFile {
+    global: RawGlobalConfig,
+    log: RawLogConfig,
+    shell: RawShellConfig,
+    results: RawResultsConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawGlobalConfig {
+    locale: Option<String>,
+    bail_on_error: Option<bool>,
+    read_only: Option<bool>,
+    sql_only: Option<bool>,
+    timeout: Option<RawTimeout>,
+    color: Option<bool>,
+    command_identifier: Option<String>,
+    echo: Option<RawEcho>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawTimeout {
+    String(String),
+    Integer(i64),
+}
+
+impl RawTimeout {
+    fn to_timeout_string(&self) -> String {
+        match self {
+            Self::String(value) => value.clone(),
+            Self::Integer(value) => value.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawEcho {
+    Bool(bool),
+    String(String),
+}
+
+impl RawEcho {
+    fn to_echo_mode(&self) -> EchoMode {
+        match self {
+            Self::Bool(true) => EchoMode::On,
+            Self::Bool(false) => EchoMode::Off,
+            Self::String(value) => EchoMode::from_str(value.as_str()).unwrap_or(EchoMode::Off),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawLogConfig {
+    level: Option<String>,
+    rotation: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawShellConfig {
+    edit_mode: Option<String>,
+    history: RawHistoryConfig,
+    smart: RawSmartConfig,
+    theme: Option<RawTheme>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawHistoryConfig {
+    enabled: Option<bool>,
+    limit: Option<usize>,
+    ignore_dups: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawSmartConfig {
+    completions: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawTheme {
+    Fixed(String),
+    Adaptive {
+        light: Option<String>,
+        dark: Option<String>,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawResultsConfig {
+    changes: Option<bool>,
+    footer: Option<bool>,
+    format: Option<String>,
+    header: Option<bool>,
+    limit: Option<usize>,
+    max_cell_bytes: Option<usize>,
+    rows: Option<bool>,
+    timer: Option<bool>,
+}
+
 /// The configuration file for the application.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ConfigFile {
     program_name: String,
     config_dir: PathBuf,
-    config: Config,
+    env_prefix: String,
+    raw: RawConfigFile,
 }
 
 impl ConfigFile {
@@ -520,71 +867,108 @@ impl ConfigFile {
         create_dir_all(&config_dir)?;
         let configuration_file = config_dir.join(format!("{program_name}.toml"));
 
-        // Create the configuration file if it does not exist
-        if let Ok(mut file) = OpenOptions::new()
+        // Create the configuration file if it does not exist; otherwise read and parse it directly.
+        let raw = if let Ok(mut file) = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&configuration_file)
         {
             file.write_all(DEFAULT_CONFIG.as_bytes())?;
-        }
+            RawConfigFile::default()
+        } else {
+            let contents = read_to_string(&configuration_file)?;
+            toml::from_str(&contents)
+                .map_err(|error| Error::Configuration(format!("Invalid configuration: {error}")))?
+        };
 
-        let conf_file = configuration_file.to_string_lossy();
-        debug!("Configuration file: {conf_file}");
+        debug!("Configuration file: {}", configuration_file.display());
 
-        let prefix = program_name.to_uppercase().replace('-', "_");
-        debug!("Configuration environment prefix: {prefix}");
-
-        let config = Config::builder()
-            .add_source(config::File::from_str(DEFAULT_CONFIG, FileFormat::Toml))
-            .add_source(config::File::new(&conf_file, FileFormat::Toml))
-            .add_source(config::Environment::with_prefix(prefix.as_str()).separator("_"))
-            .build()?;
+        let env_prefix = program_name.to_uppercase().replace('-', "_");
+        debug!("Configuration environment prefix: {env_prefix}");
 
         Ok(Self {
             program_name,
             config_dir,
-            config,
+            env_prefix,
+            raw,
         })
     }
 
-    fn load_configuration(&self, configuration: &mut Configuration) -> Result<()> {
-        let config = &self.config;
-        let config_dir = &self.config_dir;
+    fn env_str(&self, key: &str) -> Option<String> {
+        env::var(format!("{}_{key}", self.env_prefix)).ok()
+    }
 
-        if let Ok(bail_on_error) = config.get::<bool>("global.bail_on_error") {
+    fn env_bool(&self, key: &str) -> Option<bool> {
+        parse_env_bool(self.env_str(key)?.as_str())
+    }
+
+    fn env_usize(&self, key: &str) -> Option<usize> {
+        self.env_str(key)?.trim().parse().ok()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps all configuration sections and environment overrides into Configuration"
+    )]
+    fn load_configuration(
+        self,
+        configuration: &mut Configuration,
+    ) -> Result<Option<(String, String)>> {
+        let global = &self.raw.global;
+        let log = &self.raw.log;
+        let shell = &self.raw.shell;
+        let results = &self.raw.results;
+
+        if let Some(bail_on_error) = self
+            .env_bool("GLOBAL_BAIL_ON_ERROR")
+            .or(global.bail_on_error)
+        {
             configuration.bail_on_error = bail_on_error;
         }
-        if let Ok(read_only) = config.get::<bool>("global.read_only") {
+        if let Some(read_only) = self.env_bool("GLOBAL_READ_ONLY").or(global.read_only) {
             configuration.read_only = read_only;
         }
-        if let Ok(sql_only) = config.get::<bool>("global.sql_only") {
+        if let Some(sql_only) = self.env_bool("GLOBAL_SQL_ONLY").or(global.sql_only) {
             configuration.sql_only = sql_only;
         }
-        if let Ok(timeout) = config.get::<String>("global.timeout") {
+        if let Some(timeout) = self
+            .env_str("GLOBAL_TIMEOUT")
+            .or_else(|| global.timeout.as_ref().map(RawTimeout::to_timeout_string))
+        {
             let trimmed = timeout.trim();
             if !trimmed.is_empty() {
                 let duration = parse_duration(trimmed)?;
                 configuration.query_timeout = (!duration.is_zero()).then_some(duration);
             }
         }
-        if let Ok(color) = config.get::<bool>("global.color") {
+        if let Some(color) = self.env_bool("GLOBAL_COLOR").or(global.color) {
             configuration.color = color;
         }
-        if let Ok(command_identifier) = config.get::<String>("global.command_identifier") {
+        if let Some(command_identifier) = self
+            .env_str("GLOBAL_COMMAND_IDENTIFIER")
+            .or_else(|| global.command_identifier.clone())
+        {
             configuration.command_identifier = command_identifier;
         }
-        if let Ok(echo) = config.get::<String>("global.echo") {
+        if let Some(echo) = self.env_str("GLOBAL_ECHO") {
             configuration.echo = EchoMode::from_str(echo.as_str()).unwrap_or(EchoMode::Off);
+        } else if let Some(echo) = &global.echo {
+            configuration.echo = echo.to_echo_mode();
         }
 
-        if let Ok(log_level) = config.get::<String>("log.level") {
-            configuration.log_level = LevelFilter::from_str(log_level.as_str())?;
-        }
+        let log_level = self
+            .env_str("LOG_LEVEL")
+            .or_else(|| log.level.clone())
+            .unwrap_or_else(|| "info".to_string());
+        configuration.log_level = LevelFilter::from_str(log_level.as_str())?;
 
-        configuration.log_dir = Some(config_dir.join("logs"));
+        configuration.log_dir = Some(self.config_dir.join("logs"));
 
-        configuration.log_rotation = match config.get::<String>("log.rotation")?.as_str() {
+        let log_rotation = self
+            .env_str("LOG_ROTATION")
+            .or_else(|| log.rotation.clone())
+            .unwrap_or_else(|| "daily".to_string());
+        configuration.log_rotation = match log_rotation.as_str() {
             "minutely" => Rotation::MINUTELY,
             "hourly" => Rotation::HOURLY,
             "daily" => Rotation::DAILY,
@@ -596,9 +980,16 @@ impl ConfigFile {
             }
         };
 
-        configuration.locale = get_locale(config);
+        let configured_locale = self
+            .env_str("GLOBAL_LOCALE")
+            .or_else(|| global.locale.clone());
+        configuration.locale = resolve_locale(configured_locale.as_deref());
 
-        configuration.edit_mode = match config.get::<String>("shell.edit_mode")?.as_str() {
+        let edit_mode = self
+            .env_str("SHELL_EDIT_MODE")
+            .or_else(|| shell.edit_mode.clone())
+            .unwrap_or_else(|| "emacs".to_string());
+        configuration.edit_mode = match edit_mode.as_str() {
             "emacs" => EditMode::Emacs,
             "vi" => EditMode::Vi,
             mode => {
@@ -608,55 +999,154 @@ impl ConfigFile {
             }
         };
 
-        if let Ok(history) = config.get("shell.history.enabled") {
-            configuration.history = history;
-        }
-        let history_file = config_dir.join(format!("{}.history", self.program_name));
-        configuration.history_file = Some(history_file);
-        if let Ok(history_limit) = config.get("shell.history.limit") {
+        configuration.history = self
+            .env_bool("SHELL_HISTORY_ENABLED")
+            .or(shell.history.enabled)
+            .unwrap_or(true);
+        configuration.history_file = Some(
+            self.config_dir
+                .join(format!("{}.history", self.program_name)),
+        );
+        if let Some(history_limit) = self
+            .env_usize("SHELL_HISTORY_LIMIT")
+            .or(shell.history.limit)
+        {
             configuration.history_limit = history_limit;
         }
-        if let Ok(history_ignore_dups) = config.get("shell.history.ignore_dups") {
+        if let Some(history_ignore_dups) = self
+            .env_bool("SHELL_HISTORY_IGNORE_DUPS")
+            .or(shell.history.ignore_dups)
+        {
             configuration.history_ignore_dups = history_ignore_dups;
         }
-        if let Ok(smart_completions) = config.get("shell.smart.completions") {
+        if let Some(smart_completions) = self
+            .env_bool("SHELL_SMART_COMPLETIONS")
+            .or(shell.smart.completions)
+        {
             configuration.smart_completions = smart_completions;
         }
 
-        configuration.theme = theme(config)?;
+        let (theme, pending_theme) = resolve_theme_config(
+            self.env_str("SHELL_THEME"),
+            self.env_str("SHELL_THEME_DARK"),
+            self.env_str("SHELL_THEME_LIGHT"),
+            shell.theme.as_ref(),
+        );
+        configuration.theme = theme;
 
-        if let Ok(results_changes) = config.get::<bool>("results.changes") {
+        if let Some(results_changes) = self.env_bool("RESULTS_CHANGES").or(results.changes) {
             configuration.results_changes = results_changes;
         }
-        if let Ok(results_footer) = config.get::<bool>("results.footer") {
+        if let Some(results_footer) = self.env_bool("RESULTS_FOOTER").or(results.footer) {
             configuration.results_footer = results_footer;
         }
-        if let Ok(results_format) = config.get::<String>("results.format") {
+        if let Some(results_format) = self
+            .env_str("RESULTS_FORMAT")
+            .or_else(|| results.format.clone())
+        {
             configuration.results_format = results_format;
         }
-        if let Ok(results_header) = config.get::<bool>("results.header") {
+        if let Some(results_header) = self.env_bool("RESULTS_HEADER").or(results.header) {
             configuration.results_header = results_header;
         }
-        if let Ok(results_limit) = config.get::<usize>("results.limit") {
+        if let Some(results_limit) = self.env_usize("RESULTS_LIMIT").or(results.limit) {
             configuration.results_limit = results_limit;
         }
-        if let Ok(results_max_cell_bytes) = config.get::<usize>("results.max_cell_bytes") {
+        if let Some(results_max_cell_bytes) = self
+            .env_usize("RESULTS_MAX_CELL_BYTES")
+            .or(results.max_cell_bytes)
+        {
             configuration.results_max_cell_bytes = results_max_cell_bytes;
         }
-        if let Ok(results_rows) = config.get::<bool>("results.rows") {
+        if let Some(results_rows) = self.env_bool("RESULTS_ROWS").or(results.rows) {
             configuration.results_rows = results_rows;
         }
-        if let Ok(results_timer) = config.get::<bool>("results.timer") {
+        if let Some(results_timer) = self.env_bool("RESULTS_TIMER").or(results.timer) {
             configuration.results_timer = results_timer;
         }
 
-        Ok(())
+        Ok(pending_theme)
     }
 }
 
-fn get_locale(config: &Config) -> String {
-    let default_locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en"));
-    let locale = config.get("global.locale").unwrap_or(default_locale);
+fn parse_env_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_theme_config(
+    env_fixed: Option<String>,
+    env_dark: Option<String>,
+    env_light: Option<String>,
+    shell_theme: Option<&RawTheme>,
+) -> (String, Option<(String, String)>) {
+    if let Some(fixed_theme) = env_fixed {
+        return (fixed_theme, None);
+    }
+    match shell_theme {
+        Some(RawTheme::Fixed(fixed_theme)) => (fixed_theme.clone(), None),
+        Some(RawTheme::Adaptive { light, dark }) => {
+            let dark_theme = env_dark
+                .or_else(|| dark.clone())
+                .unwrap_or_else(|| DEFAULT_DARK_THEME.to_string());
+            let light_theme = env_light
+                .or_else(|| light.clone())
+                .unwrap_or_else(|| DEFAULT_LIGHT_THEME.to_string());
+            (dark_theme.clone(), Some((dark_theme, light_theme)))
+        }
+        None => {
+            let dark_theme = env_dark.unwrap_or_else(|| DEFAULT_DARK_THEME.to_string());
+            let light_theme = env_light.unwrap_or_else(|| DEFAULT_LIGHT_THEME.to_string());
+            (dark_theme.clone(), Some((dark_theme, light_theme)))
+        }
+    }
+}
+
+fn detect_env_locale() -> Option<String> {
+    detect_env_locale_with(|var| env::var(var).ok())
+}
+
+fn detect_env_locale_with(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Some(value) = lookup(var) else {
+            continue;
+        };
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = trimmed.split(['.', '@']).next().unwrap_or(trimmed).trim();
+        if base.is_empty() {
+            continue;
+        }
+        if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+            return Some(String::from("en"));
+        }
+        return Some(base.to_string());
+    }
+    None
+}
+
+fn resolve_locale(configured: Option<&str>) -> String {
+    resolve_locale_with(configured, detect_env_locale, sys_locale::get_locale)
+}
+
+fn resolve_locale_with(
+    configured: Option<&str>,
+    env_locale: impl FnOnce() -> Option<String>,
+    sys_locale: impl FnOnce() -> Option<String>,
+) -> String {
+    let locale = configured.map_or_else(
+        || {
+            env_locale()
+                .or_else(sys_locale)
+                .unwrap_or_else(|| String::from("en"))
+        },
+        ToString::to_string,
+    );
     let parts: Vec<&str> = locale
         .split(|c: char| !c.is_alphanumeric())
         .filter(|&s| !s.is_empty())
@@ -665,35 +1155,15 @@ fn get_locale(config: &Config) -> String {
 
     for i in (0..parts.len()).rev() {
         if let Some(locale_parts) = parts.get(..=i) {
-            let locale = locale_parts.join("-");
-            if locales.iter().any(|l| l == &locale) {
-                return locale;
+            let candidate = locale_parts.join("-");
+            if locales.iter().any(|l| l == &candidate) {
+                return candidate;
             }
         }
     }
 
     warn!("Invalid locale: {locale}; defaulting to \"en\"");
     "en".to_string()
-}
-
-fn theme(config: &Config) -> Result<String> {
-    if let Ok(theme) = config.get("shell.theme") {
-        return Ok(theme);
-    }
-
-    let timeout = Duration::from_millis(20);
-    let mode = match termbg::theme(timeout) {
-        Ok(termbg::Theme::Dark) => dark_light::Mode::Dark,
-        Ok(termbg::Theme::Light) => dark_light::Mode::Light,
-        Err(_) => dark_light::detect().unwrap_or(dark_light::Mode::Unspecified),
-    };
-
-    let config_key = match mode {
-        dark_light::Mode::Dark | dark_light::Mode::Unspecified => "shell.theme.dark",
-        dark_light::Mode::Light => "shell.theme.light",
-    };
-
-    Ok(config.get(config_key)?)
 }
 
 /// Parses a human-friendly duration string into a [`Duration`].
@@ -750,9 +1220,31 @@ pub fn parse_duration(input: &str) -> Result<Duration> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    static GLOBAL_PROGRESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Debug)]
+    struct SpanCounterLayer {
+        count: Arc<AtomicUsize>,
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for SpanCounterLayer {
+        fn on_new_span(
+            &self,
+            _attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            _ctx: Context<'_, S>,
+        ) {
+            self.count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 
     #[test]
     fn test_subscriber_filters_events_and_preserves_progress_spans() {
+        let _lock = GLOBAL_PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().expect("unable to create tempdir");
         for level in [LevelFilter::OFF, LevelFilter::INFO, LevelFilter::DEBUG] {
             let configuration = Configuration {
@@ -802,6 +1294,9 @@ mod test {
 
     #[test]
     fn test_subscriber_filters_events_when_log_file_cannot_be_created() {
+        let _lock = GLOBAL_PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = tempfile::NamedTempFile::new().expect("unable to create tempfile");
         let configuration = Configuration {
             program_name: "tracing-test".into(),
@@ -958,26 +1453,9 @@ mod test {
 
     #[test]
     fn test_get_locale_accepts_non_english_locales() {
-        let config_de = Config::builder()
-            .set_override("global.locale", "de")
-            .expect("valid config")
-            .build()
-            .expect("valid build");
-        assert_eq!(get_locale(&config_de), "de");
-
-        let config_fr = Config::builder()
-            .set_override("global.locale", "fr_FR")
-            .expect("valid config")
-            .build()
-            .expect("valid build");
-        assert_eq!(get_locale(&config_fr), "fr");
-
-        let config_invalid = Config::builder()
-            .set_override("global.locale", "xx-INVALID")
-            .expect("valid config")
-            .build()
-            .expect("valid build");
-        assert_eq!(get_locale(&config_invalid), "en");
+        assert_eq!(resolve_locale(Some("de")), "de");
+        assert_eq!(resolve_locale(Some("fr_FR")), "fr");
+        assert_eq!(resolve_locale(Some("xx-INVALID")), "en");
     }
 
     #[test]
@@ -1130,5 +1608,522 @@ timer = false
         assert!(parse_duration("xms").is_err());
         assert!(parse_duration("xm").is_err());
         assert!(parse_duration("xh").is_err());
+    }
+
+    #[test]
+    fn test_builder_accessors_and_disabled_theme_detection() {
+        let default_builder = ConfigurationBuilder::default();
+        assert_eq!(default_builder.program_name(), "");
+        assert_eq!(default_builder.config_dir(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let builder = ConfigurationBuilder::new("rsql-fast", "1.0.0")
+            .with_config_dir(dir.path())
+            .with_sql_only(true)
+            .with_theme_detection(false);
+        assert_eq!(builder.config_dir(), Some(dir.path()));
+        assert_eq!(builder.program_name(), "rsql-fast");
+        assert_eq!(builder.results_format(), "psql");
+        assert_eq!(builder.command_identifier(), ".");
+        assert_eq!(builder.echo(), &EchoMode::Off);
+        assert!(builder.sql_only());
+        assert!(!builder.detect_theme());
+        let cfg = builder.build();
+        assert_eq!(cfg.theme, DEFAULT_DARK_THEME);
+    }
+
+    #[test]
+    fn test_resolve_pending_theme_and_raw_config_helpers() {
+        assert_eq!(
+            resolve_pending_theme(
+                true,
+                true,
+                true,
+                "dark".to_string(),
+                "light".to_string(),
+                |_| dark_light::Mode::Light,
+            ),
+            "light"
+        );
+        assert_eq!(
+            resolve_pending_theme(
+                true,
+                true,
+                true,
+                "dark".to_string(),
+                "light".to_string(),
+                |_| dark_light::Mode::Dark,
+            ),
+            "dark"
+        );
+        assert_eq!(
+            resolve_pending_theme(
+                true,
+                true,
+                true,
+                "dark".to_string(),
+                "light".to_string(),
+                |_| dark_light::Mode::Unspecified,
+            ),
+            "dark"
+        );
+        assert_eq!(
+            resolve_pending_theme(
+                false,
+                true,
+                true,
+                "dark".to_string(),
+                "light".to_string(),
+                |_| dark_light::Mode::Light,
+            ),
+            "dark"
+        );
+
+        assert_eq!(RawEcho::Bool(true).to_echo_mode(), EchoMode::On);
+        assert_eq!(RawEcho::Bool(false).to_echo_mode(), EchoMode::Off);
+        assert_eq!(
+            RawEcho::String("prompt".to_string()).to_echo_mode(),
+            EchoMode::Prompt
+        );
+
+        for value in ["true", "1", "yes", "on", " TRUE "] {
+            assert_eq!(parse_env_bool(value), Some(true));
+        }
+        for value in ["false", "0", "no", "off", " FALSE "] {
+            assert_eq!(parse_env_bool(value), Some(false));
+        }
+        assert_eq!(parse_env_bool("invalid"), None);
+    }
+
+    #[test]
+    fn test_resolve_theme_config() {
+        assert_eq!(
+            resolve_theme_config(Some("FixedEnv".to_string()), None, None, None),
+            ("FixedEnv".to_string(), None)
+        );
+        assert_eq!(
+            resolve_theme_config(
+                None,
+                None,
+                None,
+                Some(&RawTheme::Adaptive {
+                    light: Some("MyLight".to_string()),
+                    dark: Some("MyDark".to_string()),
+                }),
+            ),
+            (
+                "MyDark".to_string(),
+                Some(("MyDark".to_string(), "MyLight".to_string()))
+            )
+        );
+        assert_eq!(
+            resolve_theme_config(
+                None,
+                None,
+                None,
+                Some(&RawTheme::Adaptive {
+                    light: None,
+                    dark: None,
+                }),
+            ),
+            (
+                DEFAULT_DARK_THEME.to_string(),
+                Some((
+                    DEFAULT_DARK_THEME.to_string(),
+                    DEFAULT_LIGHT_THEME.to_string()
+                ))
+            )
+        );
+        assert_eq!(
+            resolve_theme_config(
+                None,
+                Some("EnvDark".to_string()),
+                Some("EnvLight".to_string()),
+                None,
+            ),
+            (
+                "EnvDark".to_string(),
+                Some(("EnvDark".to_string(), "EnvLight".to_string()))
+            )
+        );
+    }
+
+    fn resolve_locale_with_env_spy(env_vars: &[(&str, &str)]) -> (String, bool) {
+        let mut sys_locale_called = false;
+        let locale = resolve_locale_with(
+            None,
+            || {
+                detect_env_locale_with(|var| {
+                    env_vars
+                        .iter()
+                        .find(|(key, _)| *key == var)
+                        .map(|(_, value)| (*value).to_string())
+                })
+            },
+            || {
+                sys_locale_called = true;
+                Some("de_DE".to_string())
+            },
+        );
+        (locale, sys_locale_called)
+    }
+
+    #[test]
+    fn test_invalid_toml_and_env_locale_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.toml"), "not = [valid toml").unwrap();
+        assert!(ConfigFile::new("bad", dir.path()).is_err());
+
+        // Empty/whitespace LC_ALL and LC_MESSAGES fall through to LANG
+        assert_eq!(
+            resolve_locale_with_env_spy(&[
+                ("LC_ALL", ""),
+                ("LC_MESSAGES", "   "),
+                ("LANG", "fr_FR.UTF-8"),
+            ]),
+            ("fr".to_string(), false)
+        );
+
+        // Missing env vars fall back to sys_locale
+        assert_eq!(resolve_locale_with_env_spy(&[]), ("de".to_string(), true));
+
+        // Empty base before '.' falls through
+        assert_eq!(
+            detect_env_locale_with(|var| {
+                [("LC_ALL", ".UTF-8"), ("LANG", "es_ES.UTF-8")]
+                    .iter()
+                    .find(|(key, _)| *key == var)
+                    .map(|(_, value)| (*value).to_string())
+            }),
+            Some("es_ES".to_string())
+        );
+
+        assert_eq!(detect_env_locale_with(|_| None), None);
+        assert_ne!(resolve_locale(None), "");
+        assert_eq!(resolve_locale_with(None, || None, || None), "en");
+        assert_eq!(
+            resolve_locale_with(
+                None,
+                || detect_env_locale_with(|_| Some(String::new())),
+                || Some("fr_FR".to_string()),
+            ),
+            "fr"
+        );
+    }
+
+    #[test]
+    fn test_detect_env_locale_posix_precedence() {
+        for lc_all in [
+            "C",
+            "c",
+            "C.UTF-8",
+            "POSIX",
+            "posix",
+            "POSIX.UTF-8",
+            "C@euro",
+        ] {
+            let (locale, sys_locale_called) = resolve_locale_with_env_spy(&[
+                ("LC_ALL", lc_all),
+                ("LC_MESSAGES", "fr_FR.UTF-8"),
+                ("LANG", "de_DE.UTF-8"),
+            ]);
+            assert_eq!(locale, "en", "LC_ALL={lc_all} must override LANG");
+            assert!(
+                !sys_locale_called,
+                "sys_locale must not be consulted when LC_ALL={lc_all}"
+            );
+        }
+
+        // LC_MESSAGES=C overrides LANG without consulting sys_locale
+        assert_eq!(
+            resolve_locale_with_env_spy(&[("LC_MESSAGES", "C"), ("LANG", "de_DE.UTF-8")]),
+            ("en".to_string(), false)
+        );
+
+        // LANG=C.UTF-8 resolves directly to "en" without consulting sys_locale
+        assert_eq!(
+            resolve_locale_with_env_spy(&[("LANG", "C.UTF-8")]),
+            ("en".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn test_load_configuration_integer_timeout_preserves_guardrails() {
+        // `timeout = 0` disables timeout without invalidating the rest of `rsql.toml`.
+        let dir_zero = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir_zero.path().join("app.toml"),
+            r"
+[global]
+read_only = true
+sql_only = true
+timeout = 0
+",
+        )
+        .unwrap();
+        let cfg_zero = ConfigurationBuilder::new("app", "1.0.0")
+            .with_config_dir(dir_zero.path())
+            .with_theme_detection(false)
+            .build();
+        assert!(cfg_zero.read_only);
+        assert!(cfg_zero.sql_only);
+        assert_eq!(cfg_zero.query_timeout, None);
+
+        // `timeout = 30` configures a 30-second timeout and preserves all other guardrails.
+        let dir_secs = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir_secs.path().join("app.toml"),
+            r"
+[global]
+read_only = true
+sql_only = true
+timeout = 30
+",
+        )
+        .unwrap();
+        let cfg_secs = ConfigurationBuilder::new("app", "1.0.0")
+            .with_config_dir(dir_secs.path())
+            .with_theme_detection(false)
+            .build();
+        assert!(cfg_secs.read_only);
+        assert!(cfg_secs.sql_only);
+        assert_eq!(cfg_secs.query_timeout, Some(Duration::from_secs(30)));
+
+        // Negative integer timeouts still fail duration validation.
+        let dir_neg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir_neg.path().join("app.toml"),
+            r"
+[global]
+timeout = -5
+",
+        )
+        .unwrap();
+        let config_file = ConfigFile::new("app", dir_neg.path()).unwrap();
+        let mut negative_config = Configuration::default();
+        assert!(
+            config_file
+                .load_configuration(&mut negative_config)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_progress_filter_pb_hide_and_pb_show() {
+        use tracing::field::Empty;
+
+        struct DirectProgressFilterLayer(ProgressFilter);
+
+        impl<S: tracing::Subscriber> Layer<S> for DirectProgressFilterLayer {
+            fn register_callsite(
+                &self,
+                _metadata: &'static tracing::Metadata<'static>,
+            ) -> Interest {
+                Interest::sometimes()
+            }
+
+            fn enabled(&self, metadata: &tracing::Metadata<'_>, ctx: Context<'_, S>) -> bool {
+                Filter::enabled(&self.0, metadata, &ctx)
+            }
+        }
+
+        let _lock = GLOBAL_PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let progress_spans = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(
+            SpanCounterLayer {
+                count: Arc::clone(&progress_spans),
+            }
+            .with_filter(ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS)),
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            drop(tracing::info_span!(
+                "explicitly_hidden",
+                "indicatif.pb_hide" = Empty
+            ));
+            assert_eq!(progress_spans.load(Ordering::Acquire), 0);
+
+            drop(tracing::info_span!(
+                "explicitly_shown",
+                "indicatif.pb_show" = Empty
+            ));
+            assert_eq!(progress_spans.load(Ordering::Acquire), 1);
+
+            tracing::info!("unsuppressed_event");
+            assert_eq!(progress_spans.load(Ordering::Acquire), 1);
+
+            let guard = suppress_progress();
+            drop(tracing::info_span!(
+                "shown_while_suppressed",
+                "indicatif.pb_show" = Empty
+            ));
+            assert_eq!(progress_spans.load(Ordering::Acquire), 1);
+            drop(guard);
+        });
+
+        let direct_subscriber = tracing_subscriber::registry().with(DirectProgressFilterLayer(
+            ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS),
+        ));
+        tracing::subscriber::with_default(direct_subscriber, || {
+            let hidden = tracing::info_span!("direct_hidden", "indicatif.pb_hide" = Empty);
+            assert!(hidden.is_disabled());
+            let shown = tracing::info_span!("direct_shown", "indicatif.pb_show" = Empty);
+            assert!(!shown.is_disabled());
+        });
+    }
+
+    #[test]
+    fn test_progress_suppression_global_preserves_file_logging() {
+        let _lock = GLOBAL_PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!is_progress_suppressed());
+
+        let log_dir = tempfile::tempdir().expect("unable to create tempdir");
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::NEVER)
+            .filename_prefix("progress-filter-global")
+            .build(log_dir.path())
+            .expect("unable to create file appender");
+        let progress_spans = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(appender)
+                    .with_filter(LevelFilter::INFO),
+            )
+            .with(
+                SpanCounterLayer {
+                    count: Arc::clone(&progress_spans),
+                }
+                .with_filter(ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS)),
+            );
+
+        let emit_sample_span = || {
+            let span = tracing::info_span!("sample_global_operation");
+            let _entered = span.enter();
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            emit_sample_span();
+            assert_eq!(progress_spans.load(Ordering::Acquire), 1);
+
+            // Global suppression blocks spans on the current thread and spawned threads,
+            // including `parent: None`, while keeping file logging intact.
+            let global_guard = suppress_progress();
+            assert!(is_progress_suppressed());
+            emit_sample_span();
+            drop(tracing::debug_span!(parent: None, "Connection"));
+            tracing::info!("logged_while_globally_suppressed");
+
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            std::thread::spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    assert!(is_progress_suppressed());
+                    drop(tracing::debug_span!(parent: None, "bg_thread_span"));
+                });
+            })
+            .join()
+            .expect("background thread must not panic");
+            assert_eq!(progress_spans.load(Ordering::Acquire), 1);
+            drop(global_guard);
+            assert!(!is_progress_suppressed());
+
+            // The exact same callsite re-enables after dropping the global guard.
+            emit_sample_span();
+            assert_eq!(progress_spans.load(Ordering::Acquire), 2);
+        });
+
+        let log_contents = std::fs::read_dir(log_dir.path())
+            .expect("read log dir")
+            .filter_map(std::result::Result::ok)
+            .map(|entry| read_to_string(entry.path()).expect("read log file"))
+            .collect::<String>();
+        assert!(log_contents.contains("logged_while_globally_suppressed"));
+    }
+
+    #[test]
+    fn test_progress_suppression_local_and_subscriber_recheck() {
+        let _lock = GLOBAL_PROGRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!is_progress_suppressed());
+
+        let log_dir = tempfile::tempdir().expect("unable to create tempdir");
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::NEVER)
+            .filename_prefix("progress-filter-local")
+            .build(log_dir.path())
+            .expect("unable to create file appender");
+        let progress_spans = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(appender)
+                    .with_filter(LevelFilter::INFO),
+            )
+            .with(
+                SpanCounterLayer {
+                    count: Arc::clone(&progress_spans),
+                }
+                .with_filter(ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS)),
+            );
+
+        tracing::subscriber::with_default(subscriber, || {
+            let local_guard = suppress_local_progress();
+            assert!(is_progress_suppressed());
+            drop(tracing::info_span!("local_suppressed_span"));
+            drop(tracing::debug_span!(parent: None, "local_root_span"));
+            tracing::info!("logged_while_locally_suppressed");
+            assert_eq!(progress_spans.load(Ordering::Acquire), 0);
+
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            std::thread::spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    assert!(!is_progress_suppressed());
+                    drop(tracing::info_span!("other_thread_foreground"));
+                });
+            })
+            .join()
+            .expect("foreground thread must not panic");
+            assert_eq!(progress_spans.load(Ordering::Acquire), 1);
+            drop(local_guard);
+            assert!(!is_progress_suppressed());
+        });
+
+        let log_contents = std::fs::read_dir(log_dir.path())
+            .expect("read log dir")
+            .filter_map(std::result::Result::ok)
+            .map(|entry| read_to_string(entry.path()).expect("read log file"))
+            .collect::<String>();
+        assert!(log_contents.contains("logged_while_locally_suppressed"));
+
+        // Verify the real `create_subscriber_with_progress` stack suppresses `IndicatifLayer`
+        // progress bars while guarded and re-enables the exact same callsite afterward.
+        let off_config = Configuration {
+            program_name: "tracing-suppression-test".into(),
+            log_level: LevelFilter::OFF,
+            ..Configuration::default()
+        };
+        let measure_span_pb_elapsed = || {
+            use tracing_indicatif::span_ext::IndicatifSpanExt;
+
+            let span = tracing::info_span!("connect_recheck");
+            let _entered = span.enter();
+            std::thread::sleep(Duration::from_millis(20));
+            span.pb_elapsed()
+        };
+        tracing::subscriber::with_default(
+            create_subscriber_with_progress(&off_config, true),
+            || {
+                assert!(measure_span_pb_elapsed() > Duration::ZERO);
+                let guard = suppress_progress();
+                assert_eq!(measure_span_pb_elapsed(), Duration::ZERO);
+                drop(guard);
+                assert!(measure_span_pb_elapsed() > Duration::ZERO);
+            },
+        );
     }
 }

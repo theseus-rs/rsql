@@ -6,7 +6,7 @@ use crate::shell::ShellArgs;
 use crate::shell::helper::ReplHelper;
 use colored::Colorize;
 use rsql_core::{Configuration, EditMode};
-use rsql_drivers::{Connection, DriverManager};
+use rsql_drivers::{Connection, DriverManager, Metadata};
 use rsql_formatters::writers::Output;
 use rsql_formatters::{FormatterManager, Highlighter};
 use rustyline::config::Configurer;
@@ -14,6 +14,8 @@ use rustyline::error::ReadlineError;
 use rustyline::history::{DefaultHistory, FileHistory};
 use rustyline::{ColorMode, CompletionType, Editor};
 use std::fmt::Debug;
+use std::sync::{Arc, RwLock};
+use tokio::sync::Notify;
 use tracing::error;
 
 /// A builder for creating a [`Shell`].
@@ -89,6 +91,8 @@ pub struct Shell {
     pub formatter_manager: FormatterManager,
     /// Output sink where query results and command output are written.
     pub output: Output,
+    /// Whether the most recent execution terminated due to a readline error (e.g. Ctrl-C or EOF).
+    pub exited_on_readline_error: bool,
 }
 
 /// Shell implementation.
@@ -99,6 +103,7 @@ impl Shell {
     ///
     /// Returns an error if the shell fails to execute.
     pub async fn execute(&mut self, args: &ShellArgs) -> Result<i32> {
+        self.exited_on_readline_error = false;
         DriverManager::initialize()?;
         let mut binding = DriverManager::connect_with_metadata_cache(args.url.as_str()).await?;
         let connection = binding.as_mut();
@@ -127,12 +132,12 @@ impl Shell {
         Ok(exit_code)
     }
 
-    async fn editor(
+    fn editor(
         &self,
         history_file: &str,
-        connection: &mut dyn Connection,
+        connection: &dyn Connection,
     ) -> Result<Editor<ReplHelper, FileHistory>> {
-        let helper = ReplHelper::with_connection(&self.configuration, connection).await?;
+        let helper = ReplHelper::from_connection(&self.configuration, connection);
         let mut editor = Editor::<ReplHelper, FileHistory>::new()?;
         if self.configuration.color {
             editor.set_color_mode(ColorMode::Forced);
@@ -166,8 +171,9 @@ impl Shell {
             Some(file) => String::from(file.to_string_lossy()),
             None => String::new(),
         };
-        let mut editor = self.editor(history_file.as_str(), connection).await?;
+        let mut editor = self.editor(history_file.as_str(), connection)?;
         let mut snapshot = EditorConfigSnapshot::from_config(&self.configuration);
+        let mut prefetch_initial_metadata = self.configuration.smart_completions;
 
         loop {
             let locale = self.configuration.locale.as_str();
@@ -177,7 +183,20 @@ impl Shell {
                 program_name = self.configuration.program_name,
             );
 
-            let loop_condition = match editor.readline(prompt.as_ref()) {
+            let readline = if std::mem::take(&mut prefetch_initial_metadata) {
+                let metadata_handle = editor
+                    .helper()
+                    .map(|helper| helper.completer.metadata_handle());
+                Self::prefetch_metadata_and_readline(metadata_handle, connection, || {
+                    editor.readline(prompt.as_ref())
+                })
+                .await
+            } else {
+                let _progress_guard = rsql_core::suppress_progress();
+                editor.readline(prompt.as_ref())
+            };
+
+            let loop_condition = match readline {
                 Ok(line) => {
                     let loop_condition = match &self
                         .evaluate(connection, editor.history(), line.clone())
@@ -216,6 +235,75 @@ impl Shell {
         }
     }
 
+    async fn prefetch_metadata_and_readline<F>(
+        metadata_handle: Option<Arc<RwLock<Arc<Metadata>>>>,
+        connection: &mut dyn Connection,
+        read_line: F,
+    ) -> std::result::Result<String, ReadlineError>
+    where
+        F: FnOnce() -> std::result::Result<String, ReadlineError>,
+    {
+        let Some(metadata_handle) = metadata_handle else {
+            let _progress_guard = rsql_core::suppress_progress();
+            return read_line();
+        };
+
+        if let Ok(rt_handle) = tokio::runtime::Handle::try_current()
+            && rt_handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| {
+                // Suppress indicatif progress bars for the entire scoped prefetch + readline
+                // window so background driver spans cannot corrupt the interactive prompt.
+                let progress_guard = rsql_core::suppress_progress();
+                let cancel = Notify::new();
+                let result = std::thread::scope(|scope| {
+                    let handle = rt_handle.clone();
+                    let cancel_ref = &cancel;
+                    scope.spawn(move || {
+                        let cancelled = handle.block_on(async {
+                            tokio::select! {
+                                biased;
+                                () = cancel_ref.notified() => true,
+                                result = connection.metadata() => {
+                                    if let Ok(metadata) = result
+                                        && let Ok(mut guard) = metadata_handle.write()
+                                    {
+                                        *guard = metadata;
+                                    }
+                                    false
+                                }
+                            }
+                        });
+                        if cancelled {
+                            connection.mark_dirty();
+                        }
+                    });
+
+                    let mut cancel_guard = CancelOnDrop {
+                        notify: &cancel,
+                        armed: true,
+                    };
+                    let result = read_line();
+                    if result.is_ok() {
+                        cancel_guard.armed = false;
+                    }
+                    drop(cancel_guard);
+                    result
+                });
+                drop(progress_guard);
+                result
+            });
+        }
+
+        if let Ok(metadata) = connection.metadata().await
+            && let Ok(mut guard) = metadata_handle.write()
+        {
+            *guard = metadata;
+        }
+        let _progress_guard = rsql_core::suppress_progress();
+        read_line()
+    }
+
     async fn sync_editor(
         &self,
         editor: &mut Editor<ReplHelper, FileHistory>,
@@ -223,9 +311,15 @@ impl Shell {
         connection: &mut dyn Connection,
         snapshot: &mut EditorConfigSnapshot,
     ) -> Result<()> {
-        let metadata = connection.metadata().await?;
+        let metadata = if self.configuration.smart_completions {
+            Some(connection.metadata().await?)
+        } else {
+            None
+        };
         if let Some(helper) = editor.helper_mut() {
-            helper.completer.set_metadata(metadata);
+            if let Some(metadata) = metadata {
+                helper.completer.set_metadata(metadata);
+            }
             if snapshot.smart_completions != self.configuration.smart_completions {
                 helper
                     .completer
@@ -285,7 +379,8 @@ impl Shell {
         clippy::print_stderr,
         reason = "REPL writes user-facing readline errors to stderr"
     )]
-    fn handle_readline_error(&self, error: &ReadlineError) -> LoopCondition {
+    fn handle_readline_error(&mut self, error: &ReadlineError) -> LoopCondition {
+        self.exited_on_readline_error = true;
         if matches!(error, ReadlineError::Interrupted) {
             return LoopCondition::Exit(0);
         }
@@ -421,6 +516,19 @@ impl Shell {
     }
 }
 
+struct CancelOnDrop<'a> {
+    notify: &'a Notify,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.notify.notify_one();
+        }
+    }
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "tracks independent boolean configuration flags for incremental editor reconfiguration"
@@ -452,7 +560,7 @@ impl EditorConfigSnapshot {
 #[cfg(test)]
 mod test {
     use super::*;
-    use rsql_drivers::{Metadata, MockConnection, MockDriver};
+    use rsql_drivers::{MockConnection, MockDriver};
     use rustyline::history::DefaultHistory;
     use std::sync::Arc;
 
@@ -489,12 +597,14 @@ mod test {
 
     #[test]
     fn test_handle_readline_interrupted() {
-        let shell = ShellBuilder::default().build();
+        let mut shell = ShellBuilder::default().build();
+        assert!(!shell.exited_on_readline_error);
 
         assert_eq!(
             shell.handle_readline_error(&ReadlineError::Interrupted),
             LoopCondition::Exit(0)
         );
+        assert!(shell.exited_on_readline_error);
     }
 
     #[tokio::test]
@@ -530,7 +640,7 @@ mod test {
         Ok(())
     }
 
-    async fn test_editor(color: bool) -> Result<()> {
+    fn test_editor(color: bool) -> Result<()> {
         let configuration = Configuration {
             bail_on_error: false,
             color,
@@ -540,24 +650,20 @@ mod test {
         let shell = ShellBuilder::default()
             .with_configuration(configuration)
             .build();
-        let mut connection = MockConnection::new();
-        connection
-            .expect_metadata()
-            .with()
-            .returning(|| Ok(Metadata::default()));
-        let editor = shell.editor("history.txt", &mut connection).await?;
+        let connection = MockConnection::new();
+        let editor = shell.editor("history.txt", &connection)?;
         drop(editor);
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_editor_color_true() -> Result<()> {
-        test_editor(true).await
+    #[test]
+    fn test_editor_color_true() -> Result<()> {
+        test_editor(true)
     }
 
-    #[tokio::test]
-    async fn test_editor_color_false() -> Result<()> {
-        test_editor(false).await
+    #[test]
+    fn test_editor_color_false() -> Result<()> {
+        test_editor(false)
     }
 
     #[tokio::test]
@@ -666,18 +772,14 @@ mod test {
             ..Default::default()
         };
         let shell = ShellBuilder::default().with_configuration(cfg).build();
-        let mut conn = MockConnection::new();
-        conn.expect_metadata()
-            .with()
-            .returning(|| Ok(Metadata::default()));
+        let conn = MockConnection::new();
         let editor = shell
-            .editor(&history_path.to_string_lossy(), &mut conn)
-            .await
+            .editor(&history_path.to_string_lossy(), &conn)
             .unwrap();
         drop(editor);
 
         // handle_readline_error with non-Interrupted error (color true and false)
-        let color_shell = ShellBuilder::default()
+        let mut color_shell = ShellBuilder::default()
             .with_configuration(Configuration {
                 color: true,
                 ..Default::default()
@@ -687,7 +789,8 @@ mod test {
             color_shell.handle_readline_error(&ReadlineError::Eof),
             LoopCondition::Exit(1)
         );
-        let plain_shell = ShellBuilder::default()
+        assert!(color_shell.exited_on_readline_error);
+        let mut plain_shell = ShellBuilder::default()
             .with_configuration(Configuration {
                 color: false,
                 ..Default::default()
@@ -697,6 +800,7 @@ mod test {
             plain_shell.handle_readline_error(&ReadlineError::Eof),
             LoopCondition::Exit(1)
         );
+        assert!(plain_shell.exited_on_readline_error);
 
         // evaluate error in agent_mode (prints JSON error) and non-agent color=false
         let mut agent_shell = ShellBuilder::default()
@@ -728,6 +832,158 @@ mod test {
                 .invalid_command_help_available("foo".to_string())
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_sync_editor_metadata_when_smart_completions_toggled() -> Result<()> {
+        let cfg = Configuration {
+            color: false,
+            history: false,
+            smart_completions: false,
+            ..Default::default()
+        };
+        let mut shell = ShellBuilder::default().with_configuration(cfg).build();
+        let mut conn = MockConnection::new();
+        let mut editor = shell.editor("history.txt", &conn)?;
+        let mut snapshot = EditorConfigSnapshot::from_config(&shell.configuration);
+        shell
+            .sync_editor(&mut editor, "history.txt", &mut conn, &mut snapshot)
+            .await?;
+
+        shell.configuration.smart_completions = true;
+        let mut enabled_conn = MockConnection::new();
+        enabled_conn.expect_metadata().returning(|| {
+            let mut metadata = Metadata::default();
+            metadata.add(rsql_drivers::Catalog::new("synced", true));
+            Ok(metadata)
+        });
+        shell
+            .sync_editor(&mut editor, "history.txt", &mut enabled_conn, &mut snapshot)
+            .await?;
+        let handle = editor.helper().expect("helper").completer.metadata_handle();
+        assert_eq!(
+            handle
+                .read()
+                .unwrap()
+                .current_catalog()
+                .map(rsql_drivers::Catalog::name),
+            Some("synced")
+        );
+        Ok(())
+    }
+
+    static PREFETCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_prefetch_metadata_and_readline_current_thread() {
+        let _lock = PREFETCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut conn = MockConnection::new();
+            let line = Shell::prefetch_metadata_and_readline(None, &mut conn, || {
+                assert!(rsql_core::is_progress_suppressed());
+                Ok("SELECT 1".to_string())
+            })
+            .await
+            .unwrap();
+            assert_eq!(line, "SELECT 1");
+            assert!(!rsql_core::is_progress_suppressed());
+
+            let handle = Arc::new(RwLock::new(Arc::new(Metadata::default())));
+            let mut ok_conn = MockConnection::new();
+            ok_conn.expect_metadata().returning(|| {
+                let mut metadata = Metadata::default();
+                metadata.add(rsql_drivers::Catalog::new("current_thread", true));
+                Ok(metadata)
+            });
+            let line = Shell::prefetch_metadata_and_readline(
+                Some(Arc::clone(&handle)),
+                &mut ok_conn,
+                || {
+                    assert!(rsql_core::is_progress_suppressed());
+                    Ok("SELECT 2".to_string())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(line, "SELECT 2");
+            assert!(!rsql_core::is_progress_suppressed());
+            assert_eq!(
+                handle
+                    .read()
+                    .unwrap()
+                    .current_catalog()
+                    .map(rsql_drivers::Catalog::name),
+                Some("current_thread")
+            );
+
+            let mut err_conn = MockConnection::new();
+            err_conn
+                .expect_metadata()
+                .returning(|| Err(rsql_drivers::Error::connection("metadata failed")));
+            let line = Shell::prefetch_metadata_and_readline(
+                Some(Arc::clone(&handle)),
+                &mut err_conn,
+                || Ok("SELECT 4".to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(line, "SELECT 4");
+        });
+    }
+
+    #[test]
+    fn test_prefetch_metadata_and_readline_multi_thread() {
+        let _lock = PREFETCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let handle = Arc::new(RwLock::new(Arc::new(Metadata::default())));
+            let mut conn = MockConnection::new();
+            conn.expect_metadata().returning(|| {
+                let mut metadata = Metadata::default();
+                metadata.add(rsql_drivers::Catalog::new("multi_thread", true));
+                Ok(metadata)
+            });
+            let line =
+                Shell::prefetch_metadata_and_readline(Some(Arc::clone(&handle)), &mut conn, || {
+                    Ok("SELECT 3".to_string())
+                })
+                .await
+                .unwrap();
+            assert_eq!(line, "SELECT 3");
+            assert_eq!(
+                handle
+                    .read()
+                    .unwrap()
+                    .current_catalog()
+                    .map(rsql_drivers::Catalog::name),
+                Some("multi_thread")
+            );
+
+            let mut err_conn = MockConnection::new();
+            err_conn
+                .expect_metadata()
+                .returning(|| Err(rsql_drivers::Error::connection("metadata failed")));
+            let line = Shell::prefetch_metadata_and_readline(
+                Some(Arc::clone(&handle)),
+                &mut err_conn,
+                || Ok("SELECT 5".to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(line, "SELECT 5");
+        });
     }
 
     #[tokio::test]
@@ -782,5 +1038,273 @@ mod test {
             ..Default::default()
         };
         assert_eq!(exit_shell.execute(&file_args).await.unwrap(), 9);
+    }
+
+    #[derive(Debug)]
+    enum MetadataBehavior {
+        Delay(std::time::Duration, Arc<Metadata>),
+        HangUntilCancelled(std::sync::mpsc::SyncSender<()>),
+        RecordProgressSuppression {
+            metadata_suppressed: Arc<std::sync::atomic::AtomicBool>,
+            spawned_task_suppressed: Arc<std::sync::atomic::AtomicBool>,
+            metadata: Arc<Metadata>,
+        },
+    }
+
+    #[derive(Debug)]
+    struct TestPrefetchConnection {
+        behavior: Option<MetadataBehavior>,
+        dirty: bool,
+    }
+
+    impl Connection for TestPrefetchConnection {
+        fn url(&self) -> &'static str {
+            "test-prefetch://"
+        }
+
+        fn execute_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [rsql_drivers::ValueRef<'p>],
+        ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<u64>>
+        where
+            'c: 'p,
+        {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn query_refs<'c, 'p>(
+            &'c mut self,
+            _sql: &'p str,
+            _params: &'p [rsql_drivers::ValueRef<'p>],
+        ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<rsql_drivers::BoxQueryResult<'c>>>
+        where
+            'c: 'p,
+        {
+            Box::pin(async {
+                Ok(
+                    Box::pin(rsql_drivers::MemoryQueryResult::new(Vec::new(), Vec::new()))
+                        as rsql_drivers::BoxQueryResult<'c>,
+                )
+            })
+        }
+
+        fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+
+        fn mark_dirty(&mut self) {
+            self.dirty = true;
+        }
+
+        fn metadata(&mut self) -> rsql_drivers::BoxFuture<'_, rsql_drivers::Result<Arc<Metadata>>> {
+            let behavior = self.behavior.take();
+            Box::pin(async move {
+                match behavior {
+                    Some(MetadataBehavior::Delay(duration, metadata)) => {
+                        tokio::time::sleep(duration).await;
+                        Ok(metadata)
+                    }
+                    Some(MetadataBehavior::HangUntilCancelled(started_tx)) => {
+                        started_tx.send(()).expect("test receiver must be alive");
+                        std::future::pending::<rsql_drivers::Result<Arc<Metadata>>>().await
+                    }
+                    Some(MetadataBehavior::RecordProgressSuppression {
+                        metadata_suppressed,
+                        spawned_task_suppressed,
+                        metadata,
+                    }) => {
+                        metadata_suppressed.store(
+                            rsql_core::is_progress_suppressed(),
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        let inner_flag = Arc::clone(&spawned_task_suppressed);
+                        tokio::spawn(async move {
+                            inner_flag.store(
+                                rsql_core::is_progress_suppressed(),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                        })
+                        .await
+                        .expect("spawned driver subtask must not panic");
+                        Ok(metadata)
+                    }
+                    None => Ok(Arc::new(Metadata::new())),
+                }
+            })
+        }
+    }
+
+    fn sample_metadata_with_users() -> Arc<Metadata> {
+        let mut metadata = Metadata::new();
+        let mut catalog = rsql_drivers::Catalog::new("main", true);
+        let mut schema = rsql_drivers::Schema::new("public", true);
+        schema.add(rsql_drivers::Table::new("users"));
+        catalog.add(schema);
+        metadata.add(catalog);
+        Arc::new(metadata)
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_connection_defaults() {
+        use rsql_drivers::QueryResultExt;
+
+        let mut conn = TestPrefetchConnection {
+            behavior: None,
+            dirty: false,
+        };
+        assert_eq!(conn.url(), "test-prefetch://");
+        assert_eq!(conn.execute_refs("SELECT 1", &[]).await.unwrap(), 0);
+        let result = conn.query_refs("SELECT 1", &[]).await.unwrap();
+        assert_eq!(result.columns(), []);
+        drop(result);
+        let metadata = conn.metadata().await.unwrap();
+        assert_eq!(metadata.catalogs().len(), 0);
+    }
+
+    #[test]
+    fn test_prefetch_metadata_and_readline_completes_cleanly_on_single_worker() {
+        let _lock = PREFETCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            // Run inside `tokio::spawn` on a 1-worker-thread runtime to ensure `block_in_place`
+            // hands off the worker so the concurrent `metadata()` future never deadlocks.
+            let handle = tokio::spawn(async {
+                let metadata_handle = Arc::new(RwLock::new(Arc::new(Metadata::new())));
+                let mut conn = TestPrefetchConnection {
+                    behavior: Some(MetadataBehavior::Delay(
+                        std::time::Duration::from_millis(30),
+                        sample_metadata_with_users(),
+                    )),
+                    dirty: false,
+                };
+
+                let line = Shell::prefetch_metadata_and_readline(
+                    Some(Arc::clone(&metadata_handle)),
+                    &mut conn,
+                    || Ok("SELECT 1".to_string()),
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(line, "SELECT 1");
+                assert!(!conn.is_dirty());
+                let has_users = metadata_handle
+                    .read()
+                    .unwrap()
+                    .current_catalog_schema()
+                    .and_then(|schema| schema.get("users"))
+                    .is_some();
+                assert!(has_users);
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                .await
+                .expect("prefetch must not deadlock on a 1-worker runtime")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_prefetch_metadata_and_readline_cancels_promptly_on_interrupted_and_eof() {
+        let _lock = PREFETCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            for make_error in [|| ReadlineError::Interrupted, || ReadlineError::Eof] {
+                let handle = tokio::spawn(async move {
+                    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+                    let metadata_handle = Arc::new(RwLock::new(Arc::new(Metadata::new())));
+                    let mut conn = TestPrefetchConnection {
+                        behavior: Some(MetadataBehavior::HangUntilCancelled(started_tx)),
+                        dirty: false,
+                    };
+
+                    let result = Shell::prefetch_metadata_and_readline(
+                        Some(Arc::clone(&metadata_handle)),
+                        &mut conn,
+                        move || {
+                            started_rx
+                                .recv_timeout(std::time::Duration::from_secs(2))
+                                .expect("metadata query should start while readline is active");
+                            Err(make_error())
+                        },
+                    )
+                    .await;
+
+                    assert!(result.is_err());
+                    assert!(conn.is_dirty());
+                    let has_schema = metadata_handle
+                        .read()
+                        .unwrap()
+                        .current_catalog_schema()
+                        .is_some();
+                    assert!(!has_schema);
+                });
+
+                tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                    .await
+                    .expect("Ctrl-C / Ctrl-D must cancel in-flight metadata promptly")
+                    .unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn test_prefetch_metadata_and_readline_suppresses_progress_bars() {
+        let _lock = PREFETCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!rsql_core::is_progress_suppressed());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let metadata_suppressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let spawned_task_suppressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let metadata_handle = Arc::new(RwLock::new(Arc::new(Metadata::new())));
+            let mut conn = TestPrefetchConnection {
+                behavior: Some(MetadataBehavior::RecordProgressSuppression {
+                    metadata_suppressed: Arc::clone(&metadata_suppressed),
+                    spawned_task_suppressed: Arc::clone(&spawned_task_suppressed),
+                    metadata: sample_metadata_with_users(),
+                }),
+                dirty: false,
+            };
+
+            let line = Shell::prefetch_metadata_and_readline(
+                Some(Arc::clone(&metadata_handle)),
+                &mut conn,
+                || {
+                    assert!(rsql_core::is_progress_suppressed());
+                    Ok("SELECT 1".to_string())
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(line, "SELECT 1");
+            assert!(metadata_suppressed.load(std::sync::atomic::Ordering::Acquire));
+            assert!(spawned_task_suppressed.load(std::sync::atomic::Ordering::Acquire));
+        });
+
+        assert!(!rsql_core::is_progress_suppressed());
     }
 }

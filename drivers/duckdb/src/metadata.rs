@@ -1,9 +1,15 @@
 use indoc::indoc;
 use regex::Regex;
 use rsql_driver::{
-    Catalog, Column, Connection, ConnectionExt, Error, ForeignKey, Index, Metadata, PrimaryKey,
+    Catalog, Column, Connection, ConnectionExt, ForeignKey, Index, Metadata, PrimaryKey,
     QueryResultExt, Result, Schema, Table, ValueRef, View,
 };
+use std::sync::LazyLock;
+
+static INDEX_COLUMNS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "static regex pattern is valid")]
+    Regex::new(r"\((.*?)\)").expect("valid index columns regex")
+});
 
 pub(crate) async fn get_metadata(connection: &mut dyn Connection) -> Result<Metadata> {
     let mut metadata = Metadata::with_dialect(connection.dialect());
@@ -36,7 +42,9 @@ async fn retrieve_catalogs(connection: &mut dyn Connection, metadata: &mut Metad
     drop(query_result);
 
     for mut catalog in catalogs {
-        retrieve_schemas(connection, &mut catalog).await?;
+        if catalog.current() {
+            retrieve_schemas(connection, &mut catalog).await?;
+        }
         metadata.add(catalog);
     }
 
@@ -202,7 +210,6 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
                 index_name
         "};
     let mut query_result = connection.query(sql, ()).await?;
-    let regex = Regex::new(r"\((.*?)\)").map_err(|error| Error::io(error.to_string()))?;
 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
@@ -220,7 +227,7 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
             sql_owned = sql_ref.to_string();
             sql_owned.as_str()
         };
-        for captures in regex.captures_iter(sql_str) {
+        for captures in INDEX_COLUMNS_REGEX.captures_iter(sql_str) {
             if let Some(matched) = captures.get(1) {
                 for column in matched.as_str().split(", ") {
                     columns.push(column.to_string());

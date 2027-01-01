@@ -41,7 +41,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 supports-color = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
