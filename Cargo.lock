@@ -247,9 +247,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.105"
+version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "apple-native-keyring-store"
@@ -796,7 +796,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
 ]
 
@@ -859,9 +859,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.58"
+version = "0.4.59"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab8bb4a269271cc11658dd28c8f9910cac0fa23f57ac65c7bd256187850cea2e"
+checksum = "4f0f3facaaded2aa2a9b2104d6388578cfbe90fffe50f3f1f618ffdb1b5af800"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -989,9 +989,9 @@ checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 
 [[package]]
 name = "async-trait"
-version = "0.1.95"
+version = "0.1.96"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
+checksum = "6491e096401d419d2abba99a285e935e36e791093ff7cb9ce1fc2f45ee595ae6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1589,7 +1589,7 @@ dependencies = [
  "reqwest 0.13.6",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "url",
  "walkdir",
 ]
@@ -1601,7 +1601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a4b4798a6c02e91378537c63cd6e91726900b595450daa5d487bc3c11e95e1b"
 dependencies = [
  "miette",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tracing",
 ]
 
@@ -1613,7 +1613,7 @@ checksum = "dc923121fbc4cc72e9008436b5650b98e56f94b5799df59a1b4f572b5c6a7e6b"
 dependencies = [
  "miette",
  "semver",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -1631,7 +1631,7 @@ dependencies = [
  "self-replace",
  "serde",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "url",
 ]
 
@@ -1937,7 +1937,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
  "tokio",
  "tokio-stream",
@@ -1973,7 +1973,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shlex",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -2263,9 +2263,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2391,7 +2391,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c2ac992a16c441fd881327203b5b59a06e23c359acbd7d7558db7f761711205"
 dependencies = [
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
 ]
 
@@ -2433,7 +2433,7 @@ checksum = "6f0873678b67559c4f810ba0679800f067638dc103ccb676ebc1a7d8aee7fb10"
 dependencies = [
  "nix 0.32.0",
  "terminfo",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "which",
  "windows-sys 0.101.0",
 ]
@@ -2461,7 +2461,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "twox-hash",
@@ -2487,7 +2487,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7ddab58fabf3bdde7b6fa401f72b9abc7566ff015264c89aaaa71cf1d173d06"
 dependencies = [
  "bytes",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -2586,9 +2586,9 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.52"
+version = "0.4.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba363fec45cbd5944413bb1d1db2672c881e72b75a0a05961ed721a855bce97"
+checksum = "b6058d95b7d2e3a35ad97e6a57499a84238d4c53d5f33a57ef5eb14e53a68ccb"
 dependencies = [
  "compression-core",
  "flate2",
@@ -3816,9 +3816,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "file_type"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eedf9cbe9572bb4ed76a9abca0e202935054c02d9038849e0a0789b33c81d87f"
+checksum = "43e47ea01ed0878cf558c0c9e5d5aed9c29054d4a381b4d4ff588efeca4f5766"
 dependencies = [
  "phf 0.14.0",
 ]
@@ -3835,9 +3835,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "fixed_decimal"
@@ -4648,9 +4648,9 @@ dependencies = [
 
 [[package]]
 name = "i18n_inflector"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffb36804a2abebba3c0e72b4523dd3c4fbe8670c635274bc3890fce904fddeb4"
+checksum = "b098b9f306e2b08d4e08536e8a037e096e267a06c17c0b41867cbf504dbc6bac"
 dependencies = [
  "icu_locale",
  "icu_locale_core",
@@ -5340,12 +5340,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+checksum = "a0555a5f2ac759c253a55f129e234c771e6fc23d9c904f4ac86b58a6628f1318"
 dependencies = [
- "jiff-core 1.1.1",
- "jiff-static 1.1.1",
+ "jiff-core 1.1.2",
+ "jiff-static 1.2.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -5365,9 +5365,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.1.1"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+checksum = "5696afae4d60b0c721d361e00360451209d2319fcf23867ad0563e6931f04726"
 dependencies = [
  "log",
 ]
@@ -5380,7 +5380,7 @@ checksum = "c107daefff4359725845404d77b9cf42a084f4e848e3e4b33f8c03d4b3b01083"
 dependencies = [
  "icu_calendar",
  "icu_time",
- "jiff 1.1.1",
+ "jiff 1.2.0",
 ]
 
 [[package]]
@@ -5397,11 +5397,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+checksum = "d9a9558b2642928ea592329a003faa905f360fd458e4abf7d5e9b801c67d300b"
 dependencies = [
- "jiff-core 1.1.1",
+ "jiff-core 1.1.2",
  "proc-macro2",
  "quote",
  "syn 3.0.15",
@@ -5415,9 +5415,9 @@ checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
 
 [[package]]
 name = "jiff-tzdb"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+checksum = "888d6a9739e031c3a0e4ee8626f186744a8dde82dd0d4904fe8a7cf748ddf40f"
 
 [[package]]
 name = "jiff-tzdb-platform"
@@ -5434,7 +5434,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
 dependencies = [
- "jiff-tzdb 1.0.0",
+ "jiff-tzdb 1.0.1",
 ]
 
 [[package]]
@@ -5449,7 +5449,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "windows-link 0.100.0",
 ]
 
@@ -5540,7 +5540,7 @@ dependencies = [
  "serde",
  "serde_json",
  "superboring",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "zeroize",
 ]
 
@@ -5708,7 +5708,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bc2c5a17f52e166ad57eb35e1faafcd403c529ff6370c1acccad5ca3ea3fff0"
 dependencies = [
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -6529,7 +6529,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "url",
@@ -7845,7 +7845,7 @@ dependencies = [
  "bit-vec 0.9.1",
  "bytes",
  "fallible-iterator 0.2.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "postgres-protocol",
  "serde_core",
  "serde_json",
@@ -8115,7 +8115,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "web-time",
@@ -8138,7 +8138,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tinyvec",
  "tracing",
  "web-time",
@@ -8436,7 +8436,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -8620,7 +8620,7 @@ dependencies = [
  "http",
  "reqwest 0.13.6",
  "serde",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tower-service",
 ]
 
@@ -8639,7 +8639,7 @@ dependencies = [
  "reqwest 0.13.6",
  "reqwest-middleware",
  "retry-policies",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "wasmtimer",
@@ -8715,7 +8715,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hashbrown 0.17.2",
  "indexmap 2.15.0",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -8743,7 +8743,7 @@ dependencies = [
  "sha2 0.11.3",
  "tar",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "walkdir",
@@ -8761,7 +8761,7 @@ dependencies = [
  "libc",
  "parking_lot 0.13.0",
  "portable-atomic",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "triomphe",
 ]
 
@@ -8782,7 +8782,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "libc",
  "libjpeg-turbo-rs",
  "libloading",
@@ -8826,7 +8826,7 @@ dependencies = [
  "flate2",
  "memchr",
  "memmap2",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -8839,7 +8839,7 @@ dependencies = [
  "cranelift",
  "libm",
  "ristretto_classfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -8862,7 +8862,7 @@ checksum = "b09b934cbac6f6b64195bb2818f7134a484c798a996cb50c71dc14a9327c6893"
 dependencies = [
  "quick-xml 0.42.0",
  "serde",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -8883,7 +8883,7 @@ dependencies = [
  "serde",
  "sha1 0.11.0",
  "sha2 0.11.3",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "url",
 ]
@@ -8904,7 +8904,7 @@ dependencies = [
  "ristretto_jit",
  "smallvec 1.16.8",
  "socket2",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "zerocopy",
 ]
@@ -9003,7 +9003,7 @@ dependencies = [
  "static_vcruntime",
  "supports-color",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "winres",
@@ -9026,7 +9026,7 @@ dependencies = [
  "supports-color",
  "sys-locale",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-appender",
@@ -9046,7 +9046,7 @@ dependencies = [
  "icu",
  "indexmap 2.15.0",
  "itoa",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "jiff-icu",
  "pin-project-lite",
  "rsql_driver_macros",
@@ -9058,7 +9058,7 @@ dependencies = [
  "serde_json",
  "smallvec 2.0.0",
  "sqlparser 0.64.0",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "url",
@@ -9087,7 +9087,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-athena",
  "file_type",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "percent-encoding",
  "reqwest 0.13.6",
  "rsql_driver",
@@ -9123,7 +9123,7 @@ dependencies = [
  "base64 0.23.1",
  "file_type",
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "jwt-simple",
  "percent-encoding",
  "reqwest 0.13.6",
@@ -9190,7 +9190,7 @@ dependencies = [
  "clickhouse",
  "file_type",
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
  "sqlparser 0.64.0",
@@ -9244,7 +9244,7 @@ dependencies = [
  "base64 0.23.1",
  "file_type",
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "percent-encoding",
  "reqwest 0.13.6",
  "rsql_driver",
@@ -9280,7 +9280,7 @@ dependencies = [
  "duckdb",
  "file_type",
  "indoc",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "regex",
  "rsql_driver",
  "rsql_driver_test_utils",
@@ -9299,7 +9299,7 @@ dependencies = [
  "aws-sdk-dynamodb",
  "file_type",
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
  "testcontainers-modules",
@@ -9345,7 +9345,7 @@ dependencies = [
  "arrow-flight",
  "file_type",
  "futures-util",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "rsql_driver",
  "testcontainers",
  "testcontainers-modules",
@@ -9514,7 +9514,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "indoc",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
  "serde_json",
@@ -9573,7 +9573,7 @@ name = "rsql_driver_polars"
 version = "0.21.0"
 dependencies = [
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "polars",
  "polars-sql",
  "rsql_driver",
@@ -9588,7 +9588,7 @@ version = "0.21.0"
 dependencies = [
  "bit-vec 0.9.1",
  "futures-util",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "native-tls",
  "postgres-native-tls",
  "postgresql_embedded",
@@ -9619,7 +9619,7 @@ dependencies = [
  "file_type",
  "futures-util",
  "indoc",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "postgresql_embedded",
  "rsql_driver",
  "rust_decimal",
@@ -9686,7 +9686,7 @@ dependencies = [
  "file_type",
  "futures-util",
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "percent-encoding",
  "rcgen",
  "rsql_driver",
@@ -9708,7 +9708,7 @@ version = "0.21.0"
 dependencies = [
  "base64 0.23.1",
  "file_type",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "jwt-simple",
  "reqwest 0.13.6",
  "rsql_driver",
@@ -9717,7 +9717,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlparser 0.64.0",
  "tempfile",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "url",
  "wiremock",
@@ -9747,7 +9747,7 @@ dependencies = [
  "file_type",
  "futures-util",
  "indoc",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
  "sqlparser 0.64.0",
@@ -9771,7 +9771,7 @@ dependencies = [
  "base64 0.23.1",
  "file_type",
  "indexmap 2.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "percent-encoding",
  "reqwest 0.13.6",
  "rsql_driver",
@@ -9872,7 +9872,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "indoc",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "rsql_driver",
  "rsql_driver_arrow",
  "rsql_driver_athena",
@@ -9944,7 +9944,7 @@ dependencies = [
  "csv",
  "indoc",
  "itoa",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "quick-xml 0.43.0",
  "rsql_drivers",
  "rust-i18n",
@@ -9957,7 +9957,7 @@ dependencies = [
  "tabled",
  "tempfile",
  "test-log",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
 ]
 
@@ -9988,7 +9988,7 @@ dependencies = [
  "sqlparser 0.64.0",
  "tempfile",
  "test-log",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tracing",
  "tracing-indicatif",
@@ -10001,7 +10001,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
 ]
 
 [[package]]
@@ -10316,7 +10316,7 @@ dependencies = [
  "serde_json",
  "smallvec 1.16.8",
  "socket2",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -10336,7 +10336,7 @@ dependencies = [
  "scylla-cql-core",
  "snap",
  "stable_deref_trait",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "uuid",
  "yoke",
@@ -10355,7 +10355,7 @@ dependencies = [
  "itertools 0.15.0",
  "num-bigint 0.4.8",
  "scylla-macros",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "uuid",
 ]
 
@@ -10617,7 +10617,7 @@ dependencies = [
  "indexmap 1.9.3",
  "indexmap 2.15.0",
  "jiff 0.2.46",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
@@ -11029,7 +11029,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smallvec 1.16.8",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
  "tokio",
  "tokio-stream",
@@ -11073,7 +11073,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "url",
 ]
@@ -11102,7 +11102,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx-core",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
  "tracing",
  "uuid",
@@ -11141,7 +11141,7 @@ dependencies = [
  "smallvec 1.16.8",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
  "tracing",
  "uuid",
@@ -11168,7 +11168,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sqlx-core",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
  "tracing",
  "url",
@@ -11416,7 +11416,7 @@ dependencies = [
  "regex-syntax",
  "serde",
  "serde_derive",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "walkdir",
 ]
 
@@ -11596,7 +11596,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "tar",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -11633,11 +11633,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.28"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
+checksum = "57fbff919f794f6ba95147b59dae8081ef492bc1074df2c8b37ce353e448a76c"
 dependencies = [
- "thiserror-impl 2.0.28",
+ "thiserror-impl 2.0.31",
 ]
 
 [[package]]
@@ -11653,9 +11653,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.28"
+version = "2.0.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
+checksum = "297f3dfdf5dc109245ee931890ac18b1c6f7402c64f9d30f011c9130f85afe1e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11712,7 +11712,7 @@ dependencies = [
  "rust_decimal",
  "rustls-pki-types",
  "secrecy",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "tiberius-macros",
  "time",
  "tracing",
@@ -12182,7 +12182,7 @@ checksum = "56e3fe0775abb70cbc66b077673efaa6dcaaf562728ff553d61e82537737a554"
 dependencies = [
  "crossbeam-channel",
  "symlink",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
  "tracing-subscriber",
 ]
@@ -12615,7 +12615,7 @@ dependencies = [
  "bytes",
  "http",
  "http-body",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "wit-bindgen 0.64.1",
 ]
 
@@ -13472,7 +13472,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.28",
+ "thiserror 2.0.31",
  "time",
 ]
 
@@ -13827,9 +13827,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.2"
+version = "5.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
+checksum = "89693053b5268f840c5acca0a1308d41ada7e0ff3cfe51b32848f94543dc2a7a"
 dependencies = [
  "endi",
  "enumflags2",
@@ -13855,9 +13855,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.1"
+version = "4.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
+checksum = "dce5c3075f91f12275475657f548c88e9eae55d43a9ea00de470c17b9b8a847b"
 dependencies = [
  "proc-macro2",
  "quote",
