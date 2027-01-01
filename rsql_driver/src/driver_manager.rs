@@ -26,7 +26,7 @@ impl DriverManager {
         let identifier = driver.identifier();
         let _ = DRIVERS
             .write()
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .insert(identifier, driver);
         Ok(())
     }
@@ -39,7 +39,7 @@ impl DriverManager {
         let identifier = identifier.as_ref();
         let driver = DRIVERS
             .read()
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .get(identifier)
             .map(Arc::clone);
         Ok(driver)
@@ -53,7 +53,7 @@ impl DriverManager {
     pub fn get_by_file_type(file_type: &FileType) -> Result<Option<Arc<dyn Driver>>> {
         let driver = DRIVERS
             .read()
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .values()
             .find(|driver| driver.supports_file_type(file_type))
             .map(Arc::clone);
@@ -65,9 +65,7 @@ impl DriverManager {
     /// # Errors
     /// * If a lock for drivers cannot be acquired
     pub fn drivers() -> Result<Vec<Arc<dyn Driver>>> {
-        let drivers = DRIVERS
-            .read()
-            .map_err(|error| Error::io(error.to_string()))?;
+        let drivers = DRIVERS.read().map_err(Error::io_from)?;
         Ok(drivers.values().cloned().collect())
     }
 

@@ -231,10 +231,9 @@ fn json_any_to_value(value: &serde_json::Value) -> Value {
                 Value::I64(i)
             } else if let Some(u) = num.as_u64() {
                 Value::U64(u)
-            } else if let Some(f) = num.as_f64() {
-                Value::F64(f)
             } else {
-                Value::String(num.to_string())
+                num.as_f64()
+                    .map_or_else(|| Value::String(num.to_string()), Value::F64)
             }
         }
         serde_json::Value::String(s) => Value::String(s.clone()),
@@ -435,6 +434,10 @@ mod tests {
     #[test]
     fn test_json_conversions() -> Result<()> {
         assert_eq!(
+            json_to_value_ref(ColumnKind::Text, &json!("hello"))?,
+            ValueRef::Str("hello")
+        );
+        assert_eq!(
             json_to_value_ref(ColumnKind::Integer, &json!(null))?,
             ValueRef::Null
         );
@@ -621,8 +624,8 @@ mod tests {
             "JSON '{\"a\":1}'"
         );
         assert_eq!(
-            format_sql_literal(&ValueRef::Bytes(&[0xde, 0xad])),
-            "X'dead'"
+            format_sql_literal(&ValueRef::Bytes(&[0xde, 0xad, 0x09])),
+            "X'dead09'"
         );
         assert_eq!(
             format_sql_literal(&ValueRef::Date(Date::constant(2026, 1, 2))),

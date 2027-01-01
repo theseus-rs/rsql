@@ -71,10 +71,7 @@ impl Row for SqliteRowView {
 
     #[inline]
     fn is_null(&self, index: usize) -> Result<bool> {
-        let raw = self
-            .row
-            .try_get_raw(index)
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let raw = self.row.try_get_raw(index).map_err(Error::decode_from)?;
         Ok(raw.is_null())
     }
 
@@ -189,30 +186,37 @@ impl Row for SqliteRowView {
             .get(index)
             .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
 
-        let raw = self
-            .row
-            .try_get_raw(index)
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let raw = self.row.try_get_raw(index).map_err(Error::decode_from)?;
         if raw.is_null() {
             return Ok(ValueRef::Null);
         }
 
-        let runtime_type = raw.type_info();
-        match runtime_type.name() {
+        let runtime_type = raw.type_info().into_owned();
+        self.decode_value(index, declared_kind, runtime_type.name(), raw)
+    }
+}
+
+impl SqliteRowView {
+    fn decode_value<'r>(
+        &'r self,
+        index: usize,
+        declared_kind: SqliteDeclaredKind,
+        runtime_type: &str,
+        raw: sqlx::sqlite::SqliteValueRef<'r>,
+    ) -> Result<ValueRef<'r>> {
+        match runtime_type {
             "NULL" => Ok(ValueRef::Null),
             "TEXT" | "DATE" | "TIME" | "DATETIME" => {
-                let text = <&str as Decode<'_, Sqlite>>::decode(raw)
-                    .map_err(|error| Error::decode(error.to_string()))?;
+                let text = <&str as Decode<'_, Sqlite>>::decode(raw).map_err(Error::decode_from)?;
                 Ok(ValueRef::Str(text))
             }
             "BLOB" => {
-                let bytes = <&[u8] as Decode<'_, Sqlite>>::decode(raw)
-                    .map_err(|error| Error::decode(error.to_string()))?;
+                let bytes =
+                    <&[u8] as Decode<'_, Sqlite>>::decode(raw).map_err(Error::decode_from)?;
                 Ok(ValueRef::Bytes(bytes))
             }
             "INTEGER" => {
-                let value = <i64 as Decode<'_, Sqlite>>::decode(raw)
-                    .map_err(|error| Error::decode(error.to_string()))?;
+                let value = <i64 as Decode<'_, Sqlite>>::decode(raw).map_err(Error::decode_from)?;
                 if declared_kind == SqliteDeclaredKind::Integer {
                     Ok(ValueRef::I64(value))
                 } else {
@@ -220,8 +224,7 @@ impl Row for SqliteRowView {
                 }
             }
             "REAL" => {
-                let value = <f64 as Decode<'_, Sqlite>>::decode(raw)
-                    .map_err(|error| Error::decode(error.to_string()))?;
+                let value = <f64 as Decode<'_, Sqlite>>::decode(raw).map_err(Error::decode_from)?;
                 if declared_kind == SqliteDeclaredKind::Real || value.abs() > f64::from(f32::MAX) {
                     Ok(ValueRef::F64(value))
                 } else {
@@ -234,8 +237,8 @@ impl Row for SqliteRowView {
                 }
             }
             "BOOLEAN" => {
-                let value = <bool as Decode<'_, Sqlite>>::decode(raw)
-                    .map_err(|error| Error::decode(error.to_string()))?;
+                let value =
+                    <bool as Decode<'_, Sqlite>>::decode(raw).map_err(Error::decode_from)?;
                 Ok(ValueRef::Bool(value))
             }
             other => {
@@ -265,9 +268,7 @@ fn decode_direct<'r, T: Decode<'r, Sqlite>>(
     index: usize,
     expected_runtime: &str,
 ) -> Result<DirectDecode<T>> {
-    let raw = row
-        .try_get_raw(index)
-        .map_err(|error| Error::decode(error.to_string()))?;
+    let raw = row.try_get_raw(index).map_err(Error::decode_from)?;
     if raw.is_null() {
         return Ok(DirectDecode::Null);
     }
@@ -276,7 +277,7 @@ fn decode_direct<'r, T: Decode<'r, Sqlite>>(
     }
     T::decode(raw)
         .map(DirectDecode::Value)
-        .map_err(|error| Error::decode(error.to_string()))
+        .map_err(Error::decode_from)
 }
 
 fn narrow_sqlite_int(value: i64) -> ValueRef<'static> {
@@ -381,7 +382,7 @@ impl QueryResult for SqliteQueryResult<'_> {
             Poll::Ready(Some(Err(err))) => {
                 this.active = None;
                 this.stream = None;
-                Poll::Ready(Err(crate::driver::map_sqlx_error(&err)))
+                Poll::Ready(Err(crate::driver::map_sqlx_error(err)))
             }
             Poll::Ready(None) => {
                 this.active = None;
@@ -461,22 +462,20 @@ mod tests {
         // Exercise lazy schema/declared initialization in set_active_row when declared is empty
         let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect("sqlite::memory:")
             .await
-            .map_err(|e| Error::io(e.to_string()))?;
+            .map_err(Error::io_from)?;
         let raw_stream: SqliteRowStream<'_> =
             sqlx::query("SELECT 1 AS a, 'x' AS b").fetch(&mut conn);
         let mut lazy =
             SqliteQueryResult::new(ResultSchema::empty(), Arc::from([]), None, Some(raw_stream));
         let row = lazy.next().await?;
-        assert!(row.is_some());
-        if let Some(row) = row {
-            assert_eq!(row.get_ref(0)?, ValueRef::I8(1));
-            assert_eq!(row.get_ref(1)?, ValueRef::Str("x"));
-        }
+        let row = row.expect("expected row");
+        assert_eq!(row.get_ref(0)?, ValueRef::I8(1));
+        assert_eq!(row.get_ref(1)?, ValueRef::Str("x"));
         assert!(lazy.next().await?.is_none());
         drop(lazy);
         <sqlx::SqliteConnection as sqlx::Connection>::close(conn)
             .await
-            .map_err(|e| Error::io(e.to_string()))?;
+            .map_err(Error::io_from)?;
         Ok(())
     }
 
@@ -572,5 +571,35 @@ mod tests {
         assert!(r2.get_f64(1).is_err());
         assert!(r2.get_str(2).is_err());
         assert!(r2.get_bytes(3).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_decode_runtime_types() -> Result<()> {
+        let mut conn = <sqlx::SqliteConnection as sqlx::Connection>::connect("sqlite::memory:")
+            .await
+            .map_err(Error::io_from)?;
+        let row = sqlx::query("SELECT 1 AS flag, NULL AS missing")
+            .fetch_one(&mut conn)
+            .await
+            .map_err(Error::io_from)?;
+        let (schema, declared) = build_schema_and_declared(row.columns(), None);
+        let view = SqliteRowView {
+            row,
+            schema,
+            declared,
+        };
+        let decode = |idx, name| {
+            view.decode_value(
+                idx,
+                SqliteDeclaredKind::Dynamic,
+                name,
+                view.row.try_get_raw(idx).unwrap(),
+            )
+        };
+        assert_eq!(decode(0, "BOOLEAN")?, ValueRef::Bool(true));
+        assert_eq!(decode(1, "NULL")?, ValueRef::Null);
+        let error = decode(0, "UNKNOWN").unwrap_err();
+        assert!(error.to_string().contains("flag"));
+        Ok(())
     }
 }

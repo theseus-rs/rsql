@@ -41,6 +41,11 @@ pub(crate) enum JdbcColDecoder {
 }
 
 impl JdbcColDecoder {
+    fn from_code(code: i32, type_name: &str) -> Result<Self> {
+        let column_type = JdbcType::try_from(code)?;
+        Ok(Self::from_jdbc(column_type, type_name))
+    }
+
     pub(crate) fn from_jdbc(column_type: JdbcType, type_name: &str) -> Self {
         if column_type == JdbcType::Array {
             return Self::Array;
@@ -313,6 +318,14 @@ struct FetchOutcome {
 async fn fetch_next_chunk(
     mut cursor: Box<ResultSetCursor>,
 ) -> (Box<ResultSetCursor>, Result<FetchOutcome>) {
+    let result = read_chunk(&mut cursor).await;
+    if result.is_err() {
+        drop(cursor.close().await);
+    }
+    (cursor, result)
+}
+
+async fn read_chunk(cursor: &mut ResultSetCursor) -> Result<FetchOutcome> {
     let capacity = if cursor.chunks_fetched == 0 {
         INITIAL_CHUNK_CAPACITY
     } else {
@@ -323,39 +336,28 @@ async fn fetch_next_chunk(
     let col_count = cursor.columns.len();
 
     for _ in 0..CHUNK_SIZE {
-        let has_next = match invoke_resolved0(
+        let has_next = invoke_resolved0(
             &cursor.vm,
             &cursor.next_class,
             "next()Z",
             &cursor.result_set,
         )
-        .await
-        .and_then(|v| v.as_bool().map_err(jdbc_error))
-        {
-            Ok(has_next) => has_next,
-            Err(error) => {
-                drop(cursor.close().await);
-                return (cursor, Err(error));
-            }
-        };
+        .await?
+        .as_bool()
+        .map_err(jdbc_error)?;
         if !has_next {
             eof = true;
-            if let Err(error) = cursor.close().await {
-                return (cursor, Err(error));
-            }
+            cursor.close().await?;
             break;
         }
         for col_idx in 0..col_count {
-            if let Err(error) = cursor.read_cell_into(col_idx, &mut chunk).await {
-                drop(cursor.close().await);
-                return (cursor, Err(error));
-            }
+            cursor.read_cell_into(col_idx, &mut chunk).await?;
         }
         chunk.finish_row();
     }
 
     cursor.chunks_fetched += 1;
-    (cursor, Ok(FetchOutcome { chunk, eof }))
+    Ok(FetchOutcome { chunk, eof })
 }
 
 type FetchFuture = BoxFuture<'static, (Box<ResultSetCursor>, Result<FetchOutcome>)>;
@@ -426,6 +428,27 @@ impl JdbcQueryResult<'_> {
         close_target: JavaValue,
         pending_close: Option<Arc<Mutex<Vec<JavaValue>>>>,
     ) -> Result<Self> {
+        let result = Self::open_cursor(
+            Arc::clone(&vm),
+            method_cache.clone(),
+            result_set,
+            close_target.clone(),
+            pending_close,
+        )
+        .await;
+        if result.is_err() {
+            drop(invoke_cached(&vm, &method_cache, &close_target, "close()V", &[]).await);
+        }
+        result
+    }
+
+    async fn open_cursor(
+        vm: Arc<VM>,
+        method_cache: MethodCache,
+        result_set: JavaValue,
+        close_target: JavaValue,
+        pending_close: Option<Arc<Mutex<Vec<JavaValue>>>>,
+    ) -> Result<Self> {
         let metadata = invoke_cached(
             &vm,
             &method_cache,
@@ -460,18 +483,16 @@ impl JdbcQueryResult<'_> {
                 .await?
                 .as_string()
                 .map_err(jdbc_error)?;
-                let jdbc_type = JdbcType::try_from(
-                    invoke_resolved1(
-                        &vm,
-                        &type_class,
-                        "getColumnType(I)I",
-                        &metadata,
-                        JavaValue::Int(index),
-                    )
-                    .await?
-                    .as_i32()
-                    .map_err(jdbc_error)?,
-                )?;
+                let jdbc_type = invoke_resolved1(
+                    &vm,
+                    &type_class,
+                    "getColumnType(I)I",
+                    &metadata,
+                    JavaValue::Int(index),
+                )
+                .await?
+                .as_i32()
+                .map_err(jdbc_error)?;
                 let type_name = invoke_resolved1(
                     &vm,
                     &type_name_class,
@@ -483,7 +504,7 @@ impl JdbcQueryResult<'_> {
                 .as_string()
                 .map_err(jdbc_error)?;
 
-                let decoder = JdbcColDecoder::from_jdbc(jdbc_type, &type_name);
+                let decoder = JdbcColDecoder::from_code(jdbc_type, &type_name)?;
                 let getter_sig = decoder.getter_signature();
                 let getter_class = method_cache.resolve(&result_set, getter_sig)?;
                 column_infos.push(ColumnInfo::with_type(
@@ -553,10 +574,9 @@ impl JdbcQueryResult<'_> {
                             } else {
                                 self.state = FetchState::Idle(cursor);
                             }
-                            if outcome.chunk.row_count() == 0 && outcome.eof {
-                                return Poll::Ready(Ok(None));
-                            }
-                            return Poll::Ready(Ok(Some(outcome.chunk)));
+                            return Poll::Ready(Ok(
+                                (outcome.chunk.row_count() > 0).then_some(outcome.chunk)
+                            ));
                         }
                         Err(error) => {
                             self.state = FetchState::Exhausted;
@@ -577,40 +597,32 @@ impl QueryResult for JdbcQueryResult<'_> {
 
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        loop {
-            if let Some(cursor) = &mut this.active {
-                match this.cursor_state {
-                    CursorState::Row => {
-                        let next = cursor.row_index() + 1;
-                        if next < cursor.chunk().row_count() {
-                            cursor.set_row(next);
-                            return Poll::Ready(Ok(true));
-                        }
-                    }
-                    CursorState::Unstarted if cursor.chunk().row_count() > 0 => {
-                        cursor.set_row(0);
-                        this.cursor_state = CursorState::Row;
-                        return Poll::Ready(Ok(true));
-                    }
-                    CursorState::Unstarted | CursorState::Batch => {}
-                }
-                this.active = None;
-                this.cursor_state = CursorState::Unstarted;
-            }
-
-            match this.poll_next_chunk(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(chunk))) => {
-                    if chunk.row_count() > 0 {
-                        this.active = Some(ChunkCursor::new(chunk));
-                        this.cursor_state = CursorState::Row;
+        if let Some(cursor) = &mut this.active {
+            match this.cursor_state {
+                CursorState::Row => {
+                    let next = cursor.row_index() + 1;
+                    if next < cursor.chunk().row_count() {
+                        cursor.set_row(next);
                         return Poll::Ready(Ok(true));
                     }
                 }
+                CursorState::Unstarted if cursor.chunk().row_count() > 0 => {
+                    cursor.set_row(0);
+                    this.cursor_state = CursorState::Row;
+                    return Poll::Ready(Ok(true));
+                }
+                CursorState::Unstarted | CursorState::Batch => {}
             }
+            this.active = None;
+            this.cursor_state = CursorState::Unstarted;
         }
+
+        let Some(chunk) = std::task::ready!(this.poll_next_chunk(cx))? else {
+            return Poll::Ready(Ok(false));
+        };
+        this.active = Some(ChunkCursor::new(chunk));
+        this.cursor_state = CursorState::Row;
+        Poll::Ready(Ok(true))
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
@@ -639,20 +651,12 @@ impl QueryResult for JdbcQueryResult<'_> {
         this.active = None;
         this.cursor_state = CursorState::Unstarted;
 
-        loop {
-            match this.poll_next_chunk(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(chunk))) => {
-                    if chunk.row_count() > 0 {
-                        this.active = Some(ChunkCursor::new(chunk));
-                        this.cursor_state = CursorState::Batch;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-            }
-        }
+        let Some(chunk) = std::task::ready!(this.poll_next_chunk(cx))? else {
+            return Poll::Ready(Ok(false));
+        };
+        this.active = Some(ChunkCursor::new(chunk));
+        this.cursor_state = CursorState::Batch;
+        Poll::Ready(Ok(true))
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
@@ -680,6 +684,13 @@ impl TypedQueryResult for JdbcQueryResult<'_> {
     }
 }
 
+fn array_element(row: &dyn Row) -> Result<Value> {
+    if row.len() < 2 {
+        return Err(jdbc_error("JDBC array element is missing"));
+    }
+    Ok(row.get_ref(1)?.into_owned())
+}
+
 async fn read_array(
     vm: &Arc<VM>,
     method_cache: &MethodCache,
@@ -695,27 +706,17 @@ async fn read_array(
             &[],
         )
         .await?;
-        let mut result = match JdbcQueryResult::open(
+        let mut result = JdbcQueryResult::open(
             Arc::clone(vm),
             method_cache.clone(),
             result_set.clone(),
-            result_set.clone(),
+            result_set,
             pending_close,
         )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                drop(invoke_cached(vm, method_cache, &result_set, "close()V", &[]).await);
-                return Err(error);
-            }
-        };
+        .await?;
         let mut elements = Vec::new();
         while let Some(row) = result.next().await? {
-            if row.len() < 2 {
-                return Err(jdbc_error("JDBC array element is missing"));
-            }
-            elements.push(row.get_ref(1)?.into_owned());
+            elements.push(array_element(row)?);
         }
         Ok(elements)
     }
@@ -732,6 +733,7 @@ mod tests {
 
     #[test]
     fn decoder_pre_parses_types_and_special_names_case_insensitively() {
+        assert!(JdbcColDecoder::from_code(i32::MAX, "unknown").is_err());
         assert_eq!(
             JdbcColDecoder::from_jdbc(JdbcType::Array, "_int4"),
             JdbcColDecoder::Array
@@ -888,6 +890,102 @@ mod tests {
         assert!(res2.current_row().is_none());
         assert!(res2.current_typed_row().is_none());
         assert!(res2.current_batch().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_pending_fetch_preserves_state() {
+        use std::task::Waker;
+        let mut result = make_seeded_result(&[]);
+        result.state = FetchState::Fetching(Box::pin(std::future::pending()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut result).poll_advance(&mut cx).is_pending());
+        assert!(format!("{result:?}").contains("Fetching"));
+        assert!(
+            Pin::new(&mut result)
+                .poll_advance_batch(&mut cx)
+                .is_pending()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_invalid_jdbc_cursor_and_binary_storage() -> Result<()> {
+        use ristretto_vm::{ConfigurationBuilder, Reference};
+        let vm = VM::new(ConfigurationBuilder::new().build().map_err(jdbc_error)?)
+            .await
+            .map_err(jdbc_error)?;
+        let null = JavaValue::Object(None);
+        assert!(
+            JdbcQueryResult::open(
+                Arc::clone(&vm),
+                MethodCache::default(),
+                null.clone(),
+                null.clone(),
+                None
+            )
+            .await
+            .is_err()
+        );
+
+        let schema = ResultSchema::from_names(["value"]);
+        let binary = JavaValue::new_object(vm.garbage_collector(), Reference::from(vec![0u8, 255]));
+        let mut chunk = ColumnChunk::with_capacity(Arc::clone(&schema), 2);
+        push_primitive_cell(JdbcColDecoder::Str, 0, &null, &mut chunk)?;
+        chunk.finish_row();
+        push_bytes_cell(0, &binary, &mut chunk)?;
+        chunk.finish_row();
+        let mut cursor = ChunkCursor::new(chunk);
+        assert!(array_element(&cursor).is_err());
+        cursor.set_row(1);
+        assert_eq!(cursor.get_ref(0)?, ValueRef::Bytes(&[0, 255]));
+
+        let bytes = ResultSchema::new(vec![ColumnInfo::with_type(
+            "bin",
+            DataType::Bytes,
+            "BINARY",
+            Some(true),
+        )]);
+        let mut chunk = ColumnChunk::with_capacity(bytes, 2);
+        chunk.push_cell(0, ValueRef::Null);
+        chunk.finish_row();
+        push_bytes_cell(0, &binary, &mut chunk)?;
+        chunk.finish_row();
+        let mut cursor = ChunkCursor::new(chunk);
+        assert_eq!(cursor.get_ref(0)?, ValueRef::Null);
+        cursor.set_row(1);
+        assert_eq!(cursor.get_ref(0)?, ValueRef::Bytes(&[0, 255]));
+
+        for batch in [false, true] {
+            let mut result = make_seeded_result(&[]);
+            let mut invalid = Box::new(ResultSetCursor {
+                vm: Arc::clone(&vm),
+                method_cache: MethodCache::default(),
+                pending_close: None,
+                result_set: null.clone(),
+                close_target: null.clone(),
+                schema: Arc::clone(&schema),
+                columns: vec![],
+                next_class: "java/lang/Object".into(),
+                was_null_class: "java/lang/Object".into(),
+                close_class: "java/lang/Object".into(),
+                chunks_fetched: 0,
+                closed: true,
+            });
+            invalid.close().await?;
+            assert!(
+                invalid
+                    .read_cell_into(0, &mut ColumnChunk::with_capacity(Arc::clone(&schema), 1))
+                    .await
+                    .is_err()
+            );
+            result.state = FetchState::Idle(invalid);
+            if batch {
+                assert!(result.next_batch().await.is_err());
+            } else {
+                assert!(result.next().await.is_err());
+            }
+            assert!(result.next().await?.is_none());
+        }
         Ok(())
     }
 }

@@ -52,6 +52,12 @@ async fn in_memory_database() -> Result<()> {
         "unexpected extra person row"
     );
     drop(result);
+    // H2 allows an empty projection. JDBC should still advance the cursor.
+    let mut empty = connection.query("SELECT FROM person", ()).await?;
+    assert!(empty.schema().is_empty());
+    assert_eq!(next_values(&mut empty).await?, Some(Vec::new()));
+    assert!(empty.next().await?.is_none());
+    drop(empty);
     let mut version = connection.query("SELECT H2VERSION()", ()).await?;
     assert!(
         next_values(&mut version).await?
@@ -74,6 +80,18 @@ async fn in_memory_database() -> Result<()> {
             .is_err(),
         "querying a missing column should fail"
     );
+    // Reuse this database for tests that do not need a fresh JVM or a reconnect.
+    show_and_call_queries(connection.as_mut()).await?;
+    json_documents(connection.as_mut()).await?;
+    let id = "123e4567-e89b-12d3-a456-426614174000";
+    let mut rows = connection
+        .query("SELECT CAST(? AS VARCHAR)", (Value::Uuid(id.parse()?),))
+        .await?;
+    assert_eq!(
+        next_values(&mut rows).await?,
+        Some(vec![Value::String(id.into())])
+    );
+    drop(rows);
     connection.close().await?;
     connection.close().await?;
     assert!(
@@ -113,9 +131,7 @@ async fn persistent_database() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn json_documents() -> Result<()> {
-    let mut connection = rsql_driver_h2::Driver.connect("h2://").await?;
+async fn json_documents(connection: &mut dyn rsql_driver::Connection) -> Result<()> {
     connection
         .execute("CREATE TABLE documents (doc JSON)", ())
         .await?;
@@ -172,7 +188,6 @@ async fn json_documents() -> Result<()> {
         "raw ValueRef::Json should bind as JSON document in H2"
     );
     drop(raw_res);
-    connection.close().await?;
     Ok(())
 }
 
@@ -208,12 +223,7 @@ async fn time_arrays() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn show_and_call_queries() -> Result<()> {
-    let mut connection = rsql_driver_h2::Driver.connect("h2://").await?;
-    connection
-        .execute("CREATE TABLE person (id INTEGER)", ())
-        .await?;
+async fn show_and_call_queries(connection: &mut dyn rsql_driver::Connection) -> Result<()> {
     for sql in [
         "SHOW TABLES",
         "show schemas",
@@ -236,9 +246,8 @@ async fn show_and_call_queries() -> Result<()> {
         }
     }
     assert!(matches!(
-        connection.parse_sql("INSERT INTO person VALUES (1)"),
+        connection.parse_sql("INSERT INTO person (id) VALUES (2)"),
         StatementMetadata::DML
     ));
-    connection.close().await?;
     Ok(())
 }

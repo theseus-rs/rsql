@@ -46,9 +46,10 @@ pub(crate) async fn get_metadata(connection: &mut Connection) -> Result<Metadata
     }
     drop(state);
 
+    let mut indexes = connection.query(SECONDARY_INDEX_QUERY, ()).await?;
+    add_secondary_indexes(&mut indexes, &mut catalog).await?;
     let mut metadata = Metadata::new();
     metadata.add(catalog);
-    add_secondary_indexes(connection, &mut metadata, &catalog_name).await?;
     Ok(metadata)
 }
 
@@ -75,6 +76,11 @@ fn table(name: &str, source: &scylla::cluster::metadata::Table) -> Table {
         .chain(&source.clustering_key)
         .cloned()
         .collect::<Vec<_>>();
+    add_primary_key(&mut table, primary_columns);
+    table
+}
+
+fn add_primary_key(table: &mut Table, primary_columns: Vec<String>) {
     if !primary_columns.is_empty() {
         table.set_primary_key(PrimaryKey::new(
             "PRIMARY".to_string(),
@@ -83,7 +89,6 @@ fn table(name: &str, source: &scylla::cluster::metadata::Table) -> Table {
         ));
         table.add_index(Index::new("PRIMARY".to_string(), primary_columns, true));
     }
-    table
 }
 
 fn view(name: &str, source: &MaterializedView) -> View {
@@ -106,11 +111,9 @@ fn view(name: &str, source: &MaterializedView) -> View {
 }
 
 async fn add_secondary_indexes(
-    connection: &mut Connection,
-    metadata: &mut Metadata,
-    catalog_name: &str,
+    query_result: &mut impl QueryResultExt,
+    catalog: &mut Catalog,
 ) -> Result<()> {
-    let mut query_result = connection.query(SECONDARY_INDEX_QUERY, ()).await?;
     let mut indexes = Vec::new();
     let target_key = Value::String("target".to_string());
     while let Some(row) = query_result.next().await? {
@@ -140,9 +143,6 @@ async fn add_secondary_indexes(
     }
     indexes.sort_unstable();
 
-    let Some(catalog) = metadata.get_mut(catalog_name) else {
-        return Ok(());
-    };
     for (keyspace, table_name, index_name, column) in indexes {
         if let Some(table) = catalog
             .get_mut(&keyspace)
@@ -186,5 +186,51 @@ mod tests {
         assert_eq!(index_column("entries(pairs)"), "pairs");
         assert_eq!(index_column("full(\"Mixed Name\")"), "Mixed Name");
         assert_eq!(index_column("keys(\"a\"\"b\")"), "a\"b");
+    }
+
+    #[tokio::test]
+    async fn ignores_missing_index_targets_and_stale_tables() -> Result<()> {
+        let mut catalog = Catalog::new("cluster", true);
+        let mut schema = Schema::new("ks", true);
+        let mut users = Table::new("users");
+        add_primary_key(&mut users, Vec::new());
+        assert!(users.primary_key().is_none());
+        schema.add(users);
+        catalog.add(schema);
+        let target = Value::Map(Box::new(indexmap::IndexMap::from([(
+            Value::String("target".into()),
+            Value::String("email".into()),
+        )])));
+        let mut result = rsql_driver::MemoryQueryResult::new(
+            ["ks", "table", "name", "options"]
+                .map(str::to_owned)
+                .to_vec(),
+            vec![
+                vec![Value::Null; 4],
+                vec![
+                    Value::String("ks".into()),
+                    Value::String("users".into()),
+                    Value::String("bad".into()),
+                    Value::Map(Box::default()),
+                ],
+                vec![
+                    Value::String("ks".into()),
+                    Value::String("dropped".into()),
+                    Value::String("old".into()),
+                    target.clone(),
+                ],
+                vec![
+                    Value::String("ks".into()),
+                    Value::String("users".into()),
+                    Value::String("mail".into()),
+                    target,
+                ],
+            ],
+        );
+        add_secondary_indexes(&mut result, &mut catalog).await?;
+        let users = catalog.get("ks").unwrap().get("users").unwrap();
+        assert!(users.get_index("bad").is_none());
+        assert_eq!(users.get_index("mail").unwrap().columns(), ["email"]);
+        Ok(())
     }
 }

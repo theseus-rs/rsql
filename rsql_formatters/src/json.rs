@@ -463,6 +463,7 @@ mod test {
                 "123abc".to_string(),
             ],
         };
+        assert_eq!(row.len(), row.schema().len());
         let mut results = Query(Box::pin(JsonRowsResult {
             schema: Arc::clone(&schema),
             rows: vec![row],
@@ -572,6 +573,7 @@ mod test {
             batch: Some(ShortBatch { schema: s_schema }),
             yielded: false,
         }));
+        assert!(matches!(&short_res, Query(result) if result.current_batch().is_none()));
         let err_out = &mut Output::default();
         assert!(
             Formatter
@@ -579,6 +581,17 @@ mod test {
                 .await
                 .is_err()
         );
+        if let Query(result) = &mut short_res {
+            assert!(
+                result
+                    .current_batch()
+                    .is_some_and(|batch| Arc::ptr_eq(batch.schema(), result.schema()))
+            );
+            assert!(result.next_batch().await?.is_none());
+            assert!(result.current_batch().is_none());
+            assert!(result.next().await?.is_none());
+            assert!(result.current_row().is_none());
+        }
         Ok(())
     }
 

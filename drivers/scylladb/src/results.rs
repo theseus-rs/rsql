@@ -113,35 +113,54 @@ impl QueryResult for ScyllaQueryResult {
 
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        if this.done {
-            return Poll::Ready(Ok(false));
-        }
-
-        match Pin::new(&mut this.stream).poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.current = None;
-                this.done = true;
-                Poll::Ready(Ok(false))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                this.current = None;
-                this.done = true;
-                Poll::Ready(Err(crate::connection::map_next_row_error(&error)))
-            }
-            Poll::Ready(Some(Ok(row))) => {
-                if let Some(active) = &mut this.current {
-                    active.replace_row(row);
-                } else {
-                    this.current = Some(ScyllaRow::new(Arc::clone(&this.schema), row));
-                }
-                Poll::Ready(Ok(true))
-            }
-        }
+        poll_row(
+            &mut this.stream,
+            &this.schema,
+            &mut this.current,
+            &mut this.done,
+            cx,
+        )
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
         self.current.as_ref().map(|row| row as &dyn Row)
+    }
+}
+
+fn poll_row<S>(
+    stream: &mut S,
+    schema: &Arc<ResultSchema>,
+    current: &mut Option<ScyllaRow>,
+    done: &mut bool,
+    cx: &mut Context<'_>,
+) -> Poll<Result<bool>>
+where
+    S: Stream<Item = std::result::Result<ScyllaNativeRow, scylla::errors::NextRowError>> + Unpin,
+{
+    if *done {
+        return Poll::Ready(Ok(false));
+    }
+
+    match Pin::new(stream).poll_next(cx) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(None) => {
+            *current = None;
+            *done = true;
+            Poll::Ready(Ok(false))
+        }
+        Poll::Ready(Some(Err(error))) => {
+            *current = None;
+            *done = true;
+            Poll::Ready(Err(crate::connection::map_next_row_error(&error)))
+        }
+        Poll::Ready(Some(Ok(row))) => {
+            if let Some(active) = current {
+                active.replace_row(row);
+            } else {
+                *current = Some(ScyllaRow::new(Arc::clone(schema), row));
+            }
+            Poll::Ready(Ok(true))
+        }
     }
 }
 
@@ -244,6 +263,48 @@ mod tests {
         });
         assert_eq!(row.get::<&str>(0)?, "127.0.0.1");
         assert_eq!(row.get_ref(1)?, ValueRef::Null);
+        // A shorter cache must fail cleanly instead of indexing past the last slot.
+        row.extras.get_mut().expect("populated cache").clear();
+        assert!(row.get_ref(0).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn pending_and_failed_pages_preserve_cursor_semantics() {
+        use scylla::errors::{NextPageError, NextRowError, RequestError};
+        let schema = ResultSchema::from_names(["id"]);
+        let mut current = Some(ScyllaRow::new(
+            Arc::clone(&schema),
+            ScyllaNativeRow {
+                columns: vec![Some(CqlValue::Int(5))],
+            },
+        ));
+        let mut done = false;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            poll_row(
+                &mut futures_util::stream::pending(),
+                &schema,
+                &mut current,
+                &mut done,
+                &mut cx
+            )
+            .is_pending()
+        );
+        assert!(current.is_some());
+        assert!(!done);
+        let error =
+            NextRowError::NextPageError(NextPageError::RequestFailure(RequestError::EmptyPlan));
+        let mut stream = futures_util::stream::iter([Err(error)]);
+        assert!(matches!(
+            poll_row(&mut stream, &schema, &mut current, &mut done, &mut cx),
+            Poll::Ready(Err(_))
+        ));
+        assert!(current.is_none());
+        assert!(done);
+        assert!(matches!(
+            poll_row(&mut stream, &schema, &mut current, &mut done, &mut cx),
+            Poll::Ready(Ok(false))
+        ));
     }
 }

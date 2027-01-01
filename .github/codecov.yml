@@ -2,8 +2,9 @@ coverage:
   status:
     patch:
       default:
-        threshold: 0.25%
+        target: 100%
+        threshold: 0%
     project:
       default:
-        target: 96%
+        target: 100%
         threshold: 0%

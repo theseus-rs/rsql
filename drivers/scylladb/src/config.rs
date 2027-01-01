@@ -1,7 +1,7 @@
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
 use std::path::PathBuf;
-use url::{Host, Url};
+use url::Url;
 
 const DEFAULT_PORT: u16 = 9042;
 
@@ -42,7 +42,7 @@ impl Config {
         let host = parsed
             .host()
             .ok_or_else(|| Error::invalid_url("ScyllaDB URL requires a host".to_string()))?;
-        let primary_node = format_host(&host, parsed.port().unwrap_or(DEFAULT_PORT));
+        let primary_node = format!("{host}:{}", parsed.port().unwrap_or(DEFAULT_PORT));
 
         let username = (!parsed.username().is_empty())
             .then(|| decode_component(parsed.username(), "username"))
@@ -147,14 +147,6 @@ impl Config {
     }
 }
 
-fn format_host(host: &Host<&str>, port: u16) -> String {
-    match host {
-        Host::Ipv6(address) => format!("[{address}]:{port}"),
-        Host::Ipv4(address) => format!("{address}:{port}"),
-        Host::Domain(domain) => format!("{domain}:{port}"),
-    }
-}
-
 fn with_default_port(node: &str) -> String {
     if node.starts_with('[') || node.rsplit_once(':').is_some() {
         node.to_string()
@@ -236,6 +228,8 @@ mod tests {
     fn rejects_invalid_options() {
         for url in [
             "not a url",
+            "scylladb://u:%FF@host",
+            "scylladb://host/%FF",
             "http://localhost",
             "scylladb:///nohost",
             "scylladb://user@localhost",

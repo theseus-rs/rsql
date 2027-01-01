@@ -3,14 +3,10 @@ use lz4::Decoder;
 use rsql_driver::{
     BoxFuture, Connection, DriverManager, Error, Result, ScopedConnection, UrlExtension,
 };
-use std::fs::{File, create_dir_all};
-use std::io::{self, BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tracing::debug;
 use url::Url;
-
-const IO_BUFFER_BYTES: usize = 128 * 1024;
 
 /// Driver for LZ4 compressed files.
 #[derive(Debug)]
@@ -32,13 +28,12 @@ impl rsql_driver::Driver for Driver {
             let decompressed =
                 tokio::task::spawn_blocking(move || Self::decompress_file(&file, &target_dir))
                     .await
-                    .map_err(|error| Error::io(error.to_string()))??;
+                    .map_err(Error::io_from)??;
             #[cfg(target_family = "wasm")]
             let decompressed = Self::decompress_file(&file, &target_dir)?;
 
             let file_path = decompressed.to_string_lossy().to_string();
-            let file_type = FileType::try_from_file(&file_path)
-                .map_err(|error| Error::io(error.to_string()))?;
+            let file_type = FileType::try_from_file(&file_path).map_err(Error::io_from)?;
             #[cfg(target_os = "windows")]
             let file_path = file_path.replace(':', "%3A").replace('\\', "/");
 
@@ -67,37 +62,7 @@ impl rsql_driver::Driver for Driver {
 
 impl Driver {
     fn decompress_file(file: &Path, temp_dir: &Path) -> Result<PathBuf> {
-        let Some(file_name) = file.file_name() else {
-            return Err(Error::conversion(format!(
-                "File name is not a valid path: {}",
-                file.display()
-            )));
-        };
-
-        let mut file_name = PathBuf::from(file_name);
-        if let Some(extension) = file_name.extension()
-            && extension.to_string_lossy().eq_ignore_ascii_case("lz4")
-        {
-            file_name.set_extension("");
-        }
-        create_dir_all(temp_dir)?;
-        file_name = temp_dir.join(file_name);
-
-        let file =
-            File::open(file).map_err(|error| Error::io(format!("Failed to open file: {error}")))?;
-        let reader = BufReader::with_capacity(IO_BUFFER_BYTES, file);
-        let mut decoder = Decoder::new(reader)?;
-        let output_file = File::create(&file_name)
-            .map_err(|error| Error::io(format!("Failed to create output file: {error}")))?;
-        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, output_file);
-
-        io::copy(&mut decoder, &mut writer)
-            .map_err(|error| Error::io(format!("Failed to decompress data: {error}")))?;
-        writer
-            .flush()
-            .map_err(|error| Error::io(format!("Failed to flush output file: {error}")))?;
-
-        Ok(file_name)
+        rsql_driver::decompress_file(file, temp_dir, "lz4", |reader| Ok(Decoder::new(reader)?))
     }
 }
 
@@ -105,6 +70,8 @@ impl Driver {
 mod tests {
     use super::*;
     use rsql_driver::Driver as _;
+    use std::fs::create_dir_all;
+    use std::io::Write as _;
 
     #[tokio::test]
     async fn test_driver_errors_and_helpers() {
@@ -136,6 +103,12 @@ mod tests {
         finish_res.expect("finish lz4");
         let unknown = dir.path().join("sample.unknown.lz4");
         std::fs::write(&unknown, compressed).expect("write compressed");
+        let without_extension = dir.path().join("data");
+        std::fs::copy(&unknown, &without_extension).expect("copy compressed data");
+        let output = Driver::decompress_file(&without_extension, blocking_dir.path()).unwrap();
+        assert_eq!(output, blocking_dir.path().join("data"));
+        assert_eq!(std::fs::read(output).unwrap(), [0, 1, 2, 3]);
+
         let unknown_url = Url::from_file_path(&unknown)
             .expect("valid file path")
             .as_str()

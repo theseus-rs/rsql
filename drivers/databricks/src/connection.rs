@@ -52,9 +52,7 @@ impl Connection {
     /// Returns an error if the URL or HTTP client configuration is invalid.
     pub fn new(url: &str) -> Result<Self> {
         let config = Config::from_url(url)?;
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|error| Error::io(error.to_string()))?;
+        let client = reqwest::Client::builder().build().map_err(Error::io_from)?;
         Ok(Self {
             url: url.to_string(),
             config,
@@ -94,10 +92,7 @@ impl Connection {
         if let Some(token) = &self.config.token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.send().await.map_err(Error::io_from)?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -156,10 +151,7 @@ impl Connection {
         if let Some(token) = &self.config.token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.send().await.map_err(Error::io_from)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
@@ -370,7 +362,7 @@ mod tests {
                     "schema": {
                         "columns": [
                             {"name": "id", "type_name": "LONG", "type_text": "BIGINT"},
-                            {"name": "name", "type_name": "STRING", "type_text": "STRING"}
+                            {"name": "name"}
                         ]
                     },
                     "total_chunk_count": 1,
@@ -492,7 +484,7 @@ mod tests {
                     "table_type": "MANAGED",
                     "columns": [
                         {"name": "id", "type_text": "bigint", "nullable": false},
-                        {"name": "name", "type_name": "STRING", "nullable": true}
+                        {"name": "name", "nullable": true}
                     ]
                 }],
                 "next_page_token": "t2"
@@ -601,6 +593,19 @@ mod tests {
             .get_json(&format!("{}/bad_json", mock.uri()), &[])
             .await;
         assert!(bad_json.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unqualified_statement_uses_manifest_when_cell_is_not_a_count() -> Result<()> {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+            .set_body_json(json!({"status":{"state":"SUCCEEDED"}, "manifest":{"total_row_count":7}, "result":{"data_array":[["n/a"]]}}))).mount(&mock).await;
+        let mut conn = Connection::new(&format!(
+            "databricks://{}?warehouse_id=wh1&scheme=http",
+            mock.address()
+        ))?;
+        assert_eq!(conn.execute_refs("UPDATE example", &[]).await?, 7);
         Ok(())
     }
 }

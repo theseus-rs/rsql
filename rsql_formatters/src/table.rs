@@ -157,13 +157,11 @@ async fn process_data(
             for r in 0..num_rows {
                 let table_row = first_data_row + usize::try_from(rows)?;
                 let mut row_data = Vec::with_capacity(num_cols);
-                for (col_idx, col) in cols.iter().enumerate() {
+                for (align, col) in col_aligns.iter_mut().zip(&cols) {
                     let val = col.get_value_ref(r)?;
                     let (cell_text, is_numeric) =
                         format_cell(val, value_formatter, options.max_cell_bytes, &mut scratch);
-                    if let Some(align) = col_aligns.get_mut(col_idx) {
-                        align.record(table_row, first_data_row, is_numeric);
-                    }
+                    align.record(table_row, first_data_row, is_numeric);
                     row_data.push(cell_text);
                 }
                 rows += 1;
@@ -179,13 +177,11 @@ async fn process_data(
             let row_data = with_value_formatter(options.locale.as_str(), |value_formatter| {
                 let mut row_data = Vec::with_capacity(num_cols);
 
-                for column in 0..num_cols {
+                for (column, align) in col_aligns.iter_mut().enumerate() {
                     let val = row.get_ref(column)?;
                     let (cell_text, is_numeric) =
                         format_cell(val, value_formatter, options.max_cell_bytes, &mut scratch);
-                    if let Some(align) = col_aligns.get_mut(column) {
-                        align.record(table_row, first_data_row, is_numeric);
-                    }
+                    align.record(table_row, first_data_row, is_numeric);
                     row_data.push(cell_text);
                 }
 
@@ -431,12 +427,15 @@ mod tests {
     #[tokio::test]
     async fn test_query_format_column_batch_and_mixed_alignment() -> Result<()> {
         let schema = ResultSchema::from_names(["number", "nullable"]);
-        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        let mut chunk = ColumnChunk::with_capacity(schema, 3);
         chunk.push_cell(0, ValueRef::I64(42));
         chunk.push_cell(1, ValueRef::I64(1000));
         chunk.finish_row();
         chunk.push_cell(0, ValueRef::I64(7));
         chunk.push_cell(1, ValueRef::Null);
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(8));
+        chunk.push_cell(1, ValueRef::I64(2));
         chunk.finish_row();
 
         let mut options = FormatterOptions {
@@ -454,9 +453,20 @@ mod tests {
             +--------+----------+
             |      7 | NULL     |
             +--------+----------+
-            2 rows (9ns)
+            |      8 |        2 |
+            +--------+----------+
+            3 rows (9ns)
         "};
         assert_eq!(output, expected);
         Ok(())
+    }
+
+    #[test]
+    fn mixed_alignment_tracks_only_numeric_rows() {
+        let mut alignment = ColAlign::Empty;
+        for (row, numeric) in [true, false, false, true].into_iter().enumerate() {
+            alignment.record(row, 0, numeric);
+        }
+        assert!(matches!(alignment, ColAlign::MixedNumericRows(rows) if rows == [0, 3]));
     }
 }

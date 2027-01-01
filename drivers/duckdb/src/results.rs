@@ -1913,4 +1913,21 @@ mod tests {
         assert!(chunk_res.next_batch().await.is_err());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn idle_stream_skips_empty_chunks_and_can_switch_after_last_row() {
+        let schema = ResultSchema::from_names(vec!["id".to_string()]);
+        let initial = ColumnChunk::with_capacity(Arc::clone(&schema), 1);
+        let (tx, rx) = mpsc::channel(1);
+        let mut result = DuckDbQueryResult::streaming(Arc::clone(&schema), initial, rx);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut result).poll_advance(&mut cx).is_pending());
+        let mut next = ColumnChunk::with_capacity(schema, 1);
+        next.push_cell(0, ValueRef::I64(42));
+        next.finish_row();
+        tx.send(Ok(next)).await.unwrap();
+        drop(tx);
+        assert!(result.next().await.unwrap().is_some());
+        assert!(result.next_batch().await.unwrap().is_none());
+    }
 }

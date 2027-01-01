@@ -995,6 +995,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_nulls_conversions_and_type_mismatches() -> Result<()> {
+        let row = OwnedRow::new(
+            ResultSchema::from_names(["null", "small", "id", "float", "text", "bytes"]),
+            vec![
+                Value::Null,
+                Value::I8(1),
+                Value::I32(2),
+                Value::F32(3.5),
+                Value::String("abc".to_string()),
+                Value::Bytes(vec![4, 5]),
+            ],
+        );
+        assert_eq!(row.get_bool(0)?, None);
+        assert_eq!(row.get_i32(0)?, None);
+        assert_eq!(row.get_i64(0)?, None);
+        assert_eq!(row.get_f32(0)?, None);
+        assert_eq!(row.get_f64(0)?, None);
+        assert_eq!(row.get_bytes(0)?, None);
+        assert_eq!(row.get::<ValueRef<'_>>(0)?, ValueRef::Null);
+        assert_eq!(row.get::<Option<Option<i32>>>(0)?, Some(None));
+        assert!(row.get::<i32>(0).is_err());
+        assert!(row.get_by_name::<i32>("missing").is_err());
+        assert!(row.is_null(row.len()).is_err());
+        assert!(row.get::<bool>(1)?);
+        assert_eq!(row.get::<i32>(1)?, 1);
+        assert_eq!(row.get::<i64>(2)?, 2);
+        assert_eq!(row.get::<f32>(1)?.to_bits(), 1f32.to_bits());
+        assert_eq!(row.get::<f64>(1)?.to_bits(), 1f64.to_bits());
+        assert_eq!(row.get::<f64>(3)?.to_bits(), 3.5f64.to_bits());
+        assert!(row.get_str(2).is_err());
+        assert!(row.get_bytes(2).is_err());
+        assert!(matches!(row.get::<Cow<'_, str>>(4)?, Cow::Borrowed("abc")));
+        assert!(matches!(
+            row.get::<Cow<'_, [u8]>>(5)?,
+            Cow::Borrowed([4, 5])
+        ));
+        assert_eq!(row.get::<Vec<u8>>(5)?, [4, 5]);
+        Ok(())
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_invalid_json_decoding() {
+        assert!(serde_json::Value::from_value_ref(ValueRef::Json("{")).is_err());
+        let invalid_key = Value::Array(vec![Value::I32(1)]);
+        let map = IndexMap::from([(invalid_key, Value::Null)]);
+        assert!(serde_json::Value::from_value_ref(ValueRef::Map(&map)).is_err());
+    }
+
+    #[test]
     fn test_owned_row_zero_copy_access() -> Result<()> {
         let schema = ResultSchema::from_names(["id", "name", "note"]);
         let row = OwnedRow::new(
@@ -1024,6 +1074,7 @@ mod tests {
     #[derive(Debug)]
     struct DefaultLenRow {
         schema: Arc<ResultSchema>,
+        value: Value,
     }
 
     impl Row for DefaultLenRow {
@@ -1032,7 +1083,7 @@ mod tests {
         }
 
         fn get_ref(&self, _index: usize) -> Result<ValueRef<'_>> {
-            Ok(ValueRef::Null)
+            Ok(self.value.as_ref())
         }
     }
 
@@ -1092,7 +1143,10 @@ mod tests {
     }
 
     fn verify_default_row(schema: Arc<ResultSchema>) -> Result<()> {
-        let default_row = DefaultLenRow { schema };
+        let mut default_row = DefaultLenRow {
+            schema,
+            value: Value::Null,
+        };
         assert_eq!(default_row.len(), 7);
         assert!(!default_row.is_empty());
         assert_eq!(default_row.get_ref(0)?, ValueRef::Null);
@@ -1104,6 +1158,11 @@ mod tests {
         assert_eq!(default_row.get_f64(0)?, None);
         assert_eq!(default_row.get_str(0)?, None);
         assert_eq!(default_row.get_bytes(0)?, None);
+        default_row.value = Value::I8(1);
+        assert_eq!(default_row.get_bool(0)?, Some(true));
+        assert_eq!(default_row.get_i32(0)?, Some(1));
+        assert_eq!(default_row.get_f32(0)?, Some(1.0));
+        assert_eq!(default_row.get_f64(0)?, Some(1.0));
         Ok(())
     }
 
@@ -1301,9 +1360,8 @@ mod tests {
     #[test]
     fn test_from_sql_timestamp() -> Result<()> {
         let dt = DateTime::constant(2025, 6, 7, 12, 34, 56, 0);
-        let ts = jiff::tz::Offset::UTC
-            .to_timestamp(dt)
-            .map_err(|e| Error::conversion(e.to_string()))?;
+        assert!(jiff::Timestamp::from_value_ref(ValueRef::DateTime(DateTime::MAX)).is_err());
+        let ts = jiff::tz::Offset::UTC.to_timestamp(dt)?;
         assert_eq!(DateTime::from_value_ref(ValueRef::Timestamp(ts))?, dt);
         assert_eq!(
             jiff::Timestamp::from_value_ref(ValueRef::Timestamp(ts))?,

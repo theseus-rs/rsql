@@ -3,7 +3,7 @@ use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
-use url::{Host, Url};
+use url::Url;
 
 const DEFAULT_HOST: &str = "bigquery.googleapis.com";
 const DEFAULT_HTTPS_PORT: u16 = 443;
@@ -21,11 +21,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    pub(crate) fn from_url(url: &str) -> Result<Self> {
+        Self::parse(url, || std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "URL parsing validates the complete BigQuery connection option surface together"
     )]
-    pub(crate) fn from_url(url: &str) -> Result<Self> {
+    fn parse(url: &str, from_env: impl FnOnce() -> Option<String>) -> Result<Self> {
         let parsed = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         if parsed.scheme() != "bigquery" {
             return Err(Error::invalid_url(format!(
@@ -107,9 +111,7 @@ impl Config {
         }
 
         let http_scheme = http_scheme.unwrap_or_else(|| "https".to_string());
-        let host = parsed
-            .host()
-            .map_or_else(|| DEFAULT_HOST.to_string(), |h| format_host(&h));
+        let host = parsed.host_str().unwrap_or(DEFAULT_HOST);
         let default_port = if http_scheme == "http" {
             DEFAULT_HTTP_PORT
         } else {
@@ -123,7 +125,7 @@ impl Config {
         } else if let Some(path) = credentials_file {
             AuthProvider::ServiceAccount(Arc::new(ServiceAccountAuth::from_file(&path)?))
         } else if http_scheme == "https"
-            && let Ok(env_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+            && let Some(env_path) = from_env()
             && !env_path.is_empty()
         {
             AuthProvider::ServiceAccount(Arc::new(ServiceAccountAuth::from_file(&PathBuf::from(
@@ -161,14 +163,6 @@ fn parse_project_dataset(path: &str) -> Result<(String, Option<String>)> {
         _ => Err(Error::invalid_url(
             "BigQuery URL path may contain at most /<project>/<dataset>".to_string(),
         )),
-    }
-}
-
-fn format_host(host: &Host<&str>) -> String {
-    match host {
-        Host::Ipv6(address) => format!("[{address}]"),
-        Host::Ipv4(address) => address.to_string(),
-        Host::Domain(domain) => (*domain).to_string(),
     }
 }
 
@@ -225,6 +219,7 @@ mod tests {
     fn test_rejects_invalid_urls() {
         for url in [
             "not a url",
+            "bigquery://u:%FF@host/p",
             "http://localhost/proj",
             "bigquery://localhost/",
             "bigquery:///a/b/c",
@@ -244,5 +239,16 @@ mod tests {
         ] {
             assert!(Config::from_url(url).is_err(), "expected error for {url}");
         }
+    }
+
+    #[test]
+    fn test_application_credentials_fallback() -> Result<()> {
+        let url = "bigquery:///project";
+        assert!(matches!(
+            Config::parse(url, || Some(String::new()))?.auth,
+            AuthProvider::None
+        ));
+        assert!(Config::parse(url, || Some("missing-credentials.json".to_string())).is_err());
+        Ok(())
     }
 }

@@ -208,7 +208,11 @@ fn prompt_confirm(text: &UpdatePromptText) -> Result<bool> {
 
 async fn run_updater(updater: &mut AxoUpdater) -> Result<Option<String>> {
     let update_result = updater.run().await?;
-    Ok(update_result.map(|result| result.new_version.to_string()))
+    Ok(update_result.as_ref().map(installed_version))
+}
+
+fn installed_version(update: &axoupdater::UpdateResult) -> String {
+    update.new_version.to_string()
 }
 
 /// Prompts the user to confirm and apply an available update from `updater`.
@@ -227,15 +231,13 @@ pub async fn prompt_and_apply_update(
     .await
 }
 
-async fn check_for_newer_version_with<T, C, CFut, A, AFut>(check: C, apply: A) -> Result<()>
-where
-    C: FnOnce() -> CFut,
-    CFut: Future<Output = Result<Option<T>>>,
-    A: FnOnce(T) -> AFut,
-    AFut: Future<Output = Result<()>>,
-{
-    if let Some(updater) = check().await? {
-        apply(updater).await?;
+async fn check_for_newer_version_with(
+    configuration: &Configuration,
+    output: &mut dyn Write,
+    check: impl Future<Output = Result<Option<AxoUpdater>>>,
+) -> Result<()> {
+    if let Some(mut updater) = check.await? {
+        prompt_and_apply_update(&mut updater, configuration, output).await?;
     }
     Ok(())
 }
@@ -250,11 +252,7 @@ pub async fn check_for_newer_version(
     configuration: &Configuration,
     output: &mut dyn Write,
 ) -> Result<()> {
-    check_for_newer_version_with(
-        || check_update_available(configuration),
-        |mut updater| async move { prompt_and_apply_update(&mut updater, configuration, output).await },
-    )
-    .await
+    check_for_newer_version_with(configuration, output, check_update_available(configuration)).await
 }
 
 #[cfg(test)]
@@ -421,16 +419,95 @@ mod tests {
             None
         );
 
-        let applied_value = std::cell::Cell::new(0u8);
-        let record_apply = |v: u8| {
-            applied_value.set(v);
-            std::future::ready(Ok(()))
-        };
-        check_for_newer_version_with(|| std::future::ready(Ok(None::<u8>)), record_apply).await?;
-        assert_eq!(applied_value.get(), 0);
+        let mut output = Vec::new();
+        check_for_newer_version_with(&cfg_needed, &mut output, std::future::ready(Ok(None)))
+            .await?;
+        assert_eq!(output, Vec::<u8>::new());
+        Ok(())
+    }
 
-        check_for_newer_version_with(|| std::future::ready(Ok(Some(7u8))), record_apply).await?;
-        assert_eq!(applied_value.get(), 7);
+    #[test]
+    fn installed_version_uses_the_release_version() {
+        let update = axoupdater::UpdateResult {
+            old_version: None,
+            new_version: "2.3.4".parse().unwrap(),
+            new_version_tag: "v2.3.4".to_string(),
+            install_prefix: "bin".into(),
+        };
+        assert_eq!(installed_version(&update), "2.3.4");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_update_uses_isolated_receipt()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use expectrl::{Eof, Expect, Session};
+        if std::env::var_os("RSQL_TEST_UPDATE_CHILD").is_some() {
+            update_prompt_child().await?;
+            return Ok(());
+        }
+
+        let dir = TempDir::new()?;
+        // A receipt for a different installation makes AxoUpdater return
+        // before either contacting a release server or running an installer.
+        let receipt = serde_json::json!({
+            "install_prefix": dir.path(),
+            "binaries": ["rsql"],
+            "source": {"release_type": "github", "owner": "example", "name": "rsql", "app_name": "rsql_cli"},
+            "version": "0.1.0",
+            "provider": {"source":"cargo-dist", "version":"0.30.0"}
+        });
+        write(
+            dir.path().join("rsql_cli-receipt.json"),
+            receipt.to_string(),
+        )?;
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .env("TERM", "xterm-256color")
+            .env("AXOUPDATER_CONFIG_PATH", dir.path())
+            .env_remove("AXOUPDATER_CONFIG_WORKING_DIR")
+            .env("RSQL_TEST_UPDATE_CHILD", "1")
+            .args([
+                "--exact",
+                "update::tests::interactive_update_uses_isolated_receipt",
+                "--nocapture",
+            ]);
+        let mut session = Session::spawn(command)?;
+        session.set_expect_timeout(Some(std::time::Duration::from_secs(20)));
+        let _ = session.expect("A newer version of rsql")?;
+        let answer = UpdatePromptText::for_locale("en").format_answer(true);
+        session.send(format!("{answer}\r"))?;
+        let _ = session.expect("test result: ok. 1 passed")?;
+        let _ = session.expect(Eof)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn update_prompt_child() -> Result<()> {
+        let configuration = Configuration {
+            locale: "en".into(),
+            ..Default::default()
+        };
+        let mut updater = AxoUpdater::new_for("rsql_cli");
+        let _ = updater.load_receipt()?;
+        assert!(!updater.check_receipt_is_for_this_executable()?);
+        assert!(fetch_available_update().await?.is_none());
+        assert_eq!(run_updater(&mut updater).await?, None);
+
+        // A declined prompt returns Ok. Require the exact failure of an
+        // unconfigured updater to prove that the prompt accepted the answer.
+        let mut unconfigured = AxoUpdater::new_for("rsql_cli");
+        let expected = run_updater(&mut unconfigured).await.unwrap_err();
+        let mut output = Vec::new();
+        let error = check_for_newer_version_with(
+            &configuration,
+            &mut output,
+            std::future::ready(Ok(Some(unconfigured))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+        assert_eq!(output, Vec::<u8>::new());
         Ok(())
     }
 }

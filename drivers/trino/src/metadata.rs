@@ -104,8 +104,7 @@ async fn populate_catalog(
         let not_null = is_nullable.eq_ignore_ascii_case("NO");
         let default = match default_ref {
             ValueRef::Null => None,
-            ValueRef::Str(value) => Some(value.to_string()),
-            other => Some(other.to_string()),
+            value => Some(value.to_string()),
         };
         let column = Column::new(column_name, data_type, not_null, default.as_deref());
         if let Some(schema) = catalog.get_mut(schema_name) {

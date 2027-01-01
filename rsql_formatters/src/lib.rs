@@ -77,3 +77,27 @@ i18n!("locales", fallback = "en");
 pub fn available_locales() -> Vec<Cow<'static, str>> {
     available_locales!()
 }
+
+#[cfg(test)]
+#[test]
+fn translations_support_namespaced_extensions_and_fallbacks() {
+    static EXTENSION: std::sync::LazyLock<rust_i18n::SimpleBackend> =
+        std::sync::LazyLock::new(|| {
+            let mut backend = rust_i18n::SimpleBackend::new();
+            backend.add_translations(
+                "en".into(),
+                std::collections::HashMap::from([("extra.test_message".into(), "Example".into())]),
+            );
+            backend
+        });
+    _rust_i18n_extend(&*EXTENSION, "extra");
+    assert_eq!(_rust_i18n_translate("en-US", "test_message"), "Example");
+    assert_eq!(_rust_i18n_translate("xx", "test_message"), "Example");
+    assert!(_rust_i18n_try_translate("en", "expanded_record").is_some());
+    assert_eq!(_rust_i18n_translate("xx", "unknown_key"), "xx.unknown_key");
+    assert!(
+        _rust_i18n_available_locales()
+            .iter()
+            .any(|locale| locale == "en")
+    );
+}

@@ -255,9 +255,8 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
 }
 
 async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
-    let table_names: Vec<String> = schema.tables().map(|t| t.name().to_string()).collect();
-
-    for table_name in table_names {
+    for table in schema.tables_mut() {
+        let table_name = table.name().to_owned();
         let sql = "SELECT * FROM pragma_foreign_key_list(?)";
         let mut query_result = connection.query(sql, (&table_name,)).await?;
 
@@ -269,16 +268,14 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
 
             let fk_name = format!("{table_name}_{from_column}_fk_{id}");
 
-            if let Some(table) = schema.get_mut(&table_name) {
-                let fk = ForeignKey::new(
-                    fk_name,
-                    vec![from_column],
-                    referenced_table,
-                    vec![to_column],
-                    false,
-                );
-                table.add_foreign_key(fk);
-            }
+            let fk = ForeignKey::new(
+                fk_name,
+                vec![from_column],
+                referenced_table,
+                vec![to_column],
+                false,
+            );
+            table.add_foreign_key(fk);
         }
         drop(query_result);
     }
@@ -467,32 +464,27 @@ mod test {
 
         let metadata = connection.metadata().await?;
         let schema = metadata.current_catalog().and_then(Catalog::current_schema);
-        assert!(schema.is_some());
-        if let Some(schema) = schema {
-            let orgs = schema.get("orgs");
-            assert!(orgs.is_some());
-            if let Some(orgs) = orgs {
-                assert_eq!(
-                    orgs.get_column("name").and_then(Column::default),
-                    Some("'acme'")
-                );
-            }
-            let members = schema.get("members");
-            assert!(members.is_some());
-            if let Some(members) = members {
-                assert_eq!(
-                    members.primary_key().map(PrimaryKey::columns),
-                    Some(&["org_id".to_string(), "user_id".to_string()][..])
-                );
-                assert_eq!(
-                    members
-                        .get_index("idx_members_composite")
-                        .map(Index::columns),
-                    Some(&["email".to_string(), "user_id".to_string()][..])
-                );
-                assert_eq!(members.foreign_keys().count(), 1);
-            }
-        }
+        let schema = schema.expect("expected schema");
+        let orgs = schema.get("orgs");
+        let orgs = orgs.expect("expected orgs");
+        assert_eq!(
+            orgs.get_column("name").and_then(Column::default),
+            Some("'acme'")
+        );
+
+        let members = schema.get("members");
+        let members = members.expect("expected members");
+        assert_eq!(
+            members.primary_key().map(PrimaryKey::columns),
+            Some(&["org_id".to_string(), "user_id".to_string()][..])
+        );
+        assert_eq!(
+            members
+                .get_index("idx_members_composite")
+                .map(Index::columns),
+            Some(&["email".to_string(), "user_id".to_string()][..])
+        );
+        assert_eq!(members.foreign_keys().count(), 1);
 
         connection.close().await?;
         Ok(())

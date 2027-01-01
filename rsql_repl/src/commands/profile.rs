@@ -321,11 +321,12 @@ async fn query_first_row(
     timeout: Option<Duration>,
 ) -> Result<Option<Vec<Value>>> {
     let mut query_result = run_query(connection, sql, timeout).await?;
-    Ok(query_result
+    query_result
         .next()
         .await?
         .map(Row::to_owned_values)
-        .transpose()?)
+        .transpose()
+        .map_err(Into::into)
 }
 
 async fn query_all_rows(
@@ -655,6 +656,8 @@ mod tests {
 
     #[test]
     fn test_value_to_u64_and_option_string() {
+        assert_eq!(value_to_u64(&Value::Decimal(42.into())), Some(42));
+        assert_eq!(value_to_u64(&Value::Decimal((-1).into())), None);
         assert_eq!(value_to_u64(&Value::I8(1)), Some(1));
         assert_eq!(value_to_u64(&Value::I16(2)), Some(2));
         assert_eq!(value_to_u64(&Value::I32(3)), Some(3));
@@ -694,7 +697,10 @@ mod tests {
                 assert!(sql.contains("SELECT TOP 3"));
                 Ok(Box::pin(MemoryQueryResult::new(
                     vec![],
-                    vec![vec![Value::String("a".to_string()), Value::U64(2)]],
+                    vec![
+                        vec![Value::String("a".to_string()), Value::U64(2)],
+                        vec![Value::Null, Value::U64(1)],
+                    ],
                 )))
             }
         });
@@ -711,5 +717,33 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(col.top_values.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn top_values_failure_keeps_aggregate_profile() {
+        let mut conn = MockConnection::new();
+        conn.expect_query().returning(|sql, _| {
+            if sql.contains("GROUP BY") {
+                return Err(rsql_drivers::Error::query("unsupported grouping"));
+            }
+            Ok(Box::pin(MemoryQueryResult::new(
+                Vec::new(),
+                vec![vec![Value::U64(1), Value::U64(1), Value::Null, Value::Null]],
+            )))
+        });
+        let profile = profile_column(
+            &mut conn,
+            DialectStyle::MySql,
+            "items",
+            "item",
+            "TEXT",
+            3,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(profile.top_values.len(), 0);
+        assert_eq!(profile.null_count, 2);
     }
 }

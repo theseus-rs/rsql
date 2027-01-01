@@ -180,6 +180,9 @@ fn get_bool(ca: &BooleanChunked, index: usize) -> Option<bool> {
 fn primitive_slice_and_nulls<T: PolarsNumericType>(
     ca: &ChunkedArray<T>,
 ) -> Option<(&[T::Native], Option<NullBuffer<'_>>)> {
+    if ca.chunks().len() != 1 {
+        return None;
+    }
     let arr = ca.downcast_get(0)?;
     let values = arr.values().as_slice();
     let nulls = arr.validity().map(|bitmap| {
@@ -219,85 +222,40 @@ impl PolarsColumnAccessor {
             series
         };
 
-        match series.dtype() {
+        Self::typed(&series).unwrap_or_else(|| Self::fallback_to_string(&series))
+    }
+
+    fn typed(series: &Series) -> Option<Self> {
+        Some(match series.dtype() {
             DataType::Null => Self::Null { len: series.len() },
-            DataType::Boolean => series.bool().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::Bool(ca.clone()),
-            ),
-            DataType::Int8 => series.i8().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::I8(ca.clone()),
-            ),
-            DataType::Int16 => series.i16().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::I16(ca.clone()),
-            ),
-            DataType::Int32 => series.i32().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::I32(ca.clone()),
-            ),
-            DataType::Int64 => series.i64().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::I64(ca.clone()),
-            ),
-            DataType::UInt8 => series.u8().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::U8(ca.clone()),
-            ),
-            DataType::UInt16 => series.u16().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::U16(ca.clone()),
-            ),
-            DataType::UInt32 => series.u32().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::U32(ca.clone()),
-            ),
-            DataType::UInt64 => series.u64().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::U64(ca.clone()),
-            ),
-            DataType::Float32 => series.f32().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::F32(ca.clone()),
-            ),
-            DataType::Float64 => series.f64().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::F64(ca.clone()),
-            ),
-            DataType::String => series.str().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::Str(PolarsStrColumn(ca.clone())),
-            ),
-            DataType::Binary => series.binary().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::Bytes(PolarsBytesColumn(ca.clone())),
-            ),
-            DataType::Date => series.to_physical_repr().i32().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::Date(PolarsDateColumn(ca.clone())),
-            ),
-            DataType::Time => series.to_physical_repr().i64().map_or_else(
-                |_| Self::fallback_to_string(&series),
-                |ca| Self::Time(PolarsTimeColumn(ca.clone())),
-            ),
-            DataType::Datetime(unit, None) => {
-                let unit = *unit;
-                series.to_physical_repr().i64().map_or_else(
-                    |_| Self::fallback_to_string(&series),
-                    |ca| {
-                        Self::Datetime(PolarsDatetimeColumn {
-                            values: ca.clone(),
-                            unit,
-                        })
-                    },
-                )
-            }
+            DataType::Boolean => Self::Bool(series.bool().ok()?.clone()),
+            DataType::Int8 => Self::I8(series.i8().ok()?.clone()),
+            DataType::Int16 => Self::I16(series.i16().ok()?.clone()),
+            DataType::Int32 => Self::I32(series.i32().ok()?.clone()),
+            DataType::Int64 => Self::I64(series.i64().ok()?.clone()),
+            DataType::UInt8 => Self::U8(series.u8().ok()?.clone()),
+            DataType::UInt16 => Self::U16(series.u16().ok()?.clone()),
+            DataType::UInt32 => Self::U32(series.u32().ok()?.clone()),
+            DataType::UInt64 => Self::U64(series.u64().ok()?.clone()),
+            DataType::Float32 => Self::F32(series.f32().ok()?.clone()),
+            DataType::Float64 => Self::F64(series.f64().ok()?.clone()),
+            DataType::String => Self::Str(PolarsStrColumn(series.str().ok()?.clone())),
+            DataType::Binary => Self::Bytes(PolarsBytesColumn(series.binary().ok()?.clone())),
+            DataType::Date => Self::Date(PolarsDateColumn(
+                series.to_physical_repr().i32().ok()?.clone(),
+            )),
+            DataType::Time => Self::Time(PolarsTimeColumn(
+                series.to_physical_repr().i64().ok()?.clone(),
+            )),
+            DataType::Datetime(unit, None) => Self::Datetime(PolarsDatetimeColumn {
+                values: series.to_physical_repr().i64().ok()?.clone(),
+                unit: *unit,
+            }),
             DataType::List(_) | DataType::Struct(_) => {
-                Self::Dynamic(PolarsDynamicColumn::from_series(&series))
+                Self::Dynamic(PolarsDynamicColumn::from_series(series))
             }
-            _ => Self::fallback_to_string(&series),
-        }
+            _ => return None,
+        })
     }
 
     fn fallback_to_string(series: &Series) -> Self {
@@ -331,6 +289,7 @@ impl PolarsColumnAccessor {
             Self::Bool(ca) => {
                 let arr = ca
                     .downcast_get(0)
+                    .filter(|_| ca.chunks().len() == 1)
                     .ok_or_else(|| Error::decode("expected single-chunk boolean column"))?;
                 let (bytes, offset, len) = arr.values().as_slice();
                 let nulls = arr.validity().map(|bitmap| {
@@ -683,11 +642,7 @@ impl PolarsQueryResult {
             if data_frame.columns().iter().all(|col| col.n_chunks() <= 1) {
                 chunks.push_back(data_frame);
             } else {
-                for chunk in data_frame.split_chunks() {
-                    if chunk.height() > 0 {
-                        chunks.push_back(chunk);
-                    }
-                }
+                chunks.extend(data_frame.split_chunks().filter(|chunk| chunk.height() > 0));
             }
         }
 
@@ -698,6 +653,23 @@ impl PolarsQueryResult {
             state: CursorState::Unstarted,
         }
     }
+
+    // Construction filters empty frames, so every queued chunk contains a first row.
+    fn advance_chunk(&mut self, state: CursorState) -> bool {
+        self.active = self.chunks.pop_front().map(|chunk| {
+            PolarsBatchCursor::new(PolarsDataFrameBatch::from_chunk(
+                Arc::clone(&self.schema),
+                &chunk,
+            ))
+        });
+        let has_rows = self.active.is_some();
+        self.state = if has_rows {
+            state
+        } else {
+            CursorState::Unstarted
+        };
+        has_rows
+    }
 }
 
 impl QueryResult for PolarsQueryResult {
@@ -707,30 +679,14 @@ impl QueryResult for PolarsQueryResult {
 
     fn poll_advance(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        loop {
-            if let Some(cursor) = &mut this.active {
-                if this.state == CursorState::Row {
-                    let next = cursor.row_index + 1;
-                    if next < cursor.batch.num_rows() {
-                        cursor.row_index = next;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-                this.active = None;
-                this.state = CursorState::Unstarted;
-            }
-
-            let Some(chunk) = this.chunks.pop_front() else {
-                return Poll::Ready(Ok(false));
-            };
-            let batch = PolarsDataFrameBatch::from_chunk(Arc::clone(&this.schema), &chunk);
-            drop(chunk);
-            if batch.num_rows() > 0 {
-                this.active = Some(PolarsBatchCursor::new(batch));
-                this.state = CursorState::Row;
-                return Poll::Ready(Ok(true));
-            }
+        if let Some(cursor) = &mut this.active
+            && this.state == CursorState::Row
+            && cursor.row_index + 1 < cursor.batch.num_rows()
+        {
+            cursor.row_index += 1;
+            return Poll::Ready(Ok(true));
         }
+        Poll::Ready(Ok(this.advance_chunk(CursorState::Row)))
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
@@ -750,20 +706,7 @@ impl QueryResult for PolarsQueryResult {
                 "cannot switch from row iteration to batch iteration mid-batch",
             )));
         }
-        this.active = None;
-        this.state = CursorState::Unstarted;
-
-        while let Some(chunk) = this.chunks.pop_front() {
-            let batch = PolarsDataFrameBatch::from_chunk(Arc::clone(&this.schema), &chunk);
-            drop(chunk);
-            if batch.num_rows() > 0 {
-                this.active = Some(PolarsBatchCursor::new(batch));
-                this.state = CursorState::Batch;
-                return Poll::Ready(Ok(true));
-            }
-        }
-
-        Poll::Ready(Ok(false))
+        Poll::Ready(Ok(this.advance_chunk(CursorState::Batch)))
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
@@ -1106,6 +1049,12 @@ mod tests {
         let single_bool = Series::new("b".into(), &[Some(true), None]);
         assert_eq!(get_bool(single_bool.bool().expect("bool"), 5), None);
 
+        // Reading just the first chunk would silently truncate the batch.
+        let ints = PolarsColumnAccessor::I32(s_i32.i32().expect("i32").clone());
+        let flags = PolarsColumnAccessor::Bool(s_bool.bool().expect("bool").clone());
+        assert!(ints.as_column_data().is_err());
+        assert!(flags.as_column_data().is_err());
+
         // Multi-chunk rechunk path inside PolarsColumnAccessor::from_series
         let rechunked = PolarsColumnAccessor::from_series(s_i32);
         assert_eq!(rechunked.get_ref(2).expect("ref"), ValueRef::I32(2));
@@ -1202,16 +1151,14 @@ mod tests {
             "id".into(),
             &[10i64, 20i64],
         ))])
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
         let df2 = DataFrame::new_infer_height(vec![Column::from(Series::new(
             "id".into(),
             &[30i64, 40i64],
         ))])
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
         let mut combined = df1;
-        combined
-            .vstack_mut_owned(df2)
-            .map_err(|error| Error::io(error.to_string()))?;
+        combined.vstack_mut_owned(df2).map_err(Error::io_from)?;
 
         // Batch -> Row transition must not duplicate rows from already-yielded batch
         let mut res = PolarsQueryResult::from_data_frame(combined.clone());
@@ -1257,5 +1204,19 @@ mod tests {
         assert!(res2.current_row().is_none());
         assert!(res2.next().await?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn test_small_unsigned_accessors() {
+        let u8s = Series::new("u8".into(), &[1u8, u8::MAX]);
+        let u16s = Series::new("u16".into(), &[1u16, u16::MAX]);
+        assert!(matches!(
+            PolarsColumnAccessor::from_series(u8s),
+            PolarsColumnAccessor::U8(_)
+        ));
+        assert!(matches!(
+            PolarsColumnAccessor::from_series(u16s),
+            PolarsColumnAccessor::U16(_)
+        ));
     }
 }

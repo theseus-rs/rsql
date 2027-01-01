@@ -152,9 +152,7 @@ impl Shell {
         editor.set_helper(Some(helper));
 
         if self.configuration.history {
-            if let Err(error) = editor.load_history(history_file) {
-                tracing::debug!("Failed to load history: {error}");
-            }
+            check_history("load history", editor.load_history(history_file));
             editor.set_history_ignore_dups(self.configuration.history_ignore_dups)?;
 
             if self.configuration.history_limit > 0 {
@@ -208,9 +206,10 @@ impl Shell {
                     };
 
                     if self.configuration.history {
-                        if let Err(error) = editor.add_history_entry(line.as_str()) {
-                            tracing::debug!("Failed to add history entry: {error}");
-                        }
+                        check_history(
+                            "add history entry",
+                            editor.add_history_entry(line.as_str()).map(drop),
+                        );
                         editor.save_history(history_file.as_str())?;
                     }
 
@@ -516,6 +515,12 @@ impl Shell {
     }
 }
 
+fn check_history(action: &str, result: rustyline::Result<()>) {
+    if let Err(error) = result {
+        tracing::debug!("Failed to {action}: {error}");
+    }
+}
+
 struct CancelOnDrop<'a> {
     notify: &'a Notify,
     armed: bool,
@@ -560,7 +565,7 @@ impl EditorConfigSnapshot {
 #[cfg(test)]
 mod test {
     use super::*;
-    use rsql_drivers::{MockConnection, MockDriver};
+    use rsql_drivers::MockConnection;
     use rustyline::history::DefaultHistory;
     use std::sync::Arc;
 
@@ -613,18 +618,7 @@ mod test {
             bail_on_error: false,
             ..Default::default()
         };
-        let driver_identifier = "test-driver";
-        let mut mock_driver = MockDriver::new();
-        mock_driver
-            .expect_identifier()
-            .returning(|| driver_identifier);
-        mock_driver.expect_supports_file_type().returning(|_| false);
-        mock_driver.expect_connect().returning(|_| {
-            let mut mock_connection = MockConnection::new();
-            mock_connection.expect_close().returning(|| Ok(()));
-            Ok(Box::new(mock_connection))
-        });
-        DriverManager::add(Arc::new(mock_driver))?;
+        let driver_identifier = crate::test_utils::register_test_driver()?;
         let mut shell = ShellBuilder::default()
             .with_configuration(configuration)
             .build();
@@ -835,6 +829,51 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_sync_editor_color_keymap_and_history() -> Result<()> {
+        let cfg = Configuration {
+            color: false,
+            history: false,
+            smart_completions: false,
+            edit_mode: EditMode::Emacs,
+            ..Default::default()
+        };
+        let mut shell = ShellBuilder::default().with_configuration(cfg).build();
+        let mut conn = MockConnection::new();
+        let mut editor = shell.editor("", &conn)?;
+        let mut snapshot = EditorConfigSnapshot::from_config(&shell.configuration);
+        shell.configuration.color = true;
+        shell.configuration.edit_mode = EditMode::Vi;
+        shell.configuration.history = true;
+        shell.configuration.history_limit = 2;
+        shell
+            .sync_editor(&mut editor, "", &mut conn, &mut snapshot)
+            .await?;
+        assert!(snapshot.color);
+        assert_eq!(snapshot.edit_mode, EditMode::Vi);
+        assert!(snapshot.history);
+        assert_eq!(snapshot.history_limit, 2);
+
+        shell.configuration.color = false;
+        shell.configuration.edit_mode = EditMode::Emacs;
+        shell.configuration.history_ignore_dups = !snapshot.history_ignore_dups;
+        shell.configuration.history_limit = 1;
+        shell
+            .sync_editor(&mut editor, "", &mut conn, &mut snapshot)
+            .await?;
+        assert!(!snapshot.color);
+        assert_eq!(snapshot.edit_mode, EditMode::Emacs);
+        assert_eq!(
+            snapshot.history_ignore_dups,
+            shell.configuration.history_ignore_dups
+        );
+        assert_eq!(snapshot.history_limit, 1);
+        assert!(editor.add_history_entry("SELECT 1;")?);
+        assert!(editor.add_history_entry("SELECT 2;")?);
+        assert_eq!(rustyline::history::History::len(editor.history()), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_sync_editor_metadata_when_smart_completions_toggled() -> Result<()> {
         let cfg = Configuration {
             color: false,
@@ -988,16 +1027,7 @@ mod test {
 
     #[tokio::test]
     async fn test_repl_execute_exit_and_bail_error() {
-        let driver_id = "test-repl-exit-driver";
-        let mut mock_driver = MockDriver::new();
-        mock_driver.expect_identifier().returning(|| driver_id);
-        mock_driver.expect_supports_file_type().returning(|_| false);
-        mock_driver.expect_connect().returning(|_| {
-            let mut c = MockConnection::new();
-            c.expect_close().returning(|| Ok(()));
-            Ok(Box::new(c))
-        });
-        DriverManager::add(Arc::new(mock_driver)).unwrap();
+        let driver_id = crate::test_utils::register_test_driver().unwrap();
 
         let mut exit_shell = ShellBuilder::default()
             .with_configuration(Configuration {
@@ -1306,5 +1336,66 @@ mod test {
         });
 
         assert!(!rsql_core::is_progress_suppressed());
+    }
+
+    #[tokio::test]
+    async fn load_existing_history_without_a_limit() -> Result<()> {
+        use rustyline::history::History as _;
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("history");
+        std::fs::write(&file, "SELECT 1;\n")?;
+        let path = file.to_string_lossy();
+        let mut shell = ShellBuilder::default()
+            .with_configuration(Configuration {
+                history: true,
+                history_limit: 0,
+                smart_completions: false,
+                ..Default::default()
+            })
+            .build();
+        let mut conn = MockConnection::new();
+        let editor = shell.editor(&path, &conn)?;
+        assert_eq!(editor.history().len(), 1);
+        shell.configuration.history = false;
+        let mut snapshot = EditorConfigSnapshot::from_config(&shell.configuration);
+        let mut editor = shell.editor(&path, &conn)?;
+        editor.set_helper(None);
+        shell.configuration.history = true;
+        shell
+            .sync_editor(&mut editor, &path, &mut conn, &mut snapshot)
+            .await?;
+        assert_eq!(editor.history().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_commands_with_and_without_help() -> Result<()> {
+        for color in [true, false] {
+            let mut shell = ShellBuilder::default()
+                .with_configuration(Configuration {
+                    locale: "en".to_string(),
+                    color,
+                    agent_mode: false,
+                    bail_on_error: true,
+                    ..Default::default()
+                })
+                .build();
+            let mut conn = MockConnection::new();
+            let history = DefaultHistory::new();
+            let invalid = ".invalid_command".to_string();
+            let action = shell.evaluate(&mut conn, &history, invalid.clone()).await?;
+            assert_eq!(action, LoopCondition::Continue);
+            assert!(shell.output.to_string().contains(".help"));
+            shell.output.set(Box::new(crate::ClosedOutput));
+            assert!(
+                shell
+                    .evaluate(&mut conn, &history, invalid.clone())
+                    .await
+                    .is_err()
+            );
+            shell.command_manager = CommandManager::new();
+            assert!(shell.evaluate(&mut conn, &history, invalid).await.is_err());
+        }
+        Ok(())
     }
 }

@@ -97,10 +97,7 @@ impl Debug for CommandExecutor<'_> {
 fn split_string(input: &str) -> Vec<String> {
     let mut result = Vec::new();
 
-    for cap in SPLIT_REGEX.captures_iter(input) {
-        let Some(capture) = cap.get(0) else {
-            continue;
-        };
+    for capture in SPLIT_REGEX.find_iter(input) {
         let mut segment = capture.as_str().to_string();
 
         if segment.starts_with('"') || segment.starts_with('\'') {

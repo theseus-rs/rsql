@@ -498,7 +498,8 @@ mod test {
     }
 
     #[test]
-    fn test_write_delimited_value_ref_all_variants() -> Result<()> {
+    fn test_write_delimited_value_ref_all_variants()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         use jiff::civil::{Date, DateTime, Time};
 
         let neg_date = Date::constant(-44, 3, 15);
@@ -508,6 +509,12 @@ mod test {
             (ValueRef::Null, 0, "\"\""),
             (ValueRef::Bool(true), 0, "true"),
             (ValueRef::Bool(false), 0, "false"),
+            (ValueRef::Decimal("12.340".parse()?), 0, "12.340"),
+            (
+                ValueRef::Uuid("12345678-1234-5678-9012-123456789012".parse()?),
+                0,
+                "12345678-1234-5678-9012-123456789012",
+            ),
             (ValueRef::I8(-1), 0, "-1"),
             (ValueRef::I16(-2), 0, "-2"),
             (ValueRef::I32(-3), 0, "-3"),
@@ -519,6 +526,7 @@ mod test {
             (ValueRef::U64(4), 0, "4"),
             (ValueRef::U128(5), 0, "5"),
             (ValueRef::F32(2.0), 0, "2"),
+            (ValueRef::F32(1e-30), 0, "0.000000000000000000000000000001"),
             (ValueRef::F32(f32::NAN), 0, "NaN"),
             (ValueRef::F64(3.0), 0, "3"),
             (ValueRef::F64(f64::INFINITY), 0, "inf"),
@@ -636,6 +644,33 @@ mod test {
             nulls: None,
         };
         assert_eq!(render(&fallback, 0)?, "9");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn row_writer_propagates_errors_while_streaming_large_cells() -> Result<()> {
+        use crate::writers::FileWriter;
+        let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
+        let mut output = Output::new(Box::new(FileWriter::new(file)));
+        let options = FormatterOptions {
+            max_cell_bytes: 0,
+            ..Default::default()
+        };
+        let data = MemoryQueryResult::new(
+            vec!["text".to_owned()],
+            vec![vec![Value::String("x".repeat(3 * CSV_BUFFER_CAPACITY))]],
+        );
+        let mut results = Query(Box::pin(data));
+        let error = format_delimited(
+            &options,
+            b',',
+            QuoteStyle::Necessary,
+            &mut results,
+            &mut output,
+        )
+        .await
+        .expect_err("read-only file");
+        assert!(matches!(error, crate::Error::IoError(_)));
         Ok(())
     }
 }

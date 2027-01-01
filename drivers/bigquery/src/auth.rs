@@ -103,6 +103,10 @@ impl ServiceAccountAuth {
         })
     }
 
+    fn signing_error(error: impl std::fmt::Display) -> Error {
+        Error::io(format!("failed to sign BigQuery JWT assertion: {error}"))
+    }
+
     fn build_assertion(&self) -> Result<String> {
         let custom = ScopeClaims {
             scope: BIGQUERY_SCOPE.to_string(),
@@ -111,9 +115,7 @@ impl ServiceAccountAuth {
             .with_issuer(&self.client_email)
             .with_subject(&self.client_email)
             .with_audience(&self.token_uri);
-        self.key_pair
-            .sign(claims)
-            .map_err(|error| Error::io(format!("failed to sign BigQuery JWT assertion: {error}")))
+        self.key_pair.sign(claims).map_err(Self::signing_error)
     }
 
     async fn access_token(&self, client: &reqwest::Client) -> Result<String> {
@@ -196,11 +198,8 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let key_pair =
-            RS256KeyPair::generate(2048).map_err(|error| Error::io(error.to_string()))?;
-        let pem = key_pair
-            .to_pem()
-            .map_err(|error| Error::io(error.to_string()))?;
+        let key_pair = RS256KeyPair::generate(2048).map_err(Error::io_from)?;
+        let pem = key_pair.to_pem().map_err(Error::io_from)?;
         let sa_json = json!({
             "client_email": "svc@test-project.iam.gserviceaccount.com",
             "private_key": pem,
@@ -243,11 +242,8 @@ mod tests {
             .mount(&mock)
             .await;
 
-        let key_pair =
-            RS256KeyPair::generate(2048).map_err(|error| Error::io(error.to_string()))?;
-        let pem = key_pair
-            .to_pem()
-            .map_err(|error| Error::io(error.to_string()))?;
+        let key_pair = RS256KeyPair::generate(2048).map_err(Error::io_from)?;
+        let pem = key_pair.to_pem().map_err(Error::io_from)?;
         let sa_json = json!({
             "client_email": "svc@test-project.iam.gserviceaccount.com",
             "private_key": pem,
@@ -266,8 +262,11 @@ mod tests {
             "private_key": pem
         })
         .to_string();
-        let parsed_default = ServiceAccountAuth::from_json(&sa_default_uri)?;
+        let mut parsed_default = ServiceAccountAuth::from_json(&sa_default_uri)?;
         assert_eq!(parsed_default.token_uri, DEFAULT_TOKEN_URI);
+        parsed_default.token_uri = "invalid-url".into();
+        let err = parsed_default.access_token(&client).await.unwrap_err();
+        assert!(err.to_string().contains("OAuth2 token request failed"));
 
         // Invalid JSON body from OAuth2 token endpoint
         Mock::given(method("POST"))
@@ -285,5 +284,16 @@ mod tests {
             AuthProvider::ServiceAccount(Arc::new(ServiceAccountAuth::from_json(&sa_bad_json)?));
         assert!(bad_provider.authorization_header(&client).await.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn signing_failure_includes_the_cause() {
+        let failure = std::io::Error::other("signer unavailable");
+        let error = ServiceAccountAuth::signing_error(failure);
+        assert!(
+            error
+                .to_string()
+                .contains("failed to sign BigQuery JWT assertion: signer unavailable")
+        );
     }
 }

@@ -22,14 +22,11 @@ fn install_rustls_ring_provider() {
     let _install_result = rustls::crypto::ring::default_provider().install_default();
 }
 
-static SHARED_HTTP_CLIENT: LazyLock<core::result::Result<reqwest::Client, String>> =
-    LazyLock::new(|| {
-        #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
-        install_rustls_ring_provider();
-        reqwest::ClientBuilder::new()
-            .build()
-            .map_err(|error| error.to_string())
-    });
+static SHARED_HTTP_CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
+    #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+    install_rustls_ring_provider();
+    reqwest::ClientBuilder::new().build()
+});
 
 #[derive(Debug)]
 pub struct Driver;
@@ -125,16 +122,14 @@ impl Driver {
             .try_into()
             .map_err(|error| Error::conversion(format!("MalformedHeaders: {error}")))?;
 
-        let client = SHARED_HTTP_CLIENT
-            .as_ref()
-            .map_err(|error| Error::io(error.clone()))?;
+        let client = SHARED_HTTP_CLIENT.as_ref().map_err(Error::io_from)?;
 
         let response = client
             .get(parsed_url.as_str())
             .headers(header_map)
             .send()
             .await
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
 
         let response_headers: HashMap<String, String> = response
             .headers()
@@ -156,20 +151,14 @@ impl Driver {
 
         let file = tokio::fs::File::create_new(&file_path)
             .await
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         let mut stream = response.bytes_stream();
         while let Some(item) = stream.next().await {
-            let item = item.map_err(|error| Error::io(error.to_string()))?;
-            writer
-                .write_all(&item)
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            let item = item.map_err(Error::io_from)?;
+            writer.write_all(&item).await.map_err(Error::io_from)?;
         }
-        writer
-            .flush()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        writer.flush().await.map_err(Error::io_from)?;
 
         let file_type = Self::file_type(content_type, &file_path)?;
         Ok((request_headers, file_path, file_type, response_headers))
@@ -183,8 +172,7 @@ impl Driver {
                 return Ok(file_type);
             }
         }
-        let file_type =
-            FileType::try_from_file(file_path).map_err(|error| Error::io(error.to_string()))?;
+        let file_type = FileType::try_from_file(file_path).map_err(Error::io_from)?;
         Ok(file_type)
     }
 }
@@ -232,9 +220,10 @@ mod tests {
     #[test]
     fn test_driver_metadata() {
         assert_eq!(Driver.identifier(), "https");
-        if let Some(ft) = FileType::from_media_type("text/csv").first() {
-            assert!(!Driver.supports_file_type(ft));
-        }
+        let ft = FileType::from_media_type("text/csv")
+            .first()
+            .expect("CSV file type");
+        assert!(!Driver.supports_file_type(ft));
     }
 
     #[test]
@@ -260,6 +249,11 @@ mod tests {
         let detected = Driver::file_type("text/csv", &csv_path)?;
         assert!(detected.media_types().contains(&"text/csv"));
 
+        let unknown = Driver::file_type("application/x-rsql-unknown", &csv_path)?;
+        assert_eq!(
+            unknown,
+            FileType::try_from_file(&csv_path).map_err(Error::io_from)?
+        );
         let fallback = Driver::file_type("application/octet-stream", &csv_path)?;
         assert_ne!(fallback.extensions(), [] as [&str; 0]);
         Ok(())
@@ -309,5 +303,13 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn empty_header_maps_do_not_create_tables() {
+        let mut connection: Box<dyn Connection> = Box::new(rsql_driver::MockConnection::new());
+        create_header_tables(&mut connection, &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
     }
 }

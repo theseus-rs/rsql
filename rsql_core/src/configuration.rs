@@ -1,11 +1,16 @@
 use crate::theme::detect_theme_mode;
 use crate::{Error, Result};
+#[cfg(not(windows))]
 use dirs::home_dir;
+// On Windows std::env::home_dir respects USERPROFILE before consulting the
+// system profile directory, including in isolated subprocesses.
 use indicatif::ProgressStyle;
 use rsql_formatters::FormatterOptions;
 use serde::Deserialize;
 use std::cell::Cell;
 use std::env;
+#[cfg(windows)]
+use std::env::home_dir;
 use std::fs::{OpenOptions, create_dir_all, read_to_string};
 use std::io::{self, IsTerminal, Write};
 use std::marker::PhantomData;
@@ -533,6 +538,12 @@ fn create_subscriber(
     create_subscriber_with_progress(configuration, enable_progress)
 }
 
+fn progress_style(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template)
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars("=> ")
+}
+
 fn create_subscriber_with_progress(
     configuration: &Configuration,
     enable_progress: bool,
@@ -562,11 +573,9 @@ fn create_subscriber_with_progress(
         // Filter before formatting, including spans enabled only for progress bars.
         .with_filter(log_level);
     let indicatif_layer = enable_progress.then(|| {
-        let progress_style = ProgressStyle::with_template(
+        let progress_style = progress_style(
             "{span_child_prefix}{spinner} {span_name} [{elapsed_precise}] [{wide_bar}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-        )
-        .unwrap_or_else(|_| ProgressStyle::default_bar())
-        .progress_chars("=> ");
+        );
         IndicatifLayer::new()
             .with_progress_style(progress_style)
             .with_max_progress_bars(7, None)
@@ -1147,19 +1156,18 @@ fn resolve_locale_with(
         },
         ToString::to_string,
     );
-    let parts: Vec<&str> = locale
+    let mut parts: Vec<&str> = locale
         .split(|c: char| !c.is_alphanumeric())
         .filter(|&s| !s.is_empty())
         .collect();
     let locales = rsql_formatters::available_locales();
 
-    for i in (0..parts.len()).rev() {
-        if let Some(locale_parts) = parts.get(..=i) {
-            let candidate = locale_parts.join("-");
-            if locales.iter().any(|l| l == &candidate) {
-                return candidate;
-            }
+    while !parts.is_empty() {
+        let candidate = parts.join("-");
+        if locales.iter().any(|l| l == &candidate) {
+            return candidate;
         }
+        parts.pop();
     }
 
     warn!("Invalid locale: {locale}; defaulting to \"en\"");
@@ -1679,6 +1687,9 @@ timer = false
             "dark"
         );
 
+        assert_eq!(EchoMode::from_str("true"), Ok(EchoMode::On));
+        assert_eq!(EchoMode::from_str("false"), Ok(EchoMode::Off));
+        assert!(EchoMode::from_str("invalid").is_err());
         assert_eq!(RawEcho::Bool(true).to_echo_mode(), EchoMode::On);
         assert_eq!(RawEcho::Bool(false).to_echo_mode(), EchoMode::Off);
         assert_eq!(
@@ -1848,6 +1859,22 @@ timer = false
     }
 
     #[test]
+    fn test_blank_timeout_leaves_defaults_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.toml"),
+            "[global]\nread_only = true\ntimeout = '  '",
+        )
+        .unwrap();
+        let cfg = ConfigurationBuilder::new("app", "1.0.0")
+            .with_config_dir(dir.path())
+            .with_theme_detection(false)
+            .build();
+        assert!(cfg.read_only);
+        assert_eq!(cfg.query_timeout, Configuration::default().query_timeout);
+    }
+
+    #[test]
     fn test_load_configuration_integer_timeout_preserves_guardrails() {
         // `timeout = 0` disables timeout without invalidating the rest of `rsql.toml`.
         let dir_zero = tempfile::tempdir().unwrap();
@@ -1927,6 +1954,9 @@ timeout = -5
             }
         }
 
+        let invalid = "{bar:bad-width}";
+        assert!(ProgressStyle::with_template(invalid).is_err());
+        let _fallback = progress_style(invalid);
         let _lock = GLOBAL_PROGRESS_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1938,27 +1968,22 @@ timeout = -5
             .with_filter(ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS)),
         );
 
+        // Reuse the same callsites across filter changes. A cached decision
+        // must not mask a change in suppression state or subscriber.
+        let hidden_span = || tracing::info_span!("explicitly_hidden", "indicatif.pb_hide" = Empty);
+        let shown_span = || tracing::info_span!("explicitly_shown", "indicatif.pb_show" = Empty);
         tracing::subscriber::with_default(subscriber, || {
-            drop(tracing::info_span!(
-                "explicitly_hidden",
-                "indicatif.pb_hide" = Empty
-            ));
+            drop(hidden_span());
             assert_eq!(progress_spans.load(Ordering::Acquire), 0);
 
-            drop(tracing::info_span!(
-                "explicitly_shown",
-                "indicatif.pb_show" = Empty
-            ));
+            drop(shown_span());
             assert_eq!(progress_spans.load(Ordering::Acquire), 1);
 
             tracing::info!("unsuppressed_event");
             assert_eq!(progress_spans.load(Ordering::Acquire), 1);
 
             let guard = suppress_progress();
-            drop(tracing::info_span!(
-                "shown_while_suppressed",
-                "indicatif.pb_show" = Empty
-            ));
+            drop(shown_span());
             assert_eq!(progress_spans.load(Ordering::Acquire), 1);
             drop(guard);
         });
@@ -1967,9 +1992,9 @@ timeout = -5
             ProgressFilter::new(&GLOBAL_PROGRESS_SUPPRESSIONS),
         ));
         tracing::subscriber::with_default(direct_subscriber, || {
-            let hidden = tracing::info_span!("direct_hidden", "indicatif.pb_hide" = Empty);
+            let hidden = hidden_span();
             assert!(hidden.is_disabled());
-            let shown = tracing::info_span!("direct_shown", "indicatif.pb_show" = Empty);
+            let shown = shown_span();
             assert!(!shown.is_disabled());
         });
     }

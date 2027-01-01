@@ -93,9 +93,7 @@ pub(crate) fn build_native_tls_connector(tls_config: &TlsConfig) -> Result<MakeT
         builder.identity(identity);
     }
 
-    let connector = builder
-        .build()
-        .map_err(|error| Error::connection(error.to_string()))?;
+    let connector = builder.build().map_err(Error::connection_from)?;
     Ok(MakeTlsConnector::new(connector))
 }
 
@@ -104,10 +102,6 @@ pub(crate) async fn connect_native_tls(conn_url: &str, tls_config: &TlsConfig) -
     let (client, connection) = tokio_postgres::connect(conn_url, connector)
         .await
         .map_err(|error| format_connect_error(&error))?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::error!("connection error: {error}");
-        }
-    });
+    super::spawn_connection(connection);
     Ok(client)
 }

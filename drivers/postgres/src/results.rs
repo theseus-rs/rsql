@@ -556,18 +556,17 @@ impl QueryResult for PostgresQueryResult<'_> {
             return Poll::Ready(Ok(false));
         };
 
-        match stream.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(row))) => {
+        match std::task::ready!(stream.as_mut().poll_next(cx)) {
+            Some(Ok(row)) => {
                 this.set_active_row(row);
                 Poll::Ready(Ok(true))
             }
-            Poll::Ready(Some(Err(err))) => {
+            Some(Err(err)) => {
                 this.active = None;
                 this.stream = None;
-                Poll::Ready(Err(crate::driver::map_pg_error(&err)))
+                Poll::Ready(Err(crate::driver::map_pg_error(err)))
             }
-            Poll::Ready(None) => {
+            None => {
                 this.active = None;
                 this.stream = None;
                 Poll::Ready(Ok(false))

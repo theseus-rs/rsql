@@ -1,29 +1,22 @@
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions intentionally panic when verification fails"
-    )
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions intentionally panic when verification fails"
 )]
 
-#[cfg(target_os = "linux")]
 use indoc::indoc;
-#[cfg(target_os = "linux")]
 use jiff::civil;
-#[cfg(target_os = "linux")]
 use rsql_driver::{Connection, ConnectionExt, Driver, QueryResult, QueryResultExt, Value};
-#[cfg(target_os = "linux")]
 use serde_json::json;
-#[cfg(target_os = "linux")]
 use std::str::FromStr;
-#[cfg(target_os = "linux")]
 use testcontainers::runners::AsyncRunner;
 
-#[cfg(target_os = "linux")]
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Docker with Linux containers"
+)]
 async fn test_mysql_driver() -> Result {
     let image =
         testcontainers::ContainerRequest::from(testcontainers_modules::mysql::Mysql::default());
@@ -37,6 +30,8 @@ async fn test_mysql_driver() -> Result {
     assert_eq!(database_url, connection.url());
 
     test_connection_interface(&mut *connection).await?;
+    assert!(connection.is_healthy().await);
+    test_unsigned_and_set_columns(&mut *connection).await?;
     test_data_types(&mut *connection).await?;
     test_mysql_transactions(&database_url).await?;
 
@@ -45,7 +40,6 @@ async fn test_mysql_driver() -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_mysql_transactions(database_url: &str) -> Result {
     use rsql_driver::{
         TransactionExt, TypedConnection, TypedConnectionExt, TypedDriver, TypedTransactionExt,
@@ -59,6 +53,7 @@ async fn test_mysql_transactions(database_url: &str) -> Result {
         )
         .await?;
 
+    test_mysql_explain(&mut conn).await?;
     test_mysql_tx_commit_and_savepoint(&mut conn).await?;
 
     // Explicit rollback via dyn Transaction
@@ -95,7 +90,27 @@ async fn test_mysql_transactions(database_url: &str) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+async fn test_mysql_explain(conn: &mut rsql_driver_mysql::Connection) -> Result {
+    use rsql_driver::{TypedConnection, TypedTransaction, TypedTransactionExt};
+
+    let explain = "EXPLAIN SELECT 1";
+    let _ = conn
+        .execute_refs("EXPLAIN SELECT ?", &[rsql_driver::ValueRef::I32(1)])
+        .await?;
+    let _ = conn.prepare(explain).await?;
+    let mut tx = conn.begin_transaction().await?;
+    let _ = tx.execute("EXPLAIN SELECT ?", (2i32,)).await?;
+    let statement = tx.prepare(explain).await?;
+    let mut rows = tx.query(explain, ()).await?;
+    assert!(rows.next().await?.is_some());
+    drop(rows);
+    let mut rows = tx.query_prepared(&statement, ()).await?;
+    assert!(rows.next().await?.is_some());
+    drop(rows);
+    tx.rollback().await?;
+    Ok(())
+}
+
 async fn test_mysql_tx_commit_and_savepoint(conn: &mut rsql_driver_mysql::Connection) -> Result {
     use rsql_driver::{Row, TypedConnection, TypedTransaction, TypedTransactionExt};
 
@@ -147,7 +162,6 @@ async fn test_mysql_tx_commit_and_savepoint(conn: &mut rsql_driver_mysql::Connec
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_mysql_tx_external_statements(
     tx: &mut rsql_driver_mysql::MySqlTransaction<'_>,
 ) -> Result {
@@ -178,7 +192,6 @@ async fn test_mysql_tx_external_statements(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute("CREATE TABLE person (id INTEGER, name VARCHAR(20))", ())
@@ -210,7 +223,35 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+async fn test_unsigned_and_set_columns(connection: &mut dyn Connection) -> Result {
+    let _ = connection.execute(
+        "CREATE TEMPORARY TABLE more_types (a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c INT UNSIGNED, flags SET('a','b'))",
+        (),
+    ).await?;
+    let _ = connection
+        .execute(
+            "INSERT INTO more_types VALUES (255, 65535, 4294967295, 'a,b')",
+            (),
+        )
+        .await?;
+    let mut query = connection.query("SELECT * FROM more_types", ()).await?;
+    let row = query.next().await?.ok_or("unsigned values")?;
+    assert_eq!(
+        row.schema().column_names().collect::<Vec<_>>(),
+        ["a", "b", "c", "flags"]
+    );
+    assert_eq!(
+        row.to_owned_values()?,
+        [
+            Value::U8(u8::MAX),
+            Value::U16(u16::MAX),
+            Value::U32(u32::MAX),
+            Value::String("a,b".to_string())
+        ]
+    );
+    Ok(())
+}
+
 async fn test_data_types(connection: &mut dyn Connection) -> Result {
     let sql = indoc! {r"
             CREATE TABLE data_types (
@@ -294,7 +335,6 @@ async fn test_data_types(connection: &mut dyn Connection) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute(
@@ -361,7 +401,6 @@ async fn test_typed_getters_and_nulls(connection: &mut dyn Connection) -> Result
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn exercise_mysql_cache_and_ddl(connection: &mut dyn Connection) -> Result {
     // First non-prepared query populates the decoder cache; second hits it.
     let mut cached1 = connection
@@ -394,7 +433,6 @@ async fn exercise_mysql_cache_and_ddl(connection: &mut dyn Connection) -> Result
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn verify_mysql_typed_row_values(r0: &dyn rsql_driver::Row) -> Result {
     assert!(!r0.is_null(0)?);
     assert!(r0.is_null(17)?);
@@ -422,7 +460,6 @@ fn verify_mysql_typed_row_values(r0: &dyn rsql_driver::Row) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn verify_mysql_typed_row_nulls(r1: &dyn rsql_driver::Row) -> Result {
     assert!(r1.is_null(0)?);
     assert_eq!(r1.get_bool(17)?, None);
@@ -446,8 +483,11 @@ fn verify_mysql_typed_row_nulls(r1: &dyn rsql_driver::Row) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Docker with Linux containers"
+)]
 async fn test_mysql_metadata() -> Result {
     let image =
         testcontainers::ContainerRequest::from(testcontainers_modules::mysql::Mysql::default());
@@ -466,7 +506,6 @@ async fn test_mysql_metadata() -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::cognitive_complexity,
     reason = "integration test asserts tables, columns, primary keys, indexes, and foreign keys"

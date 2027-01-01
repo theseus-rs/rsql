@@ -92,6 +92,7 @@ mod tests {
             clipboard: None,
             buffer: vec![0xff],
         };
+        assert!(writer.as_utf8().is_err());
         assert_eq!(format!("{writer:?}"), "ClipboardWriter: �");
         assert_eq!(writer.to_string(), "�");
         assert_eq!(
@@ -101,8 +102,10 @@ mod tests {
 
         let mut writer = ClipboardWriter {
             clipboard: None,
-            buffer: b"text".to_vec(),
+            buffer: Vec::new(),
         };
+        writer.write_all(b"text").expect("write to buffer");
+        assert_eq!(writer.as_utf8().as_deref().ok(), Some("text"));
         assert_eq!(
             writer.flush().map_err(|error| error.kind()),
             Err(io::ErrorKind::Other)
@@ -112,11 +115,45 @@ mod tests {
         assert_eq!(default_writer.as_slice(), b"");
     }
 
-    #[cfg(not(target_os = "linux"))]
+    // Run the real X11 integration in its own display, without changing the
+    // user's clipboard. Headless development hosts may lack xvfb-run.
+    #[cfg(target_os = "linux")]
+    fn run_clipboard_test(xvfb: &std::path::Path) -> Result<()> {
+        let status = std::process::Command::new(xvfb)
+            .arg("-a")
+            .arg(std::env::current_exe()?)
+            .args(["--exact", "writers::clipboard::tests::isolated_clipboard"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env("RSQL_TEST_VIRTUAL_DISPLAY", "1")
+            .status();
+        match status {
+            Ok(exit) => assert!(exit.success(), "clipboard test failed: {exit}"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
+    fn isolated_clipboard() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if std::env::var_os("RSQL_TEST_VIRTUAL_DISPLAY").is_some() {
+            return test_writer();
+        }
+        run_clipboard_test(std::path::Path::new("xvfb-run"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_virtual_display_is_optional() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        run_clipboard_test(&dir.path().join("missing-xvfb-run"))
+    }
+
+    #[cfg_attr(not(target_os = "linux"), test)]
     fn test_writer() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let data = "Hello, world!";
-        let mut writer = ClipboardWriter::default();
+        let mut writer = ClipboardWriter::new(Clipboard::new()?, Vec::new());
         writer.write_all(data.as_bytes())?;
         writer.flush()?;
 

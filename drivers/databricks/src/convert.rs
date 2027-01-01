@@ -187,10 +187,9 @@ fn json_any_to_value(value: &JsonValue) -> Value {
                 Value::I64(i)
             } else if let Some(u) = num.as_u64() {
                 Value::U64(u)
-            } else if let Some(f) = num.as_f64() {
-                Value::F64(f)
             } else {
-                Value::String(num.to_string())
+                num.as_f64()
+                    .map_or_else(|| Value::String(num.to_string()), Value::F64)
             }
         }
         JsonValue::String(s) => Value::String(s.clone()),
@@ -250,18 +249,12 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
     let mut i = 0;
     let mut param_idx = 0usize;
 
-    while i < len {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
+    while let Some(&b) = bytes.get(i) {
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
             let start = i;
             i += 1;
-            while i < len {
-                let Some(&c) = bytes.get(i) else {
-                    break;
-                };
+            while let Some(&c) = bytes.get(i) {
                 if c == b'\\' && quote != b'`' && i + 1 < len {
                     i += 2;
                     continue;
@@ -276,9 +269,7 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
                 }
                 i += 1;
             }
-            if let Some(slice) = sql.get(start..i) {
-                out.push_str(slice);
-            }
+            out.push_str(sql.get(start..i).unwrap_or_default());
             continue;
         }
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
@@ -287,9 +278,7 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
             while i < len && bytes.get(i) != Some(&b'\n') {
                 i += 1;
             }
-            if let Some(slice) = sql.get(start..i) {
-                out.push_str(slice);
-            }
+            out.push_str(sql.get(start..i).unwrap_or_default());
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
@@ -299,9 +288,7 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
                 i += 1;
             }
             i = (i + 2).min(len);
-            if let Some(slice) = sql.get(start..i) {
-                out.push_str(slice);
-            }
+            out.push_str(sql.get(start..i).unwrap_or_default());
             continue;
         }
         if b == b'?' {
@@ -311,12 +298,12 @@ pub(crate) fn convert_to_named_placeholders(sql: &str) -> Cow<'_, str> {
             i += 1;
             continue;
         }
-        if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
+        let start = i;
+        i += 1;
+        while !sql.is_char_boundary(i) {
+            i += 1;
         }
+        out.push_str(sql.get(start..i).unwrap_or_default());
     }
 
     Cow::Owned(out)
@@ -403,6 +390,10 @@ mod tests {
 
     #[test]
     fn test_column_kinds_and_placeholders() {
+        assert_eq!(
+            convert_to_named_placeholders("SELECT café, ?"),
+            "SELECT café, :p1"
+        );
         let cases = [
             ("BOOLEAN", ColumnKind::Boolean, DataType::Bool),
             ("TINYINT", ColumnKind::Byte, DataType::I8),

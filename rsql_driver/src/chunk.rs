@@ -551,10 +551,7 @@ impl ColumnBuffer {
                     *self = Self::Mixed(MixedColumn { values: mixed });
                 }
                 this => {
-                    this.promote_to_mixed();
-                    if let Self::Mixed(col) = this {
-                        col.values.push(MixedCell::Value(value));
-                    }
+                    this.promote_to_mixed(MixedCell::Value(value));
                 }
             },
             other => self.push_value_ref(other.as_ref()),
@@ -653,10 +650,7 @@ impl ColumnBuffer {
             }
             (this, other) => {
                 // Heterogeneous type in same column (e.g. SQLite mixed affinity): promote to Mixed.
-                this.promote_to_mixed();
-                if let Self::Mixed(col) = this {
-                    col.values.push(MixedCell::from_value_ref(other));
-                }
+                this.promote_to_mixed(MixedCell::from_value_ref(other));
             }
         }
     }
@@ -762,7 +756,7 @@ impl ColumnBuffer {
         buf
     }
 
-    fn promote_to_mixed(&mut self) {
+    fn promote_to_mixed(&mut self, next: MixedCell) {
         let len = self.len();
         let mut mixed = Vec::with_capacity(len + 1);
         for row in 0..len {
@@ -771,6 +765,7 @@ impl ColumnBuffer {
                 .map_or(MixedCell::Value(Value::Null), MixedCell::from_value_ref);
             mixed.push(val);
         }
+        mixed.push(next);
         *self = Self::Mixed(MixedColumn { values: mixed });
     }
 
@@ -1507,11 +1502,13 @@ mod tests {
         assert_eq!(row2.get::<&str>(2)?, "mixed-text");
 
         // ColumnBatch slice access
-        let ColumnData::I64 { values, nulls } = chunk.column(0)? else {
-            panic!("expected I64 column");
-        };
-        assert_eq!(values, &[1, 2, 3]);
-        assert!(nulls.is_none());
+        assert!(matches!(
+            chunk.column(0)?,
+            ColumnData::I64 {
+                values: [1, 2, 3],
+                nulls: None
+            }
+        ));
 
         // Clear and reuse chunk
         chunk.clear();
@@ -1601,6 +1598,36 @@ mod tests {
         let spec_null = ColumnBuffer::specialize_for(&ValueRef::Null, 2, 4);
         assert_eq!(spec_null.len(), 2);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_column_buffer_inference_after_nulls() -> Result<()> {
+        let mut buffer = ColumnBuffer::with_type_and_capacity(DataType::Unknown, 2);
+        buffer.push_null();
+        buffer.clear();
+        assert!(buffer.is_empty());
+        buffer.push_null();
+        buffer.push_f64(1.5);
+        assert_eq!(buffer.get_value_ref(0)?, ValueRef::Null);
+        assert_eq!(buffer.get_f64_at(1)?, Some(1.5));
+
+        let mut bytes = ColumnBuffer::with_type_and_capacity(DataType::Unknown, 2);
+        bytes.push_null();
+        bytes.push_bytes(b"ab");
+        assert_eq!(bytes.get_bytes_at(0)?, None);
+        assert_eq!(bytes.get_bytes_at(1)?, Some(&b"ab"[..]));
+
+        let mut text = ColumnBuffer::with_type_and_capacity(DataType::Str, 2);
+        text.push_null();
+        text.push_str("hello");
+        assert_eq!(text.get_str_at(0)?, None);
+        assert_eq!(text.get_str_at(1)?, Some("hello"));
+
+        let mut json = ColumnBuffer::with_type_and_capacity(DataType::Unknown, 2);
+        json.push_value_ref(ValueRef::Json("{}"));
+        json.push_null();
+        assert_eq!(json.get_value_ref(1)?, ValueRef::Null);
         Ok(())
     }
 

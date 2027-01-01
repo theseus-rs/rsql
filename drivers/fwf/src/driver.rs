@@ -55,7 +55,7 @@ impl TypedDriver for Driver {
         let data_frame =
             tokio::task::spawn_blocking(move || read_fwf(&file_name, &widths, headers))
                 .await
-                .map_err(|error| Error::io(error.to_string()))??;
+                .map_err(Error::io_from)??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_fwf(&file_name, &widths, headers)?;
 
@@ -120,7 +120,7 @@ fn read_fwf(file_name: &str, widths: &[u16], headers: Vec<String>) -> Result<Dat
         .map(|builder| Column::from(builder.finish().into_series()))
         .collect();
 
-    DataFrame::new_infer_height(columns).map_err(|error| Error::io(error.to_string()))
+    DataFrame::new_infer_height(columns).map_err(Error::io_from)
 }
 
 #[expect(
@@ -153,8 +153,7 @@ mod tests {
     async fn test_short_row_returns_error() -> Result<()> {
         let mut file = tempfile::NamedTempFile::new()?;
         file.write_all(b"abc\n")?;
-        let mut url = Url::from_file_path(file.path())
-            .map_err(|()| Error::io("failed to create file URL".to_string()))?;
+        let mut url = Url::from_file_path(file.path()).expect("temporary file URL");
         url.set_query(Some("widths=2,2"));
 
         let result = rsql_driver::Driver::connect(&Driver, url.as_str()).await;

@@ -56,7 +56,7 @@ impl TypedDriver for Driver {
             read_yaml_dataframe(&file_name, infer_schema_length, ignore_errors)
         })
         .await
-        .map_err(|error| Error::io(error.to_string()))??;
+        .map_err(Error::io_from)??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_yaml_dataframe(&file_name, infer_schema_length, ignore_errors)?;
 
@@ -84,8 +84,8 @@ fn read_yaml_dataframe(
     ignore_errors: bool,
 ) -> Result<DataFrame> {
     let file = File::open(file_name)?;
-    let yaml_value: Value = serde_saphyr::from_reader(BufReader::new(file))
-        .map_err(|error| Error::io(error.to_string()))?;
+    let yaml_value: Value =
+        serde_saphyr::from_reader(BufReader::new(file)).map_err(Error::io_from)?;
 
     // Fast path: directly build typed Polars columns for flat arrays of objects or single flat objects,
     // avoiding a full JSON string serialization + re-parse round-trip.
@@ -94,13 +94,12 @@ fn read_yaml_dataframe(
     }
 
     // Fallback for deeply nested YAML structures.
-    let json_bytes =
-        serde_json::to_vec(&yaml_value).map_err(|error| Error::io(error.to_string()))?;
+    let json_bytes = serde_json::to_vec(&yaml_value).map_err(Error::io_from)?;
     JsonReader::new(Cursor::new(json_bytes))
         .infer_schema_len(infer_schema_length)
         .with_ignore_errors(ignore_errors)
         .finish()
-        .map_err(|error| Error::io(error.to_string()))
+        .map_err(Error::io_from)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,13 +126,11 @@ impl JsonColType {
                         Self::Float => Self::Float,
                         Self::Bool | Self::String => Self::String,
                     })
-                } else if num.as_f64().is_some() {
+                } else {
                     Some(match self {
                         Self::Empty | Self::Int | Self::Float => Self::Float,
                         Self::Bool | Self::String => Self::String,
                     })
-                } else {
-                    Some(Self::String)
                 }
             }
             Value::String(_) => Some(Self::String),
@@ -155,10 +152,6 @@ fn flat_value_to_dataframe(value: &Value) -> Option<DataFrame> {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "integer YAML values in mixed int/float columns are promoted to f64"
-)]
 fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFrame> {
     if objects.is_empty() {
         return None;
@@ -179,12 +172,9 @@ fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFram
 
     let mut col_types = vec![JsonColType::Empty; col_names.len()];
     for obj in objects {
-        for (col_idx, &col_name) in col_names.iter().enumerate() {
+        for (&col_name, ty) in col_names.iter().zip(&mut col_types) {
             if let Some(val) = obj.get(col_name) {
-                let updated = col_types.get(col_idx)?.observe(val)?;
-                if let Some(slot) = col_types.get_mut(col_idx) {
-                    *slot = updated;
-                }
+                *ty = ty.observe(val)?;
             }
         }
     }
@@ -218,18 +208,7 @@ fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFram
             JsonColType::Float => {
                 let mut builder = PrimitiveChunkedBuilder::<Float64Type>::new(name, row_count);
                 for obj in objects {
-                    match obj.get(col_name) {
-                        Some(Value::Number(num)) => {
-                            if let Some(v) = num.as_f64() {
-                                builder.append_value(v);
-                            } else if let Some(v) = num.as_i64() {
-                                builder.append_value(v as f64);
-                            } else {
-                                builder.append_null();
-                            }
-                        }
-                        _ => builder.append_null(),
-                    }
+                    builder.append_option(obj.get(col_name).and_then(Value::as_f64));
                 }
                 builder.finish().into_series()
             }
@@ -242,7 +221,6 @@ fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFram
                         Some(Value::Bool(v)) => {
                             builder.append_value(if *v { "true" } else { "false" });
                         }
-                        Some(Value::Number(num)) => builder.append_value(num.to_string()),
                         Some(other) => builder.append_value(other.to_string()),
                     }
                 }

@@ -164,17 +164,14 @@ impl Row for SqlServerRow {
         let data = self
             .row
             .get_column_data(index)
-            .map_err(|error| Error::decode(error.to_string()))?;
+            .map_err(Error::decode_from)?;
         Ok(column_data_is_null(data))
     }
 
     #[inline]
     fn get_bool(&self, index: usize) -> Result<Option<bool>> {
         if self.kind_at(index)? == SqlServerColKind::Bool {
-            return self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()));
+            return self.row.try_get(index).map_err(Error::decode_from);
         }
         match self.get_ref(index)? {
             ValueRef::Null => Ok(None),
@@ -185,19 +182,16 @@ impl Row for SqlServerRow {
     #[inline]
     fn get_i32(&self, index: usize) -> Result<Option<i32>> {
         match self.kind_at(index)? {
-            SqlServerColKind::I32 => self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string())),
+            SqlServerColKind::I32 => self.row.try_get(index).map_err(Error::decode_from),
             SqlServerColKind::I16 => Ok(self
                 .row
                 .try_get::<i16, _>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map(i32::from)),
             SqlServerColKind::U8 => Ok(self
                 .row
                 .try_get::<u8, _>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map(i32::from)),
             _ => match self.get_ref(index)? {
                 ValueRef::Null => Ok(None),
@@ -209,24 +203,21 @@ impl Row for SqlServerRow {
     #[inline]
     fn get_i64(&self, index: usize) -> Result<Option<i64>> {
         match self.kind_at(index)? {
-            SqlServerColKind::I64 => self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string())),
+            SqlServerColKind::I64 => self.row.try_get(index).map_err(Error::decode_from),
             SqlServerColKind::I32 => Ok(self
                 .row
                 .try_get::<i32, _>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map(i64::from)),
             SqlServerColKind::I16 => Ok(self
                 .row
                 .try_get::<i16, _>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map(i64::from)),
             SqlServerColKind::U8 => Ok(self
                 .row
                 .try_get::<u8, _>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map(i64::from)),
             _ => match self.get_ref(index)? {
                 ValueRef::Null => Ok(None),
@@ -238,10 +229,7 @@ impl Row for SqlServerRow {
     #[inline]
     fn get_f32(&self, index: usize) -> Result<Option<f32>> {
         if self.kind_at(index)? == SqlServerColKind::F32 {
-            return self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()));
+            return self.row.try_get(index).map_err(Error::decode_from);
         }
         match self.get_ref(index)? {
             ValueRef::Null => Ok(None),
@@ -252,14 +240,11 @@ impl Row for SqlServerRow {
     #[inline]
     fn get_f64(&self, index: usize) -> Result<Option<f64>> {
         match self.kind_at(index)? {
-            SqlServerColKind::F64 => self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string())),
+            SqlServerColKind::F64 => self.row.try_get(index).map_err(Error::decode_from),
             SqlServerColKind::F32 => Ok(self
                 .row
                 .try_get::<f32, _>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map(f64::from)),
             _ => match self.get_ref(index)? {
                 ValueRef::Null => Ok(None),
@@ -271,10 +256,7 @@ impl Row for SqlServerRow {
     #[inline]
     fn get_str(&self, index: usize) -> Result<Option<&str>> {
         if self.kind_at(index)? == SqlServerColKind::Str {
-            return self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()));
+            return self.row.try_get(index).map_err(Error::decode_from);
         }
         match self.get_ref(index)? {
             ValueRef::Null => Ok(None),
@@ -285,10 +267,7 @@ impl Row for SqlServerRow {
     #[inline]
     fn get_bytes(&self, index: usize) -> Result<Option<&[u8]>> {
         if self.kind_at(index)? == SqlServerColKind::Bytes {
-            return self
-                .row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()));
+            return self.row.try_get(index).map_err(Error::decode_from);
         }
         match self.get_ref(index)? {
             ValueRef::Null => Ok(None),
@@ -343,20 +322,19 @@ impl QueryResult for SqlServerQueryResult<'_> {
         }
 
         loop {
-            match Pin::new(&mut this.stream).poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
+            match std::task::ready!(Pin::new(&mut this.stream).poll_next(cx)) {
+                None => {
                     this.current = None;
                     this.done = true;
                     return Poll::Ready(Ok(false));
                 }
-                Poll::Ready(Some(Err(error))) => {
+                Some(Err(error)) => {
                     this.current = None;
                     this.done = true;
-                    return Poll::Ready(Err(crate::driver::map_tiberius_error(&error)));
+                    return Poll::Ready(Err(crate::driver::map_tiberius_error(error)));
                 }
-                Poll::Ready(Some(Ok(QueryItem::Metadata(_)))) => {}
-                Poll::Ready(Some(Ok(QueryItem::Row(row)))) => {
+                Some(Ok(QueryItem::Metadata(_))) => {}
+                Some(Ok(QueryItem::Row(row))) => {
                     if row.result_index() != 0 {
                         continue;
                     }
@@ -406,45 +384,35 @@ fn decode_cell(row: &TiberiusRow, kind: SqlServerColKind, index: usize) -> Resul
             decode_typed::<rust_decimal::Decimal>(row, index, ValueRef::Decimal)
         }
         SqlServerColKind::Str => {
-            let value: Option<&str> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<&str> = row.try_get(index).map_err(Error::decode_from)?;
             Ok(value.map_or(ValueRef::Null, ValueRef::Str))
         }
         SqlServerColKind::Bytes => {
-            let value: Option<&[u8]> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<&[u8]> = row.try_get(index).map_err(Error::decode_from)?;
             Ok(value.map_or(ValueRef::Null, ValueRef::Bytes))
         }
         SqlServerColKind::Uuid => {
-            let value: Option<Uuid> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<Uuid> = row.try_get(index).map_err(Error::decode_from)?;
             Ok(value.map_or(ValueRef::Null, ValueRef::Uuid))
         }
         SqlServerColKind::Date => {
-            let value: Option<chrono::NaiveDate> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::NaiveDate> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), naive_date_to_value_ref)
         }
         SqlServerColKind::Time => {
-            let value: Option<chrono::NaiveTime> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::NaiveTime> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), naive_time_to_value_ref)
         }
         SqlServerColKind::DateTime => {
-            let value: Option<chrono::NaiveDateTime> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::NaiveDateTime> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), naive_datetime_to_value_ref)
         }
         SqlServerColKind::DateTimeOffset => {
-            let value: Option<chrono::DateTime<chrono::FixedOffset>> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::DateTime<chrono::FixedOffset>> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), |dt| {
                 naive_datetime_to_value_ref(dt.naive_utc())
             })
@@ -464,9 +432,7 @@ fn decode_typed<'a, T>(
 where
     T: tiberius::FromSql<'a>,
 {
-    let value: Option<T> = row
-        .try_get(index)
-        .map_err(|error| Error::decode(error.to_string()))?;
+    let value: Option<T> = row.try_get(index).map_err(Error::decode_from)?;
     Ok(value.map_or(ValueRef::Null, wrap))
 }
 
@@ -494,9 +460,7 @@ const fn column_data_is_null(data: &ColumnData<'_>) -> bool {
 }
 
 fn decode_column_data(row: &TiberiusRow, index: usize) -> Result<ValueRef<'_>> {
-    let data = row
-        .get_column_data(index)
-        .map_err(|error| Error::decode(error.to_string()))?;
+    let data = row.get_column_data(index).map_err(Error::decode_from)?;
     match data {
         ColumnData::U8(v) => Ok(v.map_or(ValueRef::Null, ValueRef::U8)),
         ColumnData::I16(v) => Ok(v.map_or(ValueRef::Null, ValueRef::I16)),
@@ -515,27 +479,23 @@ fn decode_column_data(row: &TiberiusRow, index: usize) -> Result<ValueRef<'_>> {
             decode_typed::<rust_decimal::Decimal>(row, index, ValueRef::Decimal)
         }
         ColumnData::Date(_) => {
-            let value: Option<chrono::NaiveDate> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::NaiveDate> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), naive_date_to_value_ref)
         }
         ColumnData::Time(_) => {
-            let value: Option<chrono::NaiveTime> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::NaiveTime> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), naive_time_to_value_ref)
         }
         ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
-            let value: Option<chrono::NaiveDateTime> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::NaiveDateTime> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), naive_datetime_to_value_ref)
         }
         ColumnData::DateTimeOffset(_) => {
-            let value: Option<chrono::DateTime<chrono::FixedOffset>> = row
-                .try_get(index)
-                .map_err(|error| Error::decode(error.to_string()))?;
+            let value: Option<chrono::DateTime<chrono::FixedOffset>> =
+                row.try_get(index).map_err(Error::decode_from)?;
             value.map_or(Ok(ValueRef::Null), |dt| {
                 naive_datetime_to_value_ref(dt.naive_utc())
             })
@@ -1055,30 +1015,22 @@ mod tests {
 
     #[test]
     fn test_naive_temporal_helpers() -> Result<()> {
-        if let Some(d) = chrono::NaiveDate::from_ymd_opt(2025, 2, 10) {
-            assert_eq!(
-                naive_date_to_value_ref(d)?,
-                ValueRef::Date(jiff::civil::date(2025, 2, 10))
-            );
-        }
-        if let Some(t) = chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500) {
-            assert_eq!(
-                naive_time_to_value_ref(t)?,
-                ValueRef::Time(jiff::civil::time(8, 15, 30, 500))
-            );
-        }
-        if let (Some(d), Some(t)) = (
-            chrono::NaiveDate::from_ymd_opt(2025, 2, 10),
-            chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500),
-        ) {
-            assert_eq!(
-                naive_datetime_to_value_ref(chrono::NaiveDateTime::new(d, t))?,
-                ValueRef::DateTime(jiff::civil::datetime(2025, 2, 10, 8, 15, 30, 500))
-            );
-        }
-        if let Some(d) = chrono::NaiveDate::from_ymd_opt(40_000, 1, 1) {
-            assert!(naive_date_to_value_ref(d).is_err());
-        }
+        let d = chrono::NaiveDate::from_ymd_opt(2025, 2, 10).unwrap();
+        let t = chrono::NaiveTime::from_hms_nano_opt(8, 15, 30, 500).unwrap();
+        assert_eq!(
+            naive_date_to_value_ref(d)?,
+            ValueRef::Date(jiff::civil::date(2025, 2, 10))
+        );
+        assert_eq!(
+            naive_time_to_value_ref(t)?,
+            ValueRef::Time(jiff::civil::time(8, 15, 30, 500))
+        );
+        assert_eq!(
+            naive_datetime_to_value_ref(chrono::NaiveDateTime::new(d, t))?,
+            ValueRef::DateTime(jiff::civil::datetime(2025, 2, 10, 8, 15, 30, 500))
+        );
+        let invalid = chrono::NaiveDate::from_ymd_opt(40_000, 1, 1).unwrap();
+        assert!(naive_date_to_value_ref(invalid).is_err());
         Ok(())
     }
 

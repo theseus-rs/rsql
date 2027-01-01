@@ -259,6 +259,9 @@ mod tests {
         assert_eq!(row.get::<i64>(0)?, 8);
         assert_eq!(row.get_ref(1)?.into_owned(), Value::Bytes(vec![0xbe, 0xef]));
         assert_eq!(row.get_ref(2)?, ValueRef::Null);
+        // A shorter cache must fail cleanly instead of indexing past the last slot.
+        row.extras.get_mut().expect("populated cache").clear();
+        assert!(row.get_ref(1).is_err());
         Ok(())
     }
 }

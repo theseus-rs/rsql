@@ -5,14 +5,18 @@ use ristretto_resolver::{
 use rsql_driver::{Error, Result};
 use std::path::{Path, PathBuf};
 
+fn maven_cache(cache_dir: Option<PathBuf>) -> Result<PathBuf> {
+    Ok(cache_dir
+        .ok_or_else(|| Error::io("Cannot locate the user cache directory"))?
+        .join("rsql")
+        .join("maven"))
+}
+
 pub(crate) async fn driver_classpath(dependencies: &[ArtifactCoordinate]) -> Result<Vec<PathBuf>> {
     if dependencies.is_empty() {
         return Ok(Vec::new());
     }
-    let cache = dirs::cache_dir()
-        .ok_or_else(|| Error::io("Cannot locate the user cache directory"))?
-        .join("rsql")
-        .join("maven");
+    let cache = maven_cache(dirs::cache_dir())?;
     let mut repository = RemoteRepository::central();
     // Reuse immutable release POMs and artifacts across sessions.
     repository.releases.update = UpdatePolicy::Never;
@@ -79,16 +83,17 @@ async fn resolve_classpath(
         .download(&resolution, &FileDestination::new(destination))
         .await
         .map_err(resolver_error)?;
-    for downloaded in report.artifacts {
-        // Repository fallback can select a different timestamped snapshot path.
-        if let Some((_, path)) = classpath
-            .iter_mut()
-            .find(|(node, _)| *node == downloaded.artifact.node)
-        {
-            *path = downloaded.output;
-        }
-    }
-    Ok(classpath.into_iter().map(|(_, path)| path).collect())
+    // Preserve classpath order. Repository fallback may select a different
+    // timestamped snapshot path, while cached artifacts have no download entry.
+    let mut downloaded: std::collections::HashMap<_, _> = report
+        .artifacts
+        .into_iter()
+        .map(|entry| (entry.artifact.node, entry.output))
+        .collect();
+    Ok(classpath
+        .into_iter()
+        .map(|(node, path)| downloaded.remove(&node).unwrap_or(path))
+        .collect())
 }
 
 async fn cached_artifact(path: &Path) -> Result<bool> {
@@ -268,5 +273,15 @@ mod tests {
         assert!(cached_artifact(invalid_path).await.is_err());
 
         Ok(())
+    }
+
+    #[test]
+    fn unavailable_user_cache_is_an_error() {
+        assert!(
+            maven_cache(None)
+                .unwrap_err()
+                .to_string()
+                .contains("user cache directory")
+        );
     }
 }

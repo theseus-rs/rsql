@@ -261,6 +261,10 @@ mod tests {
         write_nullable_str(&mut out, Some("raw_val"));
         write_nullable_str(&mut out, None);
         write_nullable_str(&mut out, None);
+        // Columns can outlive the table listing if DDL races metadata discovery.
+        for item in ["default", "gone", "id", "Int64", ""] {
+            write_nullable_str(&mut out, Some(item));
+        }
         // Column on View (populates both view and table)
         write_nullable_str(&mut out, Some("default"));
         write_nullable_str(&mut out, Some("active_users"));
@@ -326,10 +330,9 @@ mod tests {
                     tables_payload()
                 } else if req.contains("system.columns") {
                     columns_payload()
-                } else if req.contains("system.data_skipping_indices") {
-                    skipping_indices_payload()
                 } else {
-                    Vec::new()
+                    assert!(req.contains("system.data_skipping_indices"));
+                    skipping_indices_payload()
                 };
                 write_http_response(&mut socket, "200 OK", &body).await;
             }

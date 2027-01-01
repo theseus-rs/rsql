@@ -191,15 +191,21 @@ pub(crate) fn format_connect_error(error: &tokio_postgres::Error) -> Error {
     Error::connection(msg)
 }
 
-async fn connect_no_tls(conn_url: &str) -> Result<Client> {
-    let (client, connection) = tokio_postgres::connect(conn_url, NoTls)
-        .await
-        .map_err(|error| format_connect_error(&error))?;
+fn spawn_connection(
+    connection: impl Future<Output = std::result::Result<(), tokio_postgres::Error>> + Send + 'static,
+) {
     tokio::spawn(async move {
         if let Err(error) = connection.await {
             tracing::error!("connection error: {error}");
         }
     });
+}
+
+async fn connect_no_tls(conn_url: &str) -> Result<Client> {
+    let (client, connection) = tokio_postgres::connect(conn_url, NoTls)
+        .await
+        .map_err(|error| format_connect_error(&error))?;
+    spawn_connection(connection);
     Ok(client)
 }
 
@@ -328,27 +334,58 @@ mod tests {
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
-    async fn finish_pg_startup<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S) {
-        let mut len_buf = [0u8; 4];
-        if stream.read_exact(&mut len_buf).await.is_err() {
-            return;
+    async fn finish_pg_startup<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+        stream: &mut S,
+        header: Option<[u8; 8]>,
+    ) -> std::io::Result<()> {
+        let (len, consumed) = if let Some([a, b, c, d, ..]) = header {
+            (decode_be_u32([a, b, c, d]), 8)
+        } else {
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await?;
+            (decode_be_u32(len_buf), 4)
+        };
+        if !(consumed..=65_536).contains(&len) {
+            return Err(std::io::Error::other("invalid startup packet length"));
         }
-        let len = decode_be_u32(len_buf);
-        if !(4..=65_536).contains(&len) {
-            return;
-        }
-        let mut body = vec![0u8; len - 4];
-        if stream.read_exact(&mut body).await.is_err() {
-            return;
-        }
+        let mut body = vec![0u8; len - consumed];
+        stream.read_exact(&mut body).await?;
         let auth_ok_and_ready: [u8; 15] = [
             b'R', 0, 0, 0, 8, 0, 0, 0, 0, // AuthenticationOk
             b'Z', 0, 0, 0, 5, b'I', // ReadyForQuery (idle)
         ];
-        drop(stream.write_all(&auth_ok_and_ready).await);
-        drop(stream.flush().await);
+        stream.write_all(&auth_ok_and_ready).await?;
+        stream.flush().await?;
         let mut discard = [0u8; 16];
         drop(stream.read(&mut discard).await);
+        Ok(())
+    }
+
+    async fn serve_startup(
+        mut tcp: tokio::net::TcpStream,
+        acceptor: Option<TlsAcceptor>,
+    ) -> std::io::Result<()> {
+        let mut header = [0u8; 8];
+        tcp.read_exact(&mut header).await?;
+        if header != SSL_REQUEST {
+            return finish_pg_startup(&mut tcp, Some(header)).await;
+        }
+        if let Some(tls_acceptor) = acceptor {
+            tcp.write_all(b"S").await?;
+            let mut stream = tls_acceptor.accept(tcp).await?;
+            finish_pg_startup(&mut stream, None).await
+        } else {
+            tcp.write_all(b"N").await?;
+            finish_pg_startup(&mut tcp, None).await
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_startup_and_invalid_connection_are_rejected() {
+        let (mut client, mut server) = tokio::io::duplex(8);
+        client.write_all(&[0, 0, 0, 3]).await.unwrap();
+        assert!(finish_pg_startup(&mut server, None).await.is_err());
+        assert!(connect_no_tls("invalid connection string").await.is_err());
     }
 
     async fn spawn_mock_pg_server(
@@ -359,44 +396,9 @@ mod tests {
         let port = listener.local_addr()?.port();
         let handle = tokio::spawn(async move {
             for _ in 0..connections {
-                let Ok((mut tcp, _)) = listener.accept().await else {
-                    break;
-                };
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    let mut header = [0u8; 8];
-                    if tcp.read_exact(&mut header).await.is_err() {
-                        return;
-                    }
-                    if header == SSL_REQUEST {
-                        if let Some(tls_acceptor) = acceptor {
-                            if tcp.write_all(b"S").await.is_err() {
-                                return;
-                            }
-                            if let Ok(mut tls_stream) = tls_acceptor.accept(tcp).await {
-                                finish_pg_startup(&mut tls_stream).await;
-                            }
-                        } else {
-                            if tcp.write_all(b"N").await.is_err() {
-                                return;
-                            }
-                            finish_pg_startup(&mut tcp).await;
-                        }
-                    } else {
-                        let len = decode_be_u32([header[0], header[1], header[2], header[3]]);
-                        if (8..=65_536).contains(&len) {
-                            let mut rest = vec![0u8; len - 8];
-                            if tcp.read_exact(&mut rest).await.is_ok() {
-                                let auth_ok_and_ready: [u8; 15] =
-                                    [b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
-                                drop(tcp.write_all(&auth_ok_and_ready).await);
-                                drop(tcp.flush().await);
-                                let mut discard = [0u8; 16];
-                                drop(tcp.read(&mut discard).await);
-                            }
-                        }
-                    }
-                });
+                let (tcp, _) = listener.accept().await.expect("accept test connection");
+                // Clients rejecting TLS can disconnect before startup completes.
+                drop(tokio::spawn(serve_startup(tcp, acceptor.clone())));
             }
         });
         Ok((port, handle))

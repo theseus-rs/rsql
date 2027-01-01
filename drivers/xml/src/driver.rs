@@ -59,7 +59,7 @@ impl TypedDriver for Driver {
             read_xml_dataframe(&file_name, infer_schema_length, ignore_errors)
         })
         .await
-        .map_err(|error| Error::io(error.to_string()))??;
+        .map_err(Error::io_from)??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_xml_dataframe(&file_name, infer_schema_length, ignore_errors)?;
 
@@ -89,12 +89,12 @@ fn read_xml_dataframe(
         return Ok(df);
     }
 
-    let json_bytes = serde_json::to_vec(&value).map_err(|error| Error::io(error.to_string()))?;
+    let json_bytes = serde_json::to_vec(&value).map_err(Error::io_from)?;
     JsonReader::new(Cursor::new(json_bytes))
         .infer_schema_len(infer_schema_length)
         .with_ignore_errors(ignore_errors)
         .finish()
-        .map_err(|error| Error::io(error.to_string()))
+        .map_err(Error::io_from)
 }
 
 /// Convert XML to JSON so that it can be read by Polars
@@ -225,13 +225,11 @@ impl JsonColType {
                         Self::Float => Self::Float,
                         Self::Bool | Self::String => Self::String,
                     })
-                } else if num.as_f64().is_some() {
+                } else {
                     Some(match self {
                         Self::Empty | Self::Int | Self::Float => Self::Float,
                         Self::Bool | Self::String => Self::String,
                     })
-                } else {
-                    Some(Self::String)
                 }
             }
             Value::String(_) => Some(Self::String),
@@ -270,10 +268,8 @@ fn value_to_single_row_series(name: PlSmallStr, value: &Value) -> Option<Series>
         Value::Number(num) => {
             if let Some(v) = num.as_i64() {
                 Some(Series::new(name, &[v]))
-            } else if let Some(v) = num.as_f64() {
-                Some(Series::new(name, &[v]))
             } else {
-                Some(Series::new(name, &[num.to_string()]))
+                Some(Series::new(name, &[num.as_f64()?]))
             }
         }
         Value::String(s) => Some(Series::new(name, &[s.as_str()])),
@@ -315,10 +311,6 @@ fn value_to_single_row_series(name: PlSmallStr, value: &Value) -> Option<Series>
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "integer JSON values in mixed int/float columns are promoted to f64"
-)]
 fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFrame> {
     if objects.is_empty() {
         return None;
@@ -339,12 +331,9 @@ fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFram
 
     let mut col_types = vec![JsonColType::Empty; col_names.len()];
     for obj in objects {
-        for (col_idx, &col_name) in col_names.iter().enumerate() {
+        for (&col_name, ty) in col_names.iter().zip(&mut col_types) {
             if let Some(val) = obj.get(col_name) {
-                let updated = col_types.get(col_idx)?.observe(val)?;
-                if let Some(slot) = col_types.get_mut(col_idx) {
-                    *slot = updated;
-                }
+                *ty = ty.observe(val)?;
             }
         }
     }
@@ -378,18 +367,7 @@ fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFram
             JsonColType::Float => {
                 let mut builder = PrimitiveChunkedBuilder::<Float64Type>::new(name, row_count);
                 for obj in objects {
-                    match obj.get(col_name) {
-                        Some(Value::Number(num)) => {
-                            if let Some(v) = num.as_f64() {
-                                builder.append_value(v);
-                            } else if let Some(v) = num.as_i64() {
-                                builder.append_value(v as f64);
-                            } else {
-                                builder.append_null();
-                            }
-                        }
-                        _ => builder.append_null(),
-                    }
+                    builder.append_option(obj.get(col_name).and_then(Value::as_f64));
                 }
                 builder.finish().into_series()
             }
@@ -402,7 +380,6 @@ fn json_objects_to_dataframe(objects: &[&Map<String, Value>]) -> Option<DataFram
                         Some(Value::Bool(v)) => {
                             builder.append_value(if *v { "true" } else { "false" });
                         }
-                        Some(Value::Number(num)) => builder.append_value(num.to_string()),
                         Some(other) => builder.append_value(other.to_string()),
                     }
                 }
@@ -541,6 +518,16 @@ mod tests {
         assert_eq!(items.len(), 3);
 
         // Malformed XML and malformed attributes
+        assert_eq!(
+            xml_to_json("prefix<r>ok</r>").expect("text outside the root"),
+            json!({"r":"ok"})
+        );
+        let mut reader = Reader::from_str("</unmatched><r>1</r>");
+        reader.config_mut().allow_unmatched_ends = true;
+        assert_eq!(
+            xml_reader_to_json(reader).expect("unmatched end"),
+            json!({"r":1})
+        );
         assert!(xml_to_json("<root><a></root>").is_err());
         assert!(xml_to_json("<root a=\"1\" a=\"2\"></root>").is_err());
     }

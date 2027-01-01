@@ -64,6 +64,7 @@ dark-light = "3.0.0"
 dirs = "7.0.0"
 dotenvy = "0.15.7"
 duckdb = "1.20001.0"
+env_logger = { version = "0.11.13", default-features = false }
 expectrl = "0.9.0"
 file_type = "0.9.1"
 flate2 = "1.2.0"
@@ -81,6 +82,7 @@ jiff = "1.2.0"
 jiff-icu = "1.0.1"
 jwt-simple = { version = "0.15.6", default-features = false }
 keyring = "4.2.0"
+keyring-core = "1.1.1"
 liblzma = { version = "0.4.9", features = ["static"] }
 lz4 = "1.28.1"
 native-tls = "0.2.18"
@@ -221,6 +223,10 @@ tests_outside_test_module = "allow" # Integration test files in `tests/` define 
 unseparated_literal_suffix = "allow" # Unseparated literal suffixes (e.g. `0u32`, `42i64`) are preferred; conflicts with `clippy::separated_literal_suffix`
 unused_trait_names = "allow" # Importing traits by name (rather than `as _`) is standard idiomatic Rust
 wildcard_enum_match_arm = "allow" # Wildcard arms `_ => ...` are necessary when matching external `#[non_exhaustive]` or large AST/value enums
+
+# JDBC integration tests execute Java bytecode in the embedded interpreter.
+[profile.test.package.ristretto_vm]
+opt-level = 1
 
 [profile.release]
 codegen-units = 1

@@ -317,7 +317,7 @@ fn skip_dollar_quoted(
     Some(false)
 }
 
-fn read_ident<'a>(sql: &'a str, bytes: &[u8], i: &mut usize) -> Option<&'a str> {
+fn read_ident<'a>(sql: &'a str, bytes: &[u8], i: &mut usize) -> &'a str {
     let start = *i;
     while let Some(&b) = bytes.get(*i) {
         if b.is_ascii_alphanumeric() || b == b'_' {
@@ -326,7 +326,7 @@ fn read_ident<'a>(sql: &'a str, bytes: &[u8], i: &mut usize) -> Option<&'a str> 
             break;
         }
     }
-    sql.get(start..*i)
+    sql.get(start..*i).unwrap_or_default()
 }
 
 const fn is_safe_leading_keyword(keyword: &str) -> bool {
@@ -448,9 +448,7 @@ pub fn may_invalidate_schema(sql: &str) -> bool {
         return true;
     }
 
-    let Some(keyword) = read_ident(sql, bytes, &mut i) else {
-        return true;
-    };
+    let keyword = read_ident(sql, bytes, &mut i);
     if keyword.is_empty() || !is_safe_leading_keyword(keyword) {
         return true;
     }
@@ -524,9 +522,7 @@ pub fn may_invalidate_schema(sql: &str) -> bool {
                 }
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
-                let Some(ident) = read_ident(sql, bytes, &mut i) else {
-                    return true;
-                };
+                let ident = read_ident(sql, bytes, &mut i);
                 if tracker.on_ident(ident, on_hash_line) {
                     return true;
                 }
@@ -669,11 +665,13 @@ mod tests {
 
         assert!(s2.id() > s1.id());
         assert_eq!(s1.sql(), "SELECT ? FROM t");
+        assert_eq!(s1.effective_sql_arc().as_ref(), s1.sql());
         assert_eq!(s1.effective_sql(), "SELECT ? FROM t");
         assert_eq!(s1.schema().len(), 1);
 
         assert_eq!(s2.sql(), "SELECT ? FROM t");
         assert_eq!(s2.effective_sql(), "SELECT $1 FROM t");
+        assert_eq!(s2.effective_sql_arc().as_ref(), s2.effective_sql());
         assert_eq!(s2.schema().len(), 1);
 
         let cloned = s2.clone();
@@ -718,6 +716,12 @@ mod tests {
         cache.insert("x".to_string(), 9);
         assert_eq!(cache.remove("x"), Some(9));
         assert_eq!(cache.remove("x"), None);
+    }
+
+    #[test]
+    fn test_literal_backslashes_do_not_invalidate_schema() {
+        assert!(!may_invalidate_schema(r"SELECT 'a\nb'"));
+        assert!(!may_invalidate_schema(r#"SELECT "a\b" FROM t"#));
     }
 
     #[test]

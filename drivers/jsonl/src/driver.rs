@@ -51,7 +51,7 @@ impl TypedDriver for Driver {
             .with_ignore_errors(ignore_errors)
             .low_memory(true)
             .finish()
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();
@@ -103,17 +103,19 @@ mod test {
             query_result
                 .next()
                 .await?
-                .map(rsql_driver::Row::to_owned_values)
-                .transpose()?,
-            Some(vec![Value::I64(1), Value::String("John Doe".to_string())])
+                .expect("expected row")
+                .to_owned_values()
+                .expect("valid row"),
+            vec![Value::I64(1), Value::String("John Doe".to_string())]
         );
         assert_eq!(
             query_result
                 .next()
                 .await?
-                .map(rsql_driver::Row::to_owned_values)
-                .transpose()?,
-            Some(vec![Value::I64(2), Value::String("Jane Smith".to_string())])
+                .expect("expected row")
+                .to_owned_values()
+                .expect("valid row"),
+            vec![Value::I64(2), Value::String("Jane Smith".to_string())]
         );
         assert!(query_result.next().await?.is_none());
         drop(query_result);

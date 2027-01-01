@@ -254,25 +254,20 @@ impl ReplCompleter {
             })
             .collect();
         let table_aliases: Vec<_> = tokens_no_location
-            .windows(3)
-            .filter_map(|window| {
-                let [first, second, third] = window else {
-                    return None;
-                };
-                match (*first, *second, *third) {
-                    (Token::Word(table), Token::Word(as_keyword), Token::Word(alias))
-                        if as_keyword.keyword == Keyword::AS =>
-                    {
-                        Some((table.value.as_str(), alias.value.as_str()))
-                    }
-                    (Token::Word(table), Token::Word(alias), _)
-                        if alias.keyword == Keyword::NoKeyword
-                            && table.keyword == Keyword::NoKeyword =>
-                    {
-                        Some((table.value.as_str(), alias.value.as_str()))
-                    }
-                    _ => None,
+            .array_windows::<3>()
+            .filter_map(|[first, second, third]| match (*first, *second, *third) {
+                (Token::Word(table), Token::Word(as_keyword), Token::Word(alias))
+                    if as_keyword.keyword == Keyword::AS =>
+                {
+                    Some((table.value.as_str(), alias.value.as_str()))
                 }
+                (Token::Word(table), Token::Word(alias), _)
+                    if alias.keyword == Keyword::NoKeyword
+                        && table.keyword == Keyword::NoKeyword =>
+                {
+                    Some((table.value.as_str(), alias.value.as_str()))
+                }
+                _ => None,
             })
             .collect();
 
@@ -856,12 +851,8 @@ mod test {
         keywords_found
             .iter()
             .zip(expected.iter())
-            .for_each(|(found, expectation)| match found.token {
-                Token::Word(Word {
-                    keyword: found_keyword,
-                    ..
-                }) => assert_eq!(found_keyword, *expectation),
-                _ => panic!("response from find_previous_keyword was not a keyword"),
+            .for_each(|(found, expectation)| {
+                assert!(matches!(found.token, Token::Word(Word { keyword, .. }) if keyword == *expectation));
             });
     }
 
@@ -901,6 +892,33 @@ mod test {
         let _ = completer
             .complete("SELECT unknown FROM users JOIN orders", 14, &ctx)
             .unwrap();
+    }
+
+    #[test]
+    fn test_suggestions_at_start_and_after_join_alias() {
+        let tokens = Tokenizer::new(&GenericDialect, "  sel")
+            .tokenize_with_location()
+            .expect("partial keyword");
+        let cursor = tokens.last().expect("keyword");
+        assert!(matches!(
+            ReplCompleter::suggest_type(&[], cursor, &[]),
+            Suggestion::Keyword(text) if text.is_empty()
+        ));
+        assert!(matches!(
+            ReplCompleter::suggest_type(&tokens, cursor, &[]),
+            Suggestion::Keyword(text) if text == "sel"
+        ));
+
+        let users = Table::new("users");
+        let orders = Table::new("orders");
+        let tables = [(&users, Some("u".into())), (&orders, Some("o".into()))];
+        let tokens = Tokenizer::new(&GenericDialect, "SELECT u ")
+            .tokenize_with_location()
+            .expect("aliased query");
+        assert!(matches!(
+            ReplCompleter::suggest_type(&tokens, tokens.last().expect("cursor"), &tables),
+            Suggestion::TableColumn(table) if table == "users"
+        ));
     }
 
     #[test]

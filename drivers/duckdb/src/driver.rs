@@ -44,6 +44,25 @@ enum QueryInit {
     },
 }
 
+impl QueryInit {
+    fn into_result(self) -> DuckDbQueryResult<'static> {
+        match self {
+            Self::Single(chunk) => DuckDbQueryResult::single(chunk),
+            Self::Stream {
+                schema,
+                initial,
+                rx,
+            } => DuckDbQueryResult::streaming(schema, initial, rx),
+            Self::ArrowSingle { schema, batch } => DuckDbQueryResult::arrow_single(schema, batch),
+            Self::ArrowStream {
+                schema,
+                initial,
+                rx,
+            } => DuckDbQueryResult::arrow_stream(schema, initial, rx),
+        }
+    }
+}
+
 enum WorkerCommand {
     Execute {
         sql: String,
@@ -131,8 +150,17 @@ impl Connection {
         let worker = std::thread::Builder::new()
             .name("rsql-duckdb".to_string())
             .spawn(move || run_worker(file_path, &init_tx, &cmd_rx))
-            .map_err(|error| Error::connection(error.to_string()))?;
+            .map_err(Error::connection_from)?;
 
+        Self::finish_startup(url, cmd_tx, worker, &init_rx)
+    }
+
+    fn finish_startup(
+        url: &str,
+        cmd_tx: std_mpsc::Sender<WorkerCommand>,
+        worker: JoinHandle<()>,
+        init_rx: &std_mpsc::Receiver<Result<()>>,
+    ) -> Result<Self> {
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 url: url.to_string(),
@@ -206,22 +234,7 @@ impl TypedConnection for Connection {
         let init = reply_rx
             .await
             .map_err(|_err| Error::connection("DuckDB worker dropped query response"))??;
-        Ok(match init {
-            QueryInit::Single(chunk) => DuckDbQueryResult::single(chunk),
-            QueryInit::Stream {
-                schema,
-                initial,
-                rx,
-            } => DuckDbQueryResult::streaming(schema, initial, rx),
-            QueryInit::ArrowSingle { schema, batch } => {
-                DuckDbQueryResult::arrow_single(schema, batch)
-            }
-            QueryInit::ArrowStream {
-                schema,
-                initial,
-                rx,
-            } => DuckDbQueryResult::arrow_stream(schema, initial, rx),
-        })
+        Ok(init.into_result())
     }
 
     async fn prepare<'c, 'p>(&'c mut self, sql: &'p str) -> Result<Statement>
@@ -295,22 +308,23 @@ impl TypedConnection for Connection {
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(tx) = self.cmd_tx.take() {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(WorkerCommand::Close { reply: reply_tx }).is_ok() {
-                let res = reply_rx
-                    .await
-                    .map_err(|_err| Error::connection("DuckDB worker dropped close response"))?;
-                if let Some(handle) = self.worker.take() {
-                    drop(handle.join());
+        let result = async {
+            if let Some(tx) = self.cmd_tx.take() {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx.send(WorkerCommand::Close { reply: reply_tx }).is_ok() {
+                    let res = reply_rx.await.map_err(|_err| {
+                        Error::connection("DuckDB worker dropped close response")
+                    })?;
+                    return res;
                 }
-                return res;
             }
+            Ok(())
         }
+        .await;
         if let Some(handle) = self.worker.take() {
             drop(handle.join());
         }
-        Ok(())
+        result
     }
 
     async fn is_healthy(&mut self) -> bool {
@@ -434,82 +448,94 @@ fn handle_query(
 
     // Fast path: true C++ streaming via DuckDB `stream_arrow` (never materializes the full result
     // set in DuckDB RAM, yields zero-copy 2048-row Arrow batches, and cancels immediately on drop).
-    if let Ok(mut stream) = stmt.stream_arrow(duckdb::params_from_iter(params.iter())) {
-        let arrow_schema = stream.get_schema();
-        if is_arrow_schema_supported(&arrow_schema) {
-            let schema = build_arrow_result_schema(&arrow_schema);
-            let first = match stream.next() {
-                None => {
-                    drop(reply.send(Ok(QueryInit::ArrowSingle {
-                        schema,
-                        batch: None,
-                    })));
-                    return;
-                }
-                Some(Err(err)) => {
-                    drop(reply.send(Err(map_duckdb_error(err))));
-                    return;
-                }
-                Some(Ok(rb)) => match DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &rb)
-                {
-                    Ok(batch) => batch,
-                    Err(err) => {
-                        drop(reply.send(Err(err)));
-                        return;
-                    }
-                },
-            };
-
-            let second = match stream.next() {
-                None => {
-                    drop(reply.send(Ok(QueryInit::ArrowSingle {
-                        schema,
-                        batch: Some(first),
-                    })));
-                    return;
-                }
-                Some(Err(err)) => {
-                    drop(reply.send(Err(map_duckdb_error(err))));
-                    return;
-                }
-                Some(Ok(rb)) => match DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &rb)
-                {
-                    Ok(batch) => batch,
-                    Err(err) => {
-                        drop(reply.send(Err(err)));
-                        return;
-                    }
-                },
-            };
-
-            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
-            if reply
-                .send(Ok(QueryInit::ArrowStream {
-                    schema: Arc::clone(&schema),
-                    initial: first,
-                    rx,
-                }))
-                .is_err()
-            {
-                return;
-            }
-            if tx.blocking_send(Ok(second)).is_err() {
-                return;
-            }
-            for next in stream {
-                let item = match next {
-                    Ok(rb) => DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &rb),
-                    Err(err) => Err(map_duckdb_error(err)),
-                };
-                if tx.blocking_send(item).is_err() {
-                    return;
-                }
-            }
-            return;
-        }
+    if let Ok(stream) = stmt.stream_arrow(duckdb::params_from_iter(params.iter()))
+        && is_arrow_schema_supported(&stream.get_schema())
+    {
+        let schema = build_arrow_result_schema(&stream.get_schema());
+        let batches = stream.map(|result| {
+            let batch = result.map_err(map_duckdb_error)?;
+            DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &batch)
+        });
+        return send_arrow_batches(Arc::clone(&schema), batches, reply);
     }
 
     handle_query_rows_fallback(&mut stmt, params, scratch, reply);
+}
+
+// Peek at most two batches. Empty and single-batch queries need no channel,
+// and either peek can fail before the caller receives a result.
+fn send_arrow_batches(
+    schema: Arc<ResultSchema>,
+    mut batches: impl Iterator<Item = Result<DuckDbArrowBatch>>,
+    reply: oneshot::Sender<Result<QueryInit>>,
+) {
+    let first = match batches.next() {
+        Some(Ok(batch)) => batch,
+        Some(Err(error)) => return drop(reply.send(Err(error))),
+        None => {
+            return drop(reply.send(Ok(QueryInit::ArrowSingle {
+                schema,
+                batch: None,
+            })));
+        }
+    };
+    let second = match batches.next() {
+        Some(Ok(batch)) => batch,
+        Some(Err(error)) => return drop(reply.send(Err(error))),
+        None => {
+            return drop(reply.send(Ok(QueryInit::ArrowSingle {
+                schema,
+                batch: Some(first),
+            })));
+        }
+    };
+
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
+    if reply
+        .send(Ok(QueryInit::ArrowStream {
+            schema,
+            initial: first,
+            rx,
+        }))
+        .is_err()
+    {
+        return;
+    }
+    for item in std::iter::once(Ok(second)).chain(batches) {
+        if tx.blocking_send(item).is_err() {
+            return;
+        }
+    }
+}
+
+fn open_rows<'s>(
+    stmt: &'s mut duckdb::Statement<'_>,
+    params: &ParamVec,
+) -> Result<(duckdb::Rows<'s>, Arc<ResultSchema>)> {
+    let rows = stmt
+        .query(duckdb::params_from_iter(params.iter()))
+        .map_err(map_duckdb_error)?;
+    let schema = row_schema(rows.as_ref())?;
+    Ok((rows, schema))
+}
+
+fn row_schema(stmt: Option<&duckdb::Statement<'_>>) -> Result<Arc<ResultSchema>> {
+    let stmt = stmt.ok_or_else(|| Error::io("DuckDB query did not return row metadata"))?;
+    Ok(ResultSchema::from_names(stmt.column_names()))
+}
+
+/// Appends one row and returns false when the result is exhausted.
+fn append_next(
+    rows: &mut duckdb::Rows<'_>,
+    schema: &Arc<ResultSchema>,
+    chunk: &mut ColumnChunk,
+    scratch: &mut String,
+) -> Result<bool> {
+    let Some(row) = rows.next().map_err(map_duckdb_error)? else {
+        return Ok(false);
+    };
+    push_duckdb_row(row, schema, chunk, scratch)?;
+    Ok(true)
 }
 
 fn handle_query_rows_fallback(
@@ -518,54 +544,31 @@ fn handle_query_rows_fallback(
     scratch: &mut String,
     reply: oneshot::Sender<Result<QueryInit>>,
 ) {
-    let mut rows = match stmt.query(duckdb::params_from_iter(params.iter())) {
-        Ok(rows) => rows,
-        Err(err) => {
-            drop(reply.send(Err(map_duckdb_error(err))));
+    let (mut rows, schema) = match open_rows(stmt, params) {
+        Ok(opened) => opened,
+        Err(error) => {
+            drop(reply.send(Err(error)));
             return;
         }
     };
-    let Some(columns) = rows.as_ref().map(duckdb::Statement::column_names) else {
-        drop(reply.send(Err(Error::io("DuckDB query did not return row metadata"))));
-        return;
-    };
-    let schema = ResultSchema::from_names(columns);
-
     let mut first_chunk = ColumnChunk::with_capacity(Arc::clone(&schema), FIRST_CHUNK_INITIAL_CAP);
-    let mut overflow_chunk: Option<ColumnChunk> = None;
-
-    loop {
-        match rows.next() {
-            Ok(Some(row)) => {
-                if first_chunk.row_count() < FIRST_CHUNK_ROWS {
-                    if let Err(err) = push_duckdb_row(row, &schema, &mut first_chunk, scratch) {
-                        drop(reply.send(Err(err)));
-                        return;
-                    }
-                } else {
-                    let mut next_chunk =
-                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
-                    if let Err(err) = push_duckdb_row(row, &schema, &mut next_chunk, scratch) {
-                        drop(reply.send(Err(err)));
-                        return;
-                    }
-                    overflow_chunk = Some(next_chunk);
-                    break;
-                }
+    let mut chunk = loop {
+        if first_chunk.row_count() == FIRST_CHUNK_ROWS {
+            let mut overflow = ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
+            match append_next(&mut rows, &schema, &mut overflow, scratch) {
+                Ok(true) => break overflow,
+                Ok(false) => drop(reply.send(Ok(QueryInit::Single(first_chunk)))),
+                Err(error) => drop(reply.send(Err(error))),
             }
-            Ok(None) => break,
-            Err(err) => {
-                drop(reply.send(Err(map_duckdb_error(err))));
-                return;
-            }
+            return;
         }
-    }
-
-    let Some(mut chunk) = overflow_chunk else {
-        drop(reply.send(Ok(QueryInit::Single(first_chunk))));
+        match append_next(&mut rows, &schema, &mut first_chunk, scratch) {
+            Ok(true) => continue,
+            Ok(false) => drop(reply.send(Ok(QueryInit::Single(first_chunk)))),
+            Err(error) => drop(reply.send(Err(error))),
+        }
         return;
     };
-
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_BOUND);
     if reply
         .send(Ok(QueryInit::Stream {
@@ -579,30 +582,22 @@ fn handle_query_rows_fallback(
     }
 
     loop {
-        match rows.next() {
-            Ok(Some(row)) => {
-                if let Err(err) = push_duckdb_row(row, &schema, &mut chunk, scratch) {
-                    drop(tx.blocking_send(Err(err)));
+        match append_next(&mut rows, &schema, &mut chunk, scratch) {
+            Ok(true) if chunk.row_count() < STREAM_CHUNK_ROWS => {}
+            Ok(true) => {
+                if tx.blocking_send(Ok(chunk)).is_err() {
                     return;
                 }
-                if chunk.row_count() >= STREAM_CHUNK_ROWS {
-                    let full = std::mem::replace(
-                        &mut chunk,
-                        ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS),
-                    );
-                    if tx.blocking_send(Ok(full)).is_err() {
-                        return;
-                    }
-                }
+                chunk = ColumnChunk::with_capacity(Arc::clone(&schema), STREAM_CHUNK_ROWS);
             }
-            Ok(None) => {
+            Ok(false) => {
                 if chunk.row_count() > 0 {
                     drop(tx.blocking_send(Ok(chunk)));
                 }
                 return;
             }
             Err(err) => {
-                drop(tx.blocking_send(Err(map_duckdb_error(err))));
+                drop(tx.blocking_send(Err(err)));
                 return;
             }
         }
@@ -649,8 +644,8 @@ fn to_duckdb_params(params: &[ValueRef<'_>]) -> ParamVec {
 #[cfg(test)]
 mod test {
     use super::{
-        DuckDbQueryResult, FileType, ParamVec, QueryInit, ValueRef, handle_query_rows_fallback,
-        map_duckdb_error, oneshot, to_duckdb_params,
+        FileType, ParamVec, QueryInit, ValueRef, handle_query_rows_fallback, map_duckdb_error,
+        oneshot, to_duckdb_params,
     };
     use crate::Driver;
     use indoc::indoc;
@@ -662,6 +657,43 @@ mod test {
     use rsql_driver_test_utils::dataset_url;
 
     const DATABASE_URL: &str = "duckdb://";
+
+    #[tokio::test]
+    async fn test_worker_disconnect_and_dropped_responses() {
+        // Simulate a worker that accepts requests but loses the response channel.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut conn = super::Connection {
+            url: DATABASE_URL.to_owned(),
+            cmd_tx: Some(tx),
+            worker: Some(std::thread::spawn(move || {
+                for command in rx {
+                    drop(command);
+                }
+            })),
+            dirty: true,
+        };
+        assert!(!conn.is_healthy().await);
+        let err = conn
+            .execute_refs("SELECT 1", &[])
+            .await
+            .expect_err("no reply");
+        assert!(matches!(err.kind(), ErrorKind::Connection(_)));
+        assert!(conn.query_refs("SELECT 1", &[]).await.is_err());
+        assert!(conn.execute_batch("SELECT 1").await.is_err());
+        assert!(conn.reset().await.is_err());
+        assert!(conn.is_dirty());
+        assert!(conn.close().await.is_err());
+        // Retrying close must still join the worker.
+        conn.close().await.expect("idempotent close");
+        assert!(conn.worker.is_none());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        conn.cmd_tx = Some(tx);
+        assert!(!conn.is_healthy().await);
+        assert!(conn.reset().await.is_err());
+        conn.close().await.expect("disconnected worker");
+    }
 
     #[tokio::test]
     async fn test_driver_connect() -> Result<()> {
@@ -999,24 +1031,29 @@ mod test {
         Ok(())
     }
 
+    async fn count_batches(
+        connection: &mut super::Connection,
+        sql: &str,
+    ) -> Result<(usize, usize)> {
+        let mut result = connection.query(sql, ()).await?;
+        let mut batches = 0;
+        let mut rows = 0;
+        while let Some(batch) = result.next_batch().await? {
+            batches += 1;
+            rows += batch.num_rows();
+        }
+        Ok((batches, rows))
+    }
+
     #[tokio::test]
     async fn test_arrow_batch_streaming_and_all_param_types() -> Result<()> {
         let driver = Driver;
         let mut connection = rsql_driver::TypedDriver::connect(&driver, DATABASE_URL).await?;
 
-        // Multi-batch ArrowStream via next_batch()
-        let mut res = connection
-            .query("SELECT range AS id FROM range(0, 5000)", ())
-            .await?;
-        let mut batches = 0usize;
-        let mut rows = 0usize;
-        while let Some(batch) = res.next_batch().await? {
-            batches += 1;
-            rows += batch.num_rows();
-        }
+        let (batches, rows) =
+            count_batches(&mut connection, "SELECT range AS id FROM range(0, 5000)").await?;
         assert!(batches >= 2);
         assert_eq!(rows, 5000);
-        drop(res);
 
         // Early drop during ArrowStream
         let mut early = connection
@@ -1037,27 +1074,10 @@ mod test {
                 .await
                 .is_err()
         );
-        if let Ok(mut late_err_res) = connection
-            .query(
-                "SELECT CAST(CASE WHEN range = 50000 THEN 'x' ELSE CAST(range AS VARCHAR) END AS INTEGER) \
-                 FROM range(0, 60000)",
-                (),
-            )
-            .await
-        {
-            let mut saw_late_err = false;
-            loop {
-                match late_err_res.next_batch().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => {
-                        saw_late_err = true;
-                        break;
-                    }
-                }
-            }
-            assert!(saw_late_err);
-        }
+        // Errors may surface on execution or when fetching a later batch.
+        assert!(count_batches(&mut connection,
+              "SELECT CAST(CASE WHEN range = 50000 THEN 'x' ELSE CAST(range AS VARCHAR) END AS INTEGER) FROM range(0, 60000)"
+        ).await.is_err());
 
         // Natural fallback for unsupported Arrow types (LIST / STRUCT / MAP)
         assert!(connection.query("SELECT [1, 2, 3]", ()).await.is_err());
@@ -1112,10 +1132,8 @@ mod test {
         let (tx, rx) = oneshot::channel();
         handle_query_rows_fallback(&mut stmt, &empty_params, &mut scratch, tx);
         let init = rx.await.expect("recv").expect("init");
-        let QueryInit::Single(chunk) = init else {
-            panic!("expected Single");
-        };
-        let mut single_res = DuckDbQueryResult::single(chunk);
+        assert!(matches!(init, QueryInit::Single(_)));
+        let mut single_res = init.into_result();
         let mut count = 0usize;
         while single_res.next().await.expect("next").is_some() {
             count += 1;
@@ -1134,15 +1152,8 @@ mod test {
             handle_query_rows_fallback(&mut st, &p, &mut s, tx2);
         });
         let init2 = rx2.await.expect("recv2").expect("init2");
-        let QueryInit::Stream {
-            schema,
-            initial,
-            rx: chunk_rx,
-        } = init2
-        else {
-            panic!("expected Stream");
-        };
-        let mut stream_res = DuckDbQueryResult::streaming(schema, initial, chunk_rx);
+        assert!(matches!(init2, QueryInit::Stream { .. }));
+        let mut stream_res = init2.into_result();
         let mut total = 0usize;
         while let Some(batch) = stream_res.next_batch().await.expect("batch") {
             total += batch.num_rows();
@@ -1171,6 +1182,9 @@ mod test {
         let conn = duckdb::Connection::open_in_memory().expect("open");
         let mut scratch = String::new();
         let empty_params = ParamVec::new();
+
+        let missing = super::row_schema(None).expect_err("missing row metadata");
+        assert!(missing.to_string().contains("did not return row metadata"));
 
         // Error in stmt.query (missing param)
         let mut param_stmt = conn.prepare("SELECT ?").expect("prep param");
@@ -1204,27 +1218,16 @@ mod test {
             handle_query_rows_fallback(&mut st, &p, &mut s, tx7);
         });
         let init7 = rx7.await.expect("recv7").expect("init7");
-        let QueryInit::Stream {
-            schema,
-            initial,
-            rx: rx_err,
-        } = init7
-        else {
-            panic!("expected Stream");
-        };
-        let mut err_stream = DuckDbQueryResult::streaming(schema, initial, rx_err);
-        let mut saw_err = false;
-        loop {
-            match err_stream.next_batch().await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => {
-                    saw_err = true;
-                    break;
-                }
-            }
-        }
-        assert!(saw_err);
+        assert!(matches!(init7, QueryInit::Stream { .. }));
+        let mut err_stream = init7.into_result();
+        assert!(
+            err_stream
+                .next_batch()
+                .await
+                .expect("first batch")
+                .is_some()
+        );
+        assert!(err_stream.next_batch().await.is_err());
         handle7.join().expect("join7");
     }
 
@@ -1307,5 +1310,90 @@ mod test {
 
         conn.close().await?;
         Ok(())
+    }
+
+    #[test]
+    fn test_interrupted_worker_startup() {
+        use super::{Connection, run_worker, std_mpsc};
+        let (commands, receiver) = std_mpsc::channel();
+        let (ready, startup) = std_mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || drop(ready));
+        let err = Connection::finish_startup(DATABASE_URL, commands, worker, &startup)
+            .expect_err("missing startup response");
+        assert!(matches!(err.kind(), ErrorKind::Connection(_)));
+
+        let (ready, startup) = std_mpsc::sync_channel(1);
+        drop(startup);
+        run_worker(None, &ready, &receiver);
+    }
+
+    #[test]
+    fn arrow_stream_errors_and_cancelled_receivers() {
+        use super::{DuckDbArrowBatch, build_arrow_result_schema, send_arrow_batches};
+        use duckdb::arrow::array::{ArrayRef, Int32Array, RecordBatch};
+        use std::sync::Arc;
+        let column: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_from_iter([("i", column)]).unwrap();
+        let schema = build_arrow_result_schema(&batch.schema());
+        let good = || DuckDbArrowBatch::from_record_batch(Arc::clone(&schema), &batch);
+        let failed = || Err(rsql_driver::Error::io("stream error"));
+        for batches in [vec![failed()], vec![good(), failed()]] {
+            let (tx, rx) = oneshot::channel();
+            send_arrow_batches(Arc::clone(&schema), batches.into_iter(), tx);
+            assert!(rx.blocking_recv().unwrap().is_err());
+        }
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        send_arrow_batches(Arc::clone(&schema), [good(), good()].into_iter(), tx);
+
+        let (tx, rx) = oneshot::channel();
+        send_arrow_batches(
+            Arc::clone(&schema),
+            [good(), good(), failed()].into_iter(),
+            tx,
+        );
+        let mut result = rx.blocking_recv().unwrap().unwrap().into_result();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert_eq!(result.next_batch().await.unwrap().unwrap().num_rows(), 1);
+                assert_eq!(result.next_batch().await.unwrap().unwrap().num_rows(), 1);
+                assert!(result.next_batch().await.is_err());
+            });
+    }
+
+    #[test]
+    fn fallback_cancelled_before_initial_reply() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let mut stmt = conn.prepare("SELECT range FROM range(129)").unwrap();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        handle_query_rows_fallback(&mut stmt, &ParamVec::new(), &mut String::new(), tx);
+    }
+
+    #[tokio::test]
+    async fn fallback_at_exact_chunk_boundaries() {
+        for count in [
+            super::FIRST_CHUNK_ROWS,
+            super::FIRST_CHUNK_ROWS + super::STREAM_CHUNK_ROWS,
+        ] {
+            let (tx, rx) = oneshot::channel();
+            let worker = std::thread::spawn(move || {
+                let db = duckdb::Connection::open_in_memory().unwrap();
+                let mut stmt = db
+                    .prepare(&format!("SELECT range FROM range({count})"))
+                    .unwrap();
+                handle_query_rows_fallback(&mut stmt, &ParamVec::new(), &mut String::new(), tx);
+            });
+            let mut rows = rx.await.unwrap().unwrap().into_result();
+            let mut total = 0;
+            while let Some(batch) = rows.next_batch().await.unwrap() {
+                assert!(batch.num_rows() > 0);
+                total += batch.num_rows();
+            }
+            assert_eq!(total, count);
+            worker.join().unwrap();
+        }
     }
 }

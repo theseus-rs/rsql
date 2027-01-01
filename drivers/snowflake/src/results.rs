@@ -343,24 +343,20 @@ impl QueryResult for SnowflakeQueryResult {
                 return Poll::Ready(Ok(true));
             }
 
-            if this.in_flight.is_none() {
+            let fut = if let Some(fut) = &mut this.in_flight {
+                fut
+            } else {
                 let next_fut = this
                     .fetcher
                     .as_mut()
                     .and_then(PartitionFetcher::next_future);
                 if let Some(fut) = next_fut {
-                    this.in_flight = Some(fut);
+                    this.in_flight.insert(fut)
                 } else {
                     this.current = None;
                     this.done = true;
                     return Poll::Ready(Ok(false));
                 }
-            }
-
-            let Some(fut) = this.in_flight.as_mut() else {
-                this.current = None;
-                this.done = true;
-                return Poll::Ready(Ok(false));
             };
 
             match fut.as_mut().poll(cx) {

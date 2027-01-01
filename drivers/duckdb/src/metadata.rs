@@ -227,12 +227,11 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
             sql_owned = sql_ref.to_string();
             sql_owned.as_str()
         };
-        for captures in INDEX_COLUMNS_REGEX.captures_iter(sql_str) {
-            if let Some(matched) = captures.get(1) {
-                for column in matched.as_str().split(", ") {
-                    columns.push(column.to_string());
-                }
-            }
+        for matched in INDEX_COLUMNS_REGEX
+            .captures_iter(sql_str)
+            .filter_map(|capture| capture.get(1))
+        {
+            columns.extend(matched.as_str().split(", ").map(str::to_owned));
         }
 
         let table = if let Some(name) = table_name_ref.as_str() {

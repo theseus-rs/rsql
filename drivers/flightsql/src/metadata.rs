@@ -22,7 +22,13 @@ async fn retrieve_catalogs(
         .await
         .map_err(|error| Error::io(error.to_string()))?;
     let mut query_result = convert_flight_info_to_query_result(client, flight_info).await?;
+    read_catalogs(&mut query_result, metadata).await
+}
 
+async fn read_catalogs(
+    query_result: &mut impl QueryResultExt,
+    metadata: &mut Metadata,
+) -> Result<()> {
     let mut catalogs = Vec::new();
     while let Some(row) = query_result.next().await? {
         let Ok(name) = row.get_ref(0) else {
@@ -54,7 +60,13 @@ async fn retrieve_schemas(
         .await
         .map_err(|error| Error::io(error.to_string()))?;
     let mut query_result = convert_flight_info_to_query_result(client, flight_info).await?;
+    read_schemas(&mut query_result, metadata).await
+}
 
+async fn read_schemas(
+    query_result: &mut impl QueryResultExt,
+    metadata: &mut Metadata,
+) -> Result<()> {
     let mut schema_map = HashMap::<String, Vec<Schema>>::new();
     while let Some(row) = query_result.next().await? {
         let (Ok(catalog_name), Ok(schema_name)) = (row.get_ref(0), row.get_ref(1)) else {
@@ -65,26 +77,54 @@ async fn retrieve_schemas(
         schema_map.entry(catalog_name).or_default().push(schema);
     }
 
-    let mut catalogs = schema_map.keys().cloned().collect::<Vec<_>>();
-    catalogs.sort_by_key(|name| name.to_ascii_lowercase());
-
-    let first_catalog = catalogs.first().cloned().unwrap_or_default();
-    for catalog_name in catalogs {
+    let mut entries = schema_map.into_iter().collect::<Vec<_>>();
+    entries.sort_by_key(|(catalog, _)| catalog.to_ascii_lowercase());
+    let mut current = true;
+    for (catalog_name, mut schemas) in entries {
         let Some(catalog) = metadata.get_mut(&catalog_name) else {
             continue;
         };
-
-        if catalog.name() == first_catalog {
-            catalog.set_current(true);
-        }
-
-        if let Some(mut schemas) = schema_map.remove(catalog.name()) {
-            schemas.sort_by_key(|schema| schema.name().to_ascii_lowercase());
-            for schema in schemas {
-                catalog.add(schema);
-            }
+        catalog.set_current(current);
+        current = false;
+        schemas.sort_by_key(|schema| schema.name().to_ascii_lowercase());
+        for schema in schemas {
+            catalog.add(schema);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsql_driver::{MemoryQueryResult, Value};
+
+    #[tokio::test]
+    async fn incomplete_rows_and_unknown_catalogs_are_skipped() -> Result<()> {
+        let mut metadata = Metadata::default();
+        let name = Value::String("warehouse".to_string());
+        let mut catalogs = MemoryQueryResult::new(
+            vec!["catalog".to_string()],
+            vec![vec![], vec![name.clone()]],
+        );
+        read_catalogs(&mut catalogs, &mut metadata).await?;
+        let mut schemas = MemoryQueryResult::new(
+            vec!["catalog".to_string(), "schema".to_string()],
+            vec![
+                vec![name.clone()],
+                vec![
+                    Value::String("absent".to_string()),
+                    Value::String("unused".to_string()),
+                ],
+                vec![name, Value::String("reports".to_string())],
+            ],
+        );
+        read_schemas(&mut schemas, &mut metadata).await?;
+        assert!(metadata.get("absent").is_none());
+        let current = metadata.current_catalog().expect("valid catalog");
+        assert_eq!(current.name(), "warehouse");
+        assert_eq!(current.schemas().len(), 1);
+        Ok(())
+    }
 }

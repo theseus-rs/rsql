@@ -64,7 +64,7 @@ impl ValueFormatter {
 
         let decimal_formatter =
             DecimalFormatter::try_new((&icu_locale).into(), DecimalFormatterOptions::default())
-                .map_err(|error| Error::conversion(error.to_string()))?;
+                .map_err(Error::conversion_from)?;
 
         Ok(Self {
             locale_name,
@@ -933,18 +933,17 @@ pub fn format_decimal(value: Decimal, buf: &mut [u8; 40]) -> &str {
         push_slice(buf, &mut pos, b"0.");
         let zeros = scale - digits.len();
         let end = pos + zeros;
-        if let Some(dst) = buf.get_mut(pos..end) {
-            dst.fill(b'0');
-            pos = end;
-        }
+        // The decimal scale is at most 28, well within the 40-byte buffer.
+        let (_, rest) = buf.split_at_mut(pos);
+        rest.split_at_mut(zeros).0.fill(b'0');
+        pos = end;
         push_slice(buf, &mut pos, digits);
     } else {
         let split = digits.len() - scale;
-        if let (Some(int_part), Some(frac_part)) = (digits.get(..split), digits.get(split..)) {
-            push_slice(buf, &mut pos, int_part);
-            push_byte(buf, &mut pos, b'.');
-            push_slice(buf, &mut pos, frac_part);
-        }
+        let (int_part, frac_part) = digits.split_at(split);
+        push_slice(buf, &mut pos, int_part);
+        push_byte(buf, &mut pos, b'.');
+        push_slice(buf, &mut pos, frac_part);
     }
 
     buf.get(..pos)
@@ -1044,9 +1043,7 @@ fn write_time_into(value: Time, buf: &mut [u8], pos: &mut usize) {
         while frac_len > 2 && frac.get(frac_len - 1) == Some(&b'0') {
             frac_len -= 1;
         }
-        if let Some(trimmed) = frac.get(..frac_len) {
-            push_slice(buf, pos, trimmed);
-        }
+        push_slice(buf, pos, frac.split_at(frac_len).0);
     }
 }
 
@@ -1111,7 +1108,7 @@ pub fn write_base64(bytes: &[u8], out: &mut impl fmt::Write) -> fmt::Result {
     for chunk in bytes.chunks(CHUNK_IN) {
         let len = STANDARD
             .encode_slice(chunk, &mut encoded)
-            .map_err(|_err| fmt::Error)?;
+            .or(Err(fmt::Error))?;
         let slice = encoded.get(..len).ok_or(fmt::Error)?;
         let text = std::str::from_utf8(slice).map_err(|_err| fmt::Error)?;
         out.write_str(text)?;
@@ -1280,10 +1277,8 @@ impl From<serde_json::Value> for Value {
                     Self::U64(value)
                 } else if let Some(value) = value.as_i64() {
                     Self::I64(value)
-                } else if let Some(value) = value.as_f64() {
-                    Self::F64(value)
                 } else {
-                    Self::Null
+                    value.as_f64().map_or(Self::Null, Self::F64)
                 }
             }
             serde_json::Value::String(value) => Self::String(value),
@@ -1570,6 +1565,15 @@ mod tests {
     #[cfg(feature = "format")]
     #[test]
     fn test_value_formatter_all_variants_and_fallback() -> Result<()> {
+        let fallback = ValueFormatter::new("en")?;
+        assert!(fallback.date_formatter.set(None).is_ok());
+        assert!(fallback.time_formatter.set(None).is_ok());
+        assert!(fallback.datetime_formatter.set(None).is_ok());
+        let dt = civil::datetime(2025, 3, 15, 14, 30, 0, 0);
+        assert_eq!(fallback.format_date(&dt.date()), dt.date().to_string());
+        assert_eq!(fallback.format_time(&dt.time()), dt.time().to_string());
+        assert_eq!(fallback.format_datetime(&dt), dt.to_string());
+
         let fmt = ValueFormatter::new("invalid!!!locale")?;
         assert_eq!(fmt.locale_name(), "invalid!!!locale");
 
@@ -1587,6 +1591,23 @@ mod tests {
             let formatted = val.to_formatted_string(&en);
             assert_ne!(formatted, "");
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serialization_fallbacks() -> Result<()> {
+        let date = civil::date(-1, 12, 31);
+        let datetime = date.at(23, 59, 59, 0);
+        assert_eq!(
+            serde_json::to_value(ValueRef::Date(date))?,
+            date.to_string()
+        );
+        assert_eq!(
+            serde_json::to_value(ValueRef::DateTime(datetime))?,
+            datetime.to_string()
+        );
+        assert_eq!(serde_json::to_value(ValueRef::Json("{"))?, "{");
         Ok(())
     }
 
@@ -1615,9 +1636,7 @@ mod tests {
             "arr": [1, "two"]
         });
         let val = Value::from(json);
-        let Value::Map(map) = val else {
-            panic!("expected Value::Map");
-        };
+        let map = val.as_ref().as_map().expect("JSON object");
         assert_eq!(
             map.get(&Value::String("null".to_string())),
             Some(&Value::Null)
@@ -1777,6 +1796,7 @@ mod tests {
     fn test_value_ref_json_variant() {
         let raw = r#"{"a":1,"b":"hi"}"#;
         let vref = ValueRef::Json(raw);
+        assert_eq!(ValueRef::Str(raw).as_json(), None);
         assert_eq!(vref.as_json(), Some(raw));
         assert_eq!(vref.as_str(), Some(raw));
         assert_eq!(vref.to_string(), raw);
@@ -1824,7 +1844,16 @@ mod tests {
             write_f64(f, &mut out).expect("write_f64");
             assert_eq!(out, f.to_string(), "f64={f}");
         }
-        for f in [0.0f32, -0.0, 1.5, 1e10, 1e-6, f32::NAN, f32::NEG_INFINITY] {
+        for f in [
+            0.0f32,
+            -0.0,
+            1.5,
+            1e10,
+            1e30,
+            1e-6,
+            f32::NAN,
+            f32::NEG_INFINITY,
+        ] {
             let mut out = String::new();
             write_f32(f, &mut out).expect("write_f32");
             assert_eq!(out, f.to_string(), "f32={f}");
@@ -1889,5 +1918,17 @@ mod tests {
             r#""2025-06-15T12:34:56.789Z""#
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_short_format_buffer_leaves_position_unchanged() {
+        let mut buf = [0u8; 1];
+        let mut pos = 0;
+        push_slice(&mut buf, &mut pos, b"too long");
+        assert_eq!(pos, 0);
+        push_byte(&mut buf, &mut pos, b'1');
+        push_byte(&mut buf, &mut pos, b'2');
+        assert_eq!(pos, 1);
+        assert_eq!(&buf, b"1");
     }
 }

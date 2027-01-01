@@ -111,6 +111,14 @@ mod tests {
     use rsql_formatters::FormatterManager;
     use rustyline::history::DefaultHistory;
 
+    #[test]
+    fn test_sample_description() {
+        assert_eq!(
+            Command.description("en"),
+            "Display sample rows from a table or view"
+        );
+    }
+
     #[tokio::test]
     async fn test_sample_missing_argument() {
         let mut config = Configuration::default();

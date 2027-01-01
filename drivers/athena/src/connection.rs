@@ -35,9 +35,7 @@ impl TypedDriver for Driver {
         let sdk_config = aws_config::from_env().load().await;
         let mut builder = aws_sdk_athena::config::Builder::from(&sdk_config);
 
-        if let Ok(app_name) = AppName::new(PACKAGE_NAME) {
-            builder = builder.app_name(app_name);
-        }
+        builder.set_app_name(AppName::new(PACKAGE_NAME).ok());
         if let Some(credentials) = config.credentials {
             builder = builder.credentials_provider(credentials);
         }
@@ -228,10 +226,7 @@ impl TypedConnection for Connection {
         let mut column_infos = Vec::with_capacity(column_infos_sdk.len());
         let mut column_kinds = Vec::with_capacity(column_infos_sdk.len());
         for col in &column_infos_sdk {
-            let name = col
-                .label()
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| col.name());
+            let name = column_label(col);
             let raw_type = col.r#type();
             let kind = ColumnKind::from_athena_type(raw_type);
             let nullable = match col.nullable() {
@@ -281,6 +276,12 @@ impl TypedConnection for Connection {
     }
 }
 
+fn column_label(col: &SdkColumnInfo) -> &str {
+    col.label()
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| col.name())
+}
+
 fn is_header_row(
     first_row: Option<&AthenaSdkRow>,
     columns: &[SdkColumnInfo],
@@ -296,10 +297,7 @@ fn is_header_row(
         return true;
     }
     row.data().iter().zip(columns).all(|(datum, col)| {
-        let expected = col
-            .label()
-            .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| col.name());
+        let expected = column_label(col);
         datum.var_char_value() == Some(expected)
     })
 }
@@ -311,6 +309,7 @@ mod tests {
         Driver as DynDriver, QueryResult, QueryResultExt, RowExt, TypedConnectionExt,
     };
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use wiremock::matchers::{body_string_contains, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -333,6 +332,8 @@ mod tests {
 
         let dyn_conn = DynDriver::connect(&driver, url).await?;
         assert_eq!(dyn_conn.url(), url);
+        let default = TypedDriver::connect(&driver, "athena://").await?;
+        assert!(default.database.is_none());
 
         assert!(TypedDriver::connect(&driver, "invalid").await.is_err());
         assert!(DynDriver::connect(&driver, "invalid").await.is_err());
@@ -499,7 +500,7 @@ mod tests {
             .label("tab_name")
             .r#type("varchar")
             .build()
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let header_row = AthenaSdkRow::builder()
             .data(
                 aws_sdk_athena::types::Datum::builder()
@@ -585,7 +586,7 @@ mod tests {
             .and(path("/data-catalogs"))
             .and(query_param("NextToken", "cat_p2"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "DataCatalogsSummary": [{"CatalogName": "OtherCatalog", "Type": "GLUE"}]
+                "DataCatalogsSummary": [{"CatalogName": "OtherCatalog", "Type": "GLUE"}, {}]
             })))
             .mount(&mock)
             .await;
@@ -700,13 +701,34 @@ mod tests {
             .await;
 
         let err_url = format!(
-            "athena://ak:sk@{}:{}/analytics?region=us-east-1&scheme=http",
+            "athena://ak:sk@{}:{}/?region=us-east-1&scheme=http",
             err_addr.ip(),
             err_addr.port()
         );
         let mut err_conn = TypedDriver::connect(&Driver, &err_url).await?;
         assert!(err_conn.metadata().await.is_err());
         Ok(())
+    }
+
+    fn watch_skipped_database() -> Result<Arc<AtomicBool>> {
+        let logged = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&logged);
+        env_logger::Builder::new()
+            .parse_filters("rsql_driver_athena::metadata=debug")
+            .is_test(true)
+            .format(move |_, record| {
+                let message = record.args().to_string();
+                observed.fetch_or(
+                    message.contains("skipping Athena table metadata")
+                        && message.contains("analytics")
+                        && message.contains("501"),
+                    Ordering::Release,
+                );
+                Ok(())
+            })
+            .try_init()
+            .map_err(Error::io_from)?;
+        Ok(logged)
     }
 
     #[tokio::test]
@@ -800,8 +822,12 @@ mod tests {
         assert!(empty.next().await?.is_none());
         drop(empty);
 
+        // The SDK endpoint may not implement ListTableMetadata. Verify that
+        // the skipped database is still identified in the debug diagnostic.
+        let logged = watch_skipped_database()?;
         let meta = conn.metadata().await?;
         assert!(meta.current_catalog().is_some());
+        assert!(logged.load(Ordering::Acquire));
         Ok(())
     }
 
@@ -864,7 +890,7 @@ mod tests {
             .await;
 
         let err_url = format!(
-            "athena://ak:sk@{}:{}/analytics?region=us-east-1&scheme=http",
+            "athena://ak:sk@{}:{}/?region=us-east-1&scheme=http",
             err_addr.ip(),
             err_addr.port()
         );

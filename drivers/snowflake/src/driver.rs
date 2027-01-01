@@ -75,13 +75,13 @@ impl SnowflakeConnection {
         let base_url = parsed_url
             .host_str()
             .ok_or(SnowflakeError::MissingAccount)
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .to_string();
         let account = base_url
             .split('.')
             .next()
             .ok_or(SnowflakeError::MissingAccount)
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let user = parsed_url.username();
         let base_url = format!("https://{base_url}/api/v2/statements");
 
@@ -100,12 +100,12 @@ impl SnowflakeConnection {
             let private_key_file = query_params
                 .get("private_key_file")
                 .ok_or(SnowflakeError::MissingPrivateKey)
-                .map_err(|error| Error::io(error.to_string()))?
+                .map_err(Error::io_from)?
                 .clone();
             let public_key_file = query_params
                 .get("public_key_file")
                 .ok_or(SnowflakeError::MissingPublicKey)
-                .map_err(|error| Error::io(error.to_string()))?
+                .map_err(Error::io_from)?
                 .clone();
 
             #[expect(
@@ -114,21 +114,21 @@ impl SnowflakeConnection {
             )]
             let private_key = std::fs::read_to_string(private_key_file)
                 .map_err(|_| SnowflakeError::MissingPrivateKey)
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(Error::io_from)?;
             #[expect(
                 clippy::map_err_ignore,
                 reason = "SnowflakeError maps key loading failures to unit variants"
             )]
             let public_key = std::fs::read_to_string(public_key_file)
                 .map_err(|_| SnowflakeError::MissingPublicKey)
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(Error::io_from)?;
             #[expect(
                 clippy::map_err_ignore,
                 reason = "SnowflakeError maps key parsing failures to unit variants"
             )]
             let key_pair = RS256KeyPair::from_pem(&private_key)
                 .map_err(|_| SnowflakeError::MissingPrivateKey)
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(Error::io_from)?;
 
             let (issuer, subject) = get_issuer_and_subject(&public_key, account, user)?;
             let jwt_expires_at = Offset::UTC
@@ -167,7 +167,7 @@ impl SnowflakeConnection {
         let header_map: HeaderMap = (&headers)
             .try_into()
             .map_err(|_| SnowflakeError::MalformedHeaders)
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
 
         let version = env!("CARGO_PKG_VERSION");
         let os = std::env::consts::OS;
@@ -183,7 +183,7 @@ impl SnowflakeConnection {
             .default_headers(header_map)
             .build()
             .map_err(|_| SnowflakeError::ClientCreation)
-            .map_err(|error| Error::io(error.to_string()))
+            .map_err(Error::io_from)
     }
 
     /// Create a new client using an OAuth token.
@@ -214,7 +214,7 @@ impl SnowflakeConnection {
         let token = key_pair
             .sign(claims)
             .map_err(|_| SnowflakeError::JwtSignature)
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
 
         Self::new_client(&token, "KEYPAIR_JWT")
     }
@@ -274,7 +274,7 @@ impl SnowflakeConnection {
             .send()
             .await
             .map_err(SnowflakeError::Request)
-            .map_err(|error| Error::io(error.to_string()))
+            .map_err(Error::io_from)
     }
 
     #[cfg(test)]
@@ -295,7 +295,7 @@ fn public_key_fingerprint(public_key: &str) -> Result<String> {
     )]
     let public_key = RS256PublicKey::from_pem(public_key)
         .map_err(|_| SnowflakeError::MalformedPublicKey)
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
     #[expect(
         clippy::map_err_ignore,
         reason = "SnowflakeError maps public key encoding failures to a unit variant"
@@ -303,7 +303,7 @@ fn public_key_fingerprint(public_key: &str) -> Result<String> {
     let pub_key_der = public_key
         .to_der()
         .map_err(|_| SnowflakeError::MalformedPublicKey)
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
     let mut hasher = Sha256::new();
     hasher.update(&pub_key_der);
     Ok(STANDARD.encode(hasher.finalize()))
@@ -342,12 +342,12 @@ impl TypedConnection for SnowflakeConnection {
             .await?
             .error_for_status()
             .map_err(SnowflakeError::Response)
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let response_json: serde_json::Value = response
             .json()
             .await
             .map_err(SnowflakeError::Response)
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let row_count = response_json
             .get("data")
             .and_then(serde_json::Value::as_array)
@@ -358,14 +358,14 @@ impl TypedConnection for SnowflakeConnection {
             .ok_or_else(|| {
                 SnowflakeError::ResponseContent("Query executed: row count not found".into())
             })
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .parse::<u64>()
             .map_err(|error| {
                 SnowflakeError::ResponseContent(format!(
                     "Query executed: row count not a number: {error}"
                 ))
             })
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         Ok(row_count)
     }
 
@@ -383,32 +383,32 @@ impl TypedConnection for SnowflakeConnection {
             .await?
             .error_for_status()
             .map_err(SnowflakeError::Response)
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let mut response_json: serde_json::Value = response
             .json()
             .await
             .map_err(|error| {
                 SnowflakeError::ResponseContent(format!("Error parsing Response: {error}"))
             })
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
 
         let handle = response_json
             .get("statementHandle")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| SnowflakeError::ResponseContent("No handle in Response".into()))
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .to_string();
         let result_set_metadata = response_json
             .get("resultSetMetaData")
             .ok_or_else(|| {
                 SnowflakeError::ResponseContent("No result-set metadata in response".into())
             })
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let partition_count = result_set_metadata
             .get("partitionInfo")
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| SnowflakeError::ResponseContent("No partition data in response".into()))
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .len();
         let column_definitions: Vec<_> = result_set_metadata
             .get("rowType")
@@ -416,7 +416,7 @@ impl TypedConnection for SnowflakeConnection {
             .ok_or_else(|| {
                 SnowflakeError::ResponseContent("No ResultSet row type info in response".into())
             })
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .iter()
             .map(ColumnDefinition::try_from_value)
             .collect::<Result<Vec<_>>>()?;
@@ -1332,6 +1332,18 @@ mod test {
             ResponseTemplate::new(200).set_body_json(json!({
                 "statementHandle": "h",
                 "resultSetMetaData": { "partitionInfo": [{}], "rowType": [] }
+            })),
+        )
+        .await;
+        assert!(connection.query("SELECT 1", ()).await.is_err());
+
+        // A malformed column definition should fail before the first page is decoded.
+        mount_statement_once(
+            &mock,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "statementHandle": "h",
+                "resultSetMetaData": {"partitionInfo": [{}], "rowType": [{"name":"missing_type"}]},
+                "data": []
             })),
         )
         .await;

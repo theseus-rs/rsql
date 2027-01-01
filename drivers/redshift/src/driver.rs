@@ -226,10 +226,9 @@ mod tests {
         );
         let row = qr.next().await?;
         assert!(row.is_some());
-        if let Some(row) = row {
-            assert_eq!(row.get::<i32>(0)?, 2);
-            assert_eq!(row.get::<&str>(1)?, "beta");
-        }
+        let row = row.expect("expected row");
+        assert_eq!(row.get::<i32>(0)?, 2);
+        assert_eq!(row.get::<&str>(1)?, "beta");
         assert!(qr.next().await?.is_none());
         drop(qr);
 
@@ -249,12 +248,11 @@ mod tests {
             .await?;
         let row = qr.next().await?;
         assert!(row.is_some());
-        if let Some(row) = row {
-            assert_eq!(
-                row.to_owned_values()?,
-                vec![Value::I32(3), Value::String("gamma".to_string())]
-            );
-        }
+        let row = row.expect("expected row");
+        assert_eq!(
+            row.to_owned_values()?,
+            vec![Value::I32(3), Value::String("gamma".to_string())]
+        );
         drop(qr);
 
         let metadata = conn.metadata().await?;

@@ -47,29 +47,21 @@ impl Connection {
             tokio::task::spawn_blocking(move || {
                 let lazy_frame = {
                     let mut guard = context.blocking_lock();
-                    guard
-                        .execute(&sql_owned)
-                        .map_err(|error| Error::io(error.to_string()))?
+                    guard.execute(&sql_owned).map_err(Error::io_from)?
                 };
-                lazy_frame
-                    .collect()
-                    .map_err(|error| Error::io(error.to_string()))
+                lazy_frame.collect().map_err(Error::io_from)
             })
             .await
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
         }
 
         #[cfg(target_family = "wasm")]
         {
             let lazy_frame = {
                 let mut guard = self.context.lock().await;
-                guard
-                    .execute(sql.as_ref())
-                    .map_err(|error| Error::io(error.to_string()))?
+                guard.execute(sql.as_ref()).map_err(Error::io_from)?
             };
-            lazy_frame
-                .collect()
-                .map_err(|error| Error::io(error.to_string()))
+            lazy_frame.collect().map_err(Error::io_from)
         }
     }
 }
@@ -82,8 +74,7 @@ pub fn get_table_name<S: AsRef<str>>(file_name: S) -> Result<String> {
     let file_name = file_name.as_ref();
     let file_name = Path::new(file_name)
         .file_name()
-        .ok_or_else(|| Error::invalid_url("Invalid file name"))?
-        .to_str()
+        .and_then(std::ffi::OsStr::to_str)
         .ok_or_else(|| Error::invalid_url("Invalid file name"))?;
     let table_name = file_name.split('.').next().unwrap_or(file_name);
     Ok(table_name.to_string())
@@ -106,8 +97,7 @@ impl TypedConnection for Connection {
     {
         let sql = substitute_params(sql, params)?;
         let data_frame = self.collect_query(sql).await?;
-        let rows =
-            u64::try_from(data_frame.height()).map_err(|error| Error::io(error.to_string()))?;
+        let rows = u64::try_from(data_frame.height()).map_err(Error::io_from)?;
         Ok(rows)
     }
 
@@ -243,14 +233,7 @@ fn substitute_params<'a>(sql: &'a str, params: &[ValueRef<'_>]) -> Result<Cow<'a
                 i = skip_quoted(sql, i, ch);
             }
             '-' if rest.starts_with("--") => {
-                i += 2;
-                if let Some(after) = sql.get(i..) {
-                    if let Some(nl) = after.find('\n') {
-                        i += nl + 1;
-                    } else {
-                        i = sql.len();
-                    }
-                }
+                i += rest.find('\n').map_or(rest.len(), |offset| offset + 1);
             }
             '/' if rest.starts_with("/*") => {
                 i = skip_block_comment(sql, i);
@@ -271,9 +254,7 @@ fn substitute_params<'a>(sql: &'a str, params: &[ValueRef<'_>]) -> Result<Cow<'a
                 if let Some(value) = params.get(param_index) {
                     let out = result
                         .get_or_insert_with(|| String::with_capacity(sql.len() + params.len() * 8));
-                    if let Some(chunk) = sql.get(copy_from..i) {
-                        out.push_str(chunk);
-                    }
+                    out.push_str(sql.get(copy_from..i).unwrap_or_default());
                     let preceded_by_minus = out.ends_with('-');
                     let value_start = out.len();
                     write_value_inline(value, out)?;
@@ -293,14 +274,8 @@ fn substitute_params<'a>(sql: &'a str, params: &[ValueRef<'_>]) -> Result<Cow<'a
             }
             c if is_ident_start(c) => {
                 i += c.len_utf8();
-                if let Some(after) = sql.get(i..) {
-                    for next in after.chars() {
-                        if is_ident_part(next) {
-                            i += next.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
+                for next in rest.chars().skip(1).take_while(|&next| is_ident_part(next)) {
+                    i += next.len_utf8();
                 }
             }
             c => {
@@ -311,9 +286,7 @@ fn substitute_params<'a>(sql: &'a str, params: &[ValueRef<'_>]) -> Result<Cow<'a
 
     match result {
         Some(mut out) => {
-            if let Some(tail) = sql.get(copy_from..) {
-                out.push_str(tail);
-            }
+            out.push_str(sql.get(copy_from..).unwrap_or_default());
             Ok(Cow::Owned(out))
         }
         None => Ok(Cow::Borrowed(sql)),
@@ -333,7 +306,7 @@ fn write_quoted_str(value: &str, out: &mut String) {
 
 fn write_finite_float<T: std::fmt::Display>(value: T, out: &mut String) -> Result<()> {
     let start = out.len();
-    write!(out, "{value}").map_err(|error| Error::io(error.to_string()))?;
+    write!(out, "{value}").map_err(Error::io_from)?;
     if !out.get(start..).is_some_and(|slice| slice.contains('.')) {
         out.push_str(".0");
     }
@@ -524,24 +497,24 @@ fn write_float_text<T: std::fmt::Display>(
     Ok(())
 }
 
-fn try_write_numeric_text(value: &ValueRef<'_>, out: &mut String) -> Result<bool> {
+fn write_numeric_text(value: &ValueRef<'_>, out: &mut String) -> Result<()> {
     match value {
-        ValueRef::I8(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::I16(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::I32(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::I64(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::I128(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::U8(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::U16(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::U32(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::U64(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
-        ValueRef::U128(v) => write!(out, "{v}").map_err(|e| Error::io(e.to_string()))?,
+        ValueRef::I8(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::I16(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::I32(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::I64(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::I128(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::U8(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::U16(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::U32(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::U64(v) => write!(out, "{v}").map_err(Error::io_from)?,
+        ValueRef::U128(v) => write!(out, "{v}").map_err(Error::io_from)?,
         ValueRef::F32(v) => write_float_text(f64::from(*v), *v, out)?,
         ValueRef::F64(v) => write_float_text(*v, *v, out)?,
-        ValueRef::Decimal(v) => write_decimal(*v, out).map_err(|e| Error::io(e.to_string()))?,
-        _ => return Ok(false),
+        ValueRef::Decimal(v) => write_decimal(*v, out).map_err(Error::io_from)?,
+        _ => return Err(Error::conversion("Polars numeric cast requires a number")),
     }
-    Ok(true)
+    Ok(())
 }
 
 fn write_cast_numeric(
@@ -550,7 +523,7 @@ fn write_cast_numeric(
     out: &mut String,
 ) -> Result<()> {
     out.push_str("CAST('");
-    let _ = try_write_numeric_text(value, out)?;
+    write_numeric_text(value, out)?;
     out.push_str("' AS ");
     out.push_str(cast_type.as_sql());
     out.push(')');
@@ -561,9 +534,6 @@ fn write_value_inline(value: &ValueRef<'_>, out: &mut String) -> Result<()> {
     if let Some(cast_type) = required_cast_type(value)? {
         return write_cast_numeric(value, cast_type, out);
     }
-    if try_write_numeric_text(value, out)? {
-        return Ok(());
-    }
     match value {
         ValueRef::Null => out.push_str("NULL"),
         ValueRef::Bool(v) => out.push_str(if *v { "TRUE" } else { "FALSE" }),
@@ -571,29 +541,29 @@ fn write_value_inline(value: &ValueRef<'_>, out: &mut String) -> Result<()> {
         ValueRef::Bytes(v) => {
             out.push_str("X'");
             for byte in *v {
-                write!(out, "{byte:02x}").map_err(|e| Error::io(e.to_string()))?;
+                write!(out, "{byte:02x}").map_err(Error::io_from)?;
             }
             out.push('\'');
         }
         ValueRef::Date(v) => {
             out.push_str("DATE '");
-            write_date(*v, out).map_err(|e| Error::io(e.to_string()))?;
+            write_date(*v, out).map_err(Error::io_from)?;
             out.push('\'');
         }
         ValueRef::Time(v) => {
             out.push_str("TIME '");
-            write_time(*v, out).map_err(|e| Error::io(e.to_string()))?;
+            write_time(*v, out).map_err(Error::io_from)?;
             out.push('\'');
         }
         ValueRef::DateTime(v) => {
             out.push_str("TIMESTAMP '");
-            write_datetime(*v, out).map_err(|e| Error::io(e.to_string()))?;
+            write_datetime(*v, out).map_err(Error::io_from)?;
             out.push('\'');
         }
         ValueRef::Timestamp(v) => {
             let utc = jiff::tz::Offset::UTC.to_datetime(*v);
             out.push_str("TIMESTAMP '");
-            write_datetime(utc, out).map_err(|e| Error::io(e.to_string()))?;
+            write_datetime(utc, out).map_err(Error::io_from)?;
             out.push('\'');
         }
         ValueRef::Uuid(v) => {
@@ -627,7 +597,7 @@ fn write_value_inline(value: &ValueRef<'_>, out: &mut String) -> Result<()> {
                 "Polars SQL does not support Map parameter values",
             ));
         }
-        _ => {}
+        numeric => write_numeric_text(numeric, out)?,
     }
     Ok(())
 }
@@ -677,7 +647,8 @@ mod test {
             .next()
             .await?
             .expect("first row")
-            .to_owned_values()?;
+            .to_owned_values()
+            .expect("read user values");
         assert_eq!(
             row1,
             vec![Value::I64(1), Value::String("John Doe".to_string())]
@@ -687,7 +658,8 @@ mod test {
             .next()
             .await?
             .expect("second row")
-            .to_owned_values()?;
+            .to_owned_values()
+            .expect("read user values");
         assert_eq!(
             row2,
             vec![Value::I64(2), Value::String("Jane Smith".to_string())]
@@ -827,9 +799,7 @@ mod test {
         let date = Date::constant(2025, 1, 15);
         let time = Time::constant(12, 34, 56, 789_000_000);
         let dt = DateTime::constant(2025, 1, 15, 12, 34, 56, 0);
-        let ts: Timestamp = "2025-01-15T12:34:56Z"
-            .parse()
-            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let ts: Timestamp = "2025-01-15T12:34:56Z".parse()?;
         let uuid = Uuid::nil();
         let dec = Decimal::new(12345, 2);
 
@@ -944,8 +914,7 @@ mod test {
         use uuid::Uuid;
 
         let ids = Series::new("id".into(), &[1i64]);
-        let df = DataFrame::new_infer_height(vec![Column::from(ids)])
-            .map_err(|error| Error::io(error.to_string()))?;
+        let df = DataFrame::new_infer_height(vec![Column::from(ids)]).map_err(Error::io_from)?;
         let context = SQLContext::new();
         context.register("t", df.lazy());
         let mut connection = Connection::new("polars://params", context).await?;
@@ -953,9 +922,7 @@ mod test {
         let date = Date::constant(2025, 1, 15);
         let time = Time::constant(12, 34, 56, 0);
         let dt = DateTime::constant(2025, 1, 15, 12, 34, 56, 0);
-        let ts: Timestamp = "2025-01-15T12:34:56Z"
-            .parse()
-            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let ts: Timestamp = "2025-01-15T12:34:56Z".parse()?;
         let uuid = Uuid::nil();
         let arr = vec![
             Value::String("O'Brien".to_string()),
@@ -1011,7 +978,7 @@ mod test {
             &[[0x00u8, 0xab, 0xff].as_slice(), [].as_slice()],
         );
         let df = DataFrame::new_infer_height(vec![Column::from(ids), Column::from(payloads)])
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let context = SQLContext::new();
         context.register("blobs", df.lazy());
         let mut connection = Connection::new("polars://bytes", context).await?;
@@ -1294,7 +1261,7 @@ mod test {
             Column::from(apos_col),
             Column::from(bt_col),
         ])
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
         let context = SQLContext::new();
         context.register("t", df.lazy());
         let mut connection = Connection::new("polars://boundaries", context).await?;
@@ -1354,8 +1321,7 @@ mod test {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_polars_executes_mixed_numeric_arrays() -> Result<()> {
         let id_col = Series::new("id".into(), &[1i64]);
-        let df = DataFrame::new_infer_height(vec![Column::from(id_col)])
-            .map_err(|error| Error::io(error.to_string()))?;
+        let df = DataFrame::new_infer_height(vec![Column::from(id_col)]).map_err(Error::io_from)?;
         let context = SQLContext::new();
         context.register("t", df.lazy());
         let mut connection = Connection::new("polars://arrays", context).await?;
@@ -1535,8 +1501,7 @@ mod test {
         use rust_decimal::Decimal;
 
         let ids = Series::new("id".into(), &[5i64, 10i64]);
-        let df = DataFrame::new_infer_height(vec![Column::from(ids)])
-            .map_err(|error| Error::io(error.to_string()))?;
+        let df = DataFrame::new_infer_height(vec![Column::from(ids)]).map_err(Error::io_from)?;
         let context = SQLContext::new();
         context.register("t", df.lazy());
         let mut connection = Connection::new("polars://neg_minus", context).await?;
@@ -1630,5 +1595,17 @@ mod test {
 
         TypedConnection::close(&mut connection).await?;
         Ok(())
+    }
+
+    #[test]
+    fn non_numeric_values_cannot_be_cast_as_numbers() {
+        assert!(
+            write_cast_numeric(
+                &ValueRef::Str("abc"),
+                NumericCastType::BigInt,
+                &mut String::new()
+            )
+            .is_err()
+        );
     }
 }

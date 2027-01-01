@@ -52,9 +52,7 @@ impl Connection {
     /// Returns an error if the URL, credentials file, or HTTP client configuration is invalid.
     pub fn new(url: &str) -> Result<Self> {
         let config = Config::from_url(url)?;
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|error| Error::io(error.to_string()))?;
+        let client = reqwest::Client::builder().build().map_err(Error::io_from)?;
         Ok(Self {
             url: url.to_string(),
             config,
@@ -96,10 +94,7 @@ impl Connection {
         if let Some(header) = self.config.auth.authorization_header(&self.client).await? {
             request = request.header("Authorization", header);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.send().await.map_err(Error::io_from)?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -150,10 +145,7 @@ impl Connection {
         if let Some(header) = self.config.auth.authorization_header(&self.client).await? {
             request = request.header("Authorization", header);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.send().await.map_err(Error::io_from)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
@@ -513,7 +505,7 @@ mod tests {
             .await;
 
         let url = format!(
-            "bigquery://{}:{}/proj/ds1?scheme=http&access_token=my-token",
+            "bigquery://{}:{}/proj?scheme=http&access_token=my-token",
             addr.ip(),
             addr.port()
         );

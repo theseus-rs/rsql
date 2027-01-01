@@ -147,10 +147,7 @@ impl PageClient {
         if let Some(header) = self.auth.header_value() {
             request = request.header("Authorization", header);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.send().await.map_err(Error::io_from)?;
         let status = response.status();
         let headers = response.headers().clone();
         if !status.is_success() {
@@ -335,6 +332,9 @@ mod tests {
             Value::Array(vec![Value::String("c".to_string())])
         );
         assert_eq!(row.get::<&str>(2)?, "ok");
+        // A shorter cache must fail cleanly instead of indexing past the last slot.
+        row.extras.get_mut().expect("populated cache").clear();
+        assert!(row.get_ref(1).is_err());
         Ok(())
     }
 

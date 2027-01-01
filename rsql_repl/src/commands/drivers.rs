@@ -62,6 +62,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute() -> Result<()> {
         rsql_drivers::DriverManager::initialize()?;
+        let test_driver = crate::test_utils::register_test_driver()?;
         let mut output = Output::default();
         let configuration = &mut Configuration {
             locale: "en".to_string(),
@@ -164,6 +165,7 @@ mod tests {
             "sqlite",
             #[cfg(feature = "driver-sqlserver")]
             "sqlserver",
+            test_driver,
             #[cfg(feature = "driver-trino")]
             "trino",
             #[cfg(feature = "driver-tsv")]

@@ -39,7 +39,7 @@ impl TypedDriver for Driver {
         #[cfg(not(target_family = "wasm"))]
         let data_frame = tokio::task::spawn_blocking(move || read_orc(&file_name))
             .await
-            .map_err(|error| Error::io(error.to_string()))??;
+            .map_err(Error::io_from)??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_orc(&file_name)?;
 
@@ -63,14 +63,16 @@ fn read_orc(file_name: &str) -> Result<DataFrame> {
         .map_err(|error| Error::io(format!("{error:?}")))?
         .build();
 
+    combine_batches(reader.map(|batch| batch.map_err(|error| Error::io(format!("{error:?}")))))
+}
+
+fn combine_batches(batches: impl IntoIterator<Item = Result<RecordBatch>>) -> Result<DataFrame> {
     let mut combined: Option<DataFrame> = None;
-    for batch_result in reader {
-        let batch = batch_result.map_err(|error| Error::io(format!("{error:?}")))?;
-        let batch_df = record_batch_to_dataframe(&batch)?;
+    for batch in batches {
+        let batch_df = record_batch_to_dataframe(&batch?)?;
         match &mut combined {
             Some(df) => {
-                df.vstack_mut_owned(batch_df)
-                    .map_err(|error| Error::io(error.to_string()))?;
+                df.vstack_mut_owned(batch_df).map_err(Error::io_from)?;
             }
             None => {
                 combined = Some(batch_df);
@@ -226,7 +228,7 @@ fn record_batch_to_dataframe(batch: &RecordBatch) -> Result<DataFrame> {
         columns.push(Column::from(series));
     }
 
-    DataFrame::new_infer_height(columns).map_err(|error| Error::io(error.to_string()))
+    DataFrame::new_infer_height(columns).map_err(Error::io_from)
 }
 
 #[cfg(test)]
@@ -332,12 +334,10 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("rsql_orc_invalid_{}.orc", std::process::id()));
         std::fs::write(&tmp, b"not an orc file").expect("write temp");
-        let tmp_str = tmp.to_string_lossy().replace('\\', "/");
-        let tmp_url = if tmp_str.starts_with('/') {
-            format!("orc://{tmp_str}")
-        } else {
-            format!("orc:///{tmp_str}")
-        };
+        let tmp_url = Url::from_file_path(&tmp)
+            .unwrap()
+            .as_str()
+            .replacen("file://", "orc://", 1);
         let err = TypedDriver::connect(&driver, &tmp_url).await;
         drop(std::fs::remove_file(&tmp));
         assert!(err.is_err());
@@ -469,6 +469,9 @@ mod tests {
             ),
         ];
         let batch = RecordBatch::try_from_iter(cols).expect("batch");
+        let combined = combine_batches([Ok(batch.clone()), Ok(batch.clone())]).unwrap();
+        assert_eq!(combined.height(), 4);
+        assert_eq!(combined.column("s").unwrap().null_count(), 2);
         let df = record_batch_to_dataframe(&batch).expect("df");
         assert_eq!(df.height(), 2);
         assert_eq!(df.width(), 5);

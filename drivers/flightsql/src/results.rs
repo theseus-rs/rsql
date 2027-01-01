@@ -720,23 +720,17 @@ impl FlightSqlQueryResult {
                 }
             }
 
-            if self.connecting_endpoint.is_none() {
+            let fut = if let Some(fut) = &mut self.connecting_endpoint {
+                fut
+            } else {
                 let Some(ticket) = self.remaining_tickets.pop_front() else {
                     self.done = true;
                     return Poll::Ready(Ok(None));
                 };
                 let mut client = self.client.clone();
-                self.connecting_endpoint = Some(Box::pin(async move {
-                    client
-                        .do_get(ticket)
-                        .await
-                        .map_err(|error| Error::io(error.to_string()))
-                }));
-            }
-
-            let Some(fut) = self.connecting_endpoint.as_mut() else {
-                self.done = true;
-                return Poll::Ready(Ok(None));
+                self.connecting_endpoint.insert(Box::pin(async move {
+                    client.do_get(ticket).await.map_err(Error::io_from)
+                }))
             };
 
             match fut.as_mut().poll(cx) {
@@ -762,35 +756,27 @@ impl QueryResult for FlightSqlQueryResult {
 
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        loop {
-            if let Some(cursor) = &mut this.active {
-                if this.state == CursorState::Row {
-                    let next = cursor.row_index + 1;
-                    if next < cursor.batch.num_rows() {
-                        cursor.row_index = next;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-                this.active = None;
-                this.state = CursorState::Unstarted;
-            }
-
-            match this.poll_next_batch(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(batch))) => {
-                    if batch.num_rows() > 0 {
-                        this.active = Some(ArrowBatchCursor {
-                            batch,
-                            row_index: 0,
-                        });
-                        this.state = CursorState::Row;
-                        return Poll::Ready(Ok(true));
-                    }
+        if let Some(cursor) = &mut this.active {
+            if this.state == CursorState::Row {
+                let next = cursor.row_index + 1;
+                if next < cursor.batch.num_rows() {
+                    cursor.row_index = next;
+                    return Poll::Ready(Ok(true));
                 }
             }
+            this.active = None;
+            this.state = CursorState::Unstarted;
         }
+
+        let Some(batch) = std::task::ready!(this.poll_next_batch(cx))? else {
+            return Poll::Ready(Ok(false));
+        };
+        this.active = Some(ArrowBatchCursor {
+            batch,
+            row_index: 0,
+        });
+        this.state = CursorState::Row;
+        Poll::Ready(Ok(true))
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
@@ -813,23 +799,15 @@ impl QueryResult for FlightSqlQueryResult {
         this.active = None;
         this.state = CursorState::Unstarted;
 
-        loop {
-            match this.poll_next_batch(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(batch))) => {
-                    if batch.num_rows() > 0 {
-                        this.active = Some(ArrowBatchCursor {
-                            batch,
-                            row_index: 0,
-                        });
-                        this.state = CursorState::Batch;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-            }
-        }
+        let Some(batch) = std::task::ready!(this.poll_next_batch(cx))? else {
+            return Poll::Ready(Ok(false));
+        };
+        this.active = Some(ArrowBatchCursor {
+            batch,
+            row_index: 0,
+        });
+        this.state = CursorState::Batch;
+        Poll::Ready(Ok(true))
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
@@ -901,7 +879,7 @@ mod tests {
                 Arc::new(Date32Array::from(vec![Some(0), None, Some(1)])) as ArrayRef,
             ),
         ])
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
 
         let schema =
             ResultSchema::from_names(["id", "score", "flag", "name", "large", "bin", "day"]);
@@ -1095,7 +1073,7 @@ mod tests {
                 Arc::new(LargeBinaryArray::from(vec![Some(b"cd".as_slice()), None])) as ArrayRef,
             ),
         ])
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
 
         let names: Vec<String> = batch
             .schema()
@@ -1161,7 +1139,7 @@ mod tests {
                 ])) as ArrayRef,
             ),
         ])
-        .map_err(|error| Error::io(error.to_string()))?;
+        .map_err(Error::io_from)?;
 
         let names: Vec<String> = batch
             .schema()
@@ -1195,10 +1173,11 @@ mod tests {
         }
     }
 
-    fn assert_scalar_column_projections(batch: &ArrowColumnBatch) -> Result<()> {
+    fn assert_scalar_column_projections(batch: &ArrowColumnBatch) {
         let actual: Vec<&'static str> = (0..16)
             .map(|i| batch.column(i).map(|c| column_data_tag(&c)))
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()
+            .expect("scalar columns");
         assert_eq!(
             actual,
             vec![
@@ -1220,7 +1199,6 @@ mod tests {
                 "large_bin",
             ]
         );
-        Ok(())
     }
 
     #[test]
@@ -1228,7 +1206,13 @@ mod tests {
         let batch = scalar_typed_arrow_columns()?;
         assert_eq!(batch.schema().len(), 16);
         assert_eq!(batch.num_rows(), 2);
-        assert_scalar_column_projections(&batch)?;
+        assert_scalar_column_projections(&batch);
+        let packed = ColumnData::Str(StrColumn::Packed {
+            offsets: &[0, 1],
+            data: "x",
+            nulls: None,
+        });
+        assert_eq!(column_data_tag(&packed), "other");
 
         let expected: [ValueRef<'_>; 16] = [
             ValueRef::Null,
@@ -1277,7 +1261,7 @@ mod tests {
             ValueRef::DateTime(DateTime::constant(1970, 1, 1, 0, 1, 0, 500)),
         ];
         for (idx, exp) in expected.iter().enumerate() {
-            assert!(matches!(batch.column(idx)?, ColumnData::Dynamic(_)));
+            assert_eq!(column_data_tag(&batch.column(idx)?), "dynamic");
             assert_eq!(batch.columns[idx].len(), 2);
             assert_eq!(&batch.columns[idx].get_ref(0)?, exp);
             assert_eq!(batch.columns[idx].get_ref(1)?, ValueRef::Null);
@@ -1407,5 +1391,34 @@ mod tests {
         for col in &extra_cols {
             drop(col.get_value_ref(0));
         }
+    }
+
+    #[tokio::test]
+    async fn empty_wire_batches_do_not_end_the_stream() -> Result<()> {
+        use rsql_driver::QueryResultExt;
+        let batch =
+            RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![17])) as ArrayRef)])
+                .expect("batch");
+        let empty = RecordBatch::new_empty(batch.schema());
+        let messages =
+            arrow_flight::utils::batches_to_flight_data(&batch.schema(), [&empty, &batch])
+                .expect("IPC");
+        let stream = FlightRecordBatchStream::new_from_flight_data(futures_util::stream::iter(
+            messages.into_iter().map(Ok),
+        ));
+        let channel = Channel::from_static("http://localhost:1").connect_lazy();
+        let schema = ResultSchema::from_names(vec!["id".to_string()]);
+        let mut rows = FlightSqlQueryResult::new(
+            schema,
+            FlightSqlServiceClient::new(channel),
+            Some(stream),
+            VecDeque::new(),
+        );
+        assert_eq!(
+            rows.next().await?.expect("row").get_ref(0)?,
+            ValueRef::I32(17)
+        );
+        assert!(rows.next().await?.is_none());
+        Ok(())
     }
 }

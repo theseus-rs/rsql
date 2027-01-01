@@ -284,6 +284,12 @@ mod tests {
         let map_json = serde_json::to_string(&TruncatedValueRef::new(map.as_ref(), 4))?;
         assert_eq!(map_json, "{\"k\":\"0123... [truncated 6 bytes]\"}");
 
+        let raw = ValueRef::Json(r#"{"k": "0123456789"}"#);
+        assert_eq!(
+            serde_json::to_string(&TruncatedValueRef::new(raw, 4))?,
+            map_json
+        );
+
         let num_json = serde_json::to_string(&TruncatedValueRef::new(ValueRef::I64(42), 2))?;
         assert_eq!(num_json, "42");
         Ok(())

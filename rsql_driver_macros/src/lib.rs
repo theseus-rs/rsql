@@ -26,10 +26,9 @@ use syn::{
 #[proc_macro_derive(FromRow, attributes(rsql))]
 pub fn derive_from_row(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match expand_from_row(&input) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
+    expand_from_row(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Derive `rsql_driver::FromBatch` for high-throughput columnar decoding directly from a
@@ -53,10 +52,9 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(FromBatch, attributes(rsql))]
 pub fn derive_from_batch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match expand_from_batch(&input) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
+    expand_from_batch(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 #[derive(Default)]
@@ -508,4 +506,78 @@ fn expand_from_batch(input: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_invalid_derive_inputs() {
+        for (source, message) in [
+            ("enum Choice { A }", "only supported on structs"),
+            (
+                "struct Pair<'a, 'b>(&'a str, &'b str);",
+                "at most one lifetime",
+            ),
+            ("#[rsql(skip)] struct Record;", "unsupported struct-level"),
+            ("struct Record(#[rsql(unknown)] i32);", "unsupported #[rsql"),
+            (
+                r#"struct Record(#[rsql(rename = "x")] i32);"#,
+                "only supported on named",
+            ),
+            (
+                r#"struct Record { #[rsql(rename = "x", column = 1)] n: i32 }"#,
+                "`rename` and `column` cannot be combined",
+            ),
+            (
+                "struct Record(#[rsql(skip, default)] i32);",
+                "`skip` cannot be combined",
+            ),
+            (
+                "struct Record(#[rsql(flatten, column = 0)] Nested);",
+                "`flatten` cannot be combined",
+            ),
+        ] {
+            let input: DeriveInput = syn::parse_str(source).expect("valid Rust syntax");
+            for expand in [expand_from_row, expand_from_batch] {
+                let error = expand(&input).expect_err("invalid derive input");
+                assert!(error.to_string().contains(message), "{source}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_named_fields_without_identifiers_are_skipped() {
+        // Only a programmatically constructed syntax tree can omit a named field's identifier.
+        let mut fields: FieldsNamed = syn::parse_quote!({ extra: bool });
+        fields.named.first_mut().expect("extra field").ident = None;
+        let path = quote!(::rsql_driver);
+        let row = expand_named_fields(&path, &fields).expect("row");
+        assert_eq!(
+            row.to_string(),
+            quote!(::core::result::Result::Ok(Self {})).to_string()
+        );
+
+        let (bindings, init) = expand_batch_fields(&path, &Fields::Named(fields)).expect("batch");
+        assert!(bindings.is_empty());
+        assert_eq!(init.to_string(), quote!(Self {}).to_string());
+    }
+
+    #[test]
+    fn test_flatten_only_supported_for_rows() {
+        for source in [
+            "#[derive(Debug)] struct Record { #[doc = \"nested\"] #[rsql(flatten)] inner: Nested }",
+            "struct Record(#[rsql(skip)] i32, #[rsql(flatten)] Nested);",
+        ] {
+            let input: DeriveInput = syn::parse_str(source).expect("valid Rust syntax");
+            let tokens = expand_from_row(&input).expect("flattened row");
+            assert!(tokens.to_string().contains("from_row (__rsql_row)"));
+            let error = expand_from_batch(&input).expect_err("invalid batch");
+            assert_eq!(
+                error.to_string(),
+                "`flatten` is not supported by #[derive(FromBatch)]"
+            );
+        }
+    }
 }

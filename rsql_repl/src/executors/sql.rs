@@ -241,6 +241,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_timeout_cancels_queries_and_updates() {
+        let timeout = std::time::Duration::from_millis(1);
+        let configuration = Configuration {
+            query_timeout: Some(timeout),
+            ..Default::default()
+        };
+        for sql in ["SELECT 1", "UPDATE t SET value = 1"] {
+            let mut connection = crate::test_utils::PendingConnection;
+            let result = SqlExecutor::execute_sql(&configuration, &mut connection, sql, 0).await;
+            assert!(
+                matches!(result, Err(Error::QueryTimeout { timeout: elapsed }) if elapsed == timeout)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_read_only_blocks_write_statements() {
         let configuration = Configuration {
             read_only: true,
