@@ -15,8 +15,8 @@ workspace = true
 
 [dependencies]
 file_type = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
-rsql_driver_scylladb = { path = "../scylladb", version = "0.21.0", default-features = false }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "sql-parse"] }
+rsql_driver_scylladb = { path = "../scylladb", version = "0.22.0", default-features = false }
 url = { workspace = true }
 
 [dev-dependencies]

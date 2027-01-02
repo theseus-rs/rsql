@@ -18,13 +18,13 @@ file_type = { workspace = true }
 form_urlencoded = { workspace = true }
 futures-util = { workspace = true }
 indoc = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "sql-parse"] }
 sqlparser = { workspace = true }
 sqlx = { workspace = true, features = ["bit-vec", "chrono", "json", "macros", "runtime-tokio", "rust_decimal", "sqlite", "time", "uuid"] }
 url = { workspace = true }
 
 [dev-dependencies]
-rsql_driver_test_utils = { path = "../test_utils", version = "0.21.0" }
+rsql_driver_test_utils = { path = "../test_utils", version = "0.22.0" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]

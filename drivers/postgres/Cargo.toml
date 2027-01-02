@@ -20,8 +20,8 @@ jiff = { workspace = true }
 native-tls = { workspace = true, optional = true }
 postgres-native-tls = { workspace = true, optional = true }
 postgresql_embedded = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "json", "sql-parse"] }
-rsql_driver_postgresql = { path = "../postgresql", default-features = false, version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "json", "sql-parse"] }
+rsql_driver_postgresql = { path = "../postgresql", default-features = false, version = "0.22.0" }
 rust_decimal = { workspace = true, features = ["db-tokio-postgres"] }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
