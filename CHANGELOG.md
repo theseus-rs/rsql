@@ -7,6 +7,760 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `rsql_cli` - [0.22.0](https://github.com/theseus-rs/rsql/compare/v0.21.0...v0.22.0) - 2027-01-02
+
+### Added
+- add Databricks SQL driver
+- add Google BigQuery driver
+- add Amazon Athena driver
+- add Trino driver
+- add Apache Cassandra driver
+- add one-shot .schema JSON/DDL export, .profile, and .sample commands
+- add named connection profiles with OS keystore secret storage
+- add agent-friendly CLI guardrails, truncation signaling, and columnar JSON format
+- add AI coding agent auto-detection for the CLI
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+- *(pool)* add after_connect hooks, full-acquire timeouts, background idle reaping, and Pool::close()
+- populate sqlx decoder cache on miss and bring sqlserver/scylladb to OLTP parity
+- *(postgres)* wire real TLS via tokio-postgres-rustls and postgres-native-tls
+
+### Fixed
+- *(core)* disable indicatif progress layer on non-tty stderr
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+- refresh metadata cache timestamp after fetching
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- add LLM agent usage guide and sync CLI docs
+- Merge branch 'main' into feat/driver-trino
+- Merge pull request #439 from theseus-rs/feat/driver-cassandra
+- remove all use of the anyhow crate
+- increase code coverage above 95% and enforce minimum in codecov
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- update dependencies and cargo-dist
+- add SQLite JNI JDBC integration tests and increase coverage
+- Merge pull request #434 from theseus-rs/feat/postgres-tls
+
+## `rsql_repl` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_repl-v0.21.0...rsql_repl-v0.22.0) - 2027-01-02
+
+### Added
+- add Databricks SQL driver
+- add Google BigQuery driver
+- add Amazon Athena driver
+- add Trino driver
+- add Apache Cassandra driver
+- add one-shot .schema JSON/DDL export, .profile, and .sample commands
+- add named connection profiles with OS keystore secret storage
+- add agent-friendly CLI guardrails, truncation signaling, and columnar JSON format
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- Merge branch 'main' into feat/driver-trino
+- Merge pull request #439 from theseus-rs/feat/driver-cassandra
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+
+## `rsql_core` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_core-v0.21.0...rsql_core-v0.22.0) - 2027-01-02
+
+### Added
+- add named connection profiles with OS keystore secret storage
+- add agent-friendly CLI guardrails, truncation signaling, and columnar JSON format
+- add AI coding agent auto-detection for the CLI
+
+### Fixed
+- *(core)* disable indicatif progress layer on non-tty stderr
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- remove all use of the anyhow crate
+- increase code coverage above 95% and enforce minimum in codecov
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+
+## `rsql_formatters` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_formatters-v0.21.0...rsql_formatters-v0.22.0) - 2027-01-02
+
+### Added
+- add one-shot .schema JSON/DDL export, .profile, and .sample commands
+- add agent-friendly CLI guardrails, truncation signaling, and columnar JSON format
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+
+## `rsql_drivers` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_drivers-v0.21.0...rsql_drivers-v0.22.0) - 2027-01-02
+
+### Added
+- add Databricks SQL driver
+- add Google BigQuery driver
+- add Amazon Athena driver
+- add Trino driver
+- add Apache Cassandra driver
+- add agent-friendly CLI guardrails, truncation signaling, and columnar JSON format
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- Merge branch 'main' into feat/driver-trino
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_zstd` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_zstd-v0.21.0...rsql_driver_zstd-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_yaml` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_yaml-v0.21.0...rsql_driver_yaml-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_xz` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_xz-v0.21.0...rsql_driver_xz-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_xml` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_xml-v0.21.0...rsql_driver_xml-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_tsv` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_tsv-v0.21.0...rsql_driver_tsv-v0.22.0) - 2027-01-02
+
+### Other
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_trino` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_trino-v0.21.0...rsql_driver_trino-v0.22.0) - 2027-01-02
+
+### Added
+- add Trino driver
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+
+## `rsql_driver_sqlserver` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_sqlserver-v0.21.0...rsql_driver_sqlserver-v0.22.0) - 2027-01-02
+
+### Added
+- populate sqlx decoder cache on miss and bring sqlserver/scylladb to OLTP parity
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Fixed
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_snowflake` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_snowflake-v0.21.0...rsql_driver_snowflake-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_s3` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_s3-v0.21.0...rsql_driver_s3-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_rusqlite` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_rusqlite-v0.21.0...rsql_driver_rusqlite-v0.22.0) - 2027-01-02
+
+### Added
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_sqlite` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_sqlite-v0.21.0...rsql_driver_sqlite-v0.22.0) - 2027-01-02
+
+### Added
+- populate sqlx decoder cache on miss and bring sqlserver/scylladb to OLTP parity
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_redshift` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_redshift-v0.21.0...rsql_driver_redshift-v0.22.0) - 2027-01-02
+
+### Added
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_postgres` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_postgres-v0.21.0...rsql_driver_postgres-v0.22.0) - 2027-01-02
+
+### Added
+- *(postgres)* wire real TLS via tokio-postgres-rustls and postgres-native-tls
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- Merge pull request #434 from theseus-rs/feat/postgres-tls
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+
+## `rsql_driver_parquet` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_parquet-v0.21.0...rsql_driver_parquet-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_orc` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_orc-v0.21.0...rsql_driver_orc-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_ods` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_ods-v0.21.0...rsql_driver_ods-v0.22.0) - 2027-01-02
+
+### Other
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_mariadb` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_mariadb-v0.21.0...rsql_driver_mariadb-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_mysql` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_mysql-v0.21.0...rsql_driver_mysql-v0.22.0) - 2027-01-02
+
+### Added
+- populate sqlx decoder cache on miss and bring sqlserver/scylladb to OLTP parity
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_lz4` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_lz4-v0.21.0...rsql_driver_lz4-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_jsonl` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_jsonl-v0.21.0...rsql_driver_jsonl-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_json` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_json-v0.21.0...rsql_driver_json-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_http` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_http-v0.21.0...rsql_driver_http-v0.22.0) - 2027-01-02
+
+### Other
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_https` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_https-v0.21.0...rsql_driver_https-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_h2` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_h2-v0.21.0...rsql_driver_h2-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_jdbc` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_jdbc-v0.21.0...rsql_driver_jdbc-v0.22.0) - 2027-01-02
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- add SQLite JNI JDBC integration tests and increase coverage
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+
+## `rsql_driver_gzip` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_gzip-v0.21.0...rsql_driver_gzip-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_fwf` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_fwf-v0.21.0...rsql_driver_fwf-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_flightsql` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_flightsql-v0.21.0...rsql_driver_flightsql-v0.22.0) - 2027-01-02
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_file` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_file-v0.21.0...rsql_driver_file-v0.22.0) - 2027-01-02
+
+### Other
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_excel` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_excel-v0.21.0...rsql_driver_excel-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_dynamodb` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_dynamodb-v0.21.0...rsql_driver_dynamodb-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_duckdb` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_duckdb-v0.21.0...rsql_driver_duckdb-v0.22.0) - 2027-01-02
+
+### Added
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_databricks` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_databricks-v0.21.0...rsql_driver_databricks-v0.22.0) - 2027-01-02
+
+### Added
+- add Databricks SQL driver
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+
+## `rsql_driver_cratedb` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_cratedb-v0.21.0...rsql_driver_cratedb-v0.22.0) - 2027-01-02
+
+### Added
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_cockroachdb` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_cockroachdb-v0.21.0...rsql_driver_cockroachdb-v0.22.0) - 2027-01-02
+
+### Other
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_postgresql` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_postgresql-v0.21.0...rsql_driver_postgresql-v0.22.0) - 2027-01-02
+
+### Added
+- populate sqlx decoder cache on miss and bring sqlserver/scylladb to OLTP parity
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- improve cross-platform CLI and REPL startup times
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update to rust 1.99.1
+- update crate documentation
+
+## `rsql_driver_clickhouse` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_clickhouse-v0.21.0...rsql_driver_clickhouse-v0.22.0) - 2027-01-02
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_cassandra` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_cassandra-v0.21.0...rsql_driver_cassandra-v0.22.0) - 2027-01-02
+
+### Added
+- add Apache Cassandra driver
+
+## `rsql_driver_scylladb` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_scylladb-v0.21.0...rsql_driver_scylladb-v0.22.0) - 2027-01-02
+
+### Added
+- populate sqlx decoder cache on miss and bring sqlserver/scylladb to OLTP parity
+
+### Fixed
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update dependencies and cargo-dist
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_bzip2` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_bzip2-v0.21.0...rsql_driver_bzip2-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_csv` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_csv-v0.21.0...rsql_driver_csv-v0.22.0) - 2027-01-02
+
+### Other
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_delimited` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_delimited-v0.21.0...rsql_driver_delimited-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_brotli` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_brotli-v0.21.0...rsql_driver_brotli-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_bigquery` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_bigquery-v0.21.0...rsql_driver_bigquery-v0.22.0) - 2027-01-02
+
+### Added
+- add Google BigQuery driver
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+
+## `rsql_driver_avro` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_avro-v0.21.0...rsql_driver_avro-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_athena` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_athena-v0.21.0...rsql_driver_athena-v0.22.0) - 2027-01-02
+
+### Added
+- add Amazon Athena driver
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+
+## `rsql_driver_test_utils` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_test_utils-v0.21.0...rsql_driver_test_utils-v0.22.0) - 2027-01-02
+
+### Other
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_arrow` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_arrow-v0.21.0...rsql_driver_arrow-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_polars` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_polars-v0.21.0...rsql_driver_polars-v0.22.0) - 2027-01-02
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver-v0.21.0...rsql_driver-v0.22.0) - 2027-01-02
+
+### Added
+- add driver-native transactions with drop rollback and pool dirty-connection cleanup
+- *(pool)* add after_connect hooks, full-acquire timeouts, background idle reaping, and Pool::close()
+- add one-shot .schema JSON/DDL export, .profile, and .sample commands
+- add agent-friendly CLI guardrails, truncation signaling, and columnar JSON format
+
+### Fixed
+- harden Polars param substitution, schema cache invalidation, and columnar JSON/cursor handling
+- typed Null, Json/Jsonb, Array, Timestamp param binding and SQL-aware ? placeholders
+- refresh metadata cache timestamp after fetching
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- remove all use of the anyhow crate
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- increase code coverage above 95% and enforce minimum in codecov
+- redesign drivers for streaming, zero-copy access, and lower RSS
+- review and improve workspace documentation
+- update to rust 1.100.1, update dependencies, and enable strict clippy lints
+- update crate documentation
+
+## `rsql_driver_macros` - [0.22.0](https://github.com/theseus-rs/rsql/compare/rsql_driver_macros-v0.21.0...rsql_driver_macros-v0.22.0) - 2027-01-02
+
+### Other
+- expand coverage for database drivers, CLI, and REPL
+- zero-cost typed result processing, columnar decoding, and streaming formatters
+- redesign drivers for streaming, zero-copy access, and lower RSS
+
 ## `rsql_cli` - [0.21.0](https://github.com/theseus-rs/rsql/compare/v0.20.0...v0.21.0) - 2026-09-28
 
 ### Added

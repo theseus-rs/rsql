@@ -3486,7 +3486,7 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "drivers"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_drivers",
  "tokio",
@@ -8987,7 +8987,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_cli"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "axoupdater",
  "chrono",
@@ -9013,7 +9013,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_core"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "config",
  "crossterm",
@@ -9040,7 +9040,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -9071,7 +9071,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_arrow"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9085,7 +9085,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_athena"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -9109,7 +9109,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_avro"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9123,7 +9123,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_bigquery"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "file_type",
@@ -9147,7 +9147,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_brotli"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "brotli 9.1.6",
  "file_type",
@@ -9162,7 +9162,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_bzip2"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bzip2",
  "file_type",
@@ -9177,7 +9177,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_cassandra"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9190,7 +9190,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_clickhouse"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "clickhouse",
  "file_type",
@@ -9208,7 +9208,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_cockroachdb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_postgresql",
@@ -9219,7 +9219,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_cratedb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_postgresql",
@@ -9231,7 +9231,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_csv"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9244,7 +9244,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_databricks"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "file_type",
@@ -9266,7 +9266,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_delimited"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9280,7 +9280,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_duckdb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "duckdb",
  "file_type",
@@ -9297,7 +9297,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_dynamodb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -9317,7 +9317,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_excel"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "calamine",
  "file_type",
@@ -9332,7 +9332,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_file"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9344,7 +9344,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_flightsql"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "arrow-array 60.3.0",
  "arrow-flight",
@@ -9361,7 +9361,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_fwf"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9376,7 +9376,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_gzip"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "flate2",
@@ -9391,7 +9391,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_h2"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_jdbc",
@@ -9401,7 +9401,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_http"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9413,7 +9413,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_https"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "futures-util",
@@ -9430,7 +9430,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_jdbc"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "dirs",
  "postgresql_embedded",
@@ -9451,7 +9451,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_json"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9465,7 +9465,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_jsonl"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9479,7 +9479,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_lz4"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "lz4",
@@ -9494,7 +9494,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_macros"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9503,7 +9503,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_mariadb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_mysql",
@@ -9514,7 +9514,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_mysql"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -9533,7 +9533,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_ods"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9545,7 +9545,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_orc"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "arrow-array 59.3.3",
  "file_type",
@@ -9561,7 +9561,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_parquet"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9575,7 +9575,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_polars"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "indexmap 2.15.0",
  "jiff 1.2.0",
@@ -9589,7 +9589,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_postgres"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bit-vec 0.9.1",
  "futures-util",
@@ -9617,7 +9617,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_postgresql"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bit-vec 0.8.0",
  "chrono",
@@ -9639,7 +9639,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_redshift"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_postgresql",
@@ -9652,7 +9652,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_rusqlite"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_sqlite",
@@ -9666,7 +9666,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_s3"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -9684,7 +9684,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_scylladb"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -9709,7 +9709,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_snowflake"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "file_type",
@@ -9730,7 +9730,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_sqlite"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "form_urlencoded",
@@ -9746,7 +9746,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_sqlserver"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "chrono",
  "file_type",
@@ -9767,11 +9767,11 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_test_utils"
-version = "0.21.0"
+version = "0.22.0"
 
 [[package]]
 name = "rsql_driver_trino"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
  "file_type",
@@ -9793,7 +9793,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_tsv"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9806,7 +9806,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_xml"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "indexmap 2.15.0",
@@ -9824,7 +9824,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_xz"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "liblzma",
@@ -9839,7 +9839,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_yaml"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "polars",
@@ -9855,7 +9855,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_driver_zstd"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "file_type",
  "rsql_driver",
@@ -9870,7 +9870,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_drivers"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "criterion",
  "file_type",
@@ -9939,7 +9939,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_formatters"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "ansi_colours",
  "arboard",
@@ -9968,7 +9968,7 @@ dependencies = [
 
 [[package]]
 name = "rsql_repl"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "clap",

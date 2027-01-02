@@ -14,8 +14,8 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
-rsql_driver_postgresql = { path = "../postgresql", default-features = false, version = "0.21.0" }
+rsql_driver = { path = "../../rsql_driver", version = "0.22.0", features = ["file-type", "sql-parse"] }
+rsql_driver_postgresql = { path = "../postgresql", default-features = false, version = "0.22.0" }
 sqlparser = { workspace = true }
 url = { workspace = true }
 
