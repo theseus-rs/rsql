@@ -38,9 +38,9 @@ impl crate::Formatter for Formatter {
             rows = process_data(options, query_result, schema.len(), &mut data).await?;
             let locale = options.locale.clone();
             let table = ExtendedTable::from(data).template(move |index| {
-                let record = with_integer_formatter(&locale, |vf| vf.format_integer(index + 1))
-                    .unwrap_or_else(|_| (index + 1).to_string());
-                t!("expanded_record", locale = &locale, record = record).to_string()
+                let number = index + 1;
+                let formatted = with_integer_formatter(&locale, |vf| vf.format_integer(number));
+                record_label(&locale, number, formatted)
             });
 
             writeln!(output, "{table}")?;
@@ -49,6 +49,11 @@ impl crate::Formatter for Formatter {
         write_footer(options, results, rows, output)?;
         Ok(())
     }
+}
+
+fn record_label(locale: &str, number: usize, formatted: Result<String>) -> String {
+    let record = formatted.unwrap_or_else(|_| number.to_string());
+    t!("expanded_record", locale = locale, record = record).to_string()
 }
 
 async fn process_data(
@@ -132,5 +137,14 @@ mod tests {
         "};
         assert_eq!(expanded_output, expected);
         Ok(())
+    }
+
+    #[test]
+    fn record_label_falls_back_to_plain_digits() {
+        let failure = crate::Error::IoError("locale unavailable".to_string());
+        assert_eq!(
+            record_label("en", 1234, Err(failure)),
+            record_label("en", 1234, Ok("1234".to_string()))
+        );
     }
 }

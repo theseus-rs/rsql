@@ -18,6 +18,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn assert_ctrl_c_exits_repl(child_test: &str) -> TestResult {
     let mut command = Command::new(env::current_exe()?);
     command
+        .env("TERM", "xterm-256color")
         .arg("--ignored")
         .arg("--exact")
         .arg(child_test)
@@ -26,6 +27,8 @@ fn assert_ctrl_c_exits_repl(child_test: &str) -> TestResult {
     let mut session = Session::spawn(command)?;
     session.set_expect_timeout(Some(Duration::from_secs(30)));
 
+    let _ = session.expect("rsql> ")?;
+    session.send_line("SELECT 1;")?;
     let _ = session.expect("rsql> ")?;
     session.send(ControlCode::EndOfText)?;
     let _ = session.expect(EXIT_CODE_OUTPUT)?;

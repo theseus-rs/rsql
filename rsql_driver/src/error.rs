@@ -88,6 +88,12 @@ impl Error {
         *self.0
     }
 
+    /// Maps a backend error to [`ErrorKind::Connection`], preserving its message.
+    #[cold]
+    pub fn connection_from(error: impl fmt::Display) -> Self {
+        Self::connection(error.to_string())
+    }
+
     /// Creates a [`ErrorKind::Connection`] error.
     #[cold]
     pub fn connection(message: impl Into<String>) -> Self {
@@ -116,6 +122,12 @@ impl Error {
             sqlstate,
             retryable,
         })
+    }
+
+    /// Maps a backend error to [`ErrorKind::Decode`], preserving its message.
+    #[cold]
+    pub fn decode_from(error: impl fmt::Display) -> Self {
+        Self::decode(error.to_string())
     }
 
     /// Creates a [`ErrorKind::Decode`] error.
@@ -152,6 +164,18 @@ impl Error {
     #[cold]
     pub fn invalid_url(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::InvalidUrl(message.into()))
+    }
+
+    /// Maps a backend conversion failure, preserving its message.
+    #[cold]
+    pub fn conversion_from(error: impl fmt::Display) -> Self {
+        Self::conversion(error.to_string())
+    }
+
+    /// Maps a backend error to [`ErrorKind::IoError`], preserving its message.
+    #[cold]
+    pub fn io_from(error: impl fmt::Display) -> Self {
+        Self::io(error.to_string())
     }
 
     /// Creates a [`ErrorKind::IoError`] error.
@@ -270,6 +294,16 @@ impl From<url::ParseError> for Error {
 mod test {
     use super::*;
 
+    #[cfg(feature = "metadata-inference")]
+    #[test]
+    fn test_inflection_error() {
+        let error = Error::from(i18n_inflector::Error::EmptyLemma);
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::InflectionError(i18n_inflector::Error::EmptyLemma)
+        ));
+    }
+
     #[test]
     fn test_error_size_is_pointer_sized() {
         assert_eq!(size_of::<Error>(), size_of::<usize>());
@@ -382,5 +416,23 @@ mod test {
         let err = Error::from(int_err);
         assert!(matches!(err.kind(), ErrorKind::TryFromIntError(_)));
         assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn test_backend_error_mappings() {
+        let error = std::io::Error::other("backend failure");
+        assert_eq!(
+            Error::conversion_from(&error).to_string(),
+            Error::conversion("backend failure").to_string()
+        );
+        assert!(
+            matches!(Error::io_from(&error).kind(), ErrorKind::IoError(msg) if msg == "backend failure")
+        );
+        assert!(
+            matches!(Error::connection_from(&error).kind(), ErrorKind::Connection(msg) if msg == "backend failure")
+        );
+        assert!(
+            matches!(Error::decode_from(&error).kind(), ErrorKind::Decode(msg) if msg == "backend failure")
+        );
     }
 }

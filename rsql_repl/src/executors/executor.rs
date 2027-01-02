@@ -99,17 +99,16 @@ impl<'a> Executor<'a> {
                     ..Default::default()
                 };
                 let helper = Highlighter::new(&options, "sql");
-                if self.configuration.echo == EchoMode::On {
-                    let input = helper.highlight(input)?;
-                    writeln!(self.output, "{input}")?;
-                } else if self.configuration.echo == EchoMode::Prompt {
+                let input = helper.highlight(input)?;
+                if self.configuration.echo == EchoMode::Prompt {
                     let prompt = t!(
                         "prompt",
                         locale = locale,
                         program_name = self.configuration.program_name,
                     );
-                    let input = helper.highlight(input)?;
                     writeln!(self.output, "{prompt}{input}")?;
+                } else {
+                    writeln!(self.output, "{input}")?;
                 }
             }
         }
@@ -492,5 +491,56 @@ mod tests {
 
         let result = executor.execute(".system echo hi").await;
         assert!(matches!(result, Err(Error::CommandDisabled { .. })));
+    }
+
+    #[tokio::test]
+    async fn echo_failure_stops_execution() {
+        let mut output = Output::new(Box::new(crate::ClosedOutput));
+        assert_eq!(output.to_string(), "closed output");
+        std::io::Write::flush(&mut output).unwrap();
+        for echo in [EchoMode::On, EchoMode::Prompt] {
+            let mut config = Configuration {
+                echo,
+                color: false,
+                ..Default::default()
+            };
+            let mut conn = MockConnection::new();
+            let result = Executor::new(
+                &mut config,
+                &CommandManager::default(),
+                &FormatterManager::default(),
+                &DefaultHistory::new(),
+                &mut conn,
+                &mut output,
+            )
+            .execute_command("SELECT 1")
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_echo_is_not_echoed() -> Result<()> {
+        let mut configuration = Configuration {
+            color: false,
+            locale: "en".to_string(),
+            echo: EchoMode::On,
+            ..Default::default()
+        };
+        let mut output = Output::default();
+        let result = Executor::new(
+            &mut configuration,
+            &CommandManager::default(),
+            &FormatterManager::default(),
+            &DefaultHistory::new(),
+            &mut MockConnection::new(),
+            &mut output,
+        )
+        .execute_command(".echo off")
+        .await?;
+        assert_eq!(result, LoopCondition::Continue);
+        assert_eq!(configuration.echo, EchoMode::Off);
+        assert!(!output.to_string().contains(".echo off"));
+        Ok(())
     }
 }

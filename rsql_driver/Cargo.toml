@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+chrono = { workspace = true, optional = true }
 file_type = { workspace = true, optional = true }
 i18n_inflector = { workspace = true, optional = true }
 icu = { workspace = true, optional = true }
@@ -52,10 +53,12 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time
 
 [features]
 default = []
+chrono = ["dep:chrono"]
 derive = ["dep:rsql_driver_macros"]
 file-type = ["dep:file_type"]
 format = ["dep:icu", "dep:jiff-icu", "dep:rust-i18n"]
 full = [
+    "chrono",
     "derive",
     "file-type",
     "format",

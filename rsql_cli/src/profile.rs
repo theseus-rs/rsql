@@ -422,8 +422,8 @@ fn write_profile_text(view: &ProfileView, output: &mut dyn Write) -> Result<()> 
         output,
         "OS keystore secret: {}",
         if view.has_secret { "stored" } else { "none" }
-    )?;
-    Ok(())
+    )
+    .map_err(Error::from)
 }
 
 #[cfg(test)]
@@ -872,6 +872,97 @@ mod tests {
         let mut empty = io::Cursor::new(b"\r\n");
         let err = read_secret_from_reader(&mut empty).expect_err("expected empty secret error");
         assert_eq!(err.to_string(), "Secret read from stdin was empty");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_secret_is_stored_without_echo()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use expectrl::{Eof, Expect, Session};
+        if std::env::var_os("RSQL_TEST_SECRET_CHILD").is_some() {
+            let dir = TempDir::new()?;
+            let store = ProfileStore::new(dir.path(), "rsql");
+            let keystore = MemoryKeystore::new();
+            let cfg = Configuration {
+                agent_mode: false,
+                results_format: "psql".into(),
+                ..Default::default()
+            };
+            run_profile_action(
+                ProfileAction::Add(local_add_args()),
+                &cfg,
+                &store,
+                &keystore,
+            )?;
+            let message = run_profile_action(
+                ProfileAction::SetSecret {
+                    name: "local".into(),
+                    secret: None,
+                    secret_stdin: false,
+                },
+                &cfg,
+                &store,
+                &keystore,
+            )?;
+            assert!(message.contains("Stored secret"));
+            assert_eq!(
+                keystore.get_secret("local")?.as_deref(),
+                Some("sample-password")
+            );
+            return Ok(());
+        }
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .env("TERM", "xterm-256color")
+            .env("RSQL_TEST_SECRET_CHILD", "1")
+            .args([
+                "--exact",
+                "profile::tests::interactive_secret_is_stored_without_echo",
+                "--nocapture",
+            ]);
+        let mut session = Session::spawn(command)?;
+        session.set_expect_timeout(Some(std::time::Duration::from_secs(20)));
+        let _ = session.expect("Secret for profile 'local'")?;
+        session.send("sample-password\r")?;
+        let transcript = session.expect("test result: ok. 1 passed")?;
+        assert!(!String::from_utf8_lossy(transcript.before()).contains("sample-password"));
+        let _ = session.expect(Eof)?;
+        Ok(())
+    }
+
+    #[test]
+    fn profile_changes_report_output_errors() -> Result<()> {
+        let dir = TempDir::new()?;
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+        let cfg = Configuration::default();
+        run_profile_action(
+            ProfileAction::Add(local_add_args()),
+            &cfg,
+            &store,
+            &keystore,
+        )?;
+        let mut full = io::Cursor::new([0u8; 0]);
+        for json in [true, false] {
+            assert!(
+                handle_set_secret(
+                    "local",
+                    Some("sample".into()),
+                    false,
+                    false,
+                    &store,
+                    &keystore,
+                    json,
+                    &mut full
+                )
+                .is_err()
+            );
+            assert_eq!(keystore.get_secret("local")?.as_deref(), Some("sample"));
+            assert!(handle_delete_secret("local", &store, &keystore, json, &mut full).is_err());
+            assert_eq!(keystore.get_secret("local")?, None);
+        }
+        assert!(handle_remove("local", &store, &keystore, true, &mut full).is_err());
         Ok(())
     }
 }

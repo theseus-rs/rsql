@@ -190,7 +190,7 @@ impl Row for MySqlRowView {
             MySqlColKind::RawText => Ok(self
                 .row
                 .try_get_unchecked::<Option<&str>, usize>(index)
-                .map_err(|error| Error::decode(error.to_string()))?
+                .map_err(Error::decode_from)?
                 .map_or(ValueRef::Null, ValueRef::Str)),
             MySqlColKind::Bytes => {
                 Ok(decode_opt::<&[u8]>(&self.row, index)?.map_or(ValueRef::Null, ValueRef::Bytes))
@@ -224,10 +224,7 @@ impl Row for MySqlRowView {
         if self.kind_at(index)? == MySqlColKind::Null {
             return Ok(true);
         }
-        let raw = self
-            .row
-            .try_get_raw(index)
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let raw = self.row.try_get_raw(index).map_err(Error::decode_from)?;
         Ok(raw.is_null())
     }
 
@@ -403,7 +400,7 @@ impl QueryResult for MySqlQueryResult<'_> {
             Poll::Ready(Some(Err(err))) => {
                 this.active = None;
                 this.stream = None;
-                Poll::Ready(Err(crate::driver::map_sqlx_error(&err)))
+                Poll::Ready(Err(crate::driver::map_sqlx_error(err)))
             }
             Poll::Ready(None) => {
                 this.active = None;
@@ -448,15 +445,11 @@ fn decode_opt<'r, T>(row: &'r MySqlRow, index: usize) -> Result<Option<T>>
 where
     T: Decode<'r, sqlx::MySql>,
 {
-    let raw = row
-        .try_get_raw(index)
-        .map_err(|error| Error::decode(error.to_string()))?;
+    let raw = row.try_get_raw(index).map_err(Error::decode_from)?;
     if raw.is_null() {
         return Ok(None);
     }
-    T::decode(raw)
-        .map(Some)
-        .map_err(|error| Error::decode(error.to_string()))
+    T::decode(raw).map(Some).map_err(Error::decode_from)
 }
 
 fn decode_fallback<'r>(
@@ -464,13 +457,13 @@ fn decode_fallback<'r>(
     schema: &ResultSchema,
     index: usize,
 ) -> Result<ValueRef<'r>> {
-    let raw = row
-        .try_get_raw(index)
-        .map_err(|error| Error::decode(error.to_string()))?;
+    let raw = row.try_get_raw(index).map_err(Error::decode_from)?;
     if raw.is_null() {
         return Ok(ValueRef::Null);
     }
 
+    // MySQL represents BOOL as TINYINT(1). The typed decoder handles it;
+    // fallback integer conversions also cover SQLx's boolean-compatible types.
     if let Ok(Some(v)) = row.try_get::<Option<&str>, usize>(index) {
         Ok(ValueRef::Str(v))
     } else if let Ok(Some(v)) = row.try_get::<Option<&[u8]>, usize>(index) {
@@ -483,8 +476,6 @@ fn decode_fallback<'r>(
         Ok(ValueRef::F64(v))
     } else if let Ok(Some(v)) = row.try_get::<Option<rust_decimal::Decimal>, usize>(index) {
         Ok(ValueRef::Decimal(v))
-    } else if let Ok(Some(v)) = row.try_get::<Option<bool>, usize>(index) {
-        Ok(ValueRef::Bool(v))
     } else {
         let col = schema.column(index);
         Err(Error::unsupported_column_type(
@@ -650,6 +641,57 @@ mod tests {
             Some(finished_stream),
         );
         assert!(drained.next().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "requires Docker with Linux containers"
+    )]
+    async fn test_mysql_fallback_decoders_and_schema_refresh() -> Result<()> {
+        use sqlx::{Connection as _, MySqlConnection};
+        use testcontainers::runners::AsyncRunner;
+        let container = testcontainers_modules::mysql::Mysql::default()
+            .start()
+            .await
+            .map_err(Error::io_from)?;
+        let port = container
+            .get_host_port_ipv4(3306)
+            .await
+            .map_err(Error::io_from)?;
+        let mut conn = MySqlConnection::connect(&format!("mysql://root@127.0.0.1:{port}/mysql"))
+            .await
+            .map_err(Error::connection_from)?;
+        let row = sqlx::query(
+            "SELECT NULL, 'hello', X'FF', CAST(-7 AS SIGNED), CAST(8 AS UNSIGNED),
+             1.25e0, CAST(1.25 AS DECIMAL(3,2)), DATE '2024-01-02', 'raw'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .map_err(crate::driver::map_sqlx_error)?;
+        let (schema, _) = build_schema_and_decoders(row.columns(), None);
+        let mut kinds = vec![MySqlColKind::Fallback; 8];
+        kinds.push(MySqlColKind::RawText);
+        let view = MySqlRowView::new(row, schema, kinds.into());
+        assert_eq!(view.get_ref(0)?, ValueRef::Null);
+        assert_eq!(view.get_ref(1)?, ValueRef::Str("hello"));
+        assert_eq!(view.get_ref(2)?, ValueRef::Bytes(&[255]));
+        assert_eq!(view.get_ref(3)?, ValueRef::I64(-7));
+        assert_eq!(view.get_ref(4)?, ValueRef::U64(8));
+        assert_eq!(view.get_ref(5)?, ValueRef::F64(1.25));
+        assert_eq!(
+            view.get_ref(6)?,
+            ValueRef::Decimal(rust_decimal::Decimal::new(125, 2))
+        );
+        assert!(view.get_ref(7).is_err());
+        assert_eq!(view.get_ref(8)?, ValueRef::Str("raw"));
+
+        let mut rows =
+            MySqlQueryResult::new(ResultSchema::empty(), Arc::from([]), Some(view.row), None);
+        let row = rows.next().await?.expect("prefetched row");
+        assert_eq!(row.len(), 9);
+        assert_eq!(row.get_str(1)?, Some("hello"));
         Ok(())
     }
 }

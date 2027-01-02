@@ -41,9 +41,7 @@ pub(crate) fn push_json_str(buf: &mut Vec<u8>, s: &str) {
             b'\r' => b"\\r",
             b'\t' => b"\\t",
             0x00..=0x1F => {
-                if let Some(chunk) = bytes.get(start..i) {
-                    buf.extend_from_slice(chunk);
-                }
+                buf.extend_from_slice(bytes.get(start..i).unwrap_or_default());
                 let hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
                 let lo = HEX.get(usize::from(b & 0x0F)).copied().unwrap_or(b'0');
                 buf.extend_from_slice(&[b'\\', b'u', b'0', b'0', hi, lo]);
@@ -52,15 +50,11 @@ pub(crate) fn push_json_str(buf: &mut Vec<u8>, s: &str) {
             }
             _ => continue,
         };
-        if let Some(chunk) = bytes.get(start..i) {
-            buf.extend_from_slice(chunk);
-        }
+        buf.extend_from_slice(bytes.get(start..i).unwrap_or_default());
         buf.extend_from_slice(esc);
         start = i + 1;
     }
-    if let Some(tail) = bytes.get(start..) {
-        buf.extend_from_slice(tail);
-    }
+    buf.extend_from_slice(bytes.get(start..).unwrap_or_default());
     buf.push(b'"');
 }
 
@@ -435,6 +429,13 @@ mod test {
                 4,
                 None,
                 "\"aGVs... [truncated 12 bytes]\"",
+            ),
+            (ValueRef::Decimal("12.340".parse()?), 0, None, r#""12.340""#),
+            (
+                ValueRef::Uuid("12345678-1234-5678-9012-123456789012".parse()?),
+                0,
+                None,
+                r#""12345678-1234-5678-9012-123456789012""#,
             ),
             (ValueRef::I8(-1), 0, None, "-1"),
             (ValueRef::I16(-2), 0, None, "-2"),

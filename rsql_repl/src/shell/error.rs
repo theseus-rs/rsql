@@ -62,13 +62,10 @@ mod tests {
 
     #[test]
     fn test_template_error() {
-        match ProgressStyle::with_template("{:^3") {
-            Ok(_) => panic!("expected error"),
-            Err(error) => {
-                let template_error = Error::from(error);
-                assert!(template_error.to_string().contains(':'));
-            }
-        }
+        let error = ProgressStyle::with_template("{:^3")
+            .err()
+            .expect("invalid template");
+        assert!(Error::from(error).to_string().contains(':'));
     }
 
     #[test]

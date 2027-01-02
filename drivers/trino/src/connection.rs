@@ -55,9 +55,7 @@ impl Connection {
     /// Returns an error if the URL or HTTP client configuration is invalid.
     pub fn new(url: &str) -> Result<Self> {
         let config = Config::from_url(url)?;
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|error| Error::io(error.to_string()))?;
+        let client = reqwest::Client::builder().build().map_err(Error::io_from)?;
         let catalog = config.catalog.clone();
         let schema = config.schema.clone();
         Ok(Self {
@@ -135,11 +133,7 @@ impl Connection {
             )
         };
 
-        let response = request
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.body(body).send().await.map_err(Error::io_from)?;
         let status = response.status();
         let headers = response.headers().clone();
         if !status.is_success() {
@@ -424,7 +418,7 @@ mod tests {
             .and(body_string_contains("SHOW CATALOGS"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "columns": [{"name": "Catalog", "type": "varchar"}],
-                "data": [["memory"], ["system"]]
+                "data": [["memory"], ["system"], [null]]
             })))
             .mount(&mock)
             .await;
@@ -433,7 +427,7 @@ mod tests {
             .and(body_string_contains("information_schema.schemata"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "columns": [{"name": "schema_name", "type": "varchar"}],
-                "data": [["default"]]
+                "data": [["default"],[null]]
             })))
             .mount(&mock)
             .await;
@@ -448,7 +442,9 @@ mod tests {
                 ],
                 "data": [
                     ["default", "users", "BASE TABLE"],
-                    ["default", "active_users", "VIEW"]
+                    ["default", "active_users", "VIEW"],
+                    ["missing","other","BASE TABLE"],
+                    [null,"users","VIEW"]
                 ]
             })))
             .mount(&mock)
@@ -468,7 +464,10 @@ mod tests {
                 "data": [
                     ["default", "users", "id", "bigint", "NO", null],
                     ["default", "users", "name", "varchar", "YES", "'anon'"],
-                    ["default", "active_users", "id", "bigint", "YES", null]
+                    ["default", "active_users", "id", "bigint", "YES", null],
+                    ["default", "absent", "id", "bigint", "YES", null],
+                    ["missing", "absent", "id", "bigint", "YES", null],
+                    [null, "users", "id", "bigint", "YES", null]
                 ]
             })))
             .mount(&mock)
@@ -563,6 +562,29 @@ mod tests {
 
         // Invalid JSON response body errors cleanly
         assert!(conn.execute("BAD JSON", ()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn statement_without_defaults_ignores_malformed_session_headers() -> Result<()> {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("X-Trino-Set-Session", "invalid")
+                    .set_body_json(json!({"updateCount": 2})),
+            )
+            .mount(&mock)
+            .await;
+        let mut conn = Connection::new(&format!("trino://alice@{}?scheme=http", mock.address()))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Trino-Clear-Session",
+            reqwest::header::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        conn.apply_response_headers(&headers);
+        assert_eq!(conn.execute_refs("DELETE FROM example", &[]).await?, 2);
+        assert!(conn.session_properties.is_empty());
         Ok(())
     }
 }

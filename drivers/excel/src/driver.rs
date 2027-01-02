@@ -63,7 +63,7 @@ impl TypedDriver for Driver {
             )
         })
         .await
-        .map_err(|error| Error::io(error.to_string()))??;
+        .map_err(Error::io_from)??;
 
         #[cfg(target_family = "wasm")]
         let tables = load_workbook_tables(
@@ -99,22 +99,18 @@ fn load_workbook_tables(
     skip_rows_after_header: usize,
 ) -> Result<Vec<(String, DataFrame)>> {
     #[cfg(not(target_family = "wasm"))]
-    let mut sheets =
-        calamine::open_workbook_auto(file_name).map_err(|error| Error::io(error.to_string()))?;
+    let mut sheets = calamine::open_workbook_auto(file_name).map_err(Error::io_from)?;
     #[cfg(target_family = "wasm")]
     let mut sheets = {
         let data = std::fs::read(file_name)?;
-        calamine::open_workbook_auto_from_rs(std::io::Cursor::new(data))
-            .map_err(|error| Error::io(error.to_string()))?
+        calamine::open_workbook_auto_from_rs(std::io::Cursor::new(data)).map_err(Error::io_from)?
     };
 
     let sheet_names = sheets.sheet_names();
     let mut tables = Vec::with_capacity(sheet_names.len());
 
     for sheet_name in &sheet_names {
-        let range = sheets
-            .worksheet_range(sheet_name)
-            .map_err(|error| Error::io(error.to_string()))?;
+        let range = sheets.worksheet_range(sheet_name).map_err(Error::io_from)?;
         let data_frame = range_to_dataframe(&range, has_header, skip_rows, skip_rows_after_header)?;
 
         let table_name = if sheet_names.len() > 1 {
@@ -220,10 +216,8 @@ fn range_to_dataframe(
     // Pass 1: infer each column's tightest compatible type over the in-memory range slice.
     let mut inferred = vec![InferredColumnType::Empty; col_count];
     for row in range.rows().skip(data_start) {
-        for (col_idx, cell) in row.iter().enumerate().take(col_count) {
-            if let Some(col_type) = inferred.get_mut(col_idx) {
-                *col_type = col_type.observe(cell);
-            }
+        for (col_type, cell) in inferred.iter_mut().zip(row) {
+            *col_type = col_type.observe(cell);
         }
     }
 
@@ -235,7 +229,7 @@ fn range_to_dataframe(
         columns.push(Column::from(series));
     }
 
-    DataFrame::new_infer_height(columns).map_err(|error| Error::io(error.to_string()))
+    DataFrame::new_infer_height(columns).map_err(Error::io_from)
 }
 
 #[expect(

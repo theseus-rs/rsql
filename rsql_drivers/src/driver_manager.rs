@@ -213,6 +213,8 @@ mod tests {
         add_mock_driver()?;
         let result = DriverManager::get(IDENTIFIER)?;
         assert!(result.is_some());
+        let unknown = FileType::from_bytes(b"");
+        assert!(DriverManager::get_by_file_type(unknown)?.is_none());
         Ok(())
     }
 

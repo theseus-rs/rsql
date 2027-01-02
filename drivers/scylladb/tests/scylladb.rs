@@ -1,25 +1,16 @@
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions intentionally panic when verification fails"
-    )
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions intentionally panic when verification fails"
 )]
 
-#[cfg(target_os = "linux")]
 use rsql_driver::{ConnectionExt, DriverManager, QueryResultExt, Row, Value};
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
 use testcontainers::{ImageExt, core::IntoContainerPort, runners::AsyncRunner};
 
-#[cfg(target_os = "linux")]
 const SCYLLADB_PORT: u16 = 9042;
 
-#[cfg(target_os = "linux")]
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_lines,
     reason = "integration test exercises keyspace setup, round-trip query, and metadata inspection"
@@ -27,6 +18,10 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 // Scylla advertises its CQL address during topology discovery. Keep the advertised address
 // aligned with the host mapping so the driver does not switch to a container-only endpoint.
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Docker with Linux containers"
+)]
 async fn scylladb_driver_round_trip_and_metadata() -> Result {
     let container = testcontainers_modules::scylladb::ScyllaDB::default()
         .with_cmd([
@@ -123,6 +118,8 @@ async fn scylladb_driver_round_trip_and_metadata() -> Result {
         ])
     );
     assert!(result.next().await?.is_none());
+    assert!(result.next().await?.is_none());
+    assert!(format!("{result:?}").contains("ScyllaQueryResult"));
     drop(result);
 
     exercise_scylladb_prepared_statements(&mut *connection, &tags).await?;
@@ -212,7 +209,6 @@ async fn scylladb_driver_round_trip_and_metadata() -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn exercise_scylladb_prepared_statements(
     connection: &mut dyn rsql_driver::Connection,
     tags: &Value,

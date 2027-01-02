@@ -186,10 +186,7 @@ impl ChunkClient {
         if let Some(token) = &self.token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let response = request.send().await.map_err(Error::io_from)?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -375,6 +372,9 @@ mod tests {
         assert_eq!(row.get::<i64>(0)?, 8);
         assert_eq!(row.get_ref(1)?.into_owned(), Value::Bytes(b"yo".to_vec()));
         assert_eq!(row.get::<&str>(2)?, "ok");
+        // A shorter cache must fail cleanly instead of indexing past the last slot.
+        row.extras.get_mut().expect("populated cache").clear();
+        assert!(row.get_ref(1).is_err());
         Ok(())
     }
 

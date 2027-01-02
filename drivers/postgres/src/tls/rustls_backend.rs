@@ -228,10 +228,6 @@ pub(crate) async fn connect_rustls(conn_url: &str, tls_config: &TlsConfig) -> Re
     let (client, connection) = tokio_postgres::connect(conn_url, connector)
         .await
         .map_err(|error| format_connect_error(&error))?;
-    tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::error!("connection error: {error}");
-        }
-    });
+    super::spawn_connection(connection);
     Ok(client)
 }

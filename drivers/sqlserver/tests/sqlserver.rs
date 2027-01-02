@@ -1,36 +1,25 @@
-// The SQL Server container image used by these tests is only available for x86-64.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions intentionally panic when verification fails"
-    )
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions intentionally panic when verification fails"
 )]
 
-#[cfg(target_os = "linux")]
 use indoc::indoc;
-#[cfg(target_os = "linux")]
 use jiff::civil;
-#[cfg(target_os = "linux")]
 use rsql_driver::{Connection, ConnectionExt, Driver, QueryResultExt, Row, Value};
-#[cfg(target_os = "linux")]
 use std::str::FromStr;
-#[cfg(target_os = "linux")]
 use testcontainers::ContainerRequest;
-#[cfg(target_os = "linux")]
 use testcontainers::runners::AsyncRunner;
-#[cfg(target_os = "linux")]
 use testcontainers_modules::mssql_server::MssqlServer;
 
-#[cfg(target_os = "linux")]
 const PASSWORD: &str = "Password42!";
 
-#[cfg(target_os = "linux")]
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "requires Docker with x86-64 Linux container support"
+)]
 async fn test_sqlserver_driver() -> Result {
     let image = ContainerRequest::from(
         MssqlServer::default()
@@ -56,7 +45,6 @@ async fn test_sqlserver_driver() -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_sqlserver_transactions(database_url: &str) -> Result {
     use rsql_driver::{
         TransactionExt, TypedConnection, TypedConnectionExt, TypedDriver, TypedTransactionExt,
@@ -105,7 +93,6 @@ async fn test_sqlserver_transactions(database_url: &str) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_sqlserver_tx_commit_and_savepoint(
     conn: &mut rsql_driver_sqlserver::Connection,
 ) -> Result {
@@ -147,7 +134,6 @@ async fn test_sqlserver_tx_commit_and_savepoint(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_typed_connection_and_params(database_url: &str) -> Result {
     use rsql_driver::{TypedConnection, TypedDriver, TypedQueryResult, ValueRef};
 
@@ -178,12 +164,25 @@ async fn test_typed_connection_and_params(database_url: &str) -> Result {
     assert!(qr.next().await?.is_none());
     drop(qr);
 
+    // The cursor exposes only rows from the first result set.
+    let mut multiple = typed_conn
+        .query_refs("SELECT 1 AS first_item; SELECT 2 AS second_item", &[])
+        .await?;
+    assert_eq!(
+        multiple
+            .next()
+            .await?
+            .ok_or("first result row")?
+            .get_i32(0)?,
+        Some(1)
+    );
+    assert!(multiple.next().await?.is_none());
+    drop(multiple);
     exercise_sqlserver_prepared_and_batch(&mut typed_conn).await?;
     exercise_sqlserver_error_and_close_paths(&mut typed_conn).await?;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn exercise_sqlserver_error_and_close_paths(
     typed_conn: &mut rsql_driver_sqlserver::Connection,
 ) -> Result {
@@ -208,7 +207,6 @@ async fn exercise_sqlserver_error_and_close_paths(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn exercise_sqlserver_prepared_and_batch(
     typed_conn: &mut rsql_driver_sqlserver::Connection,
 ) -> Result {
@@ -250,7 +248,6 @@ async fn exercise_sqlserver_prepared_and_batch(
     exercise_sqlserver_stream_and_ddl(typed_conn).await
 }
 
-#[cfg(target_os = "linux")]
 async fn exercise_sqlserver_stream_and_ddl(
     typed_conn: &mut rsql_driver_sqlserver::Connection,
 ) -> Result {
@@ -306,7 +303,6 @@ async fn exercise_sqlserver_stream_and_ddl(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     let _ = connection
         .execute("CREATE TABLE person (id INT, name VARCHAR(20))", ())
@@ -318,6 +314,7 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     assert_eq!(rows, 1);
 
     let mut query_result = connection.query("SELECT id, name FROM person", ()).await?;
+    assert!(format!("{query_result:?}").contains("SqlServerQueryResult"));
     let columns: Vec<&str> = query_result.schema().column_names().collect();
     assert_eq!(columns, vec!["id", "name"]);
     let row = query_result
@@ -330,6 +327,7 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
         Some(vec![Value::I32(1), Value::String("foo".to_string())])
     );
     assert!(query_result.next().await?.is_none());
+    assert!(query_result.next().await?.is_none());
     drop(query_result);
 
     let metadata = connection.metadata().await?;
@@ -340,7 +338,6 @@ async fn test_connection_interface(connection: &mut dyn Connection) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_data_types(connection: &mut dyn Connection) -> Result {
     let sql = indoc! {r"
         CREATE TABLE data_types (
@@ -427,8 +424,11 @@ async fn test_data_types(connection: &mut dyn Connection) -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "requires Docker with x86-64 Linux container support"
+)]
 async fn test_sqlserver_metadata() -> Result {
     let image = ContainerRequest::from(
         MssqlServer::default()
@@ -450,7 +450,6 @@ async fn test_sqlserver_metadata() -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[expect(
     clippy::cognitive_complexity,
     reason = "integration test asserts tables, columns, primary keys, indexes, and foreign keys"

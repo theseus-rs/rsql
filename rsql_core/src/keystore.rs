@@ -225,13 +225,9 @@ mod tests {
     #[test]
     fn test_os_keystore_open_entry_and_result_mapping() -> Result<()> {
         let store = OsKeystore::with_service("rsql-unit-test");
-        if let Err(error) = store.open_entry("analytics") {
-            assert!(
-                error
-                    .to_string()
-                    .contains("Failed to open OS keystore entry for profile 'analytics'")
-            );
-        }
+        // Availability depends on the host. Exercise both mapped outcomes below.
+        drop(store.open_entry("analytics"));
+        assert_eq!(map_open_entry("analytics", Ok(42))?, 42);
 
         let open_err = map_open_entry::<()>("analytics", Err(keyring::v1::Error::NoDefaultStore))
             .expect_err("expected open error");

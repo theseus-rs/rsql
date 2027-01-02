@@ -42,6 +42,7 @@ async fn sqlite_jdbc() -> Result<()> {
     );
     let mut connection = driver.connect(&url).await?;
     assert!(connection.url() == url, "connection URL changed");
+    assert!(connection.is_healthy().await);
     let outcome = async {
         let version = scalar(connection.as_mut(), "SELECT sqlite_version()", None).await?;
         assert!(
@@ -51,6 +52,7 @@ async fn sqlite_jdbc() -> Result<()> {
         query_and_execute(connection.as_mut())
             .await
             .map_err(|error| format!("query/execute: {error}"))?;
+        batch_reads_and_early_drop(connection.as_mut()).await?;
         scalar_types(connection.as_mut())
             .await
             .map_err(|error| format!("scalar results: {error}"))?;
@@ -71,6 +73,7 @@ async fn sqlite_jdbc() -> Result<()> {
     .await;
     connection.close().await?;
     outcome?;
+    assert!(!connection.is_healthy().await);
     connection.close().await?;
     assert!(
         connection.query("SELECT 1", ()).await.is_err(),
@@ -300,6 +303,32 @@ async fn result_shapes(connection: &mut dyn Connection) -> Result<()> {
     Ok(())
 }
 
+async fn batch_reads_and_early_drop(connection: &mut dyn Connection) -> Result<()> {
+    // A dropped cursor must release its statement on the next operation.
+    let unconsumed = connection.query("SELECT 1", ()).await?;
+    assert!(format!("{unconsumed:?}").contains("Idle"));
+    drop(unconsumed);
+
+    let mut rows = connection.query(
+        "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < 257) SELECT n FROM numbers",
+        (),
+    ).await?;
+    let mut count = 0;
+    while let Some(batch) = rows.next_batch().await? {
+        let column = batch.column(0)?;
+        for index in 0..batch.num_rows() {
+            count += 1;
+            assert_eq!(
+                column.get_value_ref(index)?,
+                rsql_driver::ValueRef::I32(count)
+            );
+        }
+    }
+    assert_eq!(count, 257);
+    assert!(rows.current_batch().is_none());
+    Ok(())
+}
+
 async fn scalar_types(connection: &mut dyn Connection) -> Result<()> {
     connection
         .execute(
@@ -374,6 +403,12 @@ async fn scalar_types(connection: &mut dyn Connection) -> Result<()> {
 }
 
 async fn parameter_types(connection: &mut dyn Connection) -> Result<()> {
+    let uuid = "123e4567-e89b-12d3-a456-426614174000";
+    let value = Value::Uuid(uuid.parse()?);
+    assert_eq!(
+        scalar(connection, "SELECT ?", Some(&value)).await?,
+        Value::String(uuid.to_string())
+    );
     connection
         .execute(
             "CREATE TABLE param_table (

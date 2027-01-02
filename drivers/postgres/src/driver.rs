@@ -10,7 +10,6 @@ use rsql_driver::{
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio_postgres::types::private::BytesMut;
@@ -241,11 +240,7 @@ impl<'c> PgTransaction<'c> {
     }
 
     async fn prepare_and_cache(&mut self, sql: &str) -> Result<Arc<CachedPgStatement>> {
-        let statement = self
-            .tx_ref()?
-            .prepare(sql)
-            .await
-            .map_err(|error| map_pg_error(&error))?;
+        let statement = self.tx_ref()?.prepare(sql).await.map_err(map_pg_error)?;
         let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
         let cached = Arc::new(CachedPgStatement {
             statement,
@@ -270,7 +265,7 @@ impl<'c> PgTransaction<'c> {
                     if is_cached_plan_invalid(&error) {
                         let _ = self.statement_cache.remove(sql);
                     }
-                    Err(map_pg_error(&error))
+                    Err(map_pg_error(error))
                 }
             };
         }
@@ -278,21 +273,18 @@ impl<'c> PgTransaction<'c> {
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
             let tx = self.tx_ref()?;
-            let statement = tx
-                .prepare(sql)
-                .await
-                .map_err(|error| map_pg_error(&error))?;
+            let statement = tx.prepare(sql).await.map_err(map_pg_error)?;
             return tx
                 .execute_raw(&statement, params.iter().copied().map(PgParam))
                 .await
-                .map_err(|error| map_pg_error(&error));
+                .map_err(map_pg_error);
         }
 
         let cached = self.prepare_and_cache(sql).await?;
         self.tx_ref()?
             .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-            .map_err(|error| map_pg_error(&error))
+            .map_err(map_pg_error)
     }
 
     async fn query_sql<'t>(
@@ -311,7 +303,7 @@ impl<'c> PgTransaction<'c> {
                     if is_cached_plan_invalid(&error) {
                         let _ = self.statement_cache.remove(sql);
                     }
-                    return Err(map_pg_error(&error));
+                    return Err(map_pg_error(error));
                 }
             };
             return Ok(PostgresQueryResult::new(
@@ -325,15 +317,12 @@ impl<'c> PgTransaction<'c> {
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
             let tx = self.tx_ref()?;
-            let statement = tx
-                .prepare(sql)
-                .await
-                .map_err(|error| map_pg_error(&error))?;
+            let statement = tx.prepare(sql).await.map_err(map_pg_error)?;
             let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
             let row_stream = tx
                 .query_raw(&statement, params.iter().copied().map(PgParam))
                 .await
-                .map_err(|error| map_pg_error(&error))?;
+                .map_err(map_pg_error)?;
             return Ok(PostgresQueryResult::new(
                 schema, decoders, has_extras, row_stream,
             ));
@@ -344,7 +333,7 @@ impl<'c> PgTransaction<'c> {
             .tx_ref()?
             .query_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-            .map_err(|error| map_pg_error(&error))?;
+            .map_err(map_pg_error)?;
         Ok(PostgresQueryResult::new(
             Arc::clone(&cached.schema),
             Arc::clone(&cached.decoders),
@@ -402,7 +391,7 @@ impl TypedTransaction for PgTransaction<'_> {
                 .tx_ref()?
                 .prepare(rewritten.as_ref())
                 .await
-                .map_err(|error| map_pg_error(&error))?;
+                .map_err(map_pg_error)?;
             let (schema, _, _) = build_schema_and_decoders(statement.columns());
             return Ok(Statement::with_rewritten_sql(
                 sql,
@@ -448,7 +437,7 @@ impl TypedTransaction for PgTransaction<'_> {
         self.tx_ref()?
             .batch_execute(&format!("SAVEPOINT {name}"))
             .await
-            .map_err(|error| map_pg_error(&error))
+            .map_err(map_pg_error)
     }
 
     async fn release_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
@@ -459,7 +448,7 @@ impl TypedTransaction for PgTransaction<'_> {
         self.tx_ref()?
             .batch_execute(&format!("RELEASE SAVEPOINT {name}"))
             .await
-            .map_err(|error| map_pg_error(&error))
+            .map_err(map_pg_error)
     }
 
     async fn rollback_to_savepoint<'t, 'p>(&'t mut self, name: &'p str) -> Result<()>
@@ -471,30 +460,42 @@ impl TypedTransaction for PgTransaction<'_> {
         self.tx_ref()?
             .batch_execute(&format!("ROLLBACK TO SAVEPOINT {name}"))
             .await
-            .map_err(|error| map_pg_error(&error))
+            .map_err(map_pg_error)
     }
 
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
         let tx = self.take_tx()?;
-        if let Err(error) = tx.commit().await {
-            *self.dirty = true;
-            return Err(map_pg_error(&error));
-        }
-        Ok(())
+        let result = tx.commit().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_pg_error)
     }
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
         let tx = self.take_tx()?;
-        if let Err(error) = tx.rollback().await {
-            *self.dirty = true;
-            return Err(map_pg_error(&error));
-        }
-        Ok(())
+        let result = tx.rollback().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_pg_error)
     }
+}
+
+fn embedded_settings(
+    url: &str,
+    parameters: &HashMap<String, String>,
+    password: Option<String>,
+) -> Result<Settings> {
+    let mut settings = Settings::from_url(url).map_err(Error::io_from)?;
+    if !parameters.contains_key("version") {
+        settings.version =
+            VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION).map_err(Error::io_from)?;
+    }
+    if let Some(password) = password {
+        settings.password = password;
+    }
+    Ok(settings)
 }
 
 impl Connection {
@@ -513,40 +514,20 @@ impl Connection {
         let mut database_url = url.to_string();
 
         let postgresql = if embedded {
-            let mut settings =
-                Settings::from_url(url).map_err(|error| Error::io(error.to_string()))?;
-
-            if !query_parameters.contains_key("version") {
-                let version = VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION)
-                    .map_err(|error| Error::io(error.to_string()))?;
-                settings.version = version;
-            }
-            if let Some(config_dir) = query_parameters.get("installation_dir") {
-                settings.installation_dir = PathBuf::from(config_dir);
-            }
-            if let Some(password) = password {
-                settings.password = password;
-            }
-
+            let settings = embedded_settings(url, &query_parameters, password)?;
             let mut postgresql = PostgreSQL::new(settings);
             let setup_guard = POSTGRESQL_SETUP_MUTEX.lock().await;
-            postgresql
-                .setup()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            postgresql.setup().await.map_err(Error::io_from)?;
             drop(setup_guard);
             let version = postgresql.settings().version.clone();
             debug!("Starting embedded PostgreSQL {version} server");
-            postgresql
-                .start()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            postgresql.start().await.map_err(Error::io_from)?;
 
             let database_name = "embedded";
             postgresql
                 .create_database(database_name)
                 .await
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(Error::io_from)?;
             let settings = postgresql.settings();
             database_url = settings.url(database_name);
             Some(postgresql)
@@ -570,11 +551,7 @@ impl Connection {
     /// # Errors
     /// Returns an error if starting the transaction fails.
     pub async fn begin_transaction(&mut self) -> Result<PgTransaction<'_>> {
-        let tx = self
-            .client
-            .transaction()
-            .await
-            .map_err(|error| map_pg_error(&error))?;
+        let tx = self.client.transaction().await.map_err(map_pg_error)?;
         Ok(PgTransaction {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
@@ -588,11 +565,7 @@ impl Connection {
     /// Callers must only invoke this for statements where `may_invalidate_schema(sql)` is `false`,
     /// preserving the invariant that cache hits never require re-scanning for schema invalidation.
     async fn prepare_and_cache(&mut self, sql: &str) -> Result<Arc<CachedPgStatement>> {
-        let statement = self
-            .client
-            .prepare(sql)
-            .await
-            .map_err(|error| map_pg_error(&error))?;
+        let statement = self.client.prepare(sql).await.map_err(map_pg_error)?;
         let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
         let cached = Arc::new(CachedPgStatement {
             statement,
@@ -619,31 +592,27 @@ impl Connection {
                     self.client
                         .execute_raw(&fresh.statement, params.iter().copied().map(PgParam))
                         .await
-                        .map_err(|err| map_pg_error(&err))
+                        .map_err(map_pg_error)
                 }
-                Err(error) => Err(map_pg_error(&error)),
+                Err(error) => Err(map_pg_error(error)),
             };
         }
 
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
-            let statement = self
-                .client
-                .prepare(sql)
-                .await
-                .map_err(|error| map_pg_error(&error))?;
+            let statement = self.client.prepare(sql).await.map_err(map_pg_error)?;
             return self
                 .client
                 .execute_raw(&statement, params.iter().copied().map(PgParam))
                 .await
-                .map_err(|error| map_pg_error(&error));
+                .map_err(map_pg_error);
         }
 
         let cached = self.prepare_and_cache(sql).await?;
         self.client
             .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-            .map_err(|error| map_pg_error(&error))
+            .map_err(map_pg_error)
     }
 
     async fn query_sql<'c>(
@@ -665,10 +634,10 @@ impl Connection {
                         .client
                         .query_raw(&fresh.statement, params.iter().copied().map(PgParam))
                         .await
-                        .map_err(|err| map_pg_error(&err))?;
+                        .map_err(map_pg_error)?;
                     (fresh, stream)
                 }
-                Err(error) => return Err(map_pg_error(&error)),
+                Err(error) => return Err(map_pg_error(error)),
             };
             return Ok(PostgresQueryResult::new(
                 Arc::clone(&active_cached.schema),
@@ -680,17 +649,13 @@ impl Connection {
 
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
-            let statement = self
-                .client
-                .prepare(sql)
-                .await
-                .map_err(|error| map_pg_error(&error))?;
+            let statement = self.client.prepare(sql).await.map_err(map_pg_error)?;
             let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
             let row_stream = self
                 .client
                 .query_raw(&statement, params.iter().copied().map(PgParam))
                 .await
-                .map_err(|error| map_pg_error(&error))?;
+                .map_err(map_pg_error)?;
             return Ok(PostgresQueryResult::new(
                 schema, decoders, has_extras, row_stream,
             ));
@@ -701,7 +666,7 @@ impl Connection {
             .client
             .query_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
-            .map_err(|error| map_pg_error(&error))?;
+            .map_err(map_pg_error)?;
         Ok(PostgresQueryResult::new(
             Arc::clone(&cached.schema),
             Arc::clone(&cached.decoders),
@@ -760,7 +725,7 @@ impl TypedConnection for Connection {
                 .client
                 .prepare(rewritten.as_ref())
                 .await
-                .map_err(|error| map_pg_error(&error))?;
+                .map_err(map_pg_error)?;
             let (schema, _, _) = build_schema_and_decoders(statement.columns());
             return Ok(Statement::with_rewritten_sql(
                 sql,
@@ -803,10 +768,7 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         self.statement_cache.clear();
-        self.client
-            .batch_execute(sql)
-            .await
-            .map_err(|error| map_pg_error(&error))?;
+        self.client.batch_execute(sql).await.map_err(map_pg_error)?;
         Ok(0)
     }
 
@@ -830,10 +792,7 @@ impl TypedConnection for Connection {
         if self.client.is_closed() {
             return Err(Error::connection("PostgreSQL connection is closed"));
         }
-        self.client
-            .check_connection()
-            .await
-            .map_err(|error| map_pg_error(&error))?;
+        self.client.check_connection().await.map_err(map_pg_error)?;
         self.dirty = false;
         Ok(())
     }
@@ -841,9 +800,8 @@ impl TypedConnection for Connection {
     async fn close(&mut self) -> Result<()> {
         if let Some(postgresql) = &self.postgresql
             && postgresql.status() == Status::Started
-            && let Err(error) = postgresql.stop().await
         {
-            return Err(Error::io(error.to_string()));
+            postgresql.stop().await.map_err(Error::io_from)?;
         }
 
         Ok(())
@@ -882,7 +840,11 @@ fn is_cached_plan_invalid(error: &tokio_postgres::Error) -> bool {
         .is_some_and(|db_err| db_err.code().code() == "0A000")
 }
 
-pub(crate) fn map_pg_error(error: &tokio_postgres::Error) -> Error {
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used directly with Result::map_err"
+)]
+pub(crate) fn map_pg_error(error: tokio_postgres::Error) -> Error {
     if let Some(db_err) = error.as_db_error() {
         let code = db_err.code().code().to_string();
         let retryable = matches!(code.as_str(), "40001" | "40P01" | "55P03");
@@ -953,19 +915,18 @@ mod test {
         Ok(())
     }
 
+    #[expect(clippy::expect_used, reason = "test helper requires a result row")]
     async fn test_data_type(sql: &str) -> Result<Option<Value>> {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
 
         let mut query_result = connection.query(sql, ()).await?;
-        let mut value: Option<Value> = None;
 
         assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await? {
-            assert_eq!(row.len(), 1);
-            value = Some(row.get_ref(0)?.into_owned());
-        }
+        let row = query_result.next().await?.expect("expected row");
+        assert_eq!(row.len(), 1);
+        let value = Some(row.get_ref(0)?.into_owned());
         assert!(query_result.next().await?.is_none());
         drop(query_result);
 
@@ -991,17 +952,24 @@ mod test {
         let value = result.expect("value is None");
         assert_eq!(value, Value::String("foo".to_string()));
 
+        let timestamps =
+            test_data_type("SELECT ARRAY[NULL, TIMESTAMPTZ '2024-01-02 03:04:05+00']").await?;
+        assert!(
+            matches!(timestamps, Some(Value::Array(items)) if matches!(items.as_slice(), [Value::Null, Value::DateTime(_)]))
+        );
+
         let result = test_data_type("SELECT 'foo'::TEXT").await?;
         let value = result.expect("value is None");
         assert_eq!(value, Value::String("foo".to_string()));
 
         let result = test_data_type("SELECT ARRAY['foo','bar']::TEXT[]").await?;
-        assert!(result.is_some());
-        if let Some(Value::Array(value)) = result {
-            assert_eq!(value.len(), 2);
-            assert_eq!(value.first(), Some(&Value::String("foo".to_string())));
-            assert_eq!(value.get(1), Some(&Value::String("bar".to_string())));
-        }
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::String("foo".into()),
+                Value::String("bar".into())
+            ]))
+        );
 
         let result = test_data_type("SELECT CAST(B'101' as bit(3))").await?;
         let value = result.expect("value is None");
@@ -1009,12 +977,13 @@ mod test {
 
         let result =
             test_data_type("SELECT ARRAY[CAST(B'10' as bit(2)), CAST(B'101' as bit(3))]").await?;
-        assert!(result.is_some());
-        if let Some(Value::Array(value)) = result {
-            assert_eq!(value.len(), 2);
-            assert_eq!(value.first(), Some(&Value::String("10".to_string())));
-            assert_eq!(value.get(1), Some(&Value::String("101".to_string())));
-        }
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::String("10".into()),
+                Value::String("101".into())
+            ]))
+        );
 
         let result = test_data_type("SELECT CAST(B'10101' as bit varying(5))").await?;
         let value = result.expect("value is None");
@@ -1024,12 +993,13 @@ mod test {
             "SELECT ARRAY[CAST(B'10' as bit varying(5)), CAST(B'101' as bit varying(5))]",
         )
         .await?;
-        assert!(result.is_some());
-        if let Some(Value::Array(value)) = result {
-            assert_eq!(value.len(), 2);
-            assert_eq!(value.first(), Some(&Value::String("10".to_string())));
-            assert_eq!(value.get(1), Some(&Value::String("101".to_string())));
-        }
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::String("10".into()),
+                Value::String("101".into())
+            ]))
+        );
         Ok(())
     }
 
@@ -1287,6 +1257,125 @@ mod test {
     }
 
     #[test]
+    #[expect(
+        clippy::big_endian_bytes,
+        reason = "PostgreSQL binary parameters use network byte order"
+    )]
+    fn test_pg_param_numeric_conversions() {
+        use super::*;
+
+        let values = [
+            ValueRef::I8(42),
+            ValueRef::I16(42),
+            ValueRef::I32(42),
+            ValueRef::I64(42),
+            ValueRef::U8(42),
+            ValueRef::U16(42),
+        ];
+        for value in values {
+            for (ty, expected) in [
+                (Type::INT2, &42i16.to_be_bytes()[..]),
+                (Type::INT4, &42i32.to_be_bytes()[..]),
+                (Type::INT8, &42i64.to_be_bytes()[..]),
+            ] {
+                let mut buf = BytesMut::new();
+                assert!(matches!(
+                    PgParam(value).to_sql_checked(&ty, &mut buf),
+                    Ok(IsNull::No)
+                ));
+                assert_eq!(buf.as_ref(), expected, "{value:?} as {ty}");
+            }
+        }
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            PgParam(ValueRef::F32(1.5)).to_sql_checked(&Type::FLOAT8, &mut buf),
+            Ok(IsNull::No)
+        ));
+        assert_eq!(buf.as_ref(), &1.5f64.to_be_bytes());
+
+        for (value, ty) in [
+            (ValueRef::I32(i32::MAX), Type::INT2),
+            (ValueRef::I64(i64::MIN), Type::INT4),
+            (ValueRef::U16(u16::MAX), Type::INT2),
+            (ValueRef::U32(u32::MAX), Type::INT4),
+        ] {
+            let mut out = BytesMut::new();
+            assert!(PgParam(value).to_sql_checked(&ty, &mut out).is_err());
+            assert_eq!(out.len(), 0);
+        }
+    }
+
+    #[test]
+    fn test_pg_param_json_and_timestamps() {
+        use super::*;
+
+        let items = [Value::I32(1)];
+        let epoch = Timestamp::UNIX_EPOCH;
+        let mut buf = BytesMut::new();
+        for (value, ty, expected) in [
+            (ValueRef::Str("[1]"), Type::JSON, &b"[1]"[..]),
+            (ValueRef::Array(&items), Type::JSONB, &b"\x01[1]"[..]),
+            (
+                ValueRef::Timestamp(epoch),
+                Type::TEXT,
+                &b"1970-01-01T00:00:00Z"[..],
+            ),
+        ] {
+            buf.clear();
+            assert!(matches!(
+                PgParam(value).to_sql_checked(&ty, &mut buf),
+                Ok(IsNull::No)
+            ));
+            assert_eq!(buf.as_ref(), expected);
+        }
+        let dt = jiff::tz::Offset::UTC.to_datetime(epoch);
+        let mut timestamp = BytesMut::new();
+        let mut timestamptz = BytesMut::new();
+        assert!(
+            PgParam(ValueRef::Timestamp(epoch))
+                .to_sql_checked(&Type::TIMESTAMP, &mut timestamp)
+                .is_ok()
+        );
+        assert!(
+            PgParam(ValueRef::DateTime(dt))
+                .to_sql_checked(&Type::TIMESTAMPTZ, &mut timestamptz)
+                .is_ok()
+        );
+        assert_eq!(timestamp.len(), 8);
+        assert_eq!(timestamp, timestamptz);
+    }
+
+    #[tokio::test]
+    async fn test_transaction_prepare_cache_and_schema_changing_query() -> Result<()> {
+        use super::*;
+        use rsql_driver::TypedTransactionExt;
+
+        let mut conn = TypedDriver::connect(&Driver, DATABASE_URL).await?;
+        let mut tx = conn.begin_transaction().await?;
+        let sql = "SELECT ?::int AS id";
+        let first = tx.prepare(sql).await?;
+        let second = tx.prepare(sql).await?;
+        assert!(Arc::ptr_eq(first.schema(), second.schema()));
+        assert_eq!(second.effective_sql(), "SELECT $1::int AS id");
+
+        let ddl = tx
+            .prepare("CREATE TEMP TABLE prepared_ddl (id INT)")
+            .await?;
+        assert!(ddl.schema().is_empty());
+        let mut result = tx.query_prepared(&ddl, ()).await?;
+        assert!(result.next().await?.is_none());
+        drop(result);
+        let after = tx.prepare(sql).await?;
+        assert!(!Arc::ptr_eq(first.schema(), after.schema()));
+        let row: (i64,) = tx
+            .query_one_as("SELECT count(*) FROM prepared_ddl", ())
+            .await?;
+        assert_eq!(row, (0,));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[test]
     fn test_driver_identifier_and_pg_param_all_variants() {
         use super::*;
         use rsql_driver::Driver as DynDriverTrait;
@@ -1338,14 +1427,12 @@ mod test {
         for (val, ty) in cases {
             let mut buf = BytesMut::new();
             let res = PgParam(*val).to_sql_checked(ty, &mut buf);
-            assert!(res.is_ok(), "failed to encode {val:?} as {ty}");
-            if let Ok(is_null) = res {
-                if val.is_null() {
-                    assert!(matches!(is_null, IsNull::Yes));
-                } else {
-                    assert!(matches!(is_null, IsNull::No));
-                }
-            }
+            let is_null = res.expect("encode PostgreSQL value");
+            assert_eq!(
+                matches!(is_null, IsNull::Yes),
+                val.is_null(),
+                "{val:?} as {ty}"
+            );
         }
         let mut overflow_buf = BytesMut::new();
         assert!(
@@ -1426,33 +1513,28 @@ mod test {
             ("SHOW ALL", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
-            if let Some(stmt) = stmts.first() {
-                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
-            }
+            let stmt = stmts.first().expect("expected stmt");
+            assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
         }
 
         let mut div_qr = conn
             .query_refs("SELECT 1 / (g - 2) FROM generate_series(1, 5) g", &[])
             .await?;
-        let mut saw_div_err = false;
-        loop {
+        let error = loop {
             match div_qr.next().await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(err) => {
-                    assert_eq!(err.sqlstate(), Some("22012"));
-                    saw_div_err = true;
-                    break;
-                }
+                Ok(row) => assert!(row.is_some(), "expected division error before EOF"),
+                Err(err) => break err,
             }
-        }
-        assert!(saw_div_err);
+        };
+        assert_eq!(error.sqlstate(), Some("22012"));
         drop(div_qr);
 
         assert!(conn.prepare("SELECT FROM").await.is_err());
         assert!(conn.execute_batch("INVALID SQL").await.is_err());
 
         conn.close().await?;
+        assert!(!conn.is_healthy().await);
+        assert!(conn.reset().await.is_err());
         conn.close().await?;
         Ok(())
     }
@@ -1491,21 +1573,20 @@ mod test {
         let mut qr = conn.query_refs(sql, &[]).await?;
         assert!(format!("{qr:?}").contains("PostgresQueryResult"));
         assert!(qr.current_row().is_none());
-        if let Some(row) = qr.next().await? {
-            assert_eq!(row.schema().len(), 21);
-            assert_eq!(row.len(), 21);
-            for idx in 0..13 {
-                assert!(!row.get_ref(idx)?.is_null(), "col {idx} should not be null");
-            }
-            for idx in 13..21 {
-                assert_eq!(
-                    row.get_ref(idx)?,
-                    ValueRef::Null,
-                    "col {idx} should be null"
-                );
-            }
-            assert!(row.get_ref(99).is_err());
+        let row = qr.next().await?.expect("expected row");
+        assert_eq!(row.schema().len(), 21);
+        assert_eq!(row.len(), 21);
+        for idx in 0..13 {
+            assert!(!row.get_ref(idx)?.is_null(), "col {idx} should not be null");
         }
+        for idx in 13..21 {
+            assert_eq!(
+                row.get_ref(idx)?,
+                ValueRef::Null,
+                "col {idx} should be null"
+            );
+        }
+        assert!(row.get_ref(99).is_err());
         assert!(qr.next().await?.is_none());
         assert!(qr.next().await?.is_none());
         drop(qr);
@@ -1527,12 +1608,11 @@ mod test {
         drop(extra_qr);
 
         let mut xml_qr = conn.query_refs("SELECT '<a>b</a>'::xml AS x", &[]).await?;
-        if let Some(row) = xml_qr.next().await? {
-            assert!(matches!(
-                row.get_ref(0).map_err(Error::into_kind),
-                Err(ErrorKind::UnsupportedColumnType { .. })
-            ));
-        }
+        let row = xml_qr.next().await?.expect("expected row");
+        assert!(matches!(
+            row.get_ref(0).map_err(Error::into_kind),
+            Err(ErrorKind::UnsupportedColumnType { .. })
+        ));
         drop(xml_qr);
 
         conn.close().await?;
@@ -1714,6 +1794,13 @@ mod test {
 
         let driver = Driver;
         let mut conn = TypedDriver::connect(&driver, DATABASE_URL).await?;
+        // Parameter errors must propagate without retrying or evicting a valid plan.
+        let sql = "SELECT $1::int4";
+        let _ = conn.prepare_and_cache(sql).await?;
+        assert!(conn.execute_sql(sql, &[]).await.is_err());
+        assert!(conn.query_sql(sql, &[]).await.is_err());
+        assert!(conn.statement_cache.get(sql).is_some());
+
         assert!(conn.execute_refs("CREATE TABLE (bad", &[]).await.is_err());
         assert!(
             conn.execute_refs("INSERT INTO no_such_table VALUES (1)", &[])
@@ -1839,9 +1926,7 @@ mod test {
             .await?;
 
         // 2. Timezone-aware ZonedDateTime, RawJson, Map, Arrays with NULLs, TIMESTAMPTZ[].
-        let instant: Timestamp = "2025-06-15T10:00:00Z"
-            .parse()
-            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let instant: Timestamp = "2025-06-15T10:00:00Z".parse()?;
         let zoned = instant.to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(-4)));
         let map_val = Value::from(json!({"role": "admin", "level": 3}));
         let i4_arr = vec![Value::I32(10), Value::Null, Value::I32(30)];
@@ -2051,7 +2136,7 @@ mod test {
         conn.client
             .batch_execute("ALTER TABLE pg_tx_plan ADD COLUMN extra INT4 DEFAULT 0")
             .await
-            .map_err(|e| map_pg_error(&e))?;
+            .map_err(map_pg_error)?;
 
         let mut tx_q = conn.begin_transaction().await?;
         // Inside an explicit PG transaction, 0A000 triggers cache eviction (PG aborts tx)
@@ -2070,7 +2155,7 @@ mod test {
         conn.client
             .batch_execute("ALTER TABLE pg_tx_plan ADD COLUMN extra2 INT4 DEFAULT 0")
             .await
-            .map_err(|e| map_pg_error(&e))?;
+            .map_err(map_pg_error)?;
 
         let mut tx_e = conn.begin_transaction().await?;
         assert!(
@@ -2255,13 +2340,10 @@ mod test {
             qr.schema().column_names().collect::<Vec<_>>(),
             vec!["id", "label"]
         );
-        let row = qr
-            .next()
-            .await?
-            .ok_or_else(|| Error::io("expected base row"))?;
+        let values = qr.next().await?.map(Row::to_owned_values).transpose()?;
         assert_eq!(
-            row.to_owned_values()?,
-            vec![Value::I32(1), Value::String("base".to_string())]
+            values,
+            Some(vec![Value::I32(1), Value::String("base".to_string())])
         );
         assert!(qr.next().await?.is_none());
         drop(qr);
@@ -2379,5 +2461,54 @@ mod test {
 
         conn.close().await?;
         Ok(())
+    }
+
+    #[test]
+    fn test_finished_transaction_rejects_reuse() {
+        let mut dirty = false;
+        let mut cache = super::StatementCache::new(1);
+        let mut tx = super::PgTransaction {
+            tx: None,
+            statement_cache: &mut cache,
+            dirty: &mut dirty,
+            finished: true,
+        };
+        assert!(tx.tx_ref().is_err());
+        assert!(tx.take_tx().is_err());
+        drop(tx);
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn embedded_settings_preserve_user_options() -> Result<()> {
+        use super::*;
+        let url = format!("{DATABASE_URL}&version=15&installation_dir=pg-test");
+        let parameters = Url::parse(&url)?.query_pairs().into_owned().collect();
+        let settings = embedded_settings(&url, &parameters, Some("override".to_string()))?;
+        assert_eq!(settings.version.to_string(), "^15");
+        assert_eq!(settings.installation_dir, std::path::Path::new("pg-test"));
+        assert_eq!(settings.password, "override");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_transaction_errors_keep_valid_statements() -> Result<()> {
+        use super::*;
+        let mut conn = TypedDriver::connect(&Driver, DATABASE_URL).await?;
+        let sql = "SELECT 10 / ?::int";
+        for query in [true, false] {
+            let mut tx = conn.begin_transaction().await?;
+            let statement = tx.prepare(sql).await?;
+            let params = &[ValueRef::I32(0)];
+            if query {
+                // A statement with a parameter-count mismatch fails at bind time.
+                assert!(tx.query_refs(sql, &[]).await.is_err());
+            } else {
+                assert!(tx.execute_refs(sql, params).await.is_err());
+            }
+            assert!(tx.statement_cache.get(statement.effective_sql()).is_some());
+            tx.rollback().await?;
+        }
+        conn.close().await
     }
 }

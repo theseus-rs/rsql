@@ -42,5 +42,8 @@ supports-color = { workspace = true }
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+keyring-core = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }

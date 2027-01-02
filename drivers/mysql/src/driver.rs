@@ -4,7 +4,7 @@ use futures_util::TryStreamExt;
 use rsql_driver::{
     BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
     StatementCache, Transaction, TypedConnection, TypedDriver, TypedTransaction, ValueRef,
-    may_invalidate_schema, validate_savepoint_name,
+    may_invalidate_schema, temporal, validate_savepoint_name,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect};
 use sqlx::mysql::{MySqlArguments, MySqlConnectOptions};
@@ -104,7 +104,7 @@ impl<'c> MySqlTransaction<'c> {
         let res = sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
     }
 }
@@ -137,12 +137,12 @@ impl TypedTransaction for MySqlTransaction<'_> {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
             if params.is_empty() {
                 let res = sqlx::raw_sql(AssertSqlSafe(sql))
                     .execute(conn)
                     .await
-                    .map_err(|error| map_sqlx_error(&error))?;
+                    .map_err(map_sqlx_error)?;
                 return Ok(res.rows_affected());
             }
         }
@@ -150,7 +150,7 @@ impl TypedTransaction for MySqlTransaction<'_> {
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -194,13 +194,13 @@ impl TypedTransaction for MySqlTransaction<'_> {
         let desc = conn
             .describe(sql_str.clone())
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let (schema, decoders) = build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         } else {
             self.statement_cache.insert(
                 sql.to_string(),
@@ -290,7 +290,7 @@ impl TypedTransaction for MySqlTransaction<'_> {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let _ = self
             .exec_raw(&format!("ROLLBACK TO SAVEPOINT {name}"))
             .await?;
@@ -300,33 +300,21 @@ impl TypedTransaction for MySqlTransaction<'_> {
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
-        if let Some(conn) = self.tx.as_deref_mut()
-            && conn.clear_cached_statements().await.is_err()
-        {
-            *self.dirty = true;
-        }
-        let tx = self.take_tx()?;
-        if let Err(error) = tx.commit().await {
-            *self.dirty = true;
-            return Err(map_sqlx_error(&error));
-        }
-        Ok(())
+        let mut tx = self.take_tx()?;
+        *self.dirty |= tx.clear_cached_statements().await.is_err();
+        let result = tx.commit().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_sqlx_error)
     }
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
-        if let Some(conn) = self.tx.as_deref_mut()
-            && conn.clear_cached_statements().await.is_err()
-        {
-            *self.dirty = true;
-        }
-        let tx = self.take_tx()?;
-        if let Err(error) = tx.rollback().await {
-            *self.dirty = true;
-            return Err(map_sqlx_error(&error));
-        }
-        Ok(())
+        let mut tx = self.take_tx()?;
+        *self.dirty |= tx.clear_cached_statements().await.is_err();
+        let result = tx.rollback().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_sqlx_error)
     }
 }
 
@@ -343,7 +331,7 @@ async fn query_on_conn<'c>(
     if !persistent {
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
     }
     let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
@@ -354,10 +342,7 @@ async fn query_on_conn<'c>(
     {
         return Ok(MySqlQueryResult::new(schema, decoders, None, Some(stream)));
     }
-    let first_row = stream
-        .try_next()
-        .await
-        .map_err(|error| map_sqlx_error(&error))?;
+    let first_row = stream.try_next().await.map_err(map_sqlx_error)?;
 
     if let Some(row) = first_row {
         let (schema, decoders) = build_schema_and_decoders(row.columns(), None);
@@ -392,11 +377,10 @@ impl Connection {
     /// # Errors
     /// Returns an error if the connection to the database fails.
     pub async fn new(url: &str, _password: Option<String>) -> Result<Self> {
-        let options = MySqlConnectOptions::from_str(url)
-            .map_err(|error| Error::connection(error.to_string()))?;
+        let options = MySqlConnectOptions::from_str(url).map_err(Error::connection_from)?;
         let connection = MySqlConnection::connect_with(&options)
             .await
-            .map_err(|error| Error::connection(error.to_string()))?;
+            .map_err(Error::connection_from)?;
 
         Ok(Self {
             url: url.to_string(),
@@ -415,7 +399,7 @@ impl Connection {
             .inner
             .as_mut()
             .ok_or_else(|| Error::connection("MySQL connection is closed"))?;
-        let tx = conn.begin().await.map_err(|error| map_sqlx_error(&error))?;
+        let tx = conn.begin().await.map_err(map_sqlx_error)?;
         Ok(MySqlTransaction {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
@@ -489,12 +473,12 @@ impl TypedConnection for Connection {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
             if params.is_empty() {
                 let res = sqlx::raw_sql(AssertSqlSafe(sql))
                     .execute(conn)
                     .await
-                    .map_err(|error| map_sqlx_error(&error))?;
+                    .map_err(map_sqlx_error)?;
                 return Ok(res.rows_affected());
             }
         }
@@ -502,7 +486,7 @@ impl TypedConnection for Connection {
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -546,13 +530,13 @@ impl TypedConnection for Connection {
         let desc = conn
             .describe(sql_str.clone())
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let (schema, decoders) = build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         } else {
             self.statement_cache.insert(
                 sql.to_string(),
@@ -614,11 +598,11 @@ impl TypedConnection for Connection {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let res = sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
     }
 
@@ -642,17 +626,15 @@ impl TypedConnection for Connection {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
-        conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
+        conn.ping().await.map_err(map_sqlx_error)?;
         self.dirty = false;
         Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
         if let Some(conn) = self.inner.take() {
-            conn.close()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            conn.close().await.map_err(Error::io_from)?;
         }
         Ok(())
     }
@@ -674,7 +656,7 @@ impl TypedConnection for Connection {
     }
 }
 
-pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
+pub(crate) fn map_sqlx_error(error: sqlx::Error) -> Error {
     match error {
         sqlx::Error::Database(db_err) => {
             let sqlstate = db_err.code().map(std::borrow::Cow::into_owned);
@@ -707,51 +689,10 @@ fn bind_mysql_params(params: &[ValueRef<'_>]) -> Result<MySqlArguments> {
             ValueRef::Str(v) | ValueRef::Json(v) => args.add(*v),
             ValueRef::Bytes(v) => args.add(*v),
             ValueRef::Decimal(v) => args.add(*v),
-            ValueRef::Date(v) => {
-                let d = chrono::NaiveDate::from_ymd_opt(
-                    i32::from(v.year()),
-                    u32::from(v.month().unsigned_abs()),
-                    u32::from(v.day().unsigned_abs()),
-                )
-                .unwrap_or_default();
-                args.add(d)
-            }
-            ValueRef::Time(v) => {
-                let t = chrono::NaiveTime::from_hms_nano_opt(
-                    u32::from(v.hour().unsigned_abs()),
-                    u32::from(v.minute().unsigned_abs()),
-                    u32::from(v.second().unsigned_abs()),
-                    v.subsec_nanosecond().unsigned_abs(),
-                )
-                .unwrap_or_default();
-                args.add(t)
-            }
-            ValueRef::DateTime(v) => {
-                let d = chrono::NaiveDate::from_ymd_opt(
-                    i32::from(v.year()),
-                    u32::from(v.month().unsigned_abs()),
-                    u32::from(v.day().unsigned_abs()),
-                )
-                .unwrap_or_default();
-                let t = chrono::NaiveTime::from_hms_nano_opt(
-                    u32::from(v.hour().unsigned_abs()),
-                    u32::from(v.minute().unsigned_abs()),
-                    u32::from(v.second().unsigned_abs()),
-                    v.subsec_nanosecond().unsigned_abs(),
-                )
-                .unwrap_or_default();
-                args.add(chrono::NaiveDateTime::new(d, t))
-            }
-            ValueRef::Timestamp(ts) => {
-                let nanos = u32::try_from(ts.subsec_nanosecond()).map_err(|error| {
-                    Error::conversion(format!("invalid timestamp nanos: {error}"))
-                })?;
-                let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(ts.as_second(), nanos)
-                    .ok_or_else(|| {
-                        Error::conversion(format!("timestamp out of chrono range: {ts}"))
-                    })?;
-                args.add(utc)
-            }
+            ValueRef::Date(v) => args.add(temporal::date(*v)?),
+            ValueRef::Time(v) => args.add(temporal::time(*v)?),
+            ValueRef::DateTime(v) => args.add(temporal::datetime(*v)?),
+            ValueRef::Timestamp(ts) => args.add(temporal::timestamp(*ts)?),
             ValueRef::Map(_) | ValueRef::Array(_) => {
                 let json = serde_json::to_string(value).map_err(|error| {
                     Error::conversion(format!("invalid JSON parameter: {error}"))
@@ -760,7 +701,7 @@ fn bind_mysql_params(params: &[ValueRef<'_>]) -> Result<MySqlArguments> {
             }
             other => args.add(other.to_string()),
         };
-        bind_res.map_err(|error| Error::io(error.to_string()))?;
+        bind_res.map_err(Error::io_from)?;
     }
     Ok(args)
 }
@@ -878,7 +819,7 @@ mod tests {
             message: "deadlock".to_string(),
             code: Some("40001".to_string()),
         }));
-        let mapped = map_sqlx_error(&retryable_40001);
+        let mapped = map_sqlx_error(retryable_40001);
         assert!(mapped.is_retryable());
         assert_eq!(mapped.sqlstate(), Some("40001"));
         assert_eq!(mapped.to_string(), "deadlock");
@@ -887,13 +828,13 @@ mod tests {
             message: "lock wait timeout".to_string(),
             code: Some("HY000".to_string()),
         }));
-        assert!(map_sqlx_error(&retryable_hy000).is_retryable());
+        assert!(map_sqlx_error(retryable_hy000).is_retryable());
 
         let non_retryable = sqlx::Error::Database(Box::new(MockDbError {
             message: "table not found".to_string(),
             code: Some("42S02".to_string()),
         }));
-        let mapped = map_sqlx_error(&non_retryable);
+        let mapped = map_sqlx_error(non_retryable);
         assert!(!mapped.is_retryable());
         assert_eq!(mapped.sqlstate(), Some("42S02"));
 
@@ -901,31 +842,31 @@ mod tests {
             message: "unknown".to_string(),
             code: None,
         }));
-        let mapped = map_sqlx_error(&no_code);
+        let mapped = map_sqlx_error(no_code);
         assert!(!mapped.is_retryable());
         assert_eq!(mapped.sqlstate(), None);
 
         let io_err = sqlx::Error::Io(std::io::Error::other("broken pipe"));
         assert!(matches!(
-            map_sqlx_error(&io_err).kind(),
+            map_sqlx_error(io_err).kind(),
             RsqlErrorKind::Connection(_)
         ));
 
         let proto_err = sqlx::Error::Protocol("bad packet".to_string());
         assert!(matches!(
-            map_sqlx_error(&proto_err).kind(),
+            map_sqlx_error(proto_err).kind(),
             RsqlErrorKind::Connection(_)
         ));
 
         let tls_err = sqlx::Error::Tls(Box::new(std::io::Error::other("tls failure")));
         assert!(matches!(
-            map_sqlx_error(&tls_err).kind(),
+            map_sqlx_error(tls_err).kind(),
             RsqlErrorKind::Connection(_)
         ));
 
         let other_err = sqlx::Error::RowNotFound;
         assert!(matches!(
-            map_sqlx_error(&other_err).kind(),
+            map_sqlx_error(other_err).kind(),
             RsqlErrorKind::IoError(_)
         ));
     }
@@ -957,15 +898,23 @@ mod tests {
             ValueRef::Date(jiff::civil::date(2024, 6, 15)),
             ValueRef::Time(jiff::civil::time(12, 34, 56, 789_000_000)),
             ValueRef::DateTime(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000)),
-            ValueRef::Timestamp(
-                jiff::tz::Offset::UTC
-                    .to_timestamp(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000))
-                    .map_err(|e| Error::conversion(e.to_string()))?,
-            ),
+            ValueRef::Timestamp(jiff::tz::Offset::UTC.to_timestamp(jiff::civil::datetime(
+                2024,
+                6,
+                15,
+                12,
+                34,
+                56,
+                789_000_000,
+            ))?),
             ValueRef::Uuid(sqlx::types::Uuid::nil()),
             ValueRef::Array(&array_items),
             json_map.as_ref(),
         ];
+        // Compound map keys cannot be serialized as JSON object keys.
+        let invalid = Value::map([(Value::Array(vec![Value::I32(1)]), Value::Null)].into());
+        let error = bind_mysql_params(&[invalid.as_ref()]).expect_err("invalid JSON key");
+        assert!(error.to_string().contains("invalid JSON parameter"));
         let _args = bind_mysql_params(&params)?;
         Ok(())
     }
@@ -1109,5 +1058,22 @@ mod tests {
         seed(&mut conn);
         assert!(conn.prepare("EXPLAIN SELECT * FROM t").await.is_err());
         assert!(conn.statement_cache.is_empty());
+    }
+
+    #[test]
+    fn test_finished_transaction_rejects_reuse() {
+        let mut dirty = false;
+        let mut cache = StatementCache::new(1);
+        let mut tx = MySqlTransaction {
+            tx: None,
+            statement_cache: &mut cache,
+            dirty: &mut dirty,
+            finished: true,
+        };
+        assert!(tx.conn_mut().is_err());
+        assert!(tx.conn_and_cache().is_err());
+        assert!(tx.take_tx().is_err());
+        drop(tx);
+        assert!(!dirty);
     }
 }

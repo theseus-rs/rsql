@@ -219,10 +219,9 @@ impl TypedTransaction for RusqliteTransaction<'_> {
         }
         let res = reply_rx
             .await
-            .map_err(|_err| Error::connection("rusqlite worker dropped commit response"))?;
-        if res.is_err() {
-            self.connection.dirty = true;
-        }
+            .map_err(|_err| Error::connection("rusqlite worker dropped commit response"))
+            .and_then(std::convert::identity);
+        self.connection.dirty |= res.is_err();
         res
     }
 
@@ -238,10 +237,9 @@ impl TypedTransaction for RusqliteTransaction<'_> {
         }
         let res = reply_rx
             .await
-            .map_err(|_err| Error::connection("rusqlite worker dropped rollback response"))?;
-        if res.is_err() {
-            self.connection.dirty = true;
-        }
+            .map_err(|_err| Error::connection("rusqlite worker dropped rollback response"))
+            .and_then(std::convert::identity);
+        self.connection.dirty |= res.is_err();
         res
     }
 }
@@ -275,8 +273,17 @@ impl Connection {
         let worker = std::thread::Builder::new()
             .name("rsql-rusqlite".to_string())
             .spawn(move || run_worker(file_path, &init_tx, &cmd_rx))
-            .map_err(|error| Error::connection(error.to_string()))?;
+            .map_err(Error::connection_from)?;
 
+        Self::finish_startup(url, cmd_tx, worker, &init_rx)
+    }
+
+    fn finish_startup(
+        url: &str,
+        cmd_tx: std_mpsc::SyncSender<WorkerCommand>,
+        worker: JoinHandle<()>,
+        init_rx: &std_mpsc::Receiver<Result<()>>,
+    ) -> Result<Self> {
         match init_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 url: url.to_string(),
@@ -494,22 +501,23 @@ impl TypedConnection for Connection {
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(tx) = self.cmd_tx.take() {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(WorkerCommand::Close { reply: reply_tx }).is_ok() {
-                let res = reply_rx
-                    .await
-                    .map_err(|_err| Error::connection("rusqlite worker dropped close response"))?;
-                if let Some(handle) = self.worker.take() {
-                    drop(handle.join());
+        let result = async {
+            if let Some(tx) = self.cmd_tx.take() {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx.send(WorkerCommand::Close { reply: reply_tx }).is_ok() {
+                    let res = reply_rx.await.map_err(|_err| {
+                        Error::connection("rusqlite worker dropped close response")
+                    })?;
+                    return res;
                 }
-                return res;
             }
+            Ok(())
         }
+        .await;
         if let Some(handle) = self.worker.take() {
             drop(handle.join());
         }
-        Ok(())
+        result
     }
 
     async fn is_healthy(&mut self) -> bool {
@@ -987,6 +995,84 @@ mod test {
     const DATABASE_URL: &str = "rusqlite://";
 
     #[tokio::test]
+    async fn test_worker_disconnect_and_dropped_responses() {
+        use rsql_driver::TypedConnection;
+
+        // Simulate a worker that accepts requests but loses the response channel.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut conn = super::Connection {
+            url: DATABASE_URL.to_owned(),
+            cmd_tx: Some(tx),
+            worker: Some(std::thread::spawn(move || {
+                for command in rx {
+                    drop(command);
+                }
+            })),
+            dirty: true,
+        };
+        assert!(!conn.is_healthy().await);
+        let err = conn
+            .execute_refs("SELECT 1", &[])
+            .await
+            .expect_err("no reply");
+        assert!(matches!(err.kind(), ErrorKind::Connection(_)));
+        assert!(conn.query_refs("SELECT 1", &[]).await.is_err());
+        assert!(conn.execute_batch("SELECT 1").await.is_err());
+        let stmt = rsql_driver::Statement::new("SELECT 1", rsql_driver::ResultSchema::empty());
+        assert!(conn.execute_prepared_refs(&stmt, &[]).await.is_err());
+        assert!(conn.query_prepared_refs(&stmt, &[]).await.is_err());
+        assert!(conn.begin_transaction().await.is_err());
+        assert!(conn.reset().await.is_err());
+        assert!(conn.is_dirty());
+        assert!(conn.close().await.is_err());
+        // Retrying close must still join the worker.
+        conn.close().await.expect("idempotent close");
+        assert!(conn.worker.is_none());
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(rx);
+        conn.cmd_tx = Some(tx);
+        assert!(!conn.is_healthy().await);
+        assert!(conn.reset().await.is_err());
+        conn.close().await.expect("disconnected worker");
+    }
+
+    #[tokio::test]
+    async fn test_transaction_with_disconnected_worker_marks_connection_dirty() {
+        use rsql_driver::{TypedConnection, TypedTransaction};
+
+        for commit in [true, false] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            drop(rx);
+            let mut conn = super::Connection {
+                url: DATABASE_URL.to_owned(),
+                cmd_tx: Some(tx),
+                worker: None,
+                dirty: false,
+            };
+            let transaction = super::RusqliteTransaction {
+                connection: &mut conn,
+                finished: false,
+            };
+            let result = if commit {
+                transaction.commit().await
+            } else {
+                transaction.rollback().await
+            };
+            assert!(result.is_err());
+            assert!(conn.is_dirty());
+
+            conn.cmd_tx = None;
+            conn.dirty = false;
+            drop(super::RusqliteTransaction {
+                connection: &mut conn,
+                finished: false,
+            });
+            assert!(conn.is_dirty());
+        }
+    }
+
+    #[tokio::test]
     async fn test_driver_connect() -> Result<()> {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
@@ -1078,14 +1164,12 @@ mod test {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
         let mut query_result = connection.query(sql, ()).await?;
-        let mut value: Option<Value> = None;
 
         assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await? {
-            assert_eq!(row.len(), 1);
-            value = Some(row.get_ref(0)?.into_owned());
-        }
+        let row = query_result.next().await?.expect("expected row");
+        assert_eq!(row.len(), 1);
+        let value = Some(row.get_ref(0)?.into_owned());
         assert!(query_result.next().await?.is_none());
         drop(query_result);
 
@@ -1192,6 +1276,19 @@ mod test {
         assert_eq!(last_id, 3000);
         drop(result);
 
+        // An exact chunk boundary must not yield a trailing empty chunk.
+        let total = super::FIRST_CHUNK_ROWS + super::STREAM_CHUNK_ROWS;
+        let boundary = format!(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {total}) SELECT x FROM cnt"
+        );
+        let mut exact = connection.query(&boundary, ()).await?;
+        let mut sizes = Vec::new();
+        while let Some(batch) = exact.next_batch().await? {
+            sizes.push(batch.num_rows());
+        }
+        assert_eq!(sizes, [super::FIRST_CHUNK_ROWS, super::STREAM_CHUNK_ROWS]);
+        drop(exact);
+
         // Early limit cancellation on large scan + subsequent query works cleanly
         let result = connection.query(sql, ()).await?;
         let mut limited = LimitQueryResult::new(result, 50);
@@ -1291,11 +1388,10 @@ mod test {
             .current_catalog()
             .and_then(rsql_driver::Catalog::current_schema);
         assert!(schema.is_some());
-        if let Some(schema) = schema {
-            assert!(schema.get("parents").is_some());
-            assert!(schema.get("children").is_some());
-            assert!(schema.get_view("parent_view").is_some());
-        }
+        let schema = schema.expect("expected schema");
+        assert!(schema.get("parents").is_some());
+        assert!(schema.get("children").is_some());
+        assert!(schema.get_view("parent_view").is_some());
 
         let dialect = conn.dialect();
         for (sql, expected) in [
@@ -1313,9 +1409,8 @@ mod test {
             ("PRAGMA table_list", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
-            if let Some(stmt) = stmts.first() {
-                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
-            }
+            let stmt = stmts.first().expect("expected stmt");
+            assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
         }
 
         conn.close().await?;
@@ -1351,18 +1446,9 @@ mod test {
 
         let stream_err_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 300) SELECT CASE WHEN x = 200 THEN json('bad') ELSE x END FROM cnt";
         let mut err_qr = conn.query_refs(stream_err_sql, &[]).await?;
-        let mut saw_err = false;
-        loop {
-            match err_qr.next().await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => {
-                    saw_err = true;
-                    break;
-                }
-            }
+        while let Ok(row) = err_qr.next().await {
+            assert!(row.is_some(), "expected stream error before EOF");
         }
-        assert!(saw_err);
         drop(err_qr);
 
         let bytes = [1u8, 2, 3];
@@ -1622,5 +1708,95 @@ mod test {
 
         conn.close().await?;
         Ok(())
+    }
+
+    #[test]
+    fn test_interrupted_worker_startup() {
+        use super::{Connection, run_worker, std_mpsc};
+        let (commands, receiver) = std_mpsc::sync_channel(1);
+        let (ready, startup) = std_mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || drop(ready));
+        let err = Connection::finish_startup(DATABASE_URL, commands, worker, &startup)
+            .expect_err("missing startup response");
+        assert!(matches!(err.kind(), ErrorKind::Connection(_)));
+
+        let (ready, startup) = std_mpsc::sync_channel(1);
+        drop(startup);
+        run_worker(None, &ready, &receiver);
+    }
+
+    #[tokio::test]
+    async fn test_lost_transaction_response_marks_connection_dirty() {
+        use rsql_driver::{TypedConnection, TypedTransaction};
+        for commit in [true, false] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut conn = super::Connection {
+                url: DATABASE_URL.to_owned(),
+                cmd_tx: Some(tx),
+                worker: Some(std::thread::spawn(move || drop(rx.recv()))),
+                dirty: false,
+            };
+            let transaction = super::RusqliteTransaction {
+                connection: &mut conn,
+                finished: false,
+            };
+            let result = if commit {
+                transaction.commit().await
+            } else {
+                transaction.rollback().await
+            };
+            assert!(matches!(
+                result.map_err(rsql_driver::Error::into_kind),
+                Err(ErrorKind::Connection(_))
+            ));
+            assert!(conn.is_dirty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_query_binding_and_invalid_utf8_at_chunk_boundaries() -> Result<()> {
+        let mut conn = Driver.connect(DATABASE_URL).await?;
+        assert!(conn.query("SELECT ?, ?", (1i32,)).await.is_err());
+        for bad_row in [1, 129, 130] {
+            let sql = format!(
+                "WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<131)
+                 SELECT CASE WHEN n={bad_row} THEN CAST(x'FF' AS TEXT) ELSE 'valid' END FROM t"
+            );
+            let result = conn.query(&sql, ()).await;
+            if bad_row <= 129 {
+                assert!(matches!(result, Err(e) if matches!(e.kind(), ErrorKind::Decode(_))));
+            } else {
+                let mut rows = result?;
+                assert_eq!(
+                    rows.next_batch().await?.expect("first batch").num_rows(),
+                    128
+                );
+                assert!(rows.next_batch().await.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_query_drops_the_initial_stream() {
+        use super::*;
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let (recycle, recycled) = std_mpsc::sync_channel(1);
+        let (reply, abandoned) = oneshot::channel();
+        drop(abandoned);
+        let mut cache = HashMap::new();
+        let sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 10000) SELECT n FROM t";
+        handle_query(
+            &db,
+            sql,
+            &ParamVec::new(),
+            None,
+            &mut cache,
+            &recycle,
+            &recycled,
+            reply,
+        );
+        assert!(cache.contains_key(sql));
+        assert!(db.is_autocommit());
     }
 }

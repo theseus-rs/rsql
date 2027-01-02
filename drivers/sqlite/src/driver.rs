@@ -135,13 +135,13 @@ impl TypedTransaction for SqliteTransaction<'_> {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -185,13 +185,13 @@ impl TypedTransaction for SqliteTransaction<'_> {
         let desc = conn
             .describe(sql_str.clone())
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let (schema, declared) = build_schema_and_declared(desc.columns(), Some(&desc.nullable));
 
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         } else {
             self.statement_cache.insert(
                 sql.to_string(),
@@ -257,33 +257,21 @@ impl TypedTransaction for SqliteTransaction<'_> {
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
-        if let Some(conn) = self.tx.as_deref_mut()
-            && conn.clear_cached_statements().await.is_err()
-        {
-            *self.dirty = true;
-        }
-        let tx = self.take_tx()?;
-        if let Err(error) = tx.commit().await {
-            *self.dirty = true;
-            return Err(map_sqlx_error(&error));
-        }
-        Ok(())
+        let mut tx = self.take_tx()?;
+        *self.dirty |= tx.clear_cached_statements().await.is_err();
+        let result = tx.commit().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_sqlx_error)
     }
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
-        if let Some(conn) = self.tx.as_deref_mut()
-            && conn.clear_cached_statements().await.is_err()
-        {
-            *self.dirty = true;
-        }
-        let tx = self.take_tx()?;
-        if let Err(error) = tx.rollback().await {
-            *self.dirty = true;
-            return Err(map_sqlx_error(&error));
-        }
-        Ok(())
+        let mut tx = self.take_tx()?;
+        *self.dirty |= tx.clear_cached_statements().await.is_err();
+        let result = tx.rollback().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_sqlx_error)
     }
 }
 
@@ -300,7 +288,7 @@ async fn query_on_conn<'c>(
     if !persistent {
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
     }
     let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
@@ -311,10 +299,7 @@ async fn query_on_conn<'c>(
     {
         return Ok(SqliteQueryResult::new(schema, declared, None, Some(stream)));
     }
-    let first_row = stream
-        .try_next()
-        .await
-        .map_err(|error| map_sqlx_error(&error))?;
+    let first_row = stream.try_next().await.map_err(map_sqlx_error)?;
 
     if let Some(row) = first_row {
         let (schema, declared) = build_schema_and_declared(row.columns(), None);
@@ -358,13 +343,13 @@ impl Connection {
         };
 
         let options = SqliteConnectOptions::from_str(database_url.as_str())
-            .map_err(|error| Error::connection(error.to_string()))?
+            .map_err(Error::connection_from)?
             .auto_vacuum(SqliteAutoVacuum::None)
             .create_if_missing(true)
             .row_buffer_size(1024);
         let connection = SqliteConnection::connect_with(&options)
             .await
-            .map_err(|error| Error::connection(error.to_string()))?;
+            .map_err(Error::connection_from)?;
 
         Ok(Self {
             url: url.to_string(),
@@ -383,7 +368,7 @@ impl Connection {
             .inner
             .as_mut()
             .ok_or_else(|| Error::connection("SQLite connection is closed"))?;
-        let tx = conn.begin().await.map_err(|error| map_sqlx_error(&error))?;
+        let tx = conn.begin().await.map_err(map_sqlx_error)?;
         Ok(SqliteTransaction {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
@@ -455,13 +440,13 @@ impl TypedConnection for Connection {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -505,13 +490,13 @@ impl TypedConnection for Connection {
         let desc = conn
             .describe(sql_str.clone())
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let (schema, declared) = build_schema_and_declared(desc.columns(), Some(&desc.nullable));
 
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         } else {
             self.statement_cache.insert(
                 sql.to_string(),
@@ -573,11 +558,11 @@ impl TypedConnection for Connection {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let res = sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
     }
 
@@ -601,17 +586,15 @@ impl TypedConnection for Connection {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
-        conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
+        conn.ping().await.map_err(map_sqlx_error)?;
         self.dirty = false;
         Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
         if let Some(conn) = self.inner.take() {
-            conn.close()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            conn.close().await.map_err(Error::io_from)?;
         }
         Ok(())
     }
@@ -647,7 +630,7 @@ impl TypedConnection for Connection {
     }
 }
 
-pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
+pub(crate) fn map_sqlx_error(error: sqlx::Error) -> Error {
     match error {
         sqlx::Error::Database(db_err) => {
             let code = db_err.code().map(std::borrow::Cow::into_owned);
@@ -686,7 +669,7 @@ fn bind_sqlite_params(params: &[ValueRef<'_>]) -> Result<SqliteArguments> {
             ValueRef::Bytes(v) => args.add(*v),
             other => args.add(other.to_string()),
         };
-        bind_res.map_err(|error| Error::io(error.to_string()))?;
+        bind_res.map_err(Error::io_from)?;
     }
     Ok(args)
 }
@@ -792,14 +775,12 @@ mod test {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
         let mut query_result = connection.query(sql, ()).await?;
-        let mut value: Option<Value> = None;
 
         assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await? {
-            assert_eq!(row.len(), 1);
-            value = Some(row.get_ref(0)?.into_owned());
-        }
+        let row = query_result.next().await?.expect("expected row");
+        assert_eq!(row.len(), 1);
+        let value = Some(row.get_ref(0)?.into_owned());
 
         assert!(query_result.next().await?.is_none());
         drop(query_result);
@@ -1049,28 +1030,26 @@ mod test {
                 &[ValueRef::I64(1)],
             )
             .await?;
-        if let Some(row) = cached_qr.next().await? {
-            assert_eq!(row.schema().len(), 6);
-            assert_eq!(row.len(), 6);
-            assert_eq!(row.get_ref(0)?, ValueRef::I64(1));
-            assert!(matches!(row.get_ref(1)?, ValueRef::F64(v) if (v - 1.5).abs() < f64::EPSILON));
-            assert!(matches!(
-                row.get_ref(2)?,
-                ValueRef::Bool(true) | ValueRef::I8(1)
-            ));
-            assert_eq!(row.get_ref(3)?, ValueRef::Str("a"));
-            assert_eq!(row.get_ref(4)?, ValueRef::Bytes(&[1u8, 2]));
-            assert_eq!(row.get_ref(5)?, ValueRef::I64(5_000_000_000));
-            assert!(row.get_ref(99).is_err());
-        }
+        let row = cached_qr.next().await?.expect("expected row");
+        assert_eq!(row.schema().len(), 6);
+        assert_eq!(row.len(), 6);
+        assert_eq!(row.get_ref(0)?, ValueRef::I64(1));
+        assert!(matches!(row.get_ref(1)?, ValueRef::F64(v) if (v - 1.5).abs() < f64::EPSILON));
+        assert!(matches!(
+            row.get_ref(2)?,
+            ValueRef::Bool(true) | ValueRef::I8(1)
+        ));
+        assert_eq!(row.get_ref(3)?, ValueRef::Str("a"));
+        assert_eq!(row.get_ref(4)?, ValueRef::Bytes(&[1u8, 2]));
+        assert_eq!(row.get_ref(5)?, ValueRef::I64(5_000_000_000));
+        assert!(row.get_ref(99).is_err());
         drop(cached_qr);
 
         let uncached_empty = Statement::new("SELECT 1e100, NULL", ResultSchema::empty());
         let mut qr = conn.query_prepared_refs(&uncached_empty, &[]).await?;
-        if let Some(row) = qr.next().await? {
-            assert!(matches!(row.get_ref(0)?, ValueRef::F64(_)));
-            assert_eq!(row.get_ref(1)?, ValueRef::Null);
-        }
+        let row = qr.next().await?.expect("expected row");
+        assert!(matches!(row.get_ref(0)?, ValueRef::F64(_)));
+        assert_eq!(row.get_ref(1)?, ValueRef::Null);
         drop(qr);
 
         let uncached_non_empty = Statement::new(
@@ -1111,18 +1090,9 @@ mod test {
 
         let err_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5) SELECT CASE WHEN x = 3 THEN json('bad') ELSE x END FROM cnt";
         let mut err_qr = conn.query_refs(err_sql, &[]).await?;
-        let mut saw_err = false;
-        loop {
-            match err_qr.next().await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => {
-                    saw_err = true;
-                    break;
-                }
-            }
+        while let Ok(row) = err_qr.next().await {
+            assert!(row.is_some(), "expected stream error before EOF");
         }
-        assert!(saw_err);
         drop(err_qr);
 
         assert!(conn.execute_batch("INVALID SQL").await.is_err());
@@ -1143,9 +1113,8 @@ mod test {
             ("PRAGMA table_list", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
-            if let Some(stmt) = stmts.first() {
-                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
-            }
+            let stmt = stmts.first().expect("expected stmt");
+            assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
         }
 
         let bytes = [1u8, 2];
@@ -1234,35 +1203,35 @@ mod test {
             message: "database is locked".to_string(),
             code: Some("5".to_string()),
         }));
-        assert!(super::map_sqlx_error(&busy).is_retryable());
+        assert!(super::map_sqlx_error(busy).is_retryable());
 
         let locked = sqlx::Error::Database(Box::new(MockDbError {
             message: "table is locked".to_string(),
             code: Some("6".to_string()),
         }));
-        assert!(super::map_sqlx_error(&locked).is_retryable());
+        assert!(super::map_sqlx_error(locked).is_retryable());
 
         let syntax = sqlx::Error::Database(Box::new(MockDbError {
             message: "syntax error".to_string(),
             code: Some("1".to_string()),
         }));
-        assert!(!super::map_sqlx_error(&syntax).is_retryable());
+        assert!(!super::map_sqlx_error(syntax).is_retryable());
 
         let io = sqlx::Error::Io(std::io::Error::other("io"));
         assert!(matches!(
-            super::map_sqlx_error(&io).kind(),
+            super::map_sqlx_error(io).kind(),
             RsqlErrorKind::Connection(_)
         ));
 
         let proto = sqlx::Error::Protocol("proto".to_string());
         assert!(matches!(
-            super::map_sqlx_error(&proto).kind(),
+            super::map_sqlx_error(proto).kind(),
             RsqlErrorKind::Connection(_)
         ));
 
         let other = sqlx::Error::RowNotFound;
         assert!(matches!(
-            super::map_sqlx_error(&other).kind(),
+            super::map_sqlx_error(other).kind(),
             RsqlErrorKind::IoError(_)
         ));
     }
@@ -1472,19 +1441,17 @@ mod test {
     async fn exercise_sqlite_tx_ddl_and_external_statements(
         tx: &mut super::SqliteTransaction<'_>,
     ) -> Result<()> {
-        use rsql_driver::{
-            Error, ResultSchema, Row, Statement, TypedTransaction, TypedTransactionExt,
-        };
+        use rsql_driver::{ResultSchema, Row, Statement, TypedTransaction, TypedTransactionExt};
 
         let sel_stmt = tx.prepare("SELECT name FROM tx_items WHERE id = ?").await?;
         let mut pqr = tx.query_prepared(&sel_stmt, (1i64,)).await?;
-        let prow = pqr.next().await?.ok_or_else(|| Error::io("missing row"))?;
+        let prow = pqr.next().await?.expect("expected row");
         assert_eq!(prow.get_str(0)?, Some("committed"));
         drop(pqr);
         let mut cqr = tx
             .query("SELECT name FROM tx_items WHERE id = ?", (1i64,))
             .await?;
-        let crow = cqr.next().await?.ok_or_else(|| Error::io("missing row"))?;
+        let crow = cqr.next().await?.expect("expected row");
         assert_eq!(crow.get_str(0)?, Some("committed"));
         drop(cqr);
         assert!(
@@ -1509,10 +1476,7 @@ mod test {
             ResultSchema::empty(),
         );
         let mut ext_qr2 = tx.query_prepared(&ext_empty, (1i64,)).await?;
-        let erow = ext_qr2
-            .next()
-            .await?
-            .ok_or_else(|| Error::io("missing row"))?;
+        let erow = ext_qr2.next().await?.expect("expected row");
         assert_eq!(erow.get_i64(0)?, Some(1));
         drop(ext_qr2);
         Ok(())
@@ -1815,5 +1779,50 @@ mod test {
         assert!(conn1.query("SELECT 1", ()).await.is_err());
         conn2.close().await?;
         Ok(())
+    }
+
+    #[test]
+    fn test_finished_transaction_rejects_reuse() {
+        let mut dirty = false;
+        let mut cache = super::StatementCache::new(1);
+        let mut tx = super::SqliteTransaction {
+            tx: None,
+            statement_cache: &mut cache,
+            dirty: &mut dirty,
+            finished: true,
+        };
+        assert!(tx.conn_mut().is_err());
+        assert!(tx.conn_and_cache().is_err());
+        assert!(tx.take_tx().is_err());
+        drop(tx);
+        assert!(!dirty);
+    }
+
+    #[tokio::test]
+    async fn test_explain_invalidates_connection_and_transaction_caches() -> Result<()> {
+        use super::*;
+        let mut conn = TypedDriver::connect(&Driver, DATABASE_URL).await?;
+        let select = "SELECT 1";
+        let explain = "EXPLAIN SELECT 1";
+        let _ = conn.prepare(select).await?;
+        let _ = conn.execute_refs(select, &[]).await?;
+        let _ = conn.prepare(explain).await?;
+        assert!(conn.statement_cache.is_empty());
+
+        let mut tx = conn.begin_transaction().await?;
+        let _ = tx.prepare(select).await?;
+        let statement = tx.prepare(explain).await?;
+        assert!(tx.statement_cache.is_empty());
+        let _ = tx.prepare(select).await?;
+        let mut rows = tx.query_refs(explain, &[]).await?;
+        assert!(rows.next().await?.is_some());
+        drop(rows);
+        assert!(tx.statement_cache.is_empty());
+        let _ = tx.prepare(select).await?;
+        let mut rows = tx.query_prepared_refs(&statement, &[]).await?;
+        assert!(rows.next().await?.is_some());
+        drop(rows);
+        assert!(tx.statement_cache.is_empty());
+        tx.rollback().await
     }
 }

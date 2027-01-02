@@ -151,7 +151,9 @@ impl QueryResult for DynamoDbQueryResult {
                 return Poll::Ready(Ok(true));
             }
 
-            if this.in_flight.is_none() {
+            let fut = if let Some(fut) = &mut this.in_flight {
+                fut
+            } else {
                 let Some(token) = this.next_token.take() else {
                     this.current = None;
                     this.done = true;
@@ -160,7 +162,7 @@ impl QueryResult for DynamoDbQueryResult {
                 let client = this.client.clone();
                 let sql = this.sql.clone();
                 let params = this.params.clone();
-                this.in_flight = Some(Box::pin(async move {
+                this.in_flight.insert(Box::pin(async move {
                     let mut builder = client.execute_statement().statement(sql).next_token(token);
                     if !params.is_empty() {
                         builder = builder.set_parameters(Some(params));
@@ -170,13 +172,7 @@ impl QueryResult for DynamoDbQueryResult {
                         .await
                         .map_err(|error| Error::io(format!("{error:?}")))?;
                     Ok((result.items.unwrap_or_default(), result.next_token))
-                }));
-            }
-
-            let Some(fut) = this.in_flight.as_mut() else {
-                this.current = None;
-                this.done = true;
-                return Poll::Ready(Ok(false));
+                }))
             };
 
             match fut.as_mut().poll(cx) {
@@ -244,11 +240,6 @@ fn convert_to_value_ref<'a>(
 
 fn convert_to_value(column_name: &str, attribute: &AttributeValue) -> Result<Value> {
     match attribute {
-        AttributeValue::B(value) => Ok(Value::Bytes(value.as_ref().to_vec())),
-        AttributeValue::Bool(value) => Ok(Value::Bool(*value)),
-        AttributeValue::Null(_) => Ok(Value::Null),
-        AttributeValue::S(value) => Ok(Value::String(value.clone())),
-        AttributeValue::N(value) => parse_number_ref(value).map(ValueRef::into_owned),
         AttributeValue::Bs(values) => {
             let mut items = Vec::with_capacity(values.len());
             for value in values {
@@ -291,10 +282,7 @@ fn convert_to_value(column_name: &str, attribute: &AttributeValue) -> Result<Val
             }
             Ok(Value::Array(items))
         }
-        _ => Err(Error::unsupported_column_type(
-            column_name.to_string(),
-            format!("{attribute:?}"),
-        )),
+        scalar => convert_to_value_ref(column_name, scalar).map(ValueRef::into_owned),
     }
 }
 
@@ -591,6 +579,9 @@ mod tests {
             ValueRef::Array(&[Value::String("b".to_string())])
         );
         assert_eq!(row.get_ref(1)?, ValueRef::Null);
+        // A shorter cache must fail cleanly instead of indexing past the last slot.
+        row.extras.get_mut().expect("populated cache").clear();
+        assert!(row.get_ref(0).is_err());
         Ok(())
     }
 }

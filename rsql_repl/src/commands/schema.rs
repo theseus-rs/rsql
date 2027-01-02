@@ -592,6 +592,9 @@ mod tests {
         table.add_index(Index::new("idx_id", vec!["id"], false));
         let mut view = View::new("items_v");
         view.add_column(Column::new("id", "INT", false, None));
+        let no_key = Table::new("unkeyed");
+        let simple = render_ddl(&sqlparser::dialect::GenericDialect {}, &[&no_key], &[]);
+        assert!(!simple.contains("PRIMARY KEY"));
         let ddl = render_ddl(&sqlparser::dialect::GenericDialect {}, &[&table], &[&view]);
         assert!(ddl.contains("DEFAULT 0"));
         assert!(ddl.contains("/* inferred */"));

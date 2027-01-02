@@ -5,7 +5,7 @@ use futures_util::TryStreamExt;
 use rsql_driver::{
     BoxFuture, ColumnInfo, DataType, DynConnectionRef, DynTransaction, Error, Metadata, Result,
     ResultSchema, Statement, StatementCache, Transaction, TypedConnection, TypedDriver,
-    TypedTransaction, ValueRef, convert_to_at_placeholders, may_invalidate_schema,
+    TypedTransaction, ValueRef, convert_to_at_placeholders, may_invalidate_schema, temporal,
     validate_savepoint_name,
 };
 use sqlparser::dialect::{Dialect, MsSqlDialect};
@@ -280,13 +280,12 @@ impl Connection {
 
         let tcp = TcpStream::connect(config.get_addr())
             .await
-            .map_err(|error| Error::connection(error.to_string()))?;
-        tcp.set_nodelay(true)
-            .map_err(|error| Error::connection(error.to_string()))?;
+            .map_err(Error::connection_from)?;
+        tcp.set_nodelay(true).map_err(Error::connection_from)?;
 
         let client = Client::connect(config, tcp.compat_write())
             .await
-            .map_err(|error| map_tiberius_error(&error))?;
+            .map_err(map_tiberius_error)?;
         let connection = Self {
             url: url.to_string(),
             client: Some(client),
@@ -305,14 +304,11 @@ impl Connection {
 
     async fn exec_simple(&mut self, sql: &str) -> Result<()> {
         let client = self.client_mut()?;
-        let mut stream = client
-            .simple_query(sql)
-            .await
-            .map_err(|error| map_tiberius_error(&error))?;
+        let mut stream = client.simple_query(sql).await.map_err(map_tiberius_error)?;
         while stream
             .try_next()
             .await
-            .map_err(|error| map_tiberius_error(&error))?
+            .map_err(map_tiberius_error)?
             .is_some()
         {}
         Ok(())
@@ -343,10 +339,7 @@ impl Connection {
             bind_tiberius_value(&mut query, value)?;
         }
         let client = self.client_mut()?;
-        let result = query
-            .execute(client)
-            .await
-            .map_err(|error| map_tiberius_error(&error))?;
+        let result = query.execute(client).await.map_err(map_tiberius_error)?;
         Ok(result.rows_affected().first().copied().unwrap_or_default())
     }
 
@@ -368,16 +361,9 @@ impl Connection {
             .as_mut()
             .ok_or_else(|| Error::connection("SQL Server connection is closed"))?;
         let cache = &mut self.statement_cache;
-        let mut query_stream = query
-            .query(client)
-            .await
-            .map_err(|error| map_tiberius_error(&error))?;
+        let mut query_stream = query.query(client).await.map_err(map_tiberius_error)?;
 
-        let (schema, col_kinds) = match query_stream
-            .columns()
-            .await
-            .map_err(|error| map_tiberius_error(&error))?
-        {
+        let (schema, col_kinds) = match query_stream.columns().await.map_err(map_tiberius_error)? {
             Some(columns) => {
                 let mut col_infos = Vec::with_capacity(columns.len());
                 let mut kinds = Vec::with_capacity(columns.len());
@@ -408,16 +394,19 @@ impl Connection {
         let client = self.client_mut()?;
         let mut query = Query::new("EXEC sp_describe_first_result_set @tsql = @P1");
         query.bind(at_sql);
-        let mut stream = match query.query(client).await {
-            Ok(stream) => stream,
-            Err(tiberius::error::Error::Server(_)) => return Ok(ResultSchema::empty()),
-            Err(error) => return Err(map_tiberius_error(&error)),
-        };
+        match query.query(client).await {
+            Ok(stream) => Self::read_description(stream).await,
+            Err(error) => describe_error(error),
+        }
+    }
+
+    async fn read_description(
+        mut stream: impl futures_util::TryStream<Ok = QueryItem, Error = tiberius::error::Error> + Unpin,
+    ) -> Result<Arc<ResultSchema>> {
         let mut cols = Vec::new();
         while let Some(item) = match stream.try_next().await {
             Ok(item) => item,
-            Err(tiberius::error::Error::Server(_)) => return Ok(ResultSchema::empty()),
-            Err(error) => return Err(map_tiberius_error(&error)),
+            Err(error) => return describe_error(error),
         } {
             if let QueryItem::Row(row) = item {
                 let is_hidden: bool = row.try_get("is_hidden").ok().flatten().unwrap_or(false);
@@ -432,6 +421,15 @@ impl Connection {
             }
         }
         Ok(ResultSchema::new(cols))
+    }
+}
+
+// The server can reject metadata discovery for a valid statement. Transport
+// and protocol errors must still propagate to the caller.
+fn describe_error(error: tiberius::error::Error) -> Result<Arc<ResultSchema>> {
+    match error {
+        tiberius::error::Error::Server(_) => Ok(ResultSchema::empty()),
+        other => Err(map_tiberius_error(other)),
     }
 }
 
@@ -585,25 +583,19 @@ impl TypedConnection for Connection {
         let Some(client) = self.client.as_mut() else {
             return false;
         };
-        let Ok(mut stream) = client.simple_query("SELECT 1").await else {
-            return false;
-        };
-        loop {
-            match stream.try_next().await {
-                Ok(Some(_)) => {}
-                Ok(None) => return true,
-                Err(_) => return false,
-            }
+        let probe: std::result::Result<(), tiberius::error::Error> = async {
+            let mut stream = client.simple_query("SELECT 1").await?;
+            while stream.try_next().await?.is_some() {}
+            Ok(())
         }
+        .await;
+        probe.is_ok()
     }
 
     async fn close(&mut self) -> Result<()> {
         self.statement_cache.clear();
         if let Some(client) = self.client.take() {
-            client
-                .close()
-                .await
-                .map_err(|error| map_tiberius_error(&error))?;
+            client.close().await.map_err(map_tiberius_error)?;
         }
         Ok(())
     }
@@ -657,7 +649,7 @@ pub(crate) fn map_sqlserver_error_code(code: u32, message: &str) -> Error {
         reason = "tiberius enables additional error variants on Windows with winauth"
     )
 )]
-pub(crate) fn map_tiberius_error(error: &tiberius::error::Error) -> Error {
+pub(crate) fn map_tiberius_error(error: tiberius::error::Error) -> Error {
     match error {
         tiberius::error::Error::Server(token) => {
             map_sqlserver_error_code(token.code(), token.message())
@@ -727,58 +719,10 @@ fn bind_tiberius_value<'p>(query: &mut Query<'p>, value: &'p ValueRef<'p>) -> Re
         ValueRef::Str(v) | ValueRef::Json(v) => query.bind(*v),
         ValueRef::Bytes(v) => query.bind(*v),
         ValueRef::Decimal(v) => query.bind(*v),
-        ValueRef::Date(v) => {
-            if let Some(date) = chrono::NaiveDate::from_ymd_opt(
-                i32::from(v.year()),
-                u32::from(v.month().cast_unsigned()),
-                u32::from(v.day().cast_unsigned()),
-            ) {
-                query.bind(date);
-            } else {
-                query.bind(v.to_string());
-            }
-        }
-        ValueRef::Time(v) => {
-            if let Some(time) = chrono::NaiveTime::from_hms_nano_opt(
-                u32::from(v.hour().cast_unsigned()),
-                u32::from(v.minute().cast_unsigned()),
-                u32::from(v.second().cast_unsigned()),
-                v.subsec_nanosecond().cast_unsigned(),
-            ) {
-                query.bind(time);
-            } else {
-                query.bind(v.to_string());
-            }
-        }
-        ValueRef::DateTime(v) => {
-            if let (Some(date), Some(time)) = (
-                chrono::NaiveDate::from_ymd_opt(
-                    i32::from(v.year()),
-                    u32::from(v.month().cast_unsigned()),
-                    u32::from(v.day().cast_unsigned()),
-                ),
-                chrono::NaiveTime::from_hms_nano_opt(
-                    u32::from(v.hour().cast_unsigned()),
-                    u32::from(v.minute().cast_unsigned()),
-                    u32::from(v.second().cast_unsigned()),
-                    v.subsec_nanosecond().cast_unsigned(),
-                ),
-            ) {
-                query.bind(chrono::NaiveDateTime::new(date, time));
-            } else {
-                query.bind(v.to_string());
-            }
-        }
-        ValueRef::Timestamp(ts) => {
-            if let Some(utc) = chrono::DateTime::<chrono::Utc>::from_timestamp(
-                ts.as_second(),
-                ts.subsec_nanosecond().cast_unsigned(),
-            ) {
-                query.bind(utc.fixed_offset());
-            } else {
-                query.bind(ts.to_string());
-            }
-        }
+        ValueRef::Date(v) => query.bind(temporal::date(*v)?),
+        ValueRef::Time(v) => query.bind(temporal::time(*v)?),
+        ValueRef::DateTime(v) => query.bind(temporal::datetime(*v)?),
+        ValueRef::Timestamp(ts) => query.bind(temporal::timestamp(*ts)?.fixed_offset()),
         ValueRef::Uuid(v) => query.bind(*v),
         _ => query.bind(value.to_string()),
     }
@@ -916,6 +860,8 @@ mod tests {
             ValueRef::Date(jiff::civil::date(2024, 6, 15)),
             ValueRef::Time(jiff::civil::time(12, 34, 56, 789_000_000)),
             ValueRef::DateTime(jiff::civil::datetime(2024, 6, 15, 12, 34, 56, 789_000_000)),
+            ValueRef::Timestamp(jiff::Timestamp::UNIX_EPOCH),
+            ValueRef::Timestamp(jiff::Timestamp::constant(0, -1)),
             ValueRef::Uuid(uuid::Uuid::nil()),
             ValueRef::Array(&array_items),
         ];
@@ -1003,9 +949,8 @@ mod tests {
         let port = listener.local_addr()?.port();
         let accept_task = tokio::spawn(async move {
             for _ in 0..3 {
-                if let Ok((stream, _)) = listener.accept().await {
-                    drop(stream);
-                }
+                let (stream, _) = listener.accept().await.expect("accept test connection");
+                drop(stream);
             }
         });
 
@@ -1020,7 +965,7 @@ mod tests {
         ));
 
         let url2 = format!(
-            "sqlserver://127.0.0.1:{port}?TrustServerCertificateCA=/nonexistent/ca.pem&encryption=off&ApplicationName=rsql2"
+            "sqlserver://127.0.0.1:{port}?server=127.0.0.1&TrustServerCertificateCA=/nonexistent/ca.pem&encryption=off&ApplicationName=rsql2"
         );
         assert!(matches!(
             Connection::new(&url2, None).await.map_err(Error::into_kind),
@@ -1033,12 +978,13 @@ mod tests {
             Err(ErrorKind::Connection(_))
         ));
 
-        drop(accept_task.await);
+        accept_task.await.expect("handshake listener");
         Ok(())
     }
 
     #[test]
     fn test_map_tiberius_error_variants() {
+        assert!(describe_error(tiberius::error::Error::Protocol("bad tds".into())).is_err());
         for code in [
             1205, 1222, 10928, 10929, 40197, 40501, 40613, 49918, 49919, 49920,
         ] {
@@ -1051,7 +997,7 @@ mod tests {
         assert_eq!(non_retryable.sqlstate(), Some("2627"));
 
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Io {
+            map_tiberius_error(tiberius::error::Error::Io {
                 kind: std::io::ErrorKind::ConnectionReset,
                 message: "reset".to_string(),
             })
@@ -1059,15 +1005,15 @@ mod tests {
             ErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Tls("bad cert".to_string())).kind(),
+            map_tiberius_error(tiberius::error::Error::Tls("bad cert".to_string())).kind(),
             ErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Protocol("bad tds".into())).kind(),
+            map_tiberius_error(tiberius::error::Error::Protocol("bad tds".into())).kind(),
             ErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Routing {
+            map_tiberius_error(tiberius::error::Error::Routing {
                 host: "db2".to_string(),
                 port: 1433,
             })
@@ -1075,23 +1021,23 @@ mod tests {
             ErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Conversion("bad conv".into())).kind(),
+            map_tiberius_error(tiberius::error::Error::Conversion("bad conv".into())).kind(),
             ErrorKind::Decode(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Utf8).kind(),
+            map_tiberius_error(tiberius::error::Error::Utf8).kind(),
             ErrorKind::Decode(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Utf16).kind(),
+            map_tiberius_error(tiberius::error::Error::Utf16).kind(),
             ErrorKind::Decode(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::Encoding("bad enc".into())).kind(),
+            map_tiberius_error(tiberius::error::Error::Encoding("bad enc".into())).kind(),
             ErrorKind::Decode(_)
         ));
         assert!(matches!(
-            map_tiberius_error(&tiberius::error::Error::BulkInput("bad bulk".into())).kind(),
+            map_tiberius_error(tiberius::error::Error::BulkInput("bad bulk".into())).kind(),
             ErrorKind::IoError(_)
         ));
     }
@@ -1145,6 +1091,20 @@ mod tests {
         assert!(!conn.is_healthy().await);
         conn.close().await?;
 
+        let tx = SqlServerTransaction {
+            connection: &mut conn,
+            finished: false,
+        };
+        assert!(tx.commit().await.is_err());
+        assert!(conn.is_dirty());
+        conn.dirty = false;
+        let tx = SqlServerTransaction {
+            connection: &mut conn,
+            finished: false,
+        };
+        assert!(tx.rollback().await.is_err());
+        assert!(conn.is_dirty());
+
         // Cached prepare returns schema without hitting server.
         conn.statement_cache.insert(
             "SELECT id FROM t WHERE id = @P1".to_string(),
@@ -1153,6 +1113,10 @@ mod tests {
         let stmt = conn.prepare("SELECT id FROM t WHERE id = ?").await?;
         assert_eq!(stmt.effective_sql(), "SELECT id FROM t WHERE id = @P1");
         assert_eq!(stmt.schema().len(), 1);
+
+        // The old schema must be evicted even if describing the DDL fails.
+        assert!(conn.prepare("CREATE TABLE t (id INT)").await.is_err());
+        assert!(conn.statement_cache.is_empty());
 
         // Uncached prepare and execution on closed connection return Connection error.
         assert!(matches!(
@@ -1190,5 +1154,29 @@ mod tests {
             Err(ErrorKind::Connection(_))
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn describe_propagates_stream_errors() {
+        let stream = futures_util::stream::iter([Err(tiberius::error::Error::Protocol(
+            "broken description".into(),
+        ))]);
+        let error = Connection::read_description(stream).await.unwrap_err();
+        assert!(error.to_string().contains("broken description"));
+    }
+
+    #[tokio::test]
+    async fn describe_skips_hidden_columns() {
+        use tiberius::{ColumnData, ColumnType};
+        let hidden = tiberius::Row::builder()
+            .column("is_hidden", ColumnType::Bit, ColumnData::Bit(Some(true)))
+            .build();
+        let stream = futures_util::stream::iter([Ok(QueryItem::Row(hidden))]);
+        assert!(
+            Connection::read_description(stream)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

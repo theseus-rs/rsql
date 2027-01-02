@@ -83,10 +83,7 @@ impl TypedConnection for Connection {
         for value in params {
             query = bind_clickhouse_value(query, value);
         }
-        query
-            .execute()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        query.execute().await.map_err(Error::io_from)?;
         Ok(0)
     }
 
@@ -104,7 +101,7 @@ impl TypedConnection for Connection {
         }
         let cursor = query
             .fetch_bytes("RowBinaryWithNamesAndTypes")
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         ClickHouseQueryResult::from_cursor(cursor).await
     }
 
@@ -252,7 +249,7 @@ mod tests {
         let err = connection.execute("SELECT 1", ()).await;
         assert!(err.is_err());
 
-        server.await.map_err(|error| Error::io(error.to_string()))?;
+        server.await.map_err(Error::io_from)?;
         Ok(())
     }
 
@@ -281,10 +278,7 @@ mod tests {
 
         let params = [ValueRef::I32(42), ValueRef::Str("ok")];
         let mut result = connection.query_refs("SELECT ?, ?", &params).await?;
-        let row = result
-            .next()
-            .await?
-            .ok_or_else(|| Error::io("expected row"))?;
+        let row = result.next().await?.expect("expected row");
         assert_eq!(row.get::<i32>(0)?, 42);
         assert_eq!(row.get::<&str>(1)?, "ok");
         assert!(result.next().await?.is_none());
@@ -293,7 +287,7 @@ mod tests {
         let err = connection.query("SELECT 1", ()).await;
         assert!(err.is_err());
 
-        server.await.map_err(|error| Error::io(error.to_string()))?;
+        server.await.map_err(Error::io_from)?;
         Ok(())
     }
 }

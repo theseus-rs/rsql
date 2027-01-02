@@ -126,6 +126,10 @@ fn main() {
     std::process::exit(finish(run(args), &mut io::stderr()));
 }
 
+fn profile_directory(config_dir: Option<&Path>) -> std::path::PathBuf {
+    config_dir.map_or_else(|| env::current_dir().unwrap_or_default(), Path::to_path_buf)
+}
+
 fn run(mut args: Args) -> Result<i32> {
     let program_name = "rsql";
     let version = env!("CARGO_PKG_VERSION");
@@ -153,10 +157,7 @@ fn run(mut args: Args) -> Result<i32> {
             detected_agent.as_ref(),
             stdout_supports_color,
         )?;
-        let config_dir = configuration
-            .config_dir
-            .clone()
-            .unwrap_or_else(|| env::current_dir().unwrap_or_default());
+        let config_dir = profile_directory(configuration.config_dir.as_deref());
         let store = ProfileStore::new(config_dir, program_name);
         let keystore = OsKeystore::new();
         let mut stdout = io::stdout();
@@ -198,9 +199,7 @@ fn configure_with_profile(
     keystore: &dyn SecretStore,
 ) -> Result<Configuration> {
     let profile = if let Some(profile_name) = args.shell_args.profile.clone() {
-        let config_dir = configuration_builder
-            .config_dir()
-            .map_or_else(|| env::current_dir().unwrap_or_default(), Path::to_path_buf);
+        let config_dir = profile_directory(configuration_builder.config_dir());
         let store = ProfileStore::new(config_dir, configuration_builder.program_name());
         let Some(profile) = store.get(&profile_name)? else {
             return Err(Error::Message(format!(
@@ -484,59 +483,87 @@ impl<T: Send + 'static> BackgroundUpdateCheck<T> {
         let spawn_result = std::thread::Builder::new()
             .name("rsql-update-check".to_string())
             .spawn(move || {
-                let _progress_guard = rsql_core::suppress_local_progress();
-                if thread_cancelled.load(Ordering::Acquire) {
-                    return;
+                if let Some(result) =
+                    Self::run_worker(&thread_cancelled, &thread_cancel, precheck, task)
+                {
+                    drop(result_tx.send(result));
                 }
-                let result = match precheck() {
-                    Ok(false) => Ok(None),
-                    Err(error) => Err(error),
-                    Ok(true) => {
-                        if thread_cancelled.load(Ordering::Acquire) {
-                            return;
-                        }
-                        match tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        {
-                            Ok(runtime) => {
-                                let output = runtime.block_on(async {
-                                    let notified = thread_cancel.notified();
-                                    let mut notified = std::pin::pin!(notified);
-                                    notified.as_mut().enable();
-                                    if thread_cancelled.load(Ordering::Acquire) {
-                                        return None;
-                                    }
-                                    tokio::select! {
-                                        biased;
-                                        () = &mut notified => None,
-                                        res = task() => Some(res),
-                                    }
-                                });
-                                runtime.shutdown_background();
-                                let Some(output) = output else {
-                                    return;
-                                };
-                                output
-                            }
-                            Err(error) => Err(error.into()),
-                        }
-                    }
-                };
-                drop(result_tx.send(result));
             });
 
+        Self {
+            result_rx,
+            cancelled,
+            cancel,
+        }
+        .started(spawn_result)
+    }
+
+    fn started(self, spawn_result: io::Result<std::thread::JoinHandle<()>>) -> Option<Self> {
         match spawn_result {
-            Ok(_handle) => Some(Self {
-                result_rx,
-                cancelled,
-                cancel,
-            }),
+            Ok(_handle) => Some(self),
             Err(error) => {
                 warn!("Failed to spawn update check thread: {error}");
                 None
             }
         }
+    }
+
+    fn run_worker<Fut>(
+        cancelled: &AtomicBool,
+        cancel: &Notify,
+        precheck: impl FnOnce() -> Result<bool>,
+        task: impl FnOnce() -> Fut,
+    ) -> Option<Result<Option<T>>>
+    where
+        Fut: Future<Output = Result<Option<T>>>,
+    {
+        let _progress_guard = rsql_core::suppress_local_progress();
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        match precheck() {
+            Ok(false) => Some(Ok(None)),
+            Err(error) => Some(Err(error)),
+            Ok(true) if cancelled.load(Ordering::Acquire) => None,
+            Ok(true) => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                Self::run_task(runtime, cancelled, cancel, task)
+            }
+        }
+    }
+
+    // Cancellation suppresses the channel send. A runtime failure is reported
+    // just like an error returned by the update task.
+    fn run_task<Fut>(
+        runtime: io::Result<tokio::runtime::Runtime>,
+        cancelled: &AtomicBool,
+        cancel: &Notify,
+        task: impl FnOnce() -> Fut,
+    ) -> Option<Result<Option<T>>>
+    where
+        Fut: Future<Output = Result<Option<T>>>,
+    {
+        let runtime = match runtime {
+            Ok(runtime) => runtime,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let output = runtime.block_on(async {
+            let notified = cancel.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = &mut notified => None,
+                res = task() => Some(res),
+            }
+        });
+        runtime.shutdown_background();
+        output
     }
 }
 
@@ -1004,6 +1031,11 @@ mod tests {
 
     #[test]
     fn test_profile_and_shell_arg_overrides_and_welcome_no_color() {
+        let builder = ConfigurationBuilder::new("rsql", "0.0.0").with_results_limit(42);
+        let config = apply_profile_overrides(builder, &Profile::default())
+            .expect("empty profile")
+            .build();
+        assert_eq!(config.results_limit, 42);
         let dir = tempfile::tempdir().unwrap();
         let store = ProfileStore::new(dir.path(), "rsql");
         let keystore = rsql_core::MemoryKeystore::new();
@@ -1124,6 +1156,7 @@ mod tests {
 
     #[test]
     fn test_run_version_and_profile_list() -> Result<()> {
+        assert_eq!(profile_directory(None), env::current_dir()?);
         let version_args = Args {
             version: true,
             ..Default::default()
@@ -1305,17 +1338,21 @@ mod tests {
             }
         };
 
-        if !io::stdin().is_terminal() {
-            let (tx, rx) = mpsc::channel();
-            tx.send(Ok(Some(axoupdater::AxoUpdater::new_for("rsql_cli"))))
-                .expect("channel open");
-            let updater_check = BackgroundUpdateCheck {
-                result_rx: rx,
-                cancelled: Arc::new(AtomicBool::new(false)),
-                cancel: Arc::new(Notify::new()),
-            };
-            finish_update_check(Some(updater_check), &Configuration::default(), true).await;
-        }
+        // Only exercise the real prompt when stdin cannot block on an interactive response.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some(axoupdater::AxoUpdater::new_for("rsql_cli"))))
+            .expect("channel open");
+        let updater_check = BackgroundUpdateCheck {
+            result_rx: rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(Notify::new()),
+        };
+        finish_update_check(
+            Some(updater_check),
+            &Configuration::default(),
+            !io::stdin().is_terminal(),
+        )
+        .await;
 
         // finish_update_check_with branches
         finish_update_check_with::<(), _, _>(None, true, noop_apply).await;
@@ -1703,4 +1740,81 @@ mod tests {
         );
         assert!(due_task_called.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn update_check_handles_startup_failures_and_early_cancellation() {
+        let (_, result_rx) = mpsc::channel();
+        let check = BackgroundUpdateCheck::<()> {
+            result_rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(Notify::new()),
+        };
+        let cancelled = Arc::clone(&check.cancelled);
+        let cancel = Arc::clone(&check.cancel);
+        assert!(
+            check
+                .started(Err(io::Error::other("thread unavailable")))
+                .is_none()
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+
+        let prechecks = std::cell::Cell::new(0);
+        let precheck = || {
+            prechecks.set(prechecks.get() + 1);
+            Ok(true)
+        };
+        let calls = std::cell::Cell::new(0);
+        let task = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(Some(())))
+        };
+        let stopped = BackgroundUpdateCheck::<()>::run_worker(&cancelled, &cancel, precheck, task);
+        assert!(stopped.is_none());
+        assert_eq!(prechecks.get(), 0);
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let result = BackgroundUpdateCheck::<()>::run_task(runtime, &cancelled, &cancel, task);
+        assert!(result.is_none());
+
+        let active = AtomicBool::new(false);
+        let failed = BackgroundUpdateCheck::<()>::run_task(
+            Err(io::Error::other("runtime unavailable")),
+            &active,
+            &Notify::new(),
+            task,
+        );
+        let error = failed
+            .expect("reported startup failure")
+            .expect_err("runtime failed");
+        assert!(error.to_string().contains("runtime unavailable"));
+        assert_eq!(calls.get(), 0);
+        let ready =
+            BackgroundUpdateCheck::<()>::run_worker(&active, &Notify::new(), precheck, task);
+        assert_eq!(prechecks.get(), 1);
+        assert!(matches!(ready, Some(Ok(Some(())))));
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn translations_support_namespaced_extensions_and_fallbacks() {
+    static EXTENSION: std::sync::LazyLock<rust_i18n::SimpleBackend> =
+        std::sync::LazyLock::new(|| {
+            let mut backend = rust_i18n::SimpleBackend::new();
+            backend.add_translations(
+                "en".into(),
+                std::collections::HashMap::from([("extra.test_message".into(), "Example".into())]),
+            );
+            backend
+        });
+    _rust_i18n_extend(&*EXTENSION, "extra");
+    assert_eq!(_rust_i18n_translate("en-US", "test_message"), "Example");
+    assert_eq!(_rust_i18n_translate("xx", "test_message"), "Example");
+    assert!(_rust_i18n_try_translate("en", "banner_version").is_some());
+    assert_eq!(_rust_i18n_translate("xx", "unknown_key"), "xx.unknown_key");
+    assert!(
+        _rust_i18n_available_locales()
+            .iter()
+            .any(|locale| locale == "en")
+    );
 }

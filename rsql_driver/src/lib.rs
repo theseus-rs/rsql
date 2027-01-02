@@ -14,6 +14,8 @@ extern crate rust_i18n;
 mod chunk;
 mod columnar;
 mod connection;
+#[cfg(feature = "file-type")]
+mod decompress;
 mod driver;
 mod driver_manager;
 mod error;
@@ -23,6 +25,8 @@ mod result;
 mod row;
 mod schema;
 mod statement;
+#[cfg(feature = "chrono")]
+pub mod temporal;
 mod to_sql;
 mod url;
 mod value;
@@ -69,6 +73,8 @@ pub use value::{
 };
 
 #[cfg(feature = "file-type")]
+pub use decompress::decompress_file;
+#[cfg(feature = "file-type")]
 pub use file_type::FileType;
 #[cfg(feature = "derive")]
 pub use rsql_driver_macros::{FromBatch, FromRow};
@@ -79,7 +85,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 #[cfg(all(test, feature = "derive"))]
 mod derive_tests {
     use crate::{
-        ColumnChunk, FromBatch, FromRow, OwnedRow, Result, ResultSchema, Row, Value, ValueRef,
+        ColumnChunk, Error, FromBatch, FromRow, OwnedRow, Result, ResultSchema, Row, Value,
+        ValueRef,
     };
 
     #[derive(Debug, PartialEq, FromRow, FromBatch)]
@@ -108,6 +115,48 @@ mod derive_tests {
     #[derive(Debug, PartialEq, FromRow, FromBatch)]
     #[rsql(crate = "crate")]
     struct PairRow(i64, String);
+
+    #[test]
+    fn test_derive_positional_defaults_and_unit_structs() -> Result<()> {
+        #[derive(Debug, PartialEq, FromRow, FromBatch)]
+        #[rsql(crate = "crate")]
+        struct Defaults(#[rsql(default)] i64, #[rsql(default)] String);
+
+        #[derive(Debug, PartialEq, FromRow, FromBatch)]
+        #[rsql(crate = "crate")]
+        struct Marker;
+
+        let schema = ResultSchema::from_names(["id"]);
+        let row = OwnedRow::new(std::sync::Arc::clone(&schema), vec![Value::Null]);
+        assert_eq!(Defaults::from_row(&row)?, Defaults(0, String::new()));
+        assert_eq!(Marker::from_row(&row)?, Marker);
+
+        let mut chunk = ColumnChunk::with_capacity(schema, 2);
+        chunk.push_cell(0, ValueRef::Null);
+        chunk.finish_row();
+        chunk.push_cell(0, ValueRef::I64(7));
+        chunk.finish_row();
+        let mut rows = Vec::new();
+        Defaults::extend_from_batch(&chunk, &mut rows)?;
+        assert_eq!(
+            rows,
+            [Defaults(0, String::new()), Defaults(7, String::new())]
+        );
+        let mut markers = Vec::new();
+        Marker::extend_from_batch(&chunk, &mut markers)?;
+        let mut visits = 0;
+        let stopped = Marker::visit_batch(&chunk, |_| {
+            visits += 1;
+            Err(Error::query("stop"))
+        });
+        assert!(stopped.is_err());
+        assert_eq!(visits, 1);
+        assert!(Defaults::visit_batch(&chunk, |_| Err(Error::query("stop"))).is_err());
+        let invalid = OwnedRow::new(ResultSchema::from_names(["id"]), vec![Value::Bool(true)]);
+        assert!(Defaults::from_row(&invalid).is_err());
+        assert_eq!(markers, [Marker, Marker]);
+        Ok(())
+    }
 
     #[test]
     fn test_derive_from_batch_owned_borrowed_and_tuple() -> Result<()> {
@@ -165,6 +214,20 @@ mod derive_tests {
 
         let mut pairs = Vec::new();
         PairRow::extend_from_batch(&chunk, &mut pairs)?;
+        let mut visited = Vec::new();
+        PairRow::visit_batch(&chunk, |pair| {
+            visited.push(pair);
+            Ok(())
+        })?;
+        assert_eq!(visited, pairs);
+        let mut decoded = Vec::new();
+        BorrowedUser::extend_from_batch(&chunk, &mut decoded)?;
+        assert_eq!(decoded, borrowed);
+        assert!(PairRow::visit_batch(&chunk, |_| Err(Error::io("stop"))).is_err());
+        assert!(BorrowedUser::visit_batch(&chunk, |_| Err(Error::io("stop"))).is_err());
+        let invalid = ColumnChunk::with_capacity(ResultSchema::empty(), 1);
+        assert!(BorrowedUser::extend_from_batch(&invalid, &mut decoded).is_err());
+        assert!(PairRow::extend_from_batch(&invalid, &mut pairs).is_err());
         assert_eq!(
             pairs,
             vec![
@@ -270,4 +333,28 @@ mod derive_tests {
         );
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "format"))]
+#[test]
+fn translations_support_namespaced_extensions_and_fallbacks() {
+    static EXTENSION: std::sync::LazyLock<rust_i18n::SimpleBackend> =
+        std::sync::LazyLock::new(|| {
+            let mut backend = rust_i18n::SimpleBackend::new();
+            backend.add_translations(
+                "en".into(),
+                std::collections::HashMap::from([("extra.test_message".into(), "Example".into())]),
+            );
+            backend
+        });
+    _rust_i18n_extend(&*EXTENSION, "extra");
+    assert_eq!(_rust_i18n_translate("en-US", "test_message"), "Example");
+    assert_eq!(_rust_i18n_translate("xx", "test_message"), "Example");
+    assert!(_rust_i18n_try_translate("en", "list_delimiter").is_some());
+    assert_eq!(_rust_i18n_translate("xx", "unknown_key"), "xx.unknown_key");
+    assert!(
+        _rust_i18n_available_locales()
+            .iter()
+            .any(|locale| locale == "en")
+    );
 }

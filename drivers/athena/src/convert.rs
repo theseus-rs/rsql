@@ -405,6 +405,11 @@ mod tests {
         assert!(decode_value_ref(ColumnKind::VarBinary, "dead").is_err());
         assert!(decode_owned(ColumnKind::VarBinary, "abc").is_err());
         assert!(decode_owned(ColumnKind::VarBinary, "zz").is_err());
+        assert!(decode_owned(ColumnKind::VarBinary, "0z").is_err());
+        assert_eq!(
+            decode_owned(ColumnKind::VarBinary, "09")?,
+            Value::Bytes(vec![9])
+        );
 
         let arr = [Value::I32(1)];
         let params = to_execution_parameters(&[
@@ -425,7 +430,7 @@ mod tests {
             ValueRef::F64(2.5),
             ValueRef::Decimal(Decimal::new(123, 2)),
             ValueRef::Str("a'b"),
-            ValueRef::Bytes(&[0xde, 0xad]),
+            ValueRef::Bytes(&[0xde, 0xad, 0x09]),
             ValueRef::Date(Date::constant(2026, 1, 2)),
             ValueRef::Time(Time::constant(1, 2, 3, 0)),
             ValueRef::DateTime(DateTime::constant(2026, 1, 2, 3, 4, 5, 0)),
@@ -435,7 +440,7 @@ mod tests {
         ]);
         assert_eq!(params.first().map(String::as_str), Some("NULL"));
         assert_eq!(params.get(16).map(String::as_str), Some("'a''b'"));
-        assert_eq!(params.get(17).map(String::as_str), Some("X'dead'"));
+        assert_eq!(params.get(17).map(String::as_str), Some("X'dead09'"));
         assert_eq!(
             params.get(18).map(String::as_str),
             Some("DATE '2026-01-02'")

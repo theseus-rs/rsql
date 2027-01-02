@@ -1,4 +1,4 @@
-use crate::{Error, FormatterOptions, Result};
+use crate::{FormatterOptions, Result};
 use ansi_colours::ansi256_from_rgb;
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -94,9 +94,7 @@ impl Highlighter {
     ) -> Result<Cow<'l, str>> {
         let (syntax, theme) = self.resolve();
         let mut highlighter = HighlightLines::new(syntax, theme);
-        let ranges: Vec<(Style, &str)> = highlighter
-            .highlight_line(content, &SYNTAX_SET)
-            .map_err(|error| Error::IoError(error.to_string()))?;
+        let ranges = highlighter.highlight_line(content, &SYNTAX_SET)?;
 
         if has_16m {
             let mut escaped = as_24_bit_terminal_escaped(&ranges, false);

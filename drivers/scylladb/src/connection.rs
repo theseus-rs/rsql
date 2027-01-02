@@ -136,11 +136,7 @@ impl Connection {
     ) -> Result<ScyllaQueryResult> {
         let session = self.session()?;
         let (prepared, values) = self.prepare_refs(sql, params).await?;
-        let pager = session
-            .get_session()
-            .execute_iter(prepared, &values)
-            .await
-            .map_err(|error| map_pager_execution_error(&error))?;
+        let pager = session.get_session().execute_iter(prepared, &values).await;
         Self::pager_to_result(pager)
     }
 
@@ -151,7 +147,10 @@ impl Connection {
         }
     }
 
-    fn pager_to_result(pager: QueryPager) -> Result<ScyllaQueryResult> {
+    fn pager_to_result(
+        pager: std::result::Result<QueryPager, PagerExecutionError>,
+    ) -> Result<ScyllaQueryResult> {
+        let pager = pager.map_err(|error| map_pager_execution_error(&error))?;
         let columns: Vec<ColumnInfo> = pager
             .column_specs()
             .iter()
@@ -165,9 +164,7 @@ impl Connection {
             })
             .collect();
         let schema = ResultSchema::new(columns);
-        let stream = pager
-            .rows_stream::<Row>()
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let stream = pager.rows_stream::<Row>().map_err(Error::decode_from)?;
         Ok(ScyllaQueryResult::new(schema, stream))
     }
 }
@@ -214,11 +211,7 @@ impl TypedConnection for Connection {
     {
         if params.is_empty() {
             let session = self.session()?;
-            let pager = session
-                .get_session()
-                .query_iter(sql, ())
-                .await
-                .map_err(|error| map_pager_execution_error(&error))?;
+            let pager = session.get_session().query_iter(sql, ()).await;
             Self::pager_to_result(pager)
         } else {
             self.query_prepared_cql(sql, params).await
@@ -346,10 +339,7 @@ pub(crate) fn map_request_attempt_error(error: &RequestAttemptError) -> Error {
 pub(crate) fn map_request_error(error: &RequestError) -> Error {
     match error {
         RequestError::LastAttemptError(attempt) => map_request_attempt_error(attempt),
-        RequestError::ConnectionPoolError(_)
-        | RequestError::EmptyPlan
-        | RequestError::RequestTimeout(_) => Error::connection(error.to_string()),
-        _ => Error::io(error.to_string()),
+        _ => Error::connection(error.to_string()),
     }
 }
 
@@ -367,10 +357,7 @@ pub(crate) fn map_use_keyspace_error(error: &UseKeyspaceError) -> Error {
     match error {
         UseKeyspaceError::RequestError(attempt) => map_request_attempt_error(attempt),
         UseKeyspaceError::RequestTimeout(_) => Error::connection(error.to_string()),
-        UseKeyspaceError::BadKeyspaceName(_) | UseKeyspaceError::KeyspaceNameMismatch { .. } => {
-            Error::query(error.to_string())
-        }
-        _ => Error::io(error.to_string()),
+        _ => Error::query(error.to_string()),
     }
 }
 
@@ -390,10 +377,7 @@ pub(crate) fn map_execution_error(error: &ExecutionError) -> Error {
 pub(crate) fn map_next_page_error(error: &NextPageError) -> Error {
     match error {
         NextPageError::RequestFailure(req) => map_request_error(req),
-        NextPageError::PartitionKeyError(_)
-        | NextPageError::ResultMetadataParseError(_)
-        | NextPageError::TypeCheckError(_) => Error::decode(error.to_string()),
-        _ => Error::io(error.to_string()),
+        _ => Error::decode(error.to_string()),
     }
 }
 
@@ -410,8 +394,7 @@ pub(crate) fn map_pager_execution_error(error: &PagerExecutionError) -> Error {
 pub(crate) fn map_next_row_error(error: &NextRowError) -> Error {
     match error {
         NextRowError::NextPageError(page) => map_next_page_error(page),
-        NextRowError::RowDeserializationError(_) => Error::decode(error.to_string()),
-        _ => Error::io(error.to_string()),
+        _ => Error::decode(error.to_string()),
     }
 }
 
@@ -430,6 +413,15 @@ impl std::fmt::Debug for Connection {
             .field("session", &"<ScyllaDB session>")
             .finish()
     }
+}
+
+fn client_routes(ids: &[String]) -> Result<ClientRoutesConfig> {
+    let proxies = ids
+        .iter()
+        .cloned()
+        .map(ClientRoutesProxy::new_with_connection_id)
+        .collect();
+    ClientRoutesConfig::new(proxies).map_err(|error| Error::invalid_url(error.to_string()))
 }
 
 async fn build_session(config: &Config) -> Result<Session> {
@@ -451,14 +443,7 @@ async fn build_session(config: &Config) -> Result<Session> {
             .await
             .map_err(|error| map_new_session_error(&error))
     } else {
-        let proxies = config
-            .client_routes
-            .iter()
-            .cloned()
-            .map(ClientRoutesProxy::new_with_connection_id)
-            .collect();
-        let routes = ClientRoutesConfig::new(proxies)
-            .map_err(|error| Error::invalid_url(error.to_string()))?;
+        let routes = client_routes(&config.client_routes)?;
         let mut builder = ClientRoutesSessionBuilder::new(routes).known_nodes(&config.nodes);
         if let (Some(username), Some(password)) = (&config.username, &config.password) {
             builder = builder.user(username, password);
@@ -475,19 +460,24 @@ async fn build_session(config: &Config) -> Result<Session> {
     }
 }
 
+fn native_certificates(
+    native: rustls_native_certs::CertificateResult,
+) -> Result<Vec<CertificateDer<'static>>> {
+    if native.certs.is_empty() {
+        return Err(Error::io(format!(
+            "no native root certificates could be loaded: {:?}",
+            native.errors
+        )));
+    }
+    Ok(native.certs)
+}
+
 fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     let certificates = if let Some(ca_file) = &config.ssl_ca {
         load_certificates(ca_file)?
     } else {
-        let native = rustls_native_certs::load_native_certs();
-        if native.certs.is_empty() {
-            return Err(Error::io(format!(
-                "no native root certificates could be loaded: {:?}",
-                native.errors
-            )));
-        }
-        native.certs
+        native_certificates(rustls_native_certs::load_native_certs())?
     };
     let (valid, _) = roots.add_parsable_certificates(certificates);
     if valid == 0 {
@@ -499,7 +489,7 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(crypto_provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|error| Error::io(error.to_string()))?
+        .map_err(Error::io_from)?
         .with_root_certificates(roots);
     let client_config =
         if let (Some(cert_file), Some(key_file)) = (&config.ssl_cert, &config.ssl_key) {
@@ -518,7 +508,7 @@ fn build_tls_config(config: &Config) -> Result<Arc<ClientConfig>> {
             })?;
             builder
                 .with_client_auth_cert(certificates, key)
-                .map_err(|error| Error::io(error.to_string()))?
+                .map_err(Error::io_from)?
         } else {
             builder.with_no_client_auth()
         };
@@ -534,7 +524,7 @@ fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| Error::io(error.to_string()))
+        .map_err(Error::io_from)
 }
 
 #[cfg(any(
@@ -730,6 +720,7 @@ mod tests {
 
     #[test]
     fn test_tls_config_edge_cases() -> TestResult {
+        assert!(native_certificates(rustls_native_certs::CertificateResult::default()).is_err());
         // Native certs (no ssl_ca specified) + no client auth
         let native_cfg = Config::from_url("scylladb://localhost?sslmode=verify-full")?;
         drop(build_tls_config(&native_cfg));
@@ -824,6 +815,11 @@ mod tests {
         let route_url =
             "scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1&client_route=127.0.0.1:1";
         assert!(Connection::new(route_url).await.is_err());
+        assert!(
+            Connection::new("scylladb://127.0.0.1:1?client_route=127.0.0.1:1")
+                .await
+                .is_err()
+        );
         let bad_route_url = "scylladb://user:pass@127.0.0.1:1/ks?datacenter=dc1&client_route=bad";
         assert!(Connection::new(bad_route_url).await.is_err());
         Ok(())
@@ -1169,5 +1165,39 @@ mod tests {
             map_new_session_error(&NewSessionError::IllegalConfig("bad".into())).kind(),
             ErrorKind::InvalidUrl(_)
         ));
+    }
+
+    #[test]
+    fn decoding_and_schema_agreement_failures_are_classified() {
+        use rsql_driver::ErrorKind;
+        use scylla::deserialize::{DeserializationError, TypeCheckError};
+        use scylla::errors::SchemaAgreementError;
+        let page =
+            NextPageError::TypeCheckError(TypeCheckError::new(std::io::Error::other("page type")));
+        let row = NextRowError::RowDeserializationError(DeserializationError::new(
+            std::io::Error::other("row data"),
+        ));
+        assert!(matches!(
+            map_next_page_error(&page).kind(),
+            ErrorKind::Decode(_)
+        ));
+        assert!(matches!(
+            map_next_row_error(&row).kind(),
+            ErrorKind::Decode(_)
+        ));
+        let timeout = SchemaAgreementError::Timeout(std::time::Duration::from_secs(1));
+        assert!(matches!(
+            map_execution_error(&ExecutionError::SchemaAgreementError(timeout.clone())).kind(),
+            ErrorKind::IoError(_)
+        ));
+        assert!(matches!(
+            map_pager_execution_error(&PagerExecutionError::SchemaAgreementError(timeout)).kind(),
+            ErrorKind::IoError(_)
+        ));
+    }
+
+    #[test]
+    fn empty_proxy_list_is_invalid() {
+        assert!(client_routes(&[]).is_err());
     }
 }

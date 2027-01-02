@@ -1,21 +1,18 @@
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::panic_in_result_fn,
-        reason = "test assertions intentionally panic when verification fails"
-    )
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "test assertions intentionally panic when verification fails"
 )]
 
-#[cfg(target_os = "linux")]
 use rsql_driver::{ConnectionExt, Driver};
-#[cfg(target_os = "linux")]
 use testcontainers::runners::AsyncRunner;
 
-#[cfg(target_os = "linux")]
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Docker with Linux containers"
+)]
 async fn test_mariadb_driver() -> Result {
     let image =
         testcontainers::ContainerRequest::from(testcontainers_modules::mariadb::Mariadb::default());
@@ -35,7 +32,6 @@ async fn test_mariadb_driver() -> Result {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn test_schema(connection: &mut dyn rsql_driver::Connection) -> Result {
     let _ = connection
         .execute(

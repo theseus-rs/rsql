@@ -121,7 +121,7 @@ impl ColumnSpec {
         if raw.is_null() {
             return Ok(ValueRef::Null);
         }
-        if self.needs_owned_cache() {
+        if self.repeated {
             return Err(Error::decode(
                 "complex BigQuery cell must be decoded via owned cache".to_string(),
             ));
@@ -228,9 +228,7 @@ impl ColumnSpec {
         match self.scalar {
             ScalarKind::Bytes => {
                 let text = as_str(raw, "BYTES")?;
-                let bytes = STANDARD
-                    .decode(text)
-                    .map_err(|error| Error::decode(error.to_string()))?;
+                let bytes = STANDARD.decode(text).map_err(Error::decode_from)?;
                 Ok(Value::Bytes(bytes))
             }
             ScalarKind::Record => {
@@ -690,6 +688,8 @@ mod tests {
             fields: Vec::new(),
         });
         assert!(bytes_spec.decode_value_ref(&json!("aGk=")).is_err());
+        assert_eq!(bytes_spec.decode_owned(&json!(null))?, Value::Null);
+        assert!(ts_spec.decode_value_ref(&json!(false)).is_err());
 
         // Record with unnamed extra fields (Null, String, Number)
         let record_spec = ColumnSpec::from_field(&TableFieldSchema {
@@ -713,5 +713,14 @@ mod tests {
         );
         assert_eq!(val, Value::Map(Box::new(expected)));
         Ok(())
+    }
+
+    #[test]
+    fn test_repeated_values_and_invalid_timestamp_formats() {
+        let mut repeated = scalar_spec("INT64");
+        repeated.repeated = true;
+        assert!(repeated.decode_value_ref(&json!([])).is_err());
+        assert_eq!(parse_bq_timestamp("invalid UTC"), None);
+        assert_eq!(parse_bq_timestamp("1.0e30"), None);
     }
 }

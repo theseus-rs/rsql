@@ -207,6 +207,7 @@ mod tests {
             Value::Date("2024-02-29".parse()?),
             Value::Time("12:34:56".parse()?),
             Value::DateTime("2024-02-29T12:34:56".parse()?),
+            Value::Timestamp("2024-02-29T12:34:56Z".parse()?),
             Value::Decimal("12.34".parse().expect("decimal")),
         ];
         for value in &values {

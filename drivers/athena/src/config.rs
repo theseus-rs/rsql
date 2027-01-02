@@ -2,7 +2,7 @@ use aws_config::Region;
 use aws_credential_types::Credentials;
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
-use url::{Host, Url};
+use url::Url;
 
 pub(crate) const DEFAULT_CATALOG: &str = "AwsDataCatalog";
 
@@ -100,10 +100,10 @@ impl Config {
             let port = parsed
                 .port()
                 .unwrap_or(if scheme == "http" { 80 } else { 443 });
-            Some(format!("{scheme}://{}:{port}", format_host(&host)))
+            Some(format!("{scheme}://{host}:{port}"))
         } else if let Some(host) = parsed.host() {
             let port = parsed.port().unwrap_or(443);
-            Some(format!("https://{}:{port}", format_host(&host)))
+            Some(format!("https://{host}:{port}"))
         } else {
             None
         };
@@ -117,14 +117,6 @@ impl Config {
             workgroup,
             output_location,
         })
-    }
-}
-
-fn format_host(host: &Host<&str>) -> String {
-    match host {
-        Host::Ipv6(address) => format!("[{address}]"),
-        Host::Ipv4(address) => address.to_string(),
-        Host::Domain(domain) => (*domain).to_string(),
     }
 }
 
@@ -198,6 +190,8 @@ mod tests {
     fn test_rejects_invalid_urls() {
         for url in [
             "not a url",
+            "athena://%FF:p@host",
+            "athena://u:%FF@host",
             "http://localhost/db",
             "athena://onlyuser@localhost",
             "athena://:onlypass@localhost",

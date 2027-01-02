@@ -377,9 +377,7 @@ fn convert_question_marks<'a>(sql: &'a str, prefix: &str, postgres_mode: bool) -
             }
             _ => (i + 1, PrevToken::ExpectsExpr),
         };
-        if let Some(slice) = sql.get(i..end) {
-            state.result.push_str(slice);
-        }
+        state.result.push_str(sql.get(i..end).unwrap_or_default());
         prev_token = next_token;
         i = end;
     }
@@ -2934,6 +2932,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_placeholders_in_unterminated_literals() {
+        for suffix in ["'abc ?", "\"abc ?", "$tag$abc ?", "$$abc ?", "$incomplete"] {
+            let sql = format!("SELECT 123.45, ?, {suffix}");
+            assert_eq!(
+                convert_to_numbered_placeholders(&sql),
+                format!("SELECT 123.45, $1, {suffix}")
+            );
+        }
+        assert_eq!(parse_dollar_tag(b"abc", 0), None);
+        assert_eq!(scan_dollar_quoted(b"$tag", 0, 5), 4);
+    }
+
+    #[test]
     fn test_placeholder_conversion_zero_alloc_when_no_question_mark() {
         let sql = "SELECT id, name FROM users WHERE id = 1";
         assert!(matches!(
@@ -3459,6 +3470,11 @@ mod tests {
         let mut slow = SlowConn;
         assert_eq!(slow.url(), "slow://");
         assert_eq!(slow.execute("X", ()).await?, 0);
+        let mut result = slow
+            .query_with_timeout("SELECT 1", (), std::time::Duration::from_secs(2))
+            .await?;
+        assert!(result.next().await?.is_none());
+        drop(result);
         let err = slow
             .query_with_timeout("SELECT 1", (), std::time::Duration::from_millis(5))
             .await
@@ -4029,6 +4045,9 @@ mod tests {
 
         // Default MockConnection::reset clears dirty flag when no expectation is set
         let mut mock_reset = MockConnection::new();
+        mock_reset.reset().await?;
+        assert!(!mock_reset.is_dirty());
+
         mock_reset.mark_dirty();
         assert!(mock_reset.is_dirty());
         mock_reset.reset().await?;

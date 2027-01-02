@@ -289,19 +289,15 @@ fn split_top_level_args(input: &str) -> Vec<&str> {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
-                if let Some(slice) = input.get(start..idx) {
-                    parts.push(slice.trim());
-                }
+                parts.push(input.get(start..idx).unwrap_or_default().trim());
                 start = idx + 1;
             }
             _ => {}
         }
     }
-    if let Some(tail) = input.get(start..) {
-        let trimmed = tail.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed);
-        }
+    let tail = input.get(start..).unwrap_or_default().trim();
+    if !tail.is_empty() {
+        parts.push(tail);
     }
     parts
 }
@@ -368,9 +364,19 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> std::result::Result<u64, ReadErr>
 }
 
 fn read_len(buf: &[u8], pos: &mut usize) -> std::result::Result<usize, ReadErr> {
-    let raw = read_varint(buf, pos)?;
-    usize::try_from(raw)
-        .map_err(|error| ReadErr::Malformed(format!("length {raw} overflows usize: {error}")))
+    checked_len(read_varint(buf, pos)?)
+}
+
+fn checked_len<T: TryFrom<u64>>(raw: u64) -> std::result::Result<T, ReadErr>
+where
+    T::Error: std::fmt::Display,
+{
+    T::try_from(raw).map_err(|error| {
+        ReadErr::Malformed(format!(
+            "length {raw} overflows {}: {error}",
+            std::any::type_name::<T>()
+        ))
+    })
 }
 
 fn read_bytes<'a>(
@@ -390,10 +396,9 @@ fn read_exact<const N: usize>(
     buf: &[u8],
     pos: &mut usize,
 ) -> std::result::Result<[u8; N], ReadErr> {
-    let slice = read_bytes(buf, pos, N)?;
-    slice
-        .try_into()
-        .map_err(|error| ReadErr::Malformed(format!("fixed-width read mismatch: {error}")))
+    let mut bytes = [0u8; N];
+    bytes.copy_from_slice(read_bytes(buf, pos, N)?);
+    Ok(bytes)
 }
 
 fn read_str<'a>(buf: &'a [u8], pos: &mut usize) -> std::result::Result<&'a str, ReadErr> {
@@ -1025,13 +1030,10 @@ fn format_scaled_digits(negative: bool, digits: &str, scale: usize) -> String {
         out.push_str(digits);
     } else {
         let split = digits.len() - scale;
-        if let Some(int_part) = digits.get(..split) {
-            out.push_str(int_part);
-        }
+        let (integer, fraction) = digits.split_at(split);
+        out.push_str(integer);
         out.push('.');
-        if let Some(frac_part) = digits.get(split..) {
-            out.push_str(frac_part);
-        }
+        out.push_str(fraction);
     }
     out
 }
@@ -1220,11 +1222,7 @@ impl ClickHouseQueryResult {
                 ));
             }
 
-            match cursor
-                .next()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?
-            {
+            match cursor.next().await.map_err(Error::io_from)? {
                 Some(chunk) => buf.extend_from_slice(&chunk),
                 None => eof = true,
             }
@@ -1276,32 +1274,24 @@ impl QueryResult for ClickHouseQueryResult {
 
     fn poll_advance(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<bool>> {
         let this = self.get_mut();
-        loop {
-            if let Some(cursor) = &mut this.active {
-                if this.state == CursorState::Row {
-                    let next = cursor.row_index() + 1;
-                    if next < cursor.chunk().row_count() {
-                        cursor.set_row(next);
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-                this.active = None;
-                this.state = CursorState::Unstarted;
-            }
-
-            match this.poll_next_chunk(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(chunk))) => {
-                    if chunk.row_count() > 0 {
-                        this.active = Some(ChunkCursor::new(chunk));
-                        this.state = CursorState::Row;
-                        return Poll::Ready(Ok(true));
-                    }
+        if let Some(cursor) = &mut this.active {
+            if this.state == CursorState::Row {
+                let next = cursor.row_index() + 1;
+                if next < cursor.chunk().row_count() {
+                    cursor.set_row(next);
+                    return Poll::Ready(Ok(true));
                 }
             }
+            this.active = None;
+            this.state = CursorState::Unstarted;
         }
+
+        let Some(chunk) = std::task::ready!(this.poll_next_chunk(cx))? else {
+            return Poll::Ready(Ok(false));
+        };
+        this.active = Some(ChunkCursor::new(chunk));
+        this.state = CursorState::Row;
+        Poll::Ready(Ok(true))
     }
 
     fn current_row(&self) -> Option<&dyn Row> {
@@ -1324,20 +1314,12 @@ impl QueryResult for ClickHouseQueryResult {
         this.active = None;
         this.state = CursorState::Unstarted;
 
-        loop {
-            match this.poll_next_chunk(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(false)),
-                Poll::Ready(Ok(Some(chunk))) => {
-                    if chunk.row_count() > 0 {
-                        this.active = Some(ChunkCursor::new(chunk));
-                        this.state = CursorState::Batch;
-                        return Poll::Ready(Ok(true));
-                    }
-                }
-            }
-        }
+        let Some(chunk) = std::task::ready!(this.poll_next_chunk(cx))? else {
+            return Poll::Ready(Ok(false));
+        };
+        this.active = Some(ChunkCursor::new(chunk));
+        this.state = CursorState::Batch;
+        Poll::Ready(Ok(true))
     }
 
     fn current_batch(&self) -> Option<&dyn ColumnBatch> {
@@ -1747,7 +1729,7 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, total_rows);
-        server.await.map_err(|error| Error::io(error.to_string()))?;
+        server.await.map_err(Error::io_from)?;
         Ok(())
     }
 
@@ -1786,7 +1768,7 @@ mod tests {
             batch_sizes.push(batch.num_rows());
         }
         assert_eq!(batch_sizes, vec![1024, 1024, 2]);
-        server.await.map_err(|error| Error::io(error.to_string()))?;
+        server.await.map_err(Error::io_from)?;
         Ok(())
     }
 
@@ -2158,10 +2140,9 @@ mod tests {
         let chunk = decoder.finish_eof()?.expect("expected chunk");
         let val = chunk.row_view(0).expect("expected row").get::<Value>(0)?;
 
-        assert!(matches!(&val, Value::Array(items) if items.len() == 39));
-        if let Value::Array(items) = val {
-            assert_nested_tuple_items(&items, uuid);
-        }
+        let items = val.as_ref().as_array().expect("expected nested tuple");
+        assert_eq!(items.len(), 39);
+        assert_nested_tuple_items(items, uuid);
         Ok(())
     }
 
@@ -2356,6 +2337,7 @@ mod tests {
         // 4: truncated row body
         let mut trunc_res = conn.query("SELECT 4", ()).await?;
         assert!(trunc_res.next().await.is_err());
+        assert!(trunc_res.next_batch().await.is_err());
         drop(trunc_res);
 
         // 5: early stop after 1 row
@@ -2450,7 +2432,87 @@ mod tests {
         assert!(res2.next().await?.is_none());
         drop(res2);
 
-        server.await.map_err(|error| Error::io(error.to_string()))?;
+        server.await.map_err(Error::io_from)?;
         Ok(())
+    }
+
+    #[test]
+    fn test_exact_chunk_at_eof_and_inconsistent_schema() -> Result<()> {
+        let mut decoder = RowBinaryDecoder::new(
+            ResultSchema::from_names(["id"]),
+            vec![ChType::UInt8],
+            vec![42; CHUNK_ROWS],
+            0,
+        );
+        let chunk = decoder.finish_eof()?.expect("one full chunk");
+        assert_eq!(chunk.row_count(), CHUNK_ROWS);
+        assert_eq!(decoder.buf, Vec::<u8>::new());
+        assert_eq!(decoder.pos, 0);
+        assert!(decoder.finish_eof()?.is_none());
+        let mut bad = RowBinaryDecoder::new(ResultSchema::empty(), vec![ChType::UInt8], vec![1], 0);
+        assert!(bad.finish_eof().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_chunked_and_incomplete_http_requests() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        for request in [
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx",
+            "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nx",
+            "GET /",
+        ] {
+            let mut client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+            let (mut socket, _) = listener.accept().await?;
+            client.write_all(request.as_bytes()).await?;
+            client.shutdown().await?;
+            assert_eq!(read_http_request(&mut socket).await, request);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_response_after_header_is_terminal() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            drop(read_http_request(&mut socket).await);
+            let mut body = Vec::new();
+            write_header(&mut body, &[("id", "Int64")]);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(&body).await.unwrap();
+            wait.await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let mut conn = Driver
+            .connect(&format!("clickhouse://{addr}?scheme=http"))
+            .await?;
+        let mut rows = conn.query("SELECT id", ()).await?;
+        release.send(()).unwrap();
+        assert!(rows.next().await.is_err());
+        assert!(rows.next().await?.is_none());
+        server.await.unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn split_empty_and_trailing_arguments() {
+        assert_eq!(split_top_level_args(""), Vec::<&str>::new());
+        assert_eq!(split_top_level_args("UInt8, "), ["UInt8"]);
+    }
+
+    #[test]
+    fn lengths_must_fit_the_target_word_size() {
+        let raw = u64::from(u32::MAX) + 1;
+        assert!(
+            matches!(checked_len::<u32>(raw), Err(ReadErr::Malformed(message)) if message.contains("overflows u32"))
+        );
+        assert_eq!(checked_len::<u64>(raw).expect("fits 64 bits"), raw);
     }
 }

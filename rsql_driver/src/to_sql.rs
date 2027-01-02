@@ -450,12 +450,10 @@ mod tests {
         assert_eq!(slice.get(2), Some(&ValueRef::Bytes(&[1, 2, 3])));
         assert_eq!(slice.get(3), Some(&ValueRef::Null));
         // Verify pointer identity (zero copy)
-        if let Some(ValueRef::Str(borrowed)) = slice.get(1) {
-            assert_eq!(borrowed.as_ptr(), s.as_ptr());
-        }
-        if let Some(ValueRef::Bytes(borrowed)) = slice.get(2) {
-            assert_eq!(borrowed.as_ptr(), b.as_ptr());
-        }
+        assert!(matches!(slice.get(1), Some(ValueRef::Str(text)) if text.as_ptr() == s.as_ptr()));
+        assert!(
+            matches!(slice.get(2), Some(ValueRef::Bytes(bytes)) if bytes.as_ptr() == b.as_ptr())
+        );
     }
 
     #[test]
@@ -470,6 +468,10 @@ mod tests {
         assert_eq!(
             arr.as_value_refs().as_ref(),
             &[ValueRef::I32(10), ValueRef::I32(20)]
+        );
+        assert_eq!(
+            <&[i32; 2] as Params>::as_value_refs(&&arr),
+            arr.as_value_refs()
         );
         let slice: &[i32] = &arr;
         assert_eq!(
@@ -618,9 +620,7 @@ mod tests {
         let raw = RawJson(r#"{"a":1}"#);
         assert_eq!(raw.as_value_ref(), ValueRef::Json(r#"{"a":1}"#));
 
-        let ts: Timestamp = "2025-06-15T12:34:56.789Z"
-            .parse()
-            .map_err(|e: jiff::Error| crate::Error::conversion(e.to_string()))?;
+        let ts: Timestamp = "2025-06-15T12:34:56.789Z".parse()?;
         assert_eq!(ts.as_value_ref(), ValueRef::Timestamp(ts));
 
         let zoned = ts.to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(5)));
@@ -630,10 +630,9 @@ mod tests {
 
     #[cfg(feature = "json")]
     #[test]
-    fn test_serde_raw_value_to_sql() -> crate::Result<()> {
-        let boxed_raw = serde_json::value::RawValue::from_string(r#"{"b":2}"#.to_string())
-            .map_err(|e| crate::Error::conversion(e.to_string()))?;
+    fn test_serde_raw_value_to_sql() {
+        let boxed_raw =
+            serde_json::value::RawValue::from_string(r#"{"b":2}"#.to_string()).expect("valid JSON");
         assert_eq!(boxed_raw.as_value_ref(), ValueRef::Json(r#"{"b":2}"#));
-        Ok(())
     }
 }

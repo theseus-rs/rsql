@@ -51,33 +51,28 @@ async fn open_metadata_result<'c>(
         arguments,
     )
     .await?;
-    match JdbcQueryResult::open(
+    JdbcQueryResult::open(
         Arc::clone(&connection.vm),
         connection.method_cache.clone(),
         result_set.clone(),
-        result_set.clone(),
+        result_set,
         Some(Arc::clone(&connection.pending_close)),
     )
     .await
-    {
-        Ok(result) => Ok(result),
-        Err(error) => {
-            drop(
-                invoke_cached(
-                    &connection.vm,
-                    &connection.method_cache,
-                    &result_set,
-                    "close()V",
-                    &[],
-                )
-                .await,
-            );
-            Err(error)
-        }
-    }
 }
 
-fn row_is_unique(row: &dyn Row, index: Option<usize>) -> Result<bool> {
+fn row_table_kind(row: &dyn Row, index: Option<usize>) -> Result<Option<TableKind>> {
+    let Some(index) = index else {
+        return Ok(None);
+    };
+    Ok(match row.get_ref(index)? {
+        ValueRef::Str(text) => table_kind(text),
+        ValueRef::Null => None,
+        other => table_kind(&other.to_string()),
+    })
+}
+
+fn row_is_unique(row: &(impl Row + ?Sized), index: Option<usize>) -> Result<bool> {
     let Some(index) = index else {
         return Ok(false);
     };
@@ -105,7 +100,7 @@ fn row_string(row: &dyn Row, index: Option<usize>) -> Result<String> {
     }
 }
 
-fn row_optional(row: &dyn Row, index: Option<usize>) -> Result<Option<String>> {
+fn row_optional(row: &(impl Row + ?Sized), index: Option<usize>) -> Result<Option<String>> {
     let Some(index) = index else {
         return Ok(None);
     };
@@ -119,7 +114,7 @@ fn row_optional(row: &dyn Row, index: Option<usize>) -> Result<Option<String>> {
     }
 }
 
-fn row_ordinal(row: &dyn Row, index: Option<usize>) -> Result<i32> {
+fn row_ordinal(row: &(impl Row + ?Sized), index: Option<usize>) -> Result<i32> {
     let Some(index) = index else {
         return Ok(0);
     };
@@ -193,9 +188,6 @@ pub(crate) async fn metadata(connection: &Connection) -> Result<Metadata> {
             metadata.add(Catalog::new(name, is_current));
         }
     }
-    if metadata.get(&catalog_name).is_none() {
-        metadata.add(Catalog::new(catalog_name.clone(), true));
-    }
 
     {
         let mut schemas =
@@ -206,25 +198,15 @@ pub(crate) async fn metadata(connection: &Connection) -> Result<Metadata> {
         while let Some(row) = schemas.next().await? {
             let name = row_string(row, schem_col)?;
             let catalog = row_optional(row, cat_col)?.unwrap_or_else(|| catalog_name.clone());
-            if metadata.get(&catalog).is_none() {
-                metadata.add(Catalog::new(catalog.clone(), catalog == catalog_name));
-            }
-            if let Some(catalog) = metadata.get_mut(&catalog) {
-                let is_current = name == schema_name;
-                catalog.add(Schema::new(name, is_current));
-            }
+            let is_current = catalog == catalog_name;
+            let catalog = metadata.get_or_insert_catalog(catalog, is_current);
+            let is_current = name == schema_name;
+            catalog.add(Schema::new(name, is_current));
         }
     }
 
-    let catalog = metadata
-        .get_mut(&catalog_name)
-        .ok_or_else(|| jdbc_error("Missing current catalog"))?;
-    if catalog.get(&schema_name).is_none() {
-        catalog.add(Schema::new(schema_name.clone(), true));
-    }
-    let schema = catalog
-        .get_mut(&schema_name)
-        .ok_or_else(|| jdbc_error("Missing current schema"))?;
+    let catalog = metadata.get_or_insert_catalog(catalog_name, true);
+    let schema = catalog.get_or_insert_schema(schema_name, true);
     tables(connection, &jdbc, &current_catalog, &current_schema, schema).await?;
     Ok(metadata)
 }
@@ -275,14 +257,7 @@ async fn tables(
         let type_col = table_rows.schema().index_of_ignore_ascii_case("TABLE_TYPE");
         let name_col = table_rows.schema().index_of_ignore_ascii_case("TABLE_NAME");
         while let Some(row) = table_rows.next().await? {
-            let kind = match type_col {
-                Some(idx) => match row.get_ref(idx)? {
-                    ValueRef::Str(text) => table_kind(text),
-                    ValueRef::Null => None,
-                    other => table_kind(&other.to_string()),
-                },
-                None => None,
-            };
+            let kind = row_table_kind(row, type_col)?;
             let Some(kind) = kind else {
                 continue;
             };
@@ -421,6 +396,10 @@ async fn read_indexes(
         &index_arguments,
     )
     .await?;
+    collect_indexes(&mut rows, table).await
+}
+
+async fn collect_indexes(rows: &mut impl QueryResultExt, table: &mut Table) -> Result<()> {
     let index_name_col = rows.schema().index_of_ignore_ascii_case("INDEX_NAME");
     let ord_col = rows.schema().index_of_ignore_ascii_case("ORDINAL_POSITION");
     let non_unique_col = rows.schema().index_of_ignore_ascii_case("NON_UNIQUE");
@@ -476,22 +455,22 @@ async fn read_foreign_keys(
     }
     for (name, mut entries) in groups {
         entries.sort_by_key(|(seq, _, _, _)| *seq);
-        if let Some((_, _, pk_table, _)) = entries.first() {
-            let referenced_table = pk_table.clone();
-            let mut local_cols = Vec::with_capacity(entries.len());
-            let mut ref_cols = Vec::with_capacity(entries.len());
-            for (_, fk_col_name, _, pk_col_name) in entries {
-                local_cols.push(fk_col_name);
-                ref_cols.push(pk_col_name);
-            }
-            table.add_foreign_key(ForeignKey::new(
-                name,
-                local_cols,
-                referenced_table,
-                ref_cols,
-                false,
-            ));
+        let referenced_table = entries
+            .first()
+            .map_or_else(String::new, |(_, _, table, _)| table.clone());
+        let mut local_cols = Vec::with_capacity(entries.len());
+        let mut ref_cols = Vec::with_capacity(entries.len());
+        for (_, fk_col_name, _, pk_col_name) in entries {
+            local_cols.push(fk_col_name);
+            ref_cols.push(pk_col_name);
         }
+        table.add_foreign_key(ForeignKey::new(
+            name,
+            local_cols,
+            referenced_table,
+            ref_cols,
+            false,
+        ));
     }
     Ok(())
 }
@@ -576,6 +555,17 @@ mod tests {
                 Value::String("NO".into()),
             ],
         );
+        assert_eq!(row_string(&row, Some(2))?, "3");
+        assert_eq!(row_optional(&row, Some(2))?.as_deref(), Some("3"));
+        assert_eq!(row_ordinal(&row, Some(1))?, 0);
+        assert!(row_table_kind(&row, None)?.is_none());
+        assert!(row_table_kind(&row, Some(1))?.is_none());
+        assert!(row_table_kind(&row, Some(2))?.is_none());
+        let decimal = OwnedRow::new(
+            ResultSchema::from_names(["ord"]),
+            vec![Value::Decimal(7.into())],
+        );
+        assert_eq!(row_ordinal(&decimal, Some(0))?, 7);
         assert_eq!(row_string(&row, Some(0))?, "abc");
         assert_eq!(row_string(&row, Some(1))?, "");
         assert_eq!(row_string(&row, None)?, "");
@@ -588,6 +578,26 @@ mod tests {
         assert!(row_is_not_null_flag(&row, Some(4))?);
         assert!(!row_is_not_null_flag(&row, Some(0))?);
         assert!(!row_is_not_null_flag(&row, None)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn index_metadata_ignores_table_statistics() -> Result<()> {
+        use rsql_driver::{MemoryQueryResult, Value};
+        let mut rows = MemoryQueryResult::new(
+            vec!["INDEX_NAME".to_string(), "COLUMN_NAME".to_string()],
+            vec![
+                vec![Value::Null, Value::Null],
+                vec![
+                    Value::String("idx".to_string()),
+                    Value::String("id".to_string()),
+                ],
+            ],
+        );
+        let mut table = Table::new("items");
+        collect_indexes(&mut rows, &mut table).await?;
+        assert_eq!(table.indexes().len(), 1);
+        assert!(table.get_index("idx").is_some());
         Ok(())
     }
 }

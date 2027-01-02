@@ -51,6 +51,13 @@ impl Metadata {
         self.catalogs.insert(catalog.name.clone(), catalog);
     }
 
+    /// Returns an existing catalog or creates one when the server omitted it.
+    pub fn get_or_insert_catalog(&mut self, name: String, current: bool) -> &mut Catalog {
+        self.catalogs
+            .entry(name)
+            .or_insert_with_key(|key| Catalog::new(key, current))
+    }
+
     /// Returns the catalog with the specified name without allocating.
     #[must_use]
     pub fn get<S: AsRef<str>>(&self, name: S) -> Option<&Catalog> {
@@ -144,6 +151,13 @@ impl Catalog {
         self.schemas.insert(schema.name.clone(), schema);
     }
 
+    /// Returns an existing schema or creates one when the server omitted it.
+    pub fn get_or_insert_schema(&mut self, name: String, current: bool) -> &mut Schema {
+        self.schemas
+            .entry(name)
+            .or_insert_with_key(|key| Schema::new(key, current))
+    }
+
     /// Returns the schema with the specified name without allocating.
     #[must_use]
     pub fn get<S: AsRef<str>>(&self, name: S) -> Option<&Schema> {
@@ -231,6 +245,11 @@ impl Schema {
         self.tables.values()
     }
 
+    /// Iterates over the tables in place while populating their metadata.
+    pub fn tables_mut(&mut self) -> impl Iterator<Item = &mut Table> {
+        self.tables.values_mut()
+    }
+
     /// Adds a view to the schema.
     pub fn add_view(&mut self, view: View) {
         self.views.insert(view.name.clone(), view);
@@ -257,42 +276,34 @@ impl Schema {
     /// Infers primary keys for tables that don't have one declared.
     #[cfg(feature = "metadata-inference")]
     pub fn infer_primary_keys(&mut self, language_profile: &LanguageProfile) {
-        let table_names: Vec<String> = self.tables.keys().cloned().collect();
+        for (table_name, table) in &mut self.tables {
+            if table.primary_key.is_some() {
+                continue;
+            }
 
-        for table_name in &table_names {
-            if let Some(table) = self.tables.get(table_name) {
-                if table.primary_key.is_some() {
-                    continue;
-                }
+            if let Some(column) = table.find_column_case_insensitive("id")
+                && column.not_null()
+            {
+                let pk_name = format!("inferred_{table_name}_pk");
+                let pk = PrimaryKey::new(pk_name, vec![column.name().to_string()], true);
+                table.set_primary_key(pk);
+                continue;
+            }
 
-                if let Some(column) = table.find_column_case_insensitive("id")
-                    && column.not_null()
-                {
-                    let pk_name = format!("inferred_{table_name}_pk");
-                    let pk = PrimaryKey::new(pk_name, vec![column.name().to_string()], true);
-                    if let Some(table) = self.tables.get_mut(table_name) {
-                        table.set_primary_key(pk);
-                    }
-                    continue;
-                }
-
-                if let Some(column) = table.columns.values().find(|column| {
-                    column.not_null()
-                        && column
-                            .name()
-                            .to_ascii_lowercase()
-                            .strip_suffix("_id")
-                            .is_some_and(|prefix| {
-                                prefix.eq_ignore_ascii_case(table_name)
-                                    || is_plural_of(language_profile, prefix, table_name)
-                            })
-                }) {
-                    let pk_name = format!("inferred_{table_name}_pk");
-                    let pk = PrimaryKey::new(pk_name, vec![column.name().to_string()], true);
-                    if let Some(table) = self.tables.get_mut(table_name) {
-                        table.set_primary_key(pk);
-                    }
-                }
+            if let Some(column) = table.columns.values().find(|column| {
+                column.not_null()
+                    && column
+                        .name()
+                        .to_ascii_lowercase()
+                        .strip_suffix("_id")
+                        .is_some_and(|prefix| {
+                            prefix.eq_ignore_ascii_case(table_name)
+                                || is_plural_of(language_profile, prefix, table_name)
+                        })
+            }) {
+                let pk_name = format!("inferred_{table_name}_pk");
+                let pk = PrimaryKey::new(pk_name, vec![column.name().to_string()], true);
+                table.set_primary_key(pk);
             }
         }
     }
@@ -300,65 +311,62 @@ impl Schema {
     /// Infers foreign keys for all tables in the schema based on column naming conventions.
     #[cfg(feature = "metadata-inference")]
     pub fn infer_foreign_keys(&mut self, language_profile: &LanguageProfile) {
-        let table_names: Vec<String> = self.tables.keys().cloned().collect();
+        // Resolve references with a shared borrow before updating the tables in order.
+        let mut keys = Vec::with_capacity(self.tables.len());
+        for (table_name, table) in &self.tables {
+            let mut inferred_fks = Vec::new();
+            let existing_fk_columns: Vec<String> = table
+                .foreign_keys
+                .values()
+                .flat_map(|fk| fk.columns.clone())
+                .collect();
 
-        for table_name in &table_names {
-            let mut inferred_fks: Vec<ForeignKey> = Vec::new();
-
-            if let Some(table) = self.tables.get(table_name) {
-                let existing_fk_columns: Vec<String> = table
-                    .foreign_keys
+            for column in table.columns.values() {
+                let column_name = column.name();
+                let col_name_lower = column_name.to_ascii_lowercase();
+                let Some(prefix) = col_name_lower.strip_suffix("_id") else {
+                    continue;
+                };
+                if existing_fk_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(column_name))
+                {
+                    continue;
+                }
+                let eligible_table = |candidate: &&Table| {
+                    !candidate.name().eq_ignore_ascii_case(table_name)
+                        && candidate.find_column_case_insensitive("id").is_some()
+                };
+                let ref_table = self
+                    .tables
                     .values()
-                    .flat_map(|fk| fk.columns.clone())
-                    .collect();
+                    .filter(eligible_table)
+                    .find(|candidate| candidate.name().eq_ignore_ascii_case(prefix))
+                    .or_else(|| {
+                        self.tables
+                            .values()
+                            .filter(eligible_table)
+                            .find(|candidate| {
+                                is_plural_of(language_profile, prefix, candidate.name())
+                            })
+                    });
 
-                for column in table.columns.values() {
-                    let column_name = column.name();
-                    let col_name_lower = column_name.to_ascii_lowercase();
-                    let Some(prefix) = col_name_lower.strip_suffix("_id") else {
-                        continue;
-                    };
-                    if existing_fk_columns
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(column_name))
-                    {
-                        continue;
-                    }
-                    let eligible_table = |candidate: &&Table| {
-                        !candidate.name().eq_ignore_ascii_case(table_name)
-                            && candidate.find_column_case_insensitive("id").is_some()
-                    };
-                    let ref_table = self
-                        .tables
-                        .values()
-                        .filter(eligible_table)
-                        .find(|candidate| candidate.name().eq_ignore_ascii_case(prefix))
-                        .or_else(|| {
-                            self.tables
-                                .values()
-                                .filter(eligible_table)
-                                .find(|candidate| {
-                                    is_plural_of(language_profile, prefix, candidate.name())
-                                })
-                        });
-
-                    if let Some(ref_table) = ref_table {
-                        let fk_name = format!("inferred_{table_name}_{column_name}_fk");
-                        inferred_fks.push(ForeignKey::new(
-                            fk_name,
-                            vec![column_name.to_string()],
-                            ref_table.name().to_string(),
-                            vec!["id".to_string()],
-                            true,
-                        ));
-                    }
+                if let Some(ref_table) = ref_table {
+                    let fk_name = format!("inferred_{table_name}_{column_name}_fk");
+                    inferred_fks.push(ForeignKey::new(
+                        fk_name,
+                        vec![column_name.to_string()],
+                        ref_table.name().to_string(),
+                        vec!["id".to_string()],
+                        true,
+                    ));
                 }
             }
-
-            if let Some(table) = self.tables.get_mut(table_name) {
-                for fk in inferred_fks {
-                    table.add_foreign_key(fk);
-                }
+            keys.push(inferred_fks);
+        }
+        for (table, inferred_fks) in self.tables.values_mut().zip(keys) {
+            for fk in inferred_fks {
+                table.add_foreign_key(fk);
             }
         }
     }

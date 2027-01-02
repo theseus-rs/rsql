@@ -32,9 +32,7 @@ impl TypedDriver for Driver {
         let sdk_config = aws_config::from_env().load().await;
         let mut config_builder = aws_sdk_dynamodb::config::Builder::from(&sdk_config);
 
-        if let Ok(app_name) = AppName::new(PACKAGE_NAME) {
-            config_builder = config_builder.app_name(app_name);
-        }
+        config_builder.set_app_name(AppName::new(PACKAGE_NAME).ok());
         if let Some(credentials) = Self::credentials(&parsed_url, &parameters) {
             config_builder = config_builder.credentials_provider(credentials);
         }
@@ -123,6 +121,11 @@ impl Connection {
     }
 }
 
+fn add_item_count(rows: u64, items: usize) -> Result<u64> {
+    rows.checked_add(u64::try_from(items)?)
+        .ok_or_else(|| Error::io("Integer overflow"))
+}
+
 impl TypedConnection for Connection {
     type QueryResult<'c> = DynamoDbQueryResult;
 
@@ -156,10 +159,7 @@ impl TypedConnection for Connection {
                 .await
                 .map_err(|error| Error::io(format!("{error:?}")))?;
 
-            let items_len = u64::try_from(result.items().len())?;
-            rows = rows
-                .checked_add(items_len)
-                .ok_or_else(|| Error::io("Integer overflow".to_string()))?;
+            rows = add_item_count(rows, result.items().len())?;
             if let Some(token) = result.next_token {
                 next_token = Some(token);
             } else {
@@ -305,8 +305,7 @@ mod tests {
             "dynamodb://ak:sk@localhost:8000?region=us-west-2&scheme=http&session_token=tok",
         )?;
         let params: HashMap<String, String> = url_with_auth.query_pairs().into_owned().collect();
-        let creds = Driver::credentials(&url_with_auth, &params)
-            .ok_or_else(|| Error::io("expected credentials".to_string()))?;
+        let creds = Driver::credentials(&url_with_auth, &params).expect("expected credentials");
         assert_eq!(creds.access_key_id(), "ak");
         assert_eq!(creds.secret_access_key(), "sk");
         assert_eq!(creds.session_token(), Some("tok"));
@@ -585,5 +584,10 @@ mod tests {
         let mut conn2 = TypedDriver::connect(&Driver, &url2).await?;
         assert!(conn2.metadata().await.is_err());
         Ok(())
+    }
+
+    #[test]
+    fn affected_rows_reject_overflow() {
+        assert!(add_item_count(u64::MAX, 1).is_err());
     }
 }

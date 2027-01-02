@@ -6,7 +6,7 @@ use rsql_driver::{
     BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
     StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver, TypedTransaction,
     Value, ValueRef, convert_to_numbered_placeholders, default_match_statement,
-    may_invalidate_schema,
+    may_invalidate_schema, temporal,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
@@ -17,7 +17,6 @@ use sqlx::{
     Postgres, Row as SqlxRow, SqlSafeStr, SqlStr, Type as SqlxType,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use tracing::debug;
@@ -144,13 +143,13 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -217,14 +216,14 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
         let desc = conn
             .describe(sql_str.clone())
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let (schema, decoders, has_extras) =
             build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         } else {
             self.statement_cache.insert(
                 rewritten.as_ref().to_string(),
@@ -267,13 +266,13 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -322,33 +321,21 @@ impl TypedTransaction for PostgreSqlTransaction<'_> {
     async fn commit(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
-        if let Some(conn) = self.tx.as_deref_mut()
-            && conn.clear_cached_statements().await.is_err()
-        {
-            *self.dirty = true;
-        }
-        let tx = self.take_tx()?;
-        if let Err(error) = tx.commit().await {
-            *self.dirty = true;
-            return Err(map_sqlx_error(&error));
-        }
-        Ok(())
+        let mut tx = self.take_tx()?;
+        *self.dirty |= tx.clear_cached_statements().await.is_err();
+        let result = tx.commit().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_sqlx_error)
     }
 
     async fn rollback(mut self) -> Result<()> {
         self.finished = true;
         self.statement_cache.clear();
-        if let Some(conn) = self.tx.as_deref_mut()
-            && conn.clear_cached_statements().await.is_err()
-        {
-            *self.dirty = true;
-        }
-        let tx = self.take_tx()?;
-        if let Err(error) = tx.rollback().await {
-            *self.dirty = true;
-            return Err(map_sqlx_error(&error));
-        }
-        Ok(())
+        let mut tx = self.take_tx()?;
+        *self.dirty |= tx.clear_cached_statements().await.is_err();
+        let result = tx.rollback().await;
+        *self.dirty |= result.is_err();
+        result.map_err(map_sqlx_error)
     }
 }
 
@@ -365,7 +352,7 @@ async fn query_on_conn<'c>(
     if !persistent {
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
     }
     let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
@@ -382,10 +369,7 @@ async fn query_on_conn<'c>(
             Some(stream),
         ));
     }
-    let first_row = stream
-        .try_next()
-        .await
-        .map_err(|error| map_sqlx_error(&error))?;
+    let first_row = stream.try_next().await.map_err(map_sqlx_error)?;
 
     if let Some(row) = first_row {
         let (schema, decoders, has_extras) = build_schema_and_decoders(row.columns(), None);
@@ -419,6 +403,22 @@ async fn query_on_conn<'c>(
     }
 }
 
+fn embedded_settings(
+    url: &str,
+    parameters: &HashMap<String, String>,
+    password: Option<String>,
+) -> Result<Settings> {
+    let mut settings = Settings::from_url(url).map_err(Error::io_from)?;
+    if !parameters.contains_key("version") {
+        settings.version =
+            VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION).map_err(Error::io_from)?;
+    }
+    if let Some(password) = password {
+        settings.password = password;
+    }
+    Ok(settings)
+}
+
 impl Connection {
     /// Creates a new connection to the `PostgreSQL` database.
     ///
@@ -434,38 +434,18 @@ impl Connection {
         let mut database_url = url.to_string();
 
         let postgresql = if embedded {
-            let mut settings =
-                Settings::from_url(url).map_err(|error| Error::io(error.to_string()))?;
-
-            if !query_parameters.contains_key("version") {
-                let version = VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION)
-                    .map_err(|error| Error::io(error.to_string()))?;
-                settings.version = version;
-            }
-            if let Some(config_dir) = query_parameters.get("installation_dir") {
-                settings.installation_dir = PathBuf::from(config_dir);
-            }
-            if let Some(password) = password {
-                settings.password = password;
-            }
-
+            let settings = embedded_settings(url, &query_parameters, password)?;
             let mut postgresql = PostgreSQL::new(settings);
-            postgresql
-                .setup()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            postgresql.setup().await.map_err(Error::io_from)?;
             let version = postgresql.settings().version.clone();
             debug!("Starting embedded PostgreSQL {version} server");
-            postgresql
-                .start()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            postgresql.start().await.map_err(Error::io_from)?;
 
             let database_name = "embedded";
             postgresql
                 .create_database(database_name)
                 .await
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(Error::io_from)?;
             let settings = postgresql.settings();
             database_url = settings.url(database_name);
             Some(postgresql)
@@ -473,11 +453,11 @@ impl Connection {
             None
         };
 
-        let options = PgConnectOptions::from_str(database_url.as_str())
-            .map_err(|error| Error::connection(error.to_string()))?;
+        let options =
+            PgConnectOptions::from_str(database_url.as_str()).map_err(Error::connection_from)?;
         let connection = PgConnection::connect_with(&options)
             .await
-            .map_err(|error| Error::connection(error.to_string()))?;
+            .map_err(Error::connection_from)?;
 
         Ok(Self {
             url: url.to_string(),
@@ -497,7 +477,7 @@ impl Connection {
             .inner
             .as_mut()
             .ok_or_else(|| Error::connection("PostgreSQL connection is closed"))?;
-        let tx = conn.begin().await.map_err(|error| map_sqlx_error(&error))?;
+        let tx = conn.begin().await.map_err(map_sqlx_error)?;
         Ok(PostgreSqlTransaction {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
@@ -576,13 +556,13 @@ impl TypedConnection for Connection {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -640,7 +620,7 @@ impl TypedConnection for Connection {
         let desc = conn
             .describe(sql_str.clone())
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let (schema, decoders, has_extras) =
             build_schema_and_decoders(desc.columns(), Some(&desc.nullable));
 
@@ -649,7 +629,7 @@ impl TypedConnection for Connection {
             // invalidating statements never persist in the driver statement cache.
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         } else {
             self.statement_cache.insert(
                 rewritten.as_ref().to_string(),
@@ -692,13 +672,13 @@ impl TypedConnection for Connection {
         if invalidates {
             conn.clear_cached_statements()
                 .await
-                .map_err(|error| map_sqlx_error(&error))?;
+                .map_err(map_sqlx_error)?;
         }
         let rows = sqlx::query_with(sql_str, args)
             .persistent(!invalidates)
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?
+            .map_err(map_sqlx_error)?
             .rows_affected();
         Ok(rows)
     }
@@ -743,11 +723,11 @@ impl TypedConnection for Connection {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         let res = sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(conn)
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
     }
 
@@ -771,24 +751,21 @@ impl TypedConnection for Connection {
         let conn = self.conn_mut()?;
         conn.clear_cached_statements()
             .await
-            .map_err(|error| map_sqlx_error(&error))?;
-        conn.ping().await.map_err(|error| map_sqlx_error(&error))?;
+            .map_err(map_sqlx_error)?;
+        conn.ping().await.map_err(map_sqlx_error)?;
         self.dirty = false;
         Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
         if let Some(conn) = self.inner.take() {
-            conn.close()
-                .await
-                .map_err(|error| Error::io(error.to_string()))?;
+            conn.close().await.map_err(Error::io_from)?;
         }
 
         if let Some(postgresql) = &self.postgresql
             && postgresql.status() == Status::Started
-            && let Err(error) = postgresql.stop().await
         {
-            return Err(Error::io(error.to_string()));
+            postgresql.stop().await.map_err(Error::io_from)?;
         }
 
         Ok(())
@@ -824,7 +801,7 @@ impl TypedConnection for Connection {
     }
 }
 
-pub(crate) fn map_sqlx_error(error: &sqlx::Error) -> Error {
+pub(crate) fn map_sqlx_error(error: sqlx::Error) -> Error {
     match error {
         sqlx::Error::Database(db_err) => {
             let sqlstate = db_err.code().map(std::borrow::Cow::into_owned);
@@ -859,39 +836,6 @@ impl Encode<'_, Postgres> for PgNull {
     ) -> std::result::Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
         Ok(sqlx::encode::IsNull::Yes)
     }
-}
-
-fn jiff_date_to_chrono(v: jiff::civil::Date) -> Result<chrono::NaiveDate> {
-    chrono::NaiveDate::from_ymd_opt(
-        i32::from(v.year()),
-        u32::try_from(v.month())?,
-        u32::try_from(v.day())?,
-    )
-    .ok_or_else(|| Error::conversion(format!("invalid date: {v}")))
-}
-
-fn jiff_time_to_chrono(v: jiff::civil::Time) -> Result<chrono::NaiveTime> {
-    chrono::NaiveTime::from_hms_nano_opt(
-        u32::try_from(v.hour())?,
-        u32::try_from(v.minute())?,
-        u32::try_from(v.second())?,
-        u32::try_from(v.subsec_nanosecond())?,
-    )
-    .ok_or_else(|| Error::conversion(format!("invalid time: {v}")))
-}
-
-fn jiff_datetime_to_chrono(v: jiff::civil::DateTime) -> Result<chrono::NaiveDateTime> {
-    Ok(chrono::NaiveDateTime::new(
-        jiff_date_to_chrono(v.date())?,
-        jiff_time_to_chrono(v.time())?,
-    ))
-}
-
-fn jiff_timestamp_to_chrono(ts: jiff::Timestamp) -> Result<chrono::DateTime<chrono::Utc>> {
-    let nanos = u32::try_from(ts.subsec_nanosecond())
-        .map_err(|error| Error::conversion(format!("invalid timestamp nanos: {error}")))?;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(ts.as_second(), nanos)
-        .ok_or_else(|| Error::conversion(format!("timestamp out of chrono range: {ts}")))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1010,15 +954,22 @@ where
             other => convert(other).map(Some),
         })
         .collect::<Result<_>>()?;
-    args.add(vals).map_err(|error| Error::io(error.to_string()))
+    args.add(vals).map_err(Error::io_from)
 }
 
 fn bind_pg_array(args: &mut PgArguments, items: &[Value]) -> Result<()> {
-    match infer_pg_array_kind(items) {
+    bind_pg_array_as(args, items, infer_pg_array_kind(items))
+}
+
+fn bind_pg_array_as(
+    args: &mut PgArguments,
+    items: &[Value],
+    kind: Option<PgArrayElemKind>,
+) -> Result<()> {
+    match kind {
         None => {
             let nulls: Vec<Option<String>> = items.iter().map(|_| None).collect();
-            args.add(nulls)
-                .map_err(|error| Error::io(error.to_string()))
+            args.add(nulls).map_err(Error::io_from)
         }
         Some(PgArrayElemKind::Bool) => bind_typed_pg_array(args, items, |v| match v {
             Value::Bool(b) => Ok(*b),
@@ -1045,19 +996,19 @@ fn bind_pg_array(args: &mut PgArguments, items: &[Value]) -> Result<()> {
             other => Err(Error::conversion(format!("expected decimal, got {other}"))),
         }),
         Some(PgArrayElemKind::Date) => bind_typed_pg_array(args, items, |v| match v {
-            Value::Date(d) => jiff_date_to_chrono(*d),
+            Value::Date(d) => temporal::date(*d),
             other => Err(Error::conversion(format!("expected date, got {other}"))),
         }),
         Some(PgArrayElemKind::Time) => bind_typed_pg_array(args, items, |v| match v {
-            Value::Time(t) => jiff_time_to_chrono(*t),
+            Value::Time(t) => temporal::time(*t),
             other => Err(Error::conversion(format!("expected time, got {other}"))),
         }),
         Some(PgArrayElemKind::DateTime) => bind_typed_pg_array(args, items, |v| match v {
-            Value::DateTime(dt) => jiff_datetime_to_chrono(*dt),
+            Value::DateTime(dt) => temporal::datetime(*dt),
             other => Err(Error::conversion(format!("expected datetime, got {other}"))),
         }),
         Some(PgArrayElemKind::Timestamp) => bind_typed_pg_array(args, items, |v| match v {
-            Value::Timestamp(ts) => jiff_timestamp_to_chrono(*ts),
+            Value::Timestamp(ts) => temporal::timestamp(*ts),
             other => Err(Error::conversion(format!(
                 "expected timestamp, got {other}"
             ))),
@@ -1076,6 +1027,11 @@ fn bind_pg_array(args: &mut PgArguments, items: &[Value]) -> Result<()> {
             other => Ok(other.to_string()),
         }),
     }
+}
+
+fn json_parameter(json: String) -> Result<Box<sqlx::types::JsonRawValue>> {
+    sqlx::types::JsonRawValue::from_string(json)
+        .map_err(|error| Error::conversion(format!("invalid JSON parameter: {error}")))
 }
 
 fn bind_pg_params(params: &[ValueRef<'_>]) -> Result<PgArguments> {
@@ -1102,19 +1058,13 @@ fn bind_pg_params(params: &[ValueRef<'_>]) -> Result<PgArguments> {
             ValueRef::F32(v) => args.add(*v),
             ValueRef::F64(v) => args.add(*v),
             ValueRef::Str(v) => args.add(*v),
-            ValueRef::Json(v) => {
-                let raw =
-                    sqlx::types::JsonRawValue::from_string((*v).to_string()).map_err(|error| {
-                        Error::conversion(format!("invalid JSON parameter: {error}"))
-                    })?;
-                args.add(raw)
-            }
+            ValueRef::Json(v) => args.add(json_parameter((*v).to_string())?),
             ValueRef::Bytes(v) => args.add(*v),
             ValueRef::Decimal(v) => args.add(*v),
-            ValueRef::Date(v) => args.add(jiff_date_to_chrono(*v)?),
-            ValueRef::Time(v) => args.add(jiff_time_to_chrono(*v)?),
-            ValueRef::DateTime(v) => args.add(jiff_datetime_to_chrono(*v)?),
-            ValueRef::Timestamp(ts) => args.add(jiff_timestamp_to_chrono(*ts)?),
+            ValueRef::Date(v) => args.add(temporal::date(*v)?),
+            ValueRef::Time(v) => args.add(temporal::time(*v)?),
+            ValueRef::DateTime(v) => args.add(temporal::datetime(*v)?),
+            ValueRef::Timestamp(ts) => args.add(temporal::timestamp(*ts)?),
             ValueRef::Uuid(v) => args.add(*v),
             ValueRef::Array(items) => {
                 bind_pg_array(&mut args, items)?;
@@ -1123,14 +1073,11 @@ fn bind_pg_params(params: &[ValueRef<'_>]) -> Result<PgArguments> {
             ValueRef::Map(_) => {
                 let json_str = serde_json::to_string(value)
                     .map_err(|error| Error::conversion(format!("invalid JSON map: {error}")))?;
-                let raw = sqlx::types::JsonRawValue::from_string(json_str).map_err(|error| {
-                    Error::conversion(format!("invalid JSON parameter: {error}"))
-                })?;
-                args.add(raw)
+                args.add(json_parameter(json_str)?)
             }
             other => args.add(other.to_string()),
         };
-        bind_res.map_err(|error| Error::io(error.to_string()))?;
+        bind_res.map_err(Error::io_from)?;
     }
     Ok(args)
 }
@@ -1195,19 +1142,18 @@ mod test {
         Ok(())
     }
 
+    #[expect(clippy::expect_used, reason = "test helper requires a result row")]
     async fn test_data_type(sql: &str) -> Result<Option<Value>> {
         let driver = Driver;
         let mut connection = driver.connect(DATABASE_URL).await?;
 
         let mut query_result = connection.query(sql, ()).await?;
-        let mut value: Option<Value> = None;
 
         assert_eq!(query_result.schema().len(), 1);
 
-        if let Some(row) = query_result.next().await? {
-            assert_eq!(row.len(), 1);
-            value = Some(row.get_ref(0)?.into_owned());
-        }
+        let row = query_result.next().await?.expect("expected row");
+        assert_eq!(row.len(), 1);
+        let value = Some(row.get_ref(0)?.into_owned());
         assert!(query_result.next().await?.is_none());
         drop(query_result);
 
@@ -1238,12 +1184,13 @@ mod test {
         assert_eq!(value, Value::String("foo".to_string()));
 
         let result = test_data_type("SELECT ARRAY['foo','bar']::TEXT[]").await?;
-        assert!(result.is_some());
-        if let Some(Value::Array(value)) = result {
-            assert_eq!(value.len(), 2);
-            assert_eq!(value.first(), Some(&Value::String("foo".to_string())));
-            assert_eq!(value.get(1), Some(&Value::String("bar".to_string())));
-        }
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::String("foo".into()),
+                Value::String("bar".into())
+            ]))
+        );
 
         let result = test_data_type("SELECT CAST(B'101' as bit(3))").await?;
         let value = result.expect("value is None");
@@ -1251,12 +1198,13 @@ mod test {
 
         let result =
             test_data_type("SELECT ARRAY[CAST(B'10' as bit(2)), CAST(B'101' as bit(3))]").await?;
-        assert!(result.is_some());
-        if let Some(Value::Array(value)) = result {
-            assert_eq!(value.len(), 2);
-            assert_eq!(value.first(), Some(&Value::String("10".to_string())));
-            assert_eq!(value.get(1), Some(&Value::String("101".to_string())));
-        }
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::String("10".into()),
+                Value::String("101".into())
+            ]))
+        );
 
         let result = test_data_type("SELECT CAST(B'10101' as bit varying(5))").await?;
         let value = result.expect("value is None");
@@ -1266,12 +1214,13 @@ mod test {
             "SELECT ARRAY[CAST(B'10' as bit varying(5)), CAST(B'101' as bit varying(5))]",
         )
         .await?;
-        assert!(result.is_some());
-        if let Some(Value::Array(value)) = result {
-            assert_eq!(value.len(), 2);
-            assert_eq!(value.first(), Some(&Value::String("10".to_string())));
-            assert_eq!(value.get(1), Some(&Value::String("101".to_string())));
-        }
+        assert_eq!(
+            result,
+            Some(Value::Array(vec![
+                Value::String("10".into()),
+                Value::String("101".into())
+            ]))
+        );
         Ok(())
     }
 
@@ -1561,7 +1510,7 @@ mod test {
                 message: "transient".to_string(),
                 code: Some(code.to_string()),
             }));
-            let mapped = map_sqlx_error(&err);
+            let mapped = map_sqlx_error(err);
             assert!(mapped.is_retryable());
             assert_eq!(mapped.sqlstate(), Some(code));
         }
@@ -1569,22 +1518,22 @@ mod test {
             message: "syntax".to_string(),
             code: Some("42601".to_string()),
         }));
-        assert!(!map_sqlx_error(&non_retryable).is_retryable());
+        assert!(!map_sqlx_error(non_retryable).is_retryable());
 
         assert!(matches!(
-            map_sqlx_error(&sqlx::Error::Io(std::io::Error::other("io"))).kind(),
+            map_sqlx_error(sqlx::Error::Io(std::io::Error::other("io"))).kind(),
             RsqlErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_sqlx_error(&sqlx::Error::Protocol("proto".to_string())).kind(),
+            map_sqlx_error(sqlx::Error::Protocol("proto".to_string())).kind(),
             RsqlErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_sqlx_error(&sqlx::Error::Tls(Box::new(std::io::Error::other("tls")))).kind(),
+            map_sqlx_error(sqlx::Error::Tls(Box::new(std::io::Error::other("tls")))).kind(),
             RsqlErrorKind::Connection(_)
         ));
         assert!(matches!(
-            map_sqlx_error(&sqlx::Error::RowNotFound).kind(),
+            map_sqlx_error(sqlx::Error::RowNotFound).kind(),
             RsqlErrorKind::IoError(_)
         ));
     }
@@ -1699,9 +1648,8 @@ mod test {
             ("SHOW ALL", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
-            if let Some(stmt) = stmts.first() {
-                assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
-            }
+            let stmt = stmts.first().expect("expected stmt");
+            assert_eq!(conn.match_statement(stmt), expected, "sql: {sql}");
         }
 
         assert!(conn.execute_refs("SELECT 1", &[]).await.is_err());
@@ -1824,17 +1772,16 @@ mod test {
                 NULL::int4[]
         "#;
         let mut qr = conn.query_refs(sql, &[]).await?;
-        if let Some(row) = qr.next().await? {
-            assert_eq!(row.schema().len(), 18);
-            assert_eq!(row.len(), 18);
-            for idx in 0..14 {
-                assert!(!row.get_ref(idx)?.is_null(), "col {idx}");
-            }
-            for idx in 14..18 {
-                assert_eq!(row.get_ref(idx)?, ValueRef::Null, "col {idx}");
-            }
-            assert!(row.get_ref(99).is_err());
+        let row = qr.next().await?.expect("expected row");
+        assert_eq!(row.schema().len(), 18);
+        assert_eq!(row.len(), 18);
+        for idx in 0..14 {
+            assert!(!row.get_ref(idx)?.is_null(), "col {idx}");
         }
+        for idx in 14..18 {
+            assert_eq!(row.get_ref(idx)?, ValueRef::Null, "col {idx}");
+        }
+        assert!(row.get_ref(99).is_err());
         drop(qr);
 
         let mut extra_qr = conn
@@ -1853,29 +1800,19 @@ mod test {
         drop(extra_qr);
 
         let mut xml_qr = conn.query_refs("SELECT '<a>b</a>'::xml AS x", &[]).await?;
-        if let Some(row) = xml_qr.next().await? {
-            assert!(matches!(
-                row.get_ref(0).map_err(Error::into_kind),
-                Err(RsqlErrorKind::UnsupportedColumnType { .. })
-            ));
-        }
+        let row = xml_qr.next().await?.expect("expected row");
+        assert!(matches!(
+            row.get_ref(0).map_err(Error::into_kind),
+            Err(RsqlErrorKind::UnsupportedColumnType { .. })
+        ));
         drop(xml_qr);
 
         let mut div_qr = conn
             .query_refs("SELECT 1 / (g - 2) FROM generate_series(1, 5) g", &[])
             .await?;
-        let mut saw_err = false;
-        loop {
-            match div_qr.next().await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(_) => {
-                    saw_err = true;
-                    break;
-                }
-            }
+        while let Ok(row) = div_qr.next().await {
+            assert!(row.is_some(), "expected stream error before EOF");
         }
-        assert!(saw_err);
         drop(div_qr);
 
         conn.close().await?;
@@ -2071,9 +2008,7 @@ mod test {
             .await?;
 
         // 2. Timezone-aware Timestamp + ZonedDateTime (+05:30 -> exact UTC), RawJson, Map, Arrays.
-        let instant: Timestamp = "2025-06-15T10:00:00Z"
-            .parse()
-            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let instant: Timestamp = "2025-06-15T10:00:00Z".parse()?;
         let zoned = instant.to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::offset(5)));
         let map_val = Value::from(json!({"role": "admin", "level": 3}));
         let i4_arr = vec![Value::I32(10), Value::Null, Value::I32(30)];
@@ -2239,6 +2174,7 @@ mod test {
         Ok(())
     }
 
+    #[expect(clippy::expect_used, reason = "test helper requires a result row")]
     async fn exercise_pg_tx_ddl_and_external_statements(
         tx: &mut super::PostgreSqlTransaction<'_>,
     ) -> Result<()> {
@@ -2265,10 +2201,7 @@ mod test {
             ResultSchema::empty(),
         );
         let mut ext_qr2 = tx.query_prepared(&ext_empty, (1i32,)).await?;
-        let row = ext_qr2
-            .next()
-            .await?
-            .ok_or_else(|| Error::io("missing row"))?;
+        let row = ext_qr2.next().await?.expect("expected row");
         assert_eq!(row.get_i32(0)?, Some(1));
         drop(ext_qr2);
         Ok(())
@@ -2408,6 +2341,20 @@ mod test {
     async fn assert_pg_replace_row_extras(conn: &mut super::Connection) {
         use super::*;
         let pg = conn.inner.as_mut().expect("open pg connection");
+        let changed = sqlx::query("SELECT 7::int4 AS updated")
+            .fetch_one(&mut *pg)
+            .await
+            .expect("changed row");
+        let mut rows = PostgreSqlQueryResult::new(
+            ResultSchema::empty(),
+            Arc::from([]),
+            false,
+            Some(changed),
+            None,
+        );
+        let row = rows.next().await.expect("advance").expect("row");
+        assert_eq!(row.get_i32(0).expect("value"), Some(7));
+        assert_eq!(row.schema().column_names().collect::<Vec<_>>(), ["updated"]);
         let first_raw = sqlx::query("SELECT 1::int4")
             .fetch_one(&mut *pg)
             .await
@@ -2427,17 +2374,36 @@ mod test {
     }
 
     #[test]
+    fn test_pg_parameter_type_validation() {
+        use super::*;
+
+        assert!(PgNull::compatible(&PgTypeInfo::with_name("text")));
+        assert!(value_to_i16(&Value::I32(1)).is_err());
+        assert!(value_to_i32(&Value::I64(1)).is_err());
+        assert!(value_to_i64(&Value::F64(1.0)).is_err());
+        let invalid = Value::map([(Value::Array(vec![]), Value::Null)].into());
+        assert!(bind_pg_params(&[invalid.as_ref()]).is_err());
+        assert!(bind_pg_params(&[ValueRef::Array(&[invalid])]).is_err());
+    }
+
+    #[test]
     fn test_bind_pg_array_all_element_kinds() -> Result<()> {
         use super::*;
 
-        let ts: Timestamp = "2025-06-15T10:00:00Z"
-            .parse()
-            .map_err(|e: jiff::Error| Error::conversion(e.to_string()))?;
+        let ts: Timestamp = "2025-06-15T10:00:00Z".parse()?;
         let arrays: Vec<Vec<Value>> = vec![
             vec![],
             vec![Value::Null],
             vec![Value::Bool(true), Value::Null],
             vec![Value::I8(-1), Value::I16(2), Value::U8(3)],
+            vec![Value::I8(-1), Value::U8(1), Value::I32(3)],
+            vec![
+                Value::I8(-1),
+                Value::I16(-2),
+                Value::U8(1),
+                Value::U16(2),
+                Value::I64(3),
+            ],
             vec![Value::I16(1), Value::I32(2), Value::U16(3)],
             vec![Value::I32(1), Value::I64(2), Value::U32(3), Value::U64(4)],
             vec![Value::F32(1.5), Value::Null],
@@ -2590,13 +2556,10 @@ mod test {
             qr.schema().column_names().collect::<Vec<_>>(),
             vec!["id", "label"]
         );
-        let row = qr
-            .next()
-            .await?
-            .ok_or_else(|| Error::io("expected base row"))?;
+        let values = qr.next().await?.map(Row::to_owned_values).transpose()?;
         assert_eq!(
-            row.to_owned_values()?,
-            vec![Value::I32(1), Value::String("base".to_string())]
+            values,
+            Some(vec![Value::I32(1), Value::String("base".to_string())])
         );
         assert!(qr.next().await?.is_none());
         drop(qr);
@@ -2620,11 +2583,8 @@ mod test {
             .await?;
         let mut tx_qr = tx.query("SELECT * FROM commit_pg", ()).await?;
         assert_eq!(tx_qr.schema().len(), 3);
-        let row = tx_qr
-            .next()
-            .await?
-            .ok_or_else(|| Error::io("expected tx temp row"))?;
-        assert_eq!(row.get_ref(1)?, ValueRef::Str("tx_temp"));
+        let label = tx_qr.next().await?.map(|row| row.get_ref(1)).transpose()?;
+        assert_eq!(label, Some(ValueRef::Str("tx_temp")));
         drop(tx_qr);
         tx.commit().await
     }
@@ -2726,6 +2686,85 @@ mod test {
         assert_base_commit_pg(&mut conn).await?;
 
         conn.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_finished_transaction_rejects_reuse() {
+        let mut dirty = false;
+        let mut cache = super::StatementCache::new(1);
+        let mut tx = super::PostgreSqlTransaction {
+            tx: None,
+            statement_cache: &mut cache,
+            dirty: &mut dirty,
+            finished: true,
+        };
+        assert!(tx.conn_mut().is_err());
+        assert!(tx.conn_and_cache().is_err());
+        assert!(tx.take_tx().is_err());
+        drop(tx);
+        assert!(!dirty);
+    }
+
+    #[tokio::test]
+    async fn test_explain_invalidates_connection_and_transaction_caches() -> Result<()> {
+        use super::*;
+        let mut conn = TypedDriver::connect(&Driver, DATABASE_URL).await?;
+        let select = "SELECT 1";
+        let explain = "EXPLAIN SELECT 1";
+        let _ = conn.prepare(select).await?;
+        let _ = conn.execute_refs(select, &[]).await?;
+        let _ = conn.prepare(explain).await?;
+        assert!(conn.statement_cache.is_empty());
+
+        let mut tx = conn.begin_transaction().await?;
+        let _ = tx.prepare(select).await?;
+        let statement = tx.prepare(explain).await?;
+        assert!(tx.statement_cache.is_empty());
+        let _ = tx.prepare(select).await?;
+        let mut rows = tx.query_refs(explain, &[]).await?;
+        assert!(rows.next().await?.is_some());
+        drop(rows);
+        assert!(tx.statement_cache.is_empty());
+        let _ = tx.prepare(select).await?;
+        let mut rows = tx.query_prepared_refs(&statement, &[]).await?;
+        assert!(rows.next().await?.is_some());
+        drop(rows);
+        assert!(tx.statement_cache.is_empty());
+        tx.rollback().await
+    }
+
+    #[test]
+    fn test_reject_incompatible_pg_array_elements() {
+        use super::*;
+        for kind in [
+            PgArrayElemKind::Bool,
+            PgArrayElemKind::Float4,
+            PgArrayElemKind::Float8,
+            PgArrayElemKind::Bytes,
+            PgArrayElemKind::Decimal,
+            PgArrayElemKind::Date,
+            PgArrayElemKind::Time,
+            PgArrayElemKind::DateTime,
+            PgArrayElemKind::Timestamp,
+            PgArrayElemKind::Uuid,
+        ] {
+            let mut args = PgArguments::default();
+            let invalid = [Value::Null, Value::String("invalid".to_string())];
+            assert!(bind_pg_array_as(&mut args, &invalid, Some(kind)).is_err());
+            assert_eq!(args.len(), 0);
+        }
+    }
+
+    #[test]
+    fn embedded_settings_preserve_user_options() -> Result<()> {
+        use super::*;
+        let url = format!("{DATABASE_URL}&version=15&installation_dir=pg-test");
+        let parameters = Url::parse(&url)?.query_pairs().into_owned().collect();
+        let settings = embedded_settings(&url, &parameters, Some("override".to_string()))?;
+        assert_eq!(settings.version.to_string(), "^15");
+        assert_eq!(settings.installation_dir, std::path::Path::new("pg-test"));
+        assert_eq!(settings.password, "override");
         Ok(())
     }
 }

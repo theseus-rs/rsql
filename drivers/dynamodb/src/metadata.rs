@@ -2,34 +2,11 @@ use aws_sdk_dynamodb::Client;
 use rsql_driver::{Catalog, Column, Error, Index, Metadata, Result, Schema, Table};
 
 pub(crate) async fn populate_metadata(metadata: &mut Metadata, client: &Client) -> Result<()> {
-    retrieve_catalogs(client, metadata).await
-}
-
-async fn retrieve_catalogs(client: &Client, metadata: &mut Metadata) -> Result<()> {
-    let mut catalogs = vec![Catalog::new("default", true)];
-    catalogs.sort_by_key(|catalog| catalog.name().to_ascii_lowercase());
-
-    for mut catalog in catalogs {
-        retrieve_schemas(client, &mut catalog).await?;
-        metadata.add(catalog);
-    }
-
-    Ok(())
-}
-
-async fn retrieve_schemas(client: &Client, catalog: &mut Catalog) -> Result<()> {
-    let mut schemas = vec![];
-    let schema_name = "dynamodb";
-    let schema = Schema::new(schema_name, true);
-    schemas.push(schema);
-
-    for mut schema in schemas {
-        if schema.current() {
-            retrieve_tables(client, &mut schema).await?;
-        }
-        catalog.add(schema);
-    }
-
+    let mut schema = Schema::new("dynamodb", true);
+    retrieve_tables(client, &mut schema).await?;
+    let mut catalog = Catalog::new("default", true);
+    catalog.add(schema);
+    metadata.add(catalog);
     Ok(())
 }
 

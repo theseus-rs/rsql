@@ -26,7 +26,7 @@ impl TypedDriver for Driver {
         #[cfg(not(target_family = "wasm"))]
         let data_frame = tokio::task::spawn_blocking(move || read_avro(&file_name))
             .await
-            .map_err(|error| Error::io(error.to_string()))??;
+            .map_err(Error::io_from)??;
         #[cfg(target_family = "wasm")]
         let data_frame = read_avro(&file_name)?;
 
@@ -43,9 +43,7 @@ impl TypedDriver for Driver {
 
 fn read_avro(file_name: &str) -> Result<polars::frame::DataFrame> {
     let file = File::open(file_name)?;
-    AvroReader::new(file)
-        .finish()
-        .map_err(|error| Error::io(error.to_string()))
+    AvroReader::new(file).finish().map_err(Error::io_from)
 }
 
 rsql_driver::impl_dyn_driver!(Driver);

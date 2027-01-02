@@ -68,6 +68,13 @@ impl From<std::io::Error> for Error {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl From<syntect::Error> for Error {
+    fn from(error: syntect::Error) -> Self {
+        Self::IoError(error.to_string())
+    }
+}
+
 /// Convert [`utf8 errors`](std::string::FromUtf8Error) to [`IoError`](Error::IoError).
 impl From<std::string::FromUtf8Error> for Error {
     fn from(error: std::string::FromUtf8Error) -> Self {
@@ -141,5 +148,13 @@ mod tests {
             error.to_string(),
             "invalid utf-8 sequence of 1 bytes from index 1"
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn highlighting_errors_keep_the_diagnostic() {
+        let error = syntect::Error::Io(std::io::Error::other("syntax unavailable"));
+        let message = error.to_string();
+        assert!(matches!(Error::from(error), Error::IoError(text) if text == message));
     }
 }

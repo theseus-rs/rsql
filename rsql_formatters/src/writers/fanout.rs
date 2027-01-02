@@ -66,6 +66,7 @@ mod tests {
         let memory_writer2 = MemoryWriter::default();
         let mut writer =
             FanoutWriter::new(vec![Box::new(memory_writer1), Box::new(memory_writer2)]);
+        assert!(format!("{writer:?}").contains("writers"));
         writer.write_all(data.as_bytes())?;
         writer.flush()?;
         let output = writer.to_string();

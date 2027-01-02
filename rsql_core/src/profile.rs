@@ -270,9 +270,7 @@ fn replace_password_in_url(parsed: &Url, replacement: &str) -> String {
     result.push(':');
     result.push_str(replacement);
     result.push('@');
-    if let Some(host) = parsed.host_str() {
-        result.push_str(host);
-    }
+    result.push_str(parsed.host_str().unwrap_or_default());
     if let Some(port) = parsed.port() {
         result.push(':');
         result.push_str(&port.to_string());
@@ -588,6 +586,8 @@ mod tests {
 
     #[test]
     fn test_extract_and_inject_query_token_secret() {
+        let url = "https://example.test/db?port=123&token=";
+        assert_eq!(extract_url_secret(url), (url.to_string(), None));
         let raw = "clickhouse://db.example.com:8443/default?access_token=tok_123&scheme=https";
         let (sanitized, secret) = extract_url_secret(raw);
         assert_eq!(
@@ -707,6 +707,10 @@ read_only = true
         assert_eq!(all["from_main"].url, "sqlite://main.db");
         assert_eq!(all["from_main"].read_only, Some(true));
         assert_eq!(all["from_managed"].url, "duckdb://");
+
+        store.delete_secret("from_main", &keystore)?;
+        assert!(!store.load_managed_profiles()?.contains_key("from_main"));
+        assert_eq!(store.get("from_main")?.as_ref(), all.get("from_main"));
         Ok(())
     }
 

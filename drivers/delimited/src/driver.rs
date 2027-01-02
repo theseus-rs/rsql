@@ -97,7 +97,7 @@ impl TypedDriver for Driver {
             .with_low_memory(true)
             .with_glob(false)
             .finish()
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
 
         let table_name = rsql_driver_polars::get_table_name(file_name)?;
         let context = SQLContext::new();

@@ -2188,6 +2188,7 @@ mod tests {
         assert_eq!(dyn_col.len(), 2);
         assert_eq!(dyn_col.get(0), Some("one"));
         assert_eq!(dyn_col.get(1), None);
+        assert!(dyn_col.try_get(dyn_col.len()).is_err());
 
         let empty_dyn = TestDynStr(Vec::new());
         assert!(empty_dyn.is_empty());
@@ -2234,6 +2235,7 @@ mod tests {
         assert_eq!(dyn_col.len(), 2);
         assert_eq!(dyn_col.get(0), Some(&[1u8, 2][..]));
         assert_eq!(dyn_col.get(1), None);
+        assert!(dyn_col.try_get(dyn_col.len()).is_err());
 
         let empty_dyn = TestDynBytes(Vec::new());
         assert!(empty_dyn.is_empty());

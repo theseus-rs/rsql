@@ -60,10 +60,10 @@ impl Connection {
         let port = parsed_url.port().unwrap_or(31337);
         let connection_url = format!("{scheme}://{host}:{port}");
         let channel = Channel::from_shared(connection_url)
-            .map_err(|error| Error::io(error.to_string()))?
+            .map_err(Error::io_from)?
             .connect()
             .await
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         let service_client = FlightServiceClient::new(channel);
         let mut client = FlightSqlServiceClient::new_from_inner(service_client);
         let username = parsed_url.username();
@@ -73,7 +73,7 @@ impl Connection {
             let _ = client
                 .handshake(username, &password)
                 .await
-                .map_err(|error| Error::io(error.to_string()))?;
+                .map_err(Error::io_from)?;
         }
 
         Ok(Self {
@@ -123,17 +123,12 @@ impl TypedConnection for Connection {
             .client
             .prepare(sql.to_string(), None)
             .await
-            .map_err(|error| Error::io(error.to_string()))?;
+            .map_err(Error::io_from)?;
         if !params.is_empty() {
             let batch = value_refs_to_record_batch(params)?;
-            statement
-                .set_parameters(batch)
-                .map_err(|error| Error::io(error.to_string()))?;
+            statement.set_parameters(batch).map_err(Error::io_from)?;
         }
-        let flight_info = statement
-            .execute()
-            .await
-            .map_err(|error| Error::io(error.to_string()))?;
+        let flight_info = statement.execute().await.map_err(Error::io_from)?;
         convert_flight_info_to_query_result(&mut self.client, flight_info).await
     }
 
@@ -172,7 +167,7 @@ fn value_refs_to_record_batch(values: &[ValueRef<'_>]) -> Result<RecordBatch> {
             (name, array)
         })
         .collect();
-    RecordBatch::try_from_iter(columns).map_err(|error| Error::io(error.to_string()))
+    RecordBatch::try_from_iter(columns).map_err(Error::io_from)
 }
 
 /// Converts a `FlightInfo` object to a streaming [`FlightSqlQueryResult`] that lazily streams
@@ -182,9 +177,7 @@ pub(crate) async fn convert_flight_info_to_query_result(
     mut flight_info: FlightInfo,
 ) -> Result<FlightSqlQueryResult> {
     let endpoints = std::mem::take(&mut flight_info.endpoint);
-    let arrow_schema = flight_info
-        .try_decode_schema()
-        .map_err(|error| Error::io(error.to_string()))?;
+    let arrow_schema = flight_info.try_decode_schema().map_err(Error::io_from)?;
 
     let columns: Vec<ColumnInfo> = arrow_schema
         .fields
@@ -206,12 +199,7 @@ pub(crate) async fn convert_flight_info_to_query_result(
         .collect();
 
     let first_stream = if let Some(ticket) = tickets.pop_front() {
-        Some(
-            client
-                .do_get(ticket)
-                .await
-                .map_err(|error| Error::io(error.to_string()))?,
-        )
+        Some(client.do_get(ticket).await.map_err(Error::io_from)?)
     } else {
         None
     };
@@ -255,11 +243,9 @@ mod tests {
         type Item = std::io::Result<TcpStream>;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            match self.0.poll_accept(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok((stream, _))) => Poll::Ready(Some(Ok(stream))),
-                Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
-            }
+            self.0
+                .poll_accept(cx)
+                .map(|result| Some(result.map(|(stream, _)| stream)))
         }
     }
 
@@ -276,6 +262,10 @@ mod tests {
             .expect("batch")
     }
 
+    fn internal_status(error: impl std::fmt::Display) -> Status {
+        Status::internal(error.to_string())
+    }
+
     fn batches_to_stream(
         batches: Vec<RecordBatch>,
     ) -> <MockFlightSql as FlightService>::DoGetStream {
@@ -286,7 +276,7 @@ mod tests {
         let encoded = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .build(input)
-            .map_err(|err| Status::internal(err.to_string()));
+            .map_err(internal_status);
         Box::pin(encoded)
     }
 
@@ -364,7 +354,7 @@ mod tests {
         ) -> std::result::Result<Response<FlightInfo>, Status> {
             let sql = String::from_utf8_lossy(&query.prepared_statement_handle).into_owned();
             if sql == "FAIL_EXEC" {
-                return Err(Status::internal("execute failed"));
+                return Err(internal_status("execute failed"));
             }
             if sql == "BAD_SCHEMA" {
                 let mut info = FlightInfo::new();
@@ -375,7 +365,7 @@ mod tests {
             let ticket_bytes = request.into_inner().cmd;
             let info = FlightInfo::new()
                 .try_with_schema(batch.schema().as_ref())
-                .map_err(|err| Status::internal(err.to_string()))?;
+                .map_err(internal_status)?;
 
             let info = match sql.as_str() {
                 "NO_ENDPOINTS" => info,
@@ -442,7 +432,7 @@ mod tests {
             .expect("catalogs batch");
             let info = FlightInfo::new()
                 .try_with_schema(batch.schema().as_ref())
-                .map_err(|err| Status::internal(err.to_string()))?
+                .map_err(internal_status)?
                 .with_endpoint(
                     FlightEndpoint::new().with_ticket(Ticket::new(request.into_inner().cmd)),
                 );
@@ -484,7 +474,7 @@ mod tests {
             .expect("schemas batch");
             let info = FlightInfo::new()
                 .try_with_schema(batch.schema().as_ref())
-                .map_err(|err| Status::internal(err.to_string()))?
+                .map_err(internal_status)?
                 .with_endpoint(
                     FlightEndpoint::new().with_ticket(Ticket::new(request.into_inner().cmd)),
                 );
@@ -512,17 +502,26 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_server(service: MockFlightSql) -> (u16, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_server(
+        service: MockFlightSql,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (shutdown, stop) = tokio::sync::oneshot::channel();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let handle = tokio::spawn(async move {
             Server::builder()
                 .add_service(FlightServiceServer::new(service))
-                .serve_with_incoming(TcpListenerStream(listener))
+                .serve_with_incoming_shutdown(TcpListenerStream(listener), async {
+                    drop(stop.await);
+                })
                 .await
                 .expect("mock FlightSQL server");
         });
-        (port, handle)
+        (port, shutdown, handle)
     }
 
     #[test]
@@ -582,12 +581,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_mock_flightsql_query_execute_streaming_and_errors() -> Result<()> {
-        let (port, handle) = spawn_mock_server(MockFlightSql::default()).await;
+        let (port, shutdown, handle) = spawn_mock_server(MockFlightSql::default()).await;
 
         // Connect with valid handshake credentials via DynDriver
         let auth_url = format!("flightsql://user:pass@127.0.0.1:{port}?scheme=http");
         let dyn_conn = DynDriver::connect(&Driver, &auth_url).await?;
         assert_eq!(dyn_conn.url(), auth_url);
+        drop(dyn_conn);
 
         // Failed handshake
         let bad_auth_url = format!("flightsql://bad:pass@127.0.0.1:{port}?scheme=http");
@@ -639,13 +639,19 @@ mod tests {
         let mut stream_err = conn.query("STREAM_ERROR", ()).await?;
         assert!(stream_err.next().await.is_err());
         drop(stream_err);
+        let mut batch_err = conn.query("STREAM_ERROR", ()).await?;
+        assert!(batch_err.next_batch().await.is_err());
+        assert!(batch_err.next_batch().await?.is_none());
+        drop(batch_err);
 
         let mut ep2_err = conn.query("SECOND_ENDPOINT_ERROR", ()).await?;
         assert!(ep2_err.next().await?.is_some());
         assert!(ep2_err.next().await.is_err());
         drop(ep2_err);
 
-        handle.abort();
+        drop(conn);
+        shutdown.send(()).unwrap();
+        handle.await.expect("FlightSQL server shutdown");
         Ok(())
     }
 
@@ -654,7 +660,7 @@ mod tests {
         let service = MockFlightSql::default();
         let fail_catalogs = Arc::clone(&service.fail_catalogs);
         let fail_schemas = Arc::clone(&service.fail_schemas);
-        let (port, handle) = spawn_mock_server(service).await;
+        let (port, shutdown, handle) = spawn_mock_server(service).await;
 
         let url = format!("flightsql://127.0.0.1:{port}?scheme=http");
         let mut conn = Connection::new(&url).await?;
@@ -678,7 +684,9 @@ mod tests {
         fail_catalogs.store(true, Ordering::SeqCst);
         assert!(conn.metadata().await.is_err());
 
-        handle.abort();
+        drop(conn);
+        shutdown.send(()).unwrap();
+        handle.await.expect("FlightSQL server shutdown");
         Ok(())
     }
 
@@ -688,7 +696,7 @@ mod tests {
 
         let service = MockFlightSql::default();
         let multi_calls = Arc::clone(&service.multi_calls);
-        let (port, handle) = spawn_mock_server(service).await;
+        let (port, shutdown, handle) = spawn_mock_server(service).await;
         let url = format!("flightsql://127.0.0.1:{port}?scheme=http");
         let mut conn = TypedDriver::connect(&Driver, &url).await?;
 
@@ -740,7 +748,9 @@ mod tests {
         assert!(res2.next_batch().await?.is_none());
         drop(res2);
 
-        handle.abort();
+        drop(conn);
+        shutdown.send(()).unwrap();
+        handle.await.expect("FlightSQL server shutdown");
         Ok(())
     }
 }

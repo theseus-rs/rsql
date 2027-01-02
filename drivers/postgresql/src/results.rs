@@ -239,16 +239,11 @@ impl PgRowView {
 
     #[inline]
     pub(crate) fn decode_raw_json(&self, index: usize, is_jsonb: bool) -> Result<Option<&str>> {
-        let raw = self
-            .row
-            .try_get_raw(index)
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let raw = self.row.try_get_raw(index).map_err(Error::decode_from)?;
         if raw.is_null() {
             return Ok(None);
         }
-        let bytes = raw
-            .as_bytes()
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let bytes = raw.as_bytes().map_err(Error::decode_from)?;
         let json_bytes = if is_jsonb && matches!(raw.format(), PgValueFormat::Binary) {
             bytes
                 .strip_prefix(&[1])
@@ -376,10 +371,7 @@ impl Row for PgRowView {
         if kind == PgColKind::Void {
             return Ok(true);
         }
-        let raw = self
-            .row
-            .try_get_raw(index)
-            .map_err(|error| Error::decode(error.to_string()))?;
+        let raw = self.row.try_get_raw(index).map_err(Error::decode_from)?;
         Ok(raw.is_null())
     }
 
@@ -555,7 +547,7 @@ impl QueryResult for PostgreSqlQueryResult<'_> {
             Poll::Ready(Some(Err(err))) => {
                 this.active = None;
                 this.stream = None;
-                Poll::Ready(Err(crate::driver::map_sqlx_error(&err)))
+                Poll::Ready(Err(crate::driver::map_sqlx_error(err)))
             }
             Poll::Ready(None) => {
                 this.active = None;
@@ -644,15 +636,11 @@ pub(crate) fn decode_opt<'r, T>(row: &'r PgRow, index: usize) -> Result<Option<T
 where
     T: Decode<'r, sqlx::Postgres>,
 {
-    let raw = row
-        .try_get_raw(index)
-        .map_err(|error| Error::decode(error.to_string()))?;
+    let raw = row.try_get_raw(index).map_err(Error::decode_from)?;
     if raw.is_null() {
         return Ok(None);
     }
-    T::decode(raw)
-        .map(Some)
-        .map_err(|error| Error::decode(error.to_string()))
+    T::decode(raw).map(Some).map_err(Error::decode_from)
 }
 
 fn decode_array_value<'r, T>(
@@ -842,42 +830,28 @@ mod tests {
         bits.push(false);
         assert_eq!(bit_string(&bits), "10");
 
-        if let Some(d) = NaiveDate::from_ymd_opt(2024, 5, 6) {
-            assert_eq!(
-                naive_date_to_value(d)?,
-                Value::Date(Date::constant(2024, 5, 6))
-            );
-        }
-        if let Some(huge) = NaiveDate::from_ymd_opt(40_000, 1, 1) {
-            assert!(naive_date_to_value(huge).is_err());
-        }
-        if let Some(over_jiff) = NaiveDate::from_ymd_opt(15_000, 1, 1) {
-            assert!(naive_date_to_value(over_jiff).is_err());
-        }
-        if let Some(t) = NaiveTime::from_hms_nano_opt(7, 8, 9, 100) {
-            assert_eq!(
-                naive_time_to_value(t)?,
-                Value::Time(Time::constant(7, 8, 9, 100))
-            );
-        }
-        if let Some(leap) = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000) {
-            assert!(naive_time_to_value(leap).is_err());
-        }
-        if let (Some(d), Some(t)) = (
-            NaiveDate::from_ymd_opt(2024, 5, 6),
-            NaiveTime::from_hms_nano_opt(7, 8, 9, 100),
-        ) {
-            assert_eq!(
-                naive_date_time_to_value(NaiveDateTime::new(d, t))?,
-                Value::DateTime(DateTime::constant(2024, 5, 6, 7, 8, 9, 100))
-            );
-        }
-        if let (Some(d), Some(t)) = (
-            NaiveDate::from_ymd_opt(40_000, 1, 1),
-            NaiveTime::from_hms_nano_opt(7, 8, 9, 100),
-        ) {
-            assert!(naive_date_time_to_value(NaiveDateTime::new(d, t)).is_err());
-        }
+        let date = NaiveDate::from_ymd_opt(2024, 5, 6).expect("date");
+        let huge = NaiveDate::from_ymd_opt(40_000, 1, 1).expect("year outside i16");
+        let over_jiff = NaiveDate::from_ymd_opt(15_000, 1, 1).expect("year outside jiff");
+        assert_eq!(
+            naive_date_to_value(date)?,
+            Value::Date(Date::constant(2024, 5, 6))
+        );
+        assert!(naive_date_to_value(huge).is_err());
+        assert!(naive_date_to_value(over_jiff).is_err());
+
+        let time = NaiveTime::from_hms_nano_opt(7, 8, 9, 100).expect("time");
+        let leap = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).expect("leap second");
+        assert_eq!(
+            naive_time_to_value(time)?,
+            Value::Time(Time::constant(7, 8, 9, 100))
+        );
+        assert!(naive_time_to_value(leap).is_err());
+        assert_eq!(
+            naive_date_time_to_value(NaiveDateTime::new(date, time))?,
+            Value::DateTime(DateTime::constant(2024, 5, 6, 7, 8, 9, 100))
+        );
+        assert!(naive_date_time_to_value(NaiveDateTime::new(huge, time)).is_err());
         Ok(())
     }
 

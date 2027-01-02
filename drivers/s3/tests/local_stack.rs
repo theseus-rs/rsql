@@ -13,13 +13,14 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use testcontainers_modules::testcontainers::ContainerAsync;
-use testcontainers_modules::testcontainers::core::Host;
 use testcontainers_modules::testcontainers::core::logs::LogFrame;
+use testcontainers_modules::testcontainers::core::{Host, IntoContainerPort};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::{localstack::LocalStackPro, testcontainers::ImageExt};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+const S3_PORT: u16 = 4566;
 static HOST: &str = "s3.localhost.localstack.cloud";
 static BUCKET: &str = "test-bucket";
 static ACCESS_KEY_ID: &str = "test";
@@ -33,7 +34,6 @@ async fn test_s3_driver_local_stack() -> Result<()> {
         return Ok(());
     }
 
-    DriverManager::add(Arc::new(rsql_driver_csv::Driver))?;
     let aws_config_directive = "aws_config=trace"
         .parse()
         .map_err(|error| Error::io(format!("Invalid tracing directive: {error}")))?;
@@ -53,6 +53,8 @@ async fn test_s3_driver_local_stack() -> Result<()> {
 
     let host = Host::Addr(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let container = LocalStackPro::with_auth_token(Option::<&str>::None)
+        // Only publish the S3 gateway. Let Docker assign an available host port.
+        .with_mapped_port(0, S3_PORT.tcp())
         .with_env_var("SERVICES", "s3")
         .with_host(HOST, host)
         .with_log_consumer(|frame: &LogFrame| {
@@ -66,6 +68,13 @@ async fn test_s3_driver_local_stack() -> Result<()> {
     let database_url = upload_test_file(&container).await?;
 
     let driver = rsql_driver_s3::Driver;
+    // A successful download still requires a registered reader for its format.
+    let missing = driver
+        .connect(database_url.as_str())
+        .await
+        .expect_err("no CSV driver yet");
+    assert!(missing.to_string().contains("text/csv"));
+    DriverManager::add(Arc::new(rsql_driver_csv::Driver))?;
     let mut connection = driver.connect(database_url.as_str()).await?;
 
     let mut query_result = connection
@@ -99,7 +108,7 @@ async fn test_s3_driver_local_stack() -> Result<()> {
 
 async fn upload_test_file(container: &ContainerAsync<LocalStackPro>) -> Result<String> {
     let port = container
-        .get_host_port_ipv4(4566)
+        .get_host_port_ipv4(S3_PORT)
         .await
         .map_err(|error| Error::io(format!("{error:?}")))?;
     let file_name = "users.csv";

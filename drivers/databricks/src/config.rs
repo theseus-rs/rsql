@@ -1,6 +1,6 @@
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
-use url::{Host, Url};
+use url::Url;
 
 const DEFAULT_HTTPS_PORT: u16 = 443;
 const DEFAULT_HTTP_PORT: u16 = 80;
@@ -19,6 +19,10 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn from_url(url: &str) -> Result<Self> {
+        Self::parse(url, || std::env::var("DATABRICKS_TOKEN").ok())
+    }
+
+    fn parse(url: &str, from_env: impl FnOnce() -> Option<String>) -> Result<Self> {
         let parsed = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
         if parsed.scheme() != "databricks" {
             return Err(Error::invalid_url(format!(
@@ -103,12 +107,11 @@ impl Config {
             DEFAULT_HTTPS_PORT
         };
         let port = parsed.port().unwrap_or(default_port);
-        let formatted_host = format_host(&host);
-        let base_url = format!("{http_scheme}://{formatted_host}:{port}");
+        let base_url = format!("{http_scheme}://{host}:{port}");
 
         if token.is_none()
             && http_scheme == "https"
-            && let Ok(env_token) = std::env::var("DATABRICKS_TOKEN")
+            && let Some(env_token) = from_env()
             && !env_token.is_empty()
         {
             token = Some(env_token);
@@ -152,14 +155,6 @@ fn parse_catalog_schema(path: &str) -> Result<(Option<String>, Option<String>)> 
         _ => Err(Error::invalid_url(
             "Databricks URL path may contain at most /<catalog>/<schema>".to_string(),
         )),
-    }
-}
-
-fn format_host(host: &Host<&str>) -> String {
-    match host {
-        Host::Ipv6(address) => format!("[{address}]"),
-        Host::Ipv4(address) => address.to_string(),
-        Host::Domain(domain) => (*domain).to_string(),
     }
 }
 
@@ -224,6 +219,7 @@ mod tests {
     fn test_rejects_invalid_urls() {
         for url in [
             "not a url",
+            "databricks://u:%FF@host?warehouse_id=w",
             "http://localhost?warehouse_id=wh1",
             "databricks:///nohost?warehouse_id=wh1",
             "databricks://localhost/a/b/c?warehouse_id=wh1",
@@ -244,5 +240,16 @@ mod tests {
         ] {
             assert!(Config::from_url(url).is_err(), "expected error for {url}");
         }
+    }
+
+    #[test]
+    fn test_token_fallback() -> Result<()> {
+        let url = "databricks://host?warehouse_id=w";
+        let config = Config::parse(url, || Some("env".to_string()))?;
+        assert_eq!(config.token.as_deref(), Some("env"));
+        assert!(Config::parse(url, || Some(String::new()))?.token.is_none());
+        let config = Config::parse(&format!("{url}&token=explicit"), || Some("env".to_string()))?;
+        assert_eq!(config.token.as_deref(), Some("explicit"));
+        Ok(())
     }
 }

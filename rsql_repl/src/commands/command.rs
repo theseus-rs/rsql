@@ -390,37 +390,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_with_timeout_success_and_elapsed() -> Result<()> {
-        #[derive(Debug)]
-        struct PendingConnection(String);
-
-        impl Connection for PendingConnection {
-            fn url(&self) -> &str {
-                &self.0
-            }
-
-            fn execute_refs<'c, 'p>(
-                &'c mut self,
-                _sql: &'p str,
-                _params: &'p [rsql_drivers::ValueRef<'p>],
-            ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<u64>>
-            where
-                'c: 'p,
-            {
-                Box::pin(std::future::pending())
-            }
-
-            fn query_refs<'c, 'p>(
-                &'c mut self,
-                _sql: &'p str,
-                _params: &'p [rsql_drivers::ValueRef<'p>],
-            ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<BoxQueryResult<'c>>>
-            where
-                'c: 'p,
-            {
-                Box::pin(std::future::pending())
-            }
-        }
-
         let mut mock = MockConnection::new();
         mock.expect_query()
             .returning(|_, _| Ok(Box::pin(rsql_drivers::MemoryQueryResult::default())));
@@ -433,7 +402,7 @@ mod tests {
         )
         .await?;
 
-        let mut pending = PendingConnection("pending://".to_string());
+        let mut pending = crate::test_utils::PendingConnection;
         assert_eq!(pending.url(), "pending://");
         drop(pending.execute_refs("SELECT 1", &[]));
         let err = query_with_timeout(

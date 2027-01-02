@@ -323,16 +323,18 @@ impl<C> PoolInner<C> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut expired = Vec::new();
-        let count = state.idle.len();
-        for _ in 0..count {
-            if let Some(entry) = state.idle.pop_front() {
-                if entry.is_expired(&self.config) {
-                    expired.push(entry);
-                } else {
-                    state.idle.push_back(entry);
-                }
+        let mut remaining = state.idle.len();
+        while remaining > 0
+            && let Some(entry) = state.idle.pop_front()
+        {
+            remaining -= 1;
+            if entry.is_expired(&self.config) {
+                expired.push(entry);
+            } else {
+                state.idle.push_back(entry);
             }
         }
+        drop(state);
         expired
     }
 
@@ -366,9 +368,6 @@ impl<C> PoolInner<C> {
         {
             return;
         }
-        if self.reaper_started.load(Ordering::Acquire) {
-            return;
-        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -382,13 +381,7 @@ impl<C> PoolInner<C> {
         let weak = Arc::downgrade(self);
         let shutdown = Arc::clone(&self.reaper_shutdown);
         drop(handle.spawn(async move {
-            while wait_for_reap_or_shutdown(&shutdown, &weak, interval).await {
-                let Some(inner) = weak.upgrade() else {
-                    break;
-                };
-                if inner.is_closed() {
-                    break;
-                }
+            while let Some(inner) = wait_for_reap_or_shutdown(&shutdown, &weak, interval).await {
                 let _reaped = inner.reap_idle().await;
             }
         }));
@@ -515,9 +508,7 @@ impl<C: PoolableConnection> PooledConnection<C> {
 
     /// Marks the underlying connection dirty so it will be reset or evicted when dropped.
     pub fn mark_dirty(&mut self) {
-        if let Some(entry) = self.entry.as_mut() {
-            entry.conn.pool_mark_dirty();
-        }
+        self.deref_mut().pool_mark_dirty();
     }
 }
 
@@ -554,7 +545,7 @@ impl<C: PoolableConnection> DerefMut for PooledConnection<C> {
 impl<C: PoolableConnection> Drop for PooledConnection<C> {
     fn drop(&mut self) {
         let active_permit = self.active_permit.take();
-        let Some(mut entry) = self.entry.take() else {
+        let Some(entry) = self.entry.take() else {
             drop(active_permit);
             return;
         };
@@ -576,6 +567,7 @@ impl<C: PoolableConnection> Drop for PooledConnection<C> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let pool = Arc::clone(&self.pool);
             drop(handle.spawn(async move {
+                let mut entry = entry;
                 let cleaned = !pool.is_closed()
                     && !entry.is_max_lifetime_expired(&pool.config)
                     && entry.conn.pool_reset().await.is_ok()
@@ -944,19 +936,17 @@ async fn wait_for_reap_or_shutdown<C: PoolableConnection>(
     shutdown: &Notify,
     weak: &std::sync::Weak<PoolInner<C>>,
     interval: Duration,
-) -> bool {
+) -> Option<Arc<PoolInner<C>>> {
     let mut shutdown_fut = std::pin::pin!(shutdown.notified());
     let mut sleep_fut = std::pin::pin!(tokio::time::sleep(interval));
     shutdown_fut.as_mut().enable();
-    if weak.upgrade().is_none_or(|inner| inner.is_closed()) {
-        return false;
-    }
+    weak.upgrade().filter(|inner| !inner.is_closed())?;
     std::future::poll_fn(|cx| {
         if shutdown_fut.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(false);
+            return std::task::Poll::Ready(None);
         }
         if sleep_fut.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(true);
+            return std::task::Poll::Ready(weak.upgrade().filter(|inner| !inner.is_closed()));
         }
         std::task::Poll::Pending
     })
@@ -1615,12 +1605,7 @@ mod tests {
         *health_delay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Duration::ZERO;
-        let hook_pool = pool.with_after_connect(|_conn| {
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                Ok(())
-            })
-        });
+        let hook_pool = pool.with_after_connect(|_conn| Box::pin(std::future::pending()));
         let err = hook_pool
             .get()
             .await
@@ -2075,6 +2060,16 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 1);
         drop(fresh);
 
+        reset_ok.store(true, Ordering::SeqCst);
+        let mut idle = pool.inner.pop_idle().unwrap();
+        idle.conn.dirty = true;
+        pool.inner.return_entry(idle);
+        let recovered = pool.get().await?;
+        assert_eq!(recovered.id, 1);
+        assert!(!recovered.dirty);
+        assert_eq!(resets.load(Ordering::SeqCst), 2);
+        drop(recovered);
+
         let mut mock_driver = MockDriver::new();
         mock_driver.expect_identifier().returning(|| "dirty_idle");
         mock_driver
@@ -2135,5 +2130,92 @@ mod tests {
         assert_eq!(fresh.id, 2);
         drop(fresh);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_pool_during_idle_validation_rejects_checkout() -> Result<()> {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let driver = SlowTypedDriver {
+            next_id: Arc::new(AtomicUsize::new(1)),
+            connect_delay: Arc::default(),
+            health_delay: Arc::new(Mutex::new(Duration::from_millis(10))),
+            connect_started: None,
+            closed: Arc::clone(&closed),
+        };
+        let pool = Pool::new(
+            driver,
+            "slow_pool://",
+            PoolConfig {
+                test_before_acquire: true,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        drop(pool.get().await?);
+        let mut checkout = std::pin::pin!(pool.get());
+        // Poll through the permit acquisition until the health check suspends.
+        assert!(
+            checkout
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(pool.stats().idle, 0);
+        let ((), result) = tokio::join!(biased; pool.close(), checkout);
+        assert!(matches!(
+            result.map_err(Error::into_kind),
+            Err(crate::ErrorKind::Connection(_))
+        ));
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.stats().active, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn closing_pool_before_permit_wakeup_rejects_checkout() -> Result<()> {
+        let driver = TestTypedDriver::new(
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+        );
+        let pool = Pool::new(
+            driver,
+            "typed_pool://",
+            PoolConfig {
+                max_connections: 1,
+                reap_interval: None,
+                ..Default::default()
+            },
+        );
+        let held = pool.get().await?;
+        let mut checkout = std::pin::pin!(pool.get());
+        assert!(
+            checkout
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        // The semaphore assigned the permit but the waiting task has yet to resume.
+        drop(held);
+        pool.inner.closed.store(true, Ordering::Release);
+        assert!(matches!(
+            checkout.await.map_err(Error::into_kind),
+            Err(crate::ErrorKind::Connection(_))
+        ));
+        pool.close().await;
+        assert_eq!(pool.stats().active, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn return_entry_never_exceeds_idle_capacity() {
+        let inner = PoolInner::new(PoolConfig {
+            max_connections: 1,
+            ..Default::default()
+        });
+        inner.return_entry(IdleEntry::new(1));
+        inner.return_entry(IdleEntry::new(2));
+        assert_eq!(inner.pop_idle().unwrap().conn, 1);
+        assert!(inner.pop_idle().is_none());
     }
 }

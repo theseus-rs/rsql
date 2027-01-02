@@ -1035,6 +1035,78 @@ mod tests {
     use crate::value::ValueRef;
 
     #[tokio::test]
+    async fn test_limited_memory_row_typed_access() -> Result<()> {
+        let schema = ResultSchema::from_names(["flag", "id", "score", "total", "data", "note"]);
+        let mem = MemoryQueryResult::from_flat(
+            Arc::clone(&schema),
+            vec![
+                Value::Bool(true),
+                Value::I32(42),
+                Value::F32(1.5),
+                Value::F64(2.5),
+                Value::Bytes(vec![1, 2]),
+                Value::Null,
+            ],
+        )?;
+        let mut limited = LimitQueryResult::new(mem, 1);
+        assert!(limited.next().await?.is_some());
+        let row = limited.current_row().expect("active row");
+        assert!(row.get_ref(schema.len()).is_err());
+        assert_eq!(row.schema().len(), schema.len());
+        assert!(row.get::<bool>(0)?);
+        assert_eq!(row.get::<i32>(1)?, 42);
+        assert_eq!(row.get::<f32>(2)?.to_bits(), 1.5f32.to_bits());
+        assert_eq!(row.get::<f64>(3)?.to_bits(), 2.5f64.to_bits());
+        assert_eq!(row.get::<&[u8]>(4)?, &[1, 2]);
+        assert!(row.is_null(5)?);
+        assert!(limited.next().await?.is_none());
+        assert!(limited.current_row().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_limit_batch_pending_and_error() -> Result<()> {
+        let schema = ResultSchema::from_names(["id"]);
+        for limit in [0, 1] {
+            let (tx, rx) = mpsc::channel(1);
+            let mut limited =
+                LimitQueryResult::new(ChannelQueryResult::new(Arc::clone(&schema), rx), limit);
+            assert!(limited.current_batch().is_none());
+            assert!(limited.column(0).is_err());
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(
+                Pin::new(&mut limited)
+                    .poll_advance_batch(&mut cx)
+                    .is_pending()
+            );
+            tx.send(Err(Error::query("batch failed")))
+                .await
+                .expect("send error");
+            drop(tx);
+            assert!(limited.next_batch().await.is_err());
+            assert!(limited.next_batch().await?.is_none());
+            assert!(!limited.truncated());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_single_chunk_mode_switch_preserves_unread_rows() -> Result<()> {
+        let schema = ResultSchema::from_names(["id"]);
+        let mut rows = SingleChunkQueryResult::new(make_chunk(&schema, &[1, 2]));
+        assert_eq!(rows.fetch_one_as::<(i64,)>().await?, (1,));
+        assert!(rows.next_batch().await.is_err());
+        assert_eq!(rows.fetch_one_as::<(i64,)>().await?, (2,));
+        assert!(rows.next_batch().await?.is_none());
+
+        let mut batches = SingleChunkQueryResult::new(make_chunk(&schema, &[1, 2]));
+        assert_eq!(batches.next_batch().await?.expect("batch").num_rows(), 2);
+        assert!(batches.next().await?.is_none());
+        assert!(batches.chunk().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_memory_and_limit_query_result() -> Result<()> {
         let mem = MemoryQueryResult::new(
             vec!["id".to_string()],
@@ -1276,6 +1348,7 @@ mod tests {
         assert!(empty.current_batch().is_none());
         assert!(empty.next().await?.is_none());
         assert!(empty.next_batch().await?.is_none());
+        empty.visit_as::<(i64,), _>(|_| Err(Error::query("unexpected row")))?;
 
         let mut rows_res = SingleChunkQueryResult::new(make_chunk(&schema, &[7, 8]));
         assert!(rows_res.current_row().is_none());
@@ -1297,6 +1370,8 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(collected, vec![11, 12, 13]);
+        let err = sync_chunk.visit_as::<(i64,), _>(|_| Err(Error::query("stop")));
+        assert!(err.is_err());
         Ok(())
     }
 
@@ -1321,6 +1396,7 @@ mod tests {
         assert_eq!(b1.column(0)?.as_i64_slice(), Some(&[1, 2, 3][..]));
 
         let b2 = limited.next_batch().await?.expect("b2");
+        assert!(Arc::ptr_eq(b2.schema(), &schema));
         assert_eq!(b2.num_rows(), 2);
         assert_eq!(b2.column(0)?.as_i64_slice(), Some(&[4, 5][..]));
         assert!(limited.next_batch().await?.is_none());
@@ -1431,15 +1507,64 @@ mod tests {
         );
         assert!(ch.current_batch().is_none());
         assert!(ch.current_row().is_none());
+        assert_eq!(ch.current_chunk().expect("initial").row_count(), 2);
         let b1 = ch.next_batch().await?.expect("batch 1");
         assert_eq!(b1.num_rows(), 2);
         let r3 = ch.next().await?.expect("row 3");
         assert_eq!(r3.get::<i64>(0)?, 3);
+        assert_eq!(ch.current_row().expect("active").get_i64(0)?, Some(3));
         // Switching from mid-chunk row iteration to next_batch() errors instead of silently dropping row 4
         assert!(matches!(
             ch.next_batch().await.map_err(Error::into_kind),
             Err(crate::ErrorKind::Decode(_))
         ));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct EmptyBatches {
+        schema: Arc<ResultSchema>,
+        remaining: usize,
+    }
+
+    impl QueryResult for EmptyBatches {
+        fn schema(&self) -> &Arc<ResultSchema> {
+            &self.schema
+        }
+
+        fn poll_advance(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<bool>> {
+            Poll::Ready(Ok(false))
+        }
+
+        fn current_row(&self) -> Option<&dyn Row> {
+            None
+        }
+
+        fn poll_advance_batch(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<bool>> {
+            let available = self.remaining > 0;
+            self.remaining = self.remaining.saturating_sub(1);
+            Poll::Ready(Ok(available))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_limit_skips_missing_batches_before_and_after_limit() -> Result<()> {
+        for limit in [0, 1] {
+            let batches: BoxQueryResult<'_> = Box::pin(EmptyBatches {
+                schema: ResultSchema::empty(),
+                remaining: 2,
+            });
+            assert!(batches.schema().is_empty());
+            assert!(batches.current_row().is_none());
+            let mut limited = LimitQueryResult::new(batches, limit);
+            assert!(limited.next_batch().await?.is_none());
+            assert!(!limited.truncated());
+            assert!(limited.next().await?.is_none());
+            assert!(limited.current_row().is_none());
+        }
         Ok(())
     }
 }

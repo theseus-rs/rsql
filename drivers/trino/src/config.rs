@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use rsql_driver::{Error, Result};
-use url::{Host, Url};
+use url::Url;
 
 const DEFAULT_HTTPS_PORT: u16 = 443;
 const DEFAULT_HTTP_PORT: u16 = 8080;
@@ -111,8 +111,7 @@ impl Config {
             DEFAULT_HTTPS_PORT
         };
         let port = parsed.port().unwrap_or(default_port);
-        let formatted_host = format_host(&host);
-        let base_url = format!("{http_scheme}://{formatted_host}:{port}");
+        let base_url = format!("{http_scheme}://{host}:{port}");
 
         Ok(Self {
             base_url,
@@ -141,14 +140,6 @@ fn parse_catalog_schema(path: &str) -> Result<(Option<String>, Option<String>)> 
         _ => Err(Error::invalid_url(
             "Trino URL path may contain at most /<catalog>/<schema>".to_string(),
         )),
-    }
-}
-
-fn format_host(host: &Host<&str>) -> String {
-    match host {
-        Host::Ipv6(address) => format!("[{address}]"),
-        Host::Ipv4(address) => address.to_string(),
-        Host::Domain(domain) => (*domain).to_string(),
     }
 }
 
@@ -218,6 +209,7 @@ mod tests {
     fn test_rejects_invalid_urls() {
         for url in [
             "not a url",
+            "trino://u:%FF@host",
             "http://localhost:8080",
             "trino:///nohost",
             "trino://localhost/a/b/c",

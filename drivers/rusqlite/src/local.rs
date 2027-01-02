@@ -372,7 +372,7 @@ impl LocalConnection {
             Some(path) => rusqlite::Connection::open(path),
             None => rusqlite::Connection::open_in_memory(),
         }
-        .map_err(|err| Error::connection(err.to_string()))?;
+        .map_err(Error::connection_from)?;
 
         Ok(Self {
             url: url.to_string(),
@@ -566,10 +566,12 @@ impl LocalConnection {
     /// # Errors
     /// Returns an error if SQLite fails to close the connection.
     pub fn close(self) -> Result<()> {
-        self.inner
-            .close()
-            .map_err(|(_conn, err)| map_rusqlite_error(err))
+        self.inner.close().map_err(map_close_error)
     }
+}
+
+fn map_close_error((_connection, error): (rusqlite::Connection, rusqlite::Error)) -> Error {
+    map_rusqlite_error(error)
 }
 
 /// Synchronous `SQLite` transaction wrapping `rusqlite::Transaction` with automatic rollback on
@@ -990,6 +992,33 @@ mod tests {
     }
 
     #[test]
+    fn test_local_transaction_ddl_and_external_schema_changes() -> Result<()> {
+        let mut conn = Driver.connect_local("rusqlite://")?;
+        conn.execute("CREATE TABLE items (id INTEGER)", ())?;
+        let sql = "SELECT * FROM items";
+        assert_eq!(conn.prepare(sql)?.schema().len(), 1);
+
+        // Changes through the raw connection bypass the wrapper's schema cache.
+        conn.inner_mut()
+            .execute_batch("ALTER TABLE items ADD COLUMN name TEXT")
+            .map_err(map_rusqlite_error)?;
+        conn.inner_mut().flush_prepared_statement_cache();
+        assert_eq!(conn.prepare(sql)?.schema().len(), 2);
+
+        let mut tx = conn.begin()?;
+        tx.execute("ALTER TABLE items ADD COLUMN price INTEGER", ())?;
+        let mut columns = Vec::new();
+        tx.query_each("PRAGMA table_info(items)", (), |row| {
+            columns.push(row.get::<String>(1)?);
+            Ok(())
+        })?;
+        assert_eq!(columns, ["id", "name", "price"]);
+        tx.rollback()?;
+        assert_eq!(conn.prepare(sql)?.schema().len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn test_local_connection_rollback_and_query_ddl_invalidation() -> Result<()> {
         let mut conn = Driver.connect_local("rusqlite://")?;
         conn.execute("CREATE TABLE rb_local (id INTEGER)", ())?;
@@ -1013,11 +1042,17 @@ mod tests {
         assert_eq!(conn.schema_cache.len(), 1);
 
         // 2. DDL / PRAGMA executed via prepare / query_each clears caches and is never cached.
+        let row_count = std::cell::Cell::new(0usize);
+        let count_rows = |_: &LocalRusqliteRow<'_>| {
+            row_count.set(row_count.get() + 1);
+            Ok(())
+        };
         conn.query_each(
             "ALTER TABLE rb_local ADD COLUMN b TEXT DEFAULT 'ok'",
             (),
-            |_| Ok(()),
+            count_rows,
         )?;
+        assert_eq!(row_count.get(), 0);
         assert!(conn.schema_cache.is_empty());
 
         let mut after_ddl = conn.prepare("SELECT * FROM rb_local")?;
@@ -1029,12 +1064,8 @@ mod tests {
         assert_eq!(rows, vec![(1, "ok".to_string())]);
         drop(after_ddl);
 
-        let mut pragma_rows = 0usize;
-        conn.query_each("PRAGMA table_info(rb_local)", (), |_| {
-            pragma_rows += 1;
-            Ok(())
-        })?;
-        assert_eq!(pragma_rows, 2);
+        conn.query_each("PRAGMA table_info(rb_local)", (), count_rows)?;
+        assert_eq!(row_count.get(), 2);
         assert!(conn.schema_cache.is_empty());
 
         // Direct prepare + execute on an invalidating DDL statement exercises LocalStmtInner::Uncached::execute
@@ -1051,5 +1082,32 @@ mod tests {
 
         conn.close()?;
         Ok(())
+    }
+
+    #[test]
+    fn test_finished_local_transaction() {
+        let mut cache = HashMap::new();
+        let tx = LocalTransaction {
+            tx: None,
+            schema_cache: &mut cache,
+        };
+        assert!(tx.tx_ref().is_err());
+        assert!(tx.commit().is_err());
+        let tx = LocalTransaction {
+            tx: None,
+            schema_cache: &mut cache,
+        };
+        assert!(tx.rollback().is_err());
+    }
+
+    #[test]
+    fn close_reports_the_sqlite_failure() {
+        let conn = rusqlite::Connection::open_in_memory().expect("connection");
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("outstanding statement".to_string()),
+        );
+        let error = map_close_error((conn, busy));
+        assert!(error.to_string().contains("outstanding statement"));
     }
 }

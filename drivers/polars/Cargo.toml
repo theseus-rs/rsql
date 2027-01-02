@@ -25,6 +25,7 @@ tokio = { workspace = true, features = ["sync"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+polars = { workspace = true, features = ["dtype-u8", "dtype-u16"] }
 rust_decimal = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 uuid = { workspace = true }

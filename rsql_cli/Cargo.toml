@@ -48,6 +48,9 @@ tracing = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+expectrl = { workspace = true }
+
 [features]
 default = ["repl", "tls-native-tls"]
 repl = []

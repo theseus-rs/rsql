@@ -241,38 +241,7 @@ impl Connection {
             )
             .await;
         }
-        if matches!(value, ValueRef::Uuid(_))
-            || (!self.is_h2 && matches!(value, ValueRef::Map(_) | ValueRef::Json(_)))
-        {
-            let object = crate::values::boxed_value_ref(&self.vm, value).await?;
-            invoke_cached(
-                &self.vm,
-                &self.method_cache,
-                statement,
-                "setObject(ILjava/lang/Object;I)V",
-                &[
-                    JavaValue::Int(index),
-                    object,
-                    JavaValue::Int(JdbcType::Other as i32),
-                ],
-            )
-            .await?;
-            return Ok(());
-        }
-        let (method, java_value) = self.setter_and_value(value).await?;
-        invoke_cached(
-            &self.vm,
-            &self.method_cache,
-            statement,
-            method,
-            &[JavaValue::Int(index), java_value],
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn setter_and_value(&self, value: &ValueRef<'_>) -> Result<(&'static str, JavaValue)> {
-        let pair = match value {
+        let (method, java_value) = match value {
             ValueRef::Null => ("setNull(II)V", JavaValue::Int(JdbcType::Null as i32)),
             ValueRef::Bool(v) => ("setBoolean(IZ)V", JavaValue::Int(i32::from(*v))),
             ValueRef::I8(v) => ("setByte(IB)V", JavaValue::Int(i32::from(*v))),
@@ -292,6 +261,9 @@ impl Connection {
                 "setBytes(I[B)V",
                 JavaValue::new_object(self.vm.garbage_collector(), Reference::from(bytes.to_vec())),
             ),
+            ValueRef::Map(_) | ValueRef::Json(_) if !self.is_h2 => {
+                return self.bind_other(statement, index, value).await;
+            }
             // H2 interprets UTF-8 bytes as a JSON document, but strings as JSON strings.
             ValueRef::Json(raw) => (
                 "setBytes(I[B)V",
@@ -338,12 +310,39 @@ impl Connection {
                     crate::values::boxed_value_ref(&self.vm, value).await?,
                 )
             }
-            ValueRef::Uuid(_) => (
-                "setString(ILjava/lang/String;)V",
-                java_string(&self.vm, &value.to_string()).await?,
-            ),
+            ValueRef::Uuid(_) => return self.bind_other(statement, index, value).await,
         };
-        Ok(pair)
+        invoke_cached(
+            &self.vm,
+            &self.method_cache,
+            statement,
+            method,
+            &[JavaValue::Int(index), java_value],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn bind_other(
+        &self,
+        statement: &JavaValue,
+        index: i32,
+        value: &ValueRef<'_>,
+    ) -> Result<()> {
+        let java_value = crate::values::boxed_value_ref(&self.vm, value).await?;
+        invoke_cached(
+            &self.vm,
+            &self.method_cache,
+            statement,
+            "setObject(ILjava/lang/Object;I)V",
+            &[
+                JavaValue::Int(index),
+                java_value,
+                JavaValue::Int(JdbcType::Other as i32),
+            ],
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -416,24 +415,14 @@ impl TypedConnection for Connection {
                     return Err(error);
                 }
             };
-            match JdbcQueryResult::open(
+            JdbcQueryResult::open(
                 Arc::clone(&self.vm),
                 self.method_cache.clone(),
                 result_set,
-                statement.clone(),
+                statement,
                 Some(Arc::clone(&self.pending_close)),
             )
             .await
-            {
-                Ok(result) => Ok(result),
-                Err(error) => {
-                    drop(
-                        invoke_cached(&self.vm, &self.method_cache, &statement, "close()V", &[])
-                            .await,
-                    );
-                    Err(error)
-                }
-            }
         })
     }
 
@@ -488,9 +477,8 @@ fn resolve_declaring_class(object: &JavaValue, method: &str) -> Result<Arc<str>>
     let paren_idx = method
         .find('(')
         .ok_or_else(|| jdbc_error("Invalid method signature"))?;
-    let (name, descriptor) = method
-        .split_at_checked(paren_idx)
-        .ok_or_else(|| jdbc_error("Invalid method signature"))?;
+    // find returns the byte offset of an ASCII character, always a UTF-8 boundary.
+    let (name, descriptor) = method.split_at(paren_idx);
     let object_ref = object.as_object_ref().map_err(jdbc_error)?;
     let concrete = object_ref.class();
     if concrete.method(name, descriptor).is_some() {
@@ -556,10 +544,9 @@ pub(crate) async fn invoke_resolved(
     ];
     let mut heap = Vec::new();
     let parameters: &[JavaValue] = if let Some(dest) = stack.get_mut(..=arguments.len()) {
-        if let Some((first, rest)) = dest.split_first_mut() {
-            *first = object.clone();
-            rest.clone_from_slice(arguments);
-        }
+        let (receiver, rest) = dest.split_at_mut(1);
+        receiver.fill(object.clone());
+        rest.clone_from_slice(arguments);
         dest
     } else {
         heap.reserve(arguments.len() + 1);
@@ -696,6 +683,14 @@ mod tests {
         // Inherited method lookup on String (resolved on java/lang/Object or java/lang/String)
         // populates the cache and serves subsequent calls from cache.
         let text = java_string(&vm, "hello").await?;
+        assert!(cache.resolve(&text, "nonExistentMethod()V").is_err());
+        // A call wider than the inline argument buffer must still reach VM method resolution.
+        let wide = vec![JavaValue::Int(1); 6];
+        assert!(
+            invoke_resolved(&vm, "java/lang/String", "missing(IIIIII)V", &text, &wide)
+                .await
+                .is_err()
+        );
         let first_class = cache.resolve(&text, "hashCode()I")?;
         let second_class = cache.resolve(&text, "hashCode()I")?;
         assert!(Arc::ptr_eq(&first_class, &second_class));
