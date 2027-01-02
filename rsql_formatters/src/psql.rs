@@ -21,7 +21,10 @@ impl crate::Formatter for Formatter {
         results: &mut Results<'a>,
         output: &mut Output,
     ) -> Result<()> {
-        let theme = Theme::from_style(Style::psql());
+        let mut theme = Theme::from_style(Style::psql());
+        if !options.header {
+            theme.remove_horizontal_lines();
+        }
         table::format(theme, options, results, output).await
     }
 }

@@ -5,6 +5,7 @@ use clap::{Args, Subcommand};
 use inquire::Password;
 use rsql_core::{Configuration, Profile, ProfileStore, SecretStore, parse_duration, redact_url};
 use serde::Serialize;
+use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Arguments for the `rsql profile` subcommand.
@@ -16,7 +17,7 @@ pub(crate) struct ProfileArgs {
 }
 
 /// Available `rsql profile` actions.
-#[derive(Debug, Subcommand)]
+#[derive(Subcommand)]
 pub(crate) enum ProfileAction {
     /// List all configured connection profiles.
     List,
@@ -51,8 +52,32 @@ pub(crate) enum ProfileAction {
     },
 }
 
+impl fmt::Debug for ProfileAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List => f.write_str("List"),
+            Self::Show { name } => f.debug_struct("Show").field("name", name).finish(),
+            Self::Add(args) => f.debug_tuple("Add").field(args).finish(),
+            Self::Remove { name } => f.debug_struct("Remove").field("name", name).finish(),
+            Self::SetSecret {
+                name,
+                secret,
+                secret_stdin,
+            } => f
+                .debug_struct("SetSecret")
+                .field("name", name)
+                .field("secret", &secret.as_ref().map(|_| "***"))
+                .field("secret_stdin", secret_stdin)
+                .finish(),
+            Self::DeleteSecret { name } => {
+                f.debug_struct("DeleteSecret").field("name", name).finish()
+            }
+        }
+    }
+}
+
 /// Arguments for `rsql profile add`.
-#[derive(Debug, Args)]
+#[derive(Args)]
 pub(crate) struct AddProfileArgs {
     /// Unique profile name (letters, digits, `-`, `_`, `.`).
     pub name: String,
@@ -95,6 +120,27 @@ pub(crate) struct AddProfileArgs {
     /// Read the secret to store in the OS keystore from standard input.
     #[arg(long, conflicts_with = "secret")]
     pub secret_stdin: bool,
+}
+
+impl fmt::Debug for AddProfileArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AddProfileArgs")
+            .field("name", &self.name)
+            .field("url", &redact_url(&self.url))
+            .field("description", &self.description)
+            .field("format", &self.format)
+            .field("header", &self.header)
+            .field("footer", &self.footer)
+            .field("limit", &self.limit)
+            .field("max_cell_bytes", &self.max_cell_bytes)
+            .field("bail", &self.bail)
+            .field("read_only", &self.read_only)
+            .field("sql_only", &self.sql_only)
+            .field("timeout", &self.timeout)
+            .field("secret", &self.secret.as_ref().map(|_| "***"))
+            .field("secret_stdin", &self.secret_stdin)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -144,6 +190,22 @@ impl ProfileView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JsonStyle {
+    None,
+    Pretty,
+    Compact,
+    Lines,
+}
+
+fn serialize_json<T: Serialize>(value: &T, style: JsonStyle) -> Result<String> {
+    let encoded = match style {
+        JsonStyle::Compact | JsonStyle::Lines => serde_json::to_string(value)?,
+        JsonStyle::Pretty | JsonStyle::None => serde_json::to_string_pretty(value)?,
+    };
+    Ok(encoded)
+}
+
 /// Executes a `rsql profile` subcommand using the provided store and keystore.
 pub(crate) fn execute_profile_command(
     profile_args: ProfileArgs,
@@ -152,20 +214,21 @@ pub(crate) fn execute_profile_command(
     keystore: &dyn SecretStore,
     output: &mut dyn Write,
 ) -> Result<i32> {
-    let json_output = configuration.agent_mode
-        || matches!(
-            configuration.results_format.as_str(),
-            "json" | "jsonl" | "columnar"
-        );
+    let json_style = match configuration.results_format.as_str() {
+        "json" => JsonStyle::Pretty,
+        "columnar" => JsonStyle::Compact,
+        "jsonl" => JsonStyle::Lines,
+        _ => JsonStyle::None,
+    };
 
     match profile_args.action {
-        ProfileAction::List => handle_list(store, json_output, output)?,
-        ProfileAction::Show { name } => handle_show(&name, store, json_output, output)?,
+        ProfileAction::List => handle_list(store, json_style, output)?,
+        ProfileAction::Show { name } => handle_show(&name, store, json_style, output)?,
         ProfileAction::Add(add_args) => {
-            handle_add(add_args, store, keystore, json_output, output)?;
+            handle_add(add_args, store, keystore, json_style, output)?;
         }
         ProfileAction::Remove { name } => {
-            handle_remove(&name, store, keystore, json_output, output)?;
+            handle_remove(&name, store, keystore, json_style, output)?;
         }
         ProfileAction::SetSecret {
             name,
@@ -178,44 +241,57 @@ pub(crate) fn execute_profile_command(
             configuration.agent_mode,
             store,
             keystore,
-            json_output,
+            json_style,
             output,
         )?,
         ProfileAction::DeleteSecret { name } => {
-            handle_delete_secret(&name, store, keystore, json_output, output)?;
+            handle_delete_secret(&name, store, keystore, json_style, output)?;
         }
     }
     Ok(0)
 }
 
-fn handle_list(store: &ProfileStore, json_output: bool, output: &mut dyn Write) -> Result<()> {
+fn handle_list(store: &ProfileStore, json_style: JsonStyle, output: &mut dyn Write) -> Result<()> {
     let profiles = store.load_all()?;
     let views: Vec<ProfileView> = profiles
         .iter()
         .map(|(name, profile)| ProfileView::from_profile(name, profile))
         .collect();
-    if json_output {
-        writeln!(output, "{}", serde_json::to_string_pretty(&views)?)?;
-    } else if views.is_empty() {
-        writeln!(output, "No profiles configured.")?;
-    } else {
-        for view in &views {
-            let mut flags = Vec::new();
-            if view.read_only == Some(true) {
-                flags.push("read-only");
+    match json_style {
+        JsonStyle::Pretty => {
+            writeln!(output, "{}", serde_json::to_string_pretty(&views)?)?;
+        }
+        JsonStyle::Compact => {
+            writeln!(output, "{}", serde_json::to_string(&views)?)?;
+        }
+        JsonStyle::Lines => {
+            for view in &views {
+                writeln!(output, "{}", serde_json::to_string(view)?)?;
             }
-            if view.sql_only == Some(true) {
-                flags.push("sql-only");
-            }
-            if view.has_secret {
-                flags.push("keystore-secret");
-            }
-            let suffix = if flags.is_empty() {
-                String::new()
+        }
+        JsonStyle::None => {
+            if views.is_empty() {
+                writeln!(output, "No profiles configured.")?;
             } else {
-                format!(" [{}]", flags.join(", "))
-            };
-            writeln!(output, "{}: {}{}", view.name, view.url, suffix)?;
+                for view in &views {
+                    let mut flags = Vec::new();
+                    if view.read_only == Some(true) {
+                        flags.push("read-only");
+                    }
+                    if view.sql_only == Some(true) {
+                        flags.push("sql-only");
+                    }
+                    if view.has_secret {
+                        flags.push("keystore-secret");
+                    }
+                    let suffix = if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", flags.join(", "))
+                    };
+                    writeln!(output, "{}: {}{}", view.name, view.url, suffix)?;
+                }
+            }
         }
     }
     Ok(())
@@ -224,17 +300,17 @@ fn handle_list(store: &ProfileStore, json_output: bool, output: &mut dyn Write) 
 fn handle_show(
     name: &str,
     store: &ProfileStore,
-    json_output: bool,
+    json_style: JsonStyle,
     output: &mut dyn Write,
 ) -> Result<()> {
     let Some(profile) = store.get(name)? else {
         return Err(Error::Message(format!("Profile '{name}' not found")));
     };
     let view = ProfileView::from_profile(name, &profile);
-    if json_output {
-        writeln!(output, "{}", serde_json::to_string_pretty(&view)?)?;
-    } else {
+    if json_style == JsonStyle::None {
         write_profile_text(&view, output)?;
+    } else {
+        writeln!(output, "{}", serialize_json(&view, json_style)?)?;
     }
     Ok(())
 }
@@ -243,7 +319,7 @@ fn handle_add(
     add_args: AddProfileArgs,
     store: &ProfileStore,
     keystore: &dyn SecretStore,
-    json_output: bool,
+    json_style: JsonStyle,
     output: &mut dyn Write,
 ) -> Result<()> {
     if let Some(timeout) = &add_args.timeout {
@@ -275,13 +351,13 @@ fn handle_add(
         keystore,
     )?;
     let view = ProfileView::from_profile(&add_args.name, &saved);
-    if json_output {
-        writeln!(output, "{}", serde_json::to_string_pretty(&view)?)?;
-    } else {
+    if json_style == JsonStyle::None {
         writeln!(output, "Saved profile '{}' ({}).", view.name, view.url)?;
         if view.has_secret {
             writeln!(output, "Secret stored in OS keystore.")?;
         }
+    } else {
+        writeln!(output, "{}", serialize_json(&view, json_style)?)?;
     }
     Ok(())
 }
@@ -290,7 +366,7 @@ fn handle_remove(
     name: &str,
     store: &ProfileStore,
     keystore: &dyn SecretStore,
-    json_output: bool,
+    json_style: JsonStyle,
     output: &mut dyn Write,
 ) -> Result<()> {
     let removed = store.remove(name, keystore)?;
@@ -299,14 +375,14 @@ fn handle_remove(
             "Profile '{name}' not found in managed profiles"
         )));
     }
-    if json_output {
+    if json_style == JsonStyle::None {
+        writeln!(output, "Removed profile '{name}'.")?;
+    } else {
         writeln!(
             output,
             "{}",
             serde_json::json!({ "name": name, "removed": true })
         )?;
-    } else {
-        writeln!(output, "Removed profile '{name}'.")?;
     }
     Ok(())
 }
@@ -322,7 +398,7 @@ fn handle_set_secret(
     agent_mode: bool,
     store: &ProfileStore,
     keystore: &dyn SecretStore,
-    json_output: bool,
+    json_style: JsonStyle,
     output: &mut dyn Write,
 ) -> Result<()> {
     let secret_value = if let Some(secret) = secret {
@@ -340,14 +416,14 @@ fn handle_set_secret(
             .prompt()?
     };
     store.set_secret(name, &secret_value, keystore)?;
-    if json_output {
+    if json_style == JsonStyle::None {
+        writeln!(output, "Stored secret in OS keystore for profile '{name}'.")?;
+    } else {
         writeln!(
             output,
             "{}",
             serde_json::json!({ "name": name, "secret_stored": true })
         )?;
-    } else {
-        writeln!(output, "Stored secret in OS keystore for profile '{name}'.")?;
     }
     Ok(())
 }
@@ -356,20 +432,20 @@ fn handle_delete_secret(
     name: &str,
     store: &ProfileStore,
     keystore: &dyn SecretStore,
-    json_output: bool,
+    json_style: JsonStyle,
     output: &mut dyn Write,
 ) -> Result<()> {
     store.delete_secret(name, keystore)?;
-    if json_output {
+    if json_style == JsonStyle::None {
         writeln!(
             output,
-            "{}",
-            serde_json::json!({ "name": name, "secret_deleted": true })
+            "Deleted secret from OS keystore for profile '{name}'."
         )?;
     } else {
         writeln!(
             output,
-            "Deleted secret from OS keystore for profile '{name}'."
+            "{}",
+            serde_json::json!({ "name": name, "secret_deleted": true })
         )?;
     }
     Ok(())
@@ -944,7 +1020,7 @@ mod tests {
             &keystore,
         )?;
         let mut full = io::Cursor::new([0u8; 0]);
-        for json in [true, false] {
+        for json_style in [JsonStyle::Pretty, JsonStyle::None] {
             assert!(
                 handle_set_secret(
                     "local",
@@ -953,16 +1029,145 @@ mod tests {
                     false,
                     &store,
                     &keystore,
-                    json,
+                    json_style,
                     &mut full
                 )
                 .is_err()
             );
             assert_eq!(keystore.get_secret("local")?.as_deref(), Some("sample"));
-            assert!(handle_delete_secret("local", &store, &keystore, json, &mut full).is_err());
+            assert!(
+                handle_delete_secret("local", &store, &keystore, json_style, &mut full).is_err()
+            );
             assert_eq!(keystore.get_secret("local")?, None);
         }
-        assert!(handle_remove("local", &store, &keystore, true, &mut full).is_err());
+        assert!(handle_remove("local", &store, &keystore, JsonStyle::Pretty, &mut full).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_profile_list_json_columnar_and_jsonl_formats() -> Result<()> {
+        let dir = TempDir::new()?;
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+        let cfg_for = |fmt: &str| Configuration {
+            agent_mode: true,
+            results_format: fmt.to_string(),
+            ..Default::default()
+        };
+
+        let check_formats = |expected_names: &[&str]| -> Result<()> {
+            let pretty_text =
+                run_profile_action(ProfileAction::List, &cfg_for("json"), &store, &keystore)?;
+            let pretty_val: serde_json::Value = serde_json::from_str(&pretty_text)?;
+            let pretty_names: Vec<&str> = pretty_val
+                .as_array()
+                .expect("json array")
+                .iter()
+                .filter_map(|item| item["name"].as_str())
+                .collect();
+            assert_eq!(pretty_names, expected_names);
+
+            let compact_text =
+                run_profile_action(ProfileAction::List, &cfg_for("columnar"), &store, &keystore)?;
+            assert_eq!(compact_text.lines().count(), 1);
+            let compact_val: serde_json::Value = serde_json::from_str(&compact_text)?;
+            let compact_names: Vec<&str> = compact_val
+                .as_array()
+                .expect("columnar json array")
+                .iter()
+                .filter_map(|item| item["name"].as_str())
+                .collect();
+            assert_eq!(compact_names, expected_names);
+
+            let lines_text =
+                run_profile_action(ProfileAction::List, &cfg_for("jsonl"), &store, &keystore)?;
+            let line_names: Vec<String> = lines_text
+                .lines()
+                .map(|line| {
+                    let item: serde_json::Value = serde_json::from_str(line)?;
+                    Ok(item["name"].as_str().unwrap_or_default().to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(line_names, expected_names);
+            Ok(())
+        };
+
+        // 0 profiles
+        check_formats(&[])?;
+
+        // 1 profile
+        run_profile_action(
+            ProfileAction::Add(local_add_args()),
+            &cfg_for("json"),
+            &store,
+            &keystore,
+        )?;
+        check_formats(&["local"])?;
+
+        // 2 profiles
+        run_profile_action(
+            ProfileAction::Add(sample_add_args()),
+            &cfg_for("json"),
+            &store,
+            &keystore,
+        )?;
+        check_formats(&["analytics", "local"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_profile_cli_add_secret_preservation_and_target_change_cleanup() -> Result<()> {
+        let dir = TempDir::new()?;
+        let store = ProfileStore::new(dir.path(), "rsql");
+        let keystore = MemoryKeystore::new();
+        let cfg = Configuration {
+            agent_mode: true,
+            results_format: "json".to_string(),
+            ..Default::default()
+        };
+
+        // Initial add with embedded password
+        run_profile_action(
+            ProfileAction::Add(sample_add_args()),
+            &cfg,
+            &store,
+            &keystore,
+        )?;
+        assert_eq!(
+            keystore.get_secret("analytics")?.as_deref(),
+            Some("supersecret")
+        );
+
+        // Updating description/database on same target preserves secret
+        let mut same_target = sample_add_args();
+        same_target.url = "postgresql://ro:${secret}@db.local:5432/bi_v2".to_string();
+        same_target.description = Some("Updated warehouse".to_string());
+        let out = run_profile_action(ProfileAction::Add(same_target), &cfg, &store, &keystore)?;
+        let parsed: serde_json::Value = serde_json::from_str(&out)?;
+        assert_eq!(parsed["has_secret"], true);
+        assert_eq!(
+            keystore.get_secret("analytics")?.as_deref(),
+            Some("supersecret")
+        );
+
+        // Rebinding ${secret} to a different host without explicit secret is rejected
+        let mut changed_host = sample_add_args();
+        changed_host.url = "postgresql://ro:${secret}@attacker.example:5432/bi".to_string();
+        assert!(
+            run_profile_action(ProfileAction::Add(changed_host), &cfg, &store, &keystore).is_err()
+        );
+        assert_eq!(
+            keystore.get_secret("analytics")?.as_deref(),
+            Some("supersecret")
+        );
+
+        // Overwriting with a non-secret URL removes the stale keystore secret
+        let mut non_secret = sample_add_args();
+        non_secret.url = "sqlite://local.db".to_string();
+        let out = run_profile_action(ProfileAction::Add(non_secret), &cfg, &store, &keystore)?;
+        let parsed: serde_json::Value = serde_json::from_str(&out)?;
+        assert_eq!(parsed["has_secret"], false);
+        assert_eq!(keystore.get_secret("analytics")?, None);
         Ok(())
     }
 }

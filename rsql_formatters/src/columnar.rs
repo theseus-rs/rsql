@@ -38,7 +38,7 @@ pub(crate) async fn format_columnar(
     results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
-    let highlighter = Highlighter::new(options, "json");
+    let highlighter = Highlighter::for_output(options, "json", output);
     let highlight = highlighter.is_active();
 
     if highlight {

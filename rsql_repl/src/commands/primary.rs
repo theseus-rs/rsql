@@ -85,13 +85,19 @@ impl ShellCommand for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::LoopCondition;
-    use crate::commands::{CommandManager, CommandOptions};
+    #[cfg(feature = "format-psql")]
+    use crate::commands::{CommandManager, CommandOptions, LoopCondition};
+    #[cfg(feature = "format-psql")]
     use crate::writers::Output;
+    #[cfg(feature = "format-psql")]
     use rsql_core::Configuration;
+    #[cfg(feature = "format-psql")]
     use rsql_driver::Catalog;
+    #[cfg(feature = "format-psql")]
     use rsql_drivers::{Metadata, MockConnection, PrimaryKey, Schema, Table};
+    #[cfg(feature = "format-psql")]
     use rsql_formatters::FormatterManager;
+    #[cfg(feature = "format-psql")]
     use rustyline::history::DefaultHistory;
 
     #[test]
@@ -112,6 +118,7 @@ mod tests {
         assert_eq!(description, "Display the primary keys");
     }
 
+    #[cfg(feature = "format-psql")]
     #[tokio::test]
     async fn test_execute() -> Result<()> {
         let mut metadata = Metadata::new();
@@ -146,6 +153,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "format-psql")]
     #[tokio::test]
     async fn test_execute_with_table() -> Result<()> {
         let mut metadata = Metadata::new();

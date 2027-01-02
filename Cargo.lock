@@ -168,31 +168,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "ansi-str"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "060de1453b69f46304b28274f382132f4e72c55637cf362920926a70d090890d"
-dependencies = [
- "ansitok",
-]
-
-[[package]]
 name = "ansi_colours"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14eec43e0298190790f41679fe69ef7a829d2a2ddd78c8c00339e84710e435fe"
 dependencies = [
  "rgb",
-]
-
-[[package]]
-name = "ansitok"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0a8acea8c2f1c60f0a92a8cd26bf96ca97db56f10bbcab238bbe0cceba659ee"
-dependencies = [
- "nom",
- "vte 0.14.1",
 ]
 
 [[package]]
@@ -2456,9 +2437,12 @@ dependencies = [
  "hashbrown 0.17.2",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
+ "hyper-tls",
  "hyper-util",
  "lz4_flex 0.14.2",
  "rand 0.9.5",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.31",
@@ -5347,10 +5331,12 @@ dependencies = [
  "jiff-core 1.1.2",
  "jiff-static 1.2.0",
  "jiff-tzdb-platform 1.0.0",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -6786,8 +6772,6 @@ version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0984e668274d34691bc2b262ef0d115de5fa9973bcdee7ae32213f93099153e"
 dependencies = [
- "ansi-str",
- "ansitok",
  "bytecount",
  "fnv",
  "unicode-width 0.2.3",
@@ -8993,7 +8977,6 @@ dependencies = [
  "chrono",
  "clap",
  "colored",
- "dotenvy",
  "expectrl",
  "inquire",
  "os_info",
@@ -9024,6 +9007,7 @@ dependencies = [
  "keyring",
  "keyring-core",
  "percent-encoding",
+ "rsql_driver",
  "rsql_formatters",
  "serde",
  "supports-color",
@@ -9052,6 +9036,8 @@ dependencies = [
  "itoa",
  "jiff 1.2.0",
  "jiff-icu",
+ "libc",
+ "percent-encoding",
  "pin-project-lite",
  "rsql_driver_macros",
  "rsql_driver_test_utils",
@@ -9075,6 +9061,8 @@ version = "0.21.0"
 dependencies = [
  "file_type",
  "polars",
+ "polars-arrow",
+ "polars-arrow-format",
  "polars-sql",
  "rsql_driver",
  "rsql_driver_polars",
@@ -9112,11 +9100,13 @@ name = "rsql_driver_avro"
 version = "0.21.0"
 dependencies = [
  "file_type",
+ "flate2",
  "polars",
  "polars-sql",
  "rsql_driver",
  "rsql_driver_polars",
  "rsql_driver_test_utils",
+ "serde_json",
  "tokio",
  "url",
 ]
@@ -9134,6 +9124,7 @@ dependencies = [
  "reqwest 0.13.6",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
  "serde",
  "serde_json",
  "sqlparser 0.64.0",
@@ -9198,6 +9189,7 @@ dependencies = [
  "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
+ "serde",
  "sqlparser 0.64.0",
  "testcontainers",
  "testcontainers-modules",
@@ -9223,6 +9215,7 @@ version = "0.21.0"
 dependencies = [
  "rsql_driver",
  "rsql_driver_postgresql",
+ "sqlparser 0.64.0",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
@@ -9254,6 +9247,7 @@ dependencies = [
  "reqwest 0.13.6",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
  "serde",
  "serde_json",
  "sqlparser 0.64.0",
@@ -9274,6 +9268,7 @@ dependencies = [
  "rsql_driver",
  "rsql_driver_polars",
  "rsql_driver_test_utils",
+ "tempfile",
  "tokio",
  "url",
 ]
@@ -9323,11 +9318,13 @@ dependencies = [
  "file_type",
  "polars",
  "polars-sql",
+ "quick-xml 0.43.0",
  "rsql_driver",
  "rsql_driver_polars",
  "rsql_driver_test_utils",
  "tokio",
  "url",
+ "zip",
 ]
 
 [[package]]
@@ -9347,11 +9344,15 @@ name = "rsql_driver_flightsql"
 version = "0.21.0"
 dependencies = [
  "arrow-array 60.3.0",
+ "arrow-cast 60.3.0",
  "arrow-flight",
+ "arrow-ipc 60.3.0",
+ "arrow-schema 60.3.0",
  "file_type",
  "futures-util",
  "jiff 1.2.0",
  "rsql_driver",
+ "rust_decimal",
  "testcontainers",
  "testcontainers-modules",
  "tokio",
@@ -9393,6 +9394,7 @@ dependencies = [
 name = "rsql_driver_h2"
 version = "0.21.0"
 dependencies = [
+ "form_urlencoded",
  "rsql_driver",
  "rsql_driver_jdbc",
  "tempfile",
@@ -9522,6 +9524,7 @@ dependencies = [
  "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
  "serde_json",
  "sqlparser 0.64.0",
  "sqlx",
@@ -9548,15 +9551,20 @@ name = "rsql_driver_orc"
 version = "0.21.0"
 dependencies = [
  "arrow-array 59.3.3",
+ "arrow-schema 59.3.3",
+ "chrono-tz",
  "file_type",
+ "flate2",
  "orc-rust",
  "polars",
  "polars-sql",
  "rsql_driver",
  "rsql_driver_polars",
  "rsql_driver_test_utils",
+ "serde_json",
  "tokio",
  "url",
+ "zstd 0.14.6",
 ]
 
 [[package]]
@@ -9565,6 +9573,7 @@ version = "0.21.0"
 dependencies = [
  "file_type",
  "polars",
+ "polars-parquet",
  "polars-sql",
  "rsql_driver",
  "rsql_driver_polars",
@@ -9583,6 +9592,7 @@ dependencies = [
  "polars-sql",
  "rsql_driver",
  "rust_decimal",
+ "sqlparser 0.64.0",
  "tokio",
  "uuid",
 ]
@@ -9628,6 +9638,7 @@ dependencies = [
  "postgresql_embedded",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
  "serde_json",
  "sqlparser 0.64.0",
  "sqlx",
@@ -9671,6 +9682,8 @@ dependencies = [
  "aws-config",
  "aws-credential-types",
  "aws-sdk-s3",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
  "file_type",
  "rsql_driver",
  "rsql_driver_csv",
@@ -9715,9 +9728,11 @@ dependencies = [
  "file_type",
  "jiff 1.2.0",
  "jwt-simple",
+ "percent-encoding",
  "reqwest 0.13.6",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
  "serde_json",
  "sha2 0.11.3",
  "sqlparser 0.64.0",
@@ -9755,6 +9770,8 @@ dependencies = [
  "jiff 1.2.0",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
+ "serde_json",
  "sqlparser 0.64.0",
  "testcontainers",
  "testcontainers-modules",
@@ -9781,6 +9798,7 @@ dependencies = [
  "reqwest 0.13.6",
  "rsql_driver",
  "rust_decimal",
+ "rustls",
  "serde",
  "serde_json",
  "sqlparser 0.64.0",
@@ -9944,7 +9962,6 @@ dependencies = [
  "ansi_colours",
  "arboard",
  "async-trait",
- "colored",
  "criterion",
  "csv",
  "indoc",
@@ -9981,6 +9998,7 @@ dependencies = [
  "icu",
  "indicatif",
  "indoc",
+ "libc",
  "regex",
  "rsql_core",
  "rsql_driver",
@@ -10965,7 +10983,7 @@ checksum = "13c6d1b651dc4edf07eead2a0c6c78016ce971bc2c10da5266861b13f25e7cec"
 dependencies = [
  "log",
  "recursive",
- "sqlparser_derive",
+ "sqlparser_derive 0.5.0",
 ]
 
 [[package]]
@@ -10976,6 +10994,7 @@ checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
 dependencies = [
  "log",
  "recursive",
+ "sqlparser_derive 0.7.0",
 ]
 
 [[package]]
@@ -10987,6 +11006,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "sqlparser_derive"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fa4939c717eaef717f244768d35a5f93c62e1d440865097d2edef7d86ddb7e0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -11030,6 +11060,7 @@ dependencies = [
  "percent-encoding",
  "rust_decimal",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -11489,8 +11520,6 @@ version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d2596a104db1900b943f97d793a6c99addca918c4525c999f751a0f17d472eb"
 dependencies = [
- "ansi-str",
- "ansitok",
  "papergrid",
  "testing_table",
 ]
@@ -11623,7 +11652,6 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f8daae29995a24f65619e19d8d31dea5b389f3d853d8bf297bbf607cd0014cc"
 dependencies = [
- "ansitok",
  "unicode-width 0.2.3",
 ]
 
@@ -11715,11 +11743,15 @@ dependencies = [
  "pin-project-lite",
  "pretty-hex",
  "rust_decimal",
+ "rustls-native-certs",
  "rustls-pki-types",
+ "rustls-webpki",
  "secrecy",
  "thiserror 2.0.31",
  "tiberius-macros",
  "time",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
  "uuid",
  "winauth",
@@ -12072,9 +12104,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -12539,17 +12573,7 @@ checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
 dependencies = [
  "itoa",
  "unicode-width 0.2.3",
- "vte 0.15.0",
-]
-
-[[package]]
-name = "vte"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "231fdcd7ef3037e8330d8e17e61011a2c244126acc0a982f4040ac3f9f0bc077"
-dependencies = [
- "arrayvec",
- "memchr",
+ "vte",
 ]
 
 [[package]]

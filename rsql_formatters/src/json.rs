@@ -42,7 +42,7 @@ pub(crate) async fn format_json(
     results: &mut Results<'_>,
     output: &mut Output,
 ) -> Result<()> {
-    let highlighter = Highlighter::new(options, "json");
+    let highlighter = Highlighter::for_output(options, "json", output);
     let query_result = match results {
         Query(query_result) => query_result,
         Execute(rows_affected) => {

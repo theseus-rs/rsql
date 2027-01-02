@@ -15,11 +15,16 @@ workspace = true
 
 [dependencies]
 arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
 arrow-flight = { workspace = true, features = ["flight-sql"] }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 file_type = { workspace = true }
 futures-util = { workspace = true }
 jiff = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
+rust_decimal = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 tonic = { workspace = true }
 url = { workspace = true }
 
@@ -27,3 +32,9 @@ url = { workspace = true }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["arrow_flightsql"] }
 tokio = { workspace = true, features = ["macros", "net", "rt"] }
+
+[features]
+default = ["tls-native-tls"]
+tls-native-tls = ["tls-rustls-ring"]
+tls-rustls-aws-lc-rs = ["tonic/tls-aws-lc", "tonic/tls-native-roots"]
+tls-rustls-ring = ["tonic/tls-ring", "tonic/tls-native-roots"]

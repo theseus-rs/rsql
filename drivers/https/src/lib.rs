@@ -2,4 +2,4 @@
 
 mod driver;
 
-pub use driver::Driver;
+pub use driver::{Driver, connect_http};

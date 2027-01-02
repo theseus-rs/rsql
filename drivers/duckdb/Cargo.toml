@@ -22,7 +22,7 @@ regex = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 smallvec = { workspace = true }
 sqlparser = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync"] }
 url = { workspace = true }
 
 [dev-dependencies]

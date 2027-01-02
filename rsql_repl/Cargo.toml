@@ -48,6 +48,12 @@ tracing = { workspace = true }
 tracing-indicatif = { workspace = true }
 unicode-width = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 

@@ -23,9 +23,10 @@ jiff = { workspace = true }
 percent-encoding = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type", "sql-parse"] }
 rust_decimal = { workspace = true }
-rustls = { workspace = true, features = ["std", "tls12"] }
-rustls-native-certs = { workspace = true }
+rustls = { workspace = true, features = ["std", "tls12"], optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 scylla = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
 url = { workspace = true }
 uuid = { workspace = true }
 
@@ -38,9 +39,19 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
 [features]
 default = ["tls-native-tls"]
-tls-native-tls = ["tls-rustls-aws-lc-rs"]
-tls-rustls-aws-lc-rs = ["rustls/aws_lc_rs"]
-tls-rustls-ring = ["rustls/ring"]
+tls-native-tls = ["tls-rustls-ring"]
+tls-rustls-aws-lc-rs = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "rustls/aws_lc_rs",
+    "scylla/rustls-023",
+]
+tls-rustls-ring = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "rustls/ring",
+    "scylla/rustls-023",
+]
 
 [package.metadata.docs.rs]
 features = []

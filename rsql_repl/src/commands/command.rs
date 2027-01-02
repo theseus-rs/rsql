@@ -7,7 +7,196 @@ use rsql_formatters::writers::Output;
 use rsql_formatters::{Formatter, FormatterManager};
 use rustyline::history::DefaultHistory;
 use std::fmt::Debug;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Validates a file path supplied to REPL commands (`.read`, `.output`, `.tee`) against embedded
+/// NUL bytes, Windows UNC/device namespaces, reserved DOS device names, and (for writes) symlinks
+/// or non-regular files.
+pub(crate) fn validate_command_file_path(raw: &str, for_write: bool) -> Result<PathBuf> {
+    if raw.is_empty() {
+        return Err(crate::commands::Error::IoError(
+            "File path cannot be empty".to_string(),
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(crate::commands::Error::IoError(
+            "File path cannot contain NUL bytes".to_string(),
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if raw.starts_with("//")
+            || raw.starts_with("\\\\")
+            || raw.starts_with("/\\")
+            || raw.starts_with("\\/")
+        {
+            return Err(crate::commands::Error::IoError(
+                "UNC and device-namespace paths are not allowed".to_string(),
+            ));
+        }
+    }
+
+    let path = PathBuf::from(raw);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::{Component, Prefix};
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) if !matches!(prefix.kind(), Prefix::Disk(_)) => {
+                    return Err(crate::commands::Error::IoError(
+                        "UNC and device-namespace paths are not allowed".to_string(),
+                    ));
+                }
+                Component::Normal(part) => {
+                    let part_str = part.to_string_lossy();
+                    if rsql_driver::is_windows_reserved_device_name(&part_str) {
+                        return Err(crate::commands::Error::IoError(format!(
+                            "Reserved Windows device name '{part_str}' is not allowed in file paths"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if for_write && let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(crate::commands::Error::IoError(format!(
+                "Refusing to write to symlink '{}'",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(crate::commands::Error::IoError(format!(
+                "Refusing to write to non-regular file '{}'",
+                path.display()
+            )));
+        }
+    }
+
+    Ok(path)
+}
+
+fn create_safe_output_file_sync(path: &Path) -> std::io::Result<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to write to symlink '{}'", path.display()),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to write to non-regular file '{}'", path.display()),
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to write to non-regular file '{}'", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Validates and creates an output file off the async runtime.
+pub(crate) async fn create_command_output_file(raw: &str) -> Result<File> {
+    let path = validate_command_file_path(raw, true)?;
+    #[cfg(not(target_family = "wasm"))]
+    let file = tokio::task::spawn_blocking(move || create_safe_output_file_sync(&path))
+        .await
+        .map_err(|error| crate::commands::Error::IoError(error.to_string()))??;
+    #[cfg(target_family = "wasm")]
+    let file = create_safe_output_file_sync(&path)?;
+    Ok(file)
+}
+
+fn read_bounded_regular_file_sync(path: &Path) -> std::io::Result<String> {
+    let pre_meta = std::fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() {
+        let target_meta = std::fs::metadata(path)?;
+        if !target_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to read non-regular file '{}'", path.display()),
+            ));
+        }
+    } else if !pre_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular file '{}'", path.display()),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to read non-regular file '{}'", path.display()),
+        ));
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "File '{}' exceeds maximum size of {MAX_READ_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_READ_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "File '{}' exceeds maximum size of {MAX_READ_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Validates and reads a regular UTF-8 SQL script file up to `MAX_READ_FILE_BYTES` off the async
+/// runtime.
+pub(crate) async fn read_command_file_bounded(raw: &str) -> Result<String> {
+    let path = validate_command_file_path(raw, false)?;
+    #[cfg(not(target_family = "wasm"))]
+    let contents = tokio::task::spawn_blocking(move || read_bounded_regular_file_sync(&path))
+        .await
+        .map_err(|error| crate::commands::Error::IoError(error.to_string()))??;
+    #[cfg(target_family = "wasm")]
+    let contents = read_bounded_regular_file_sync(&path)?;
+    Ok(contents)
+}
 
 /// Looks up a formatter by name, returning [`rsql_formatters::Error::UnknownFormat`] if missing.
 pub(crate) fn get_formatter<'a>(
@@ -22,26 +211,67 @@ pub(crate) fn get_formatter<'a>(
     })
 }
 
-/// Executes a query with an optional timeout, formatting a descriptive timeout error if exceeded.
-pub(crate) async fn query_with_timeout<'c>(
-    connection: &'c mut dyn Connection,
+/// Executes a query and processes its result stream under an optional timeout, marking
+/// `connection` dirty whenever the timeout elapses.
+#[cfg(test)]
+pub(crate) async fn run_query_with_timeout<T, F>(
+    connection: &mut dyn Connection,
     sql: &str,
     timeout: Option<Duration>,
     label: &str,
-) -> Result<BoxQueryResult<'c>> {
-    match timeout {
-        Some(duration) if !duration.is_zero() => {
-            let result = tokio::time::timeout(duration, connection.query(sql, ()))
-                .await
-                .map_err(|_elapsed| {
-                    crate::commands::Error::IoError(format!(
-                        "{label} query timed out after {duration:?}"
-                    ))
-                })??;
-            Ok(result)
+    consume: F,
+) -> Result<T>
+where
+    F: AsyncFnOnce(BoxQueryResult<'_>) -> Result<T>,
+{
+    let active_timeout = timeout.filter(|duration| !duration.is_zero());
+    let deadline =
+        active_timeout.and_then(|duration| tokio::time::Instant::now().checked_add(duration));
+    run_query_with_deadline(connection, sql, active_timeout, deadline, label, consume).await
+}
+
+/// Executes a query and processes its result stream bounded by an explicit deadline, returning
+/// [`crate::commands::Error::QueryTimeout`] and marking `connection` dirty if the deadline elapses.
+pub(crate) async fn run_query_with_deadline<T, F>(
+    connection: &mut dyn Connection,
+    sql: &str,
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+    label: &str,
+    consume: F,
+) -> Result<T>
+where
+    F: AsyncFnOnce(BoxQueryResult<'_>) -> Result<T>,
+{
+    let outcome: Result<T> = async {
+        let query_result = match (timeout, deadline) {
+            (Some(duration), Some(deadline)) if !duration.is_zero() => {
+                tokio::time::timeout_at(deadline, connection.query(sql, ()))
+                    .await
+                    .map_err(|_elapsed| crate::commands::Error::QueryTimeout {
+                        label: label.to_string(),
+                        timeout: duration,
+                    })??
+            }
+            _ => connection.query(sql, ()).await?,
+        };
+        match (timeout, deadline) {
+            (Some(duration), Some(deadline)) if !duration.is_zero() => {
+                tokio::time::timeout_at(deadline, consume(query_result))
+                    .await
+                    .map_err(|_elapsed| crate::commands::Error::QueryTimeout {
+                        label: label.to_string(),
+                        timeout: duration,
+                    })?
+            }
+            _ => consume(query_result).await,
         }
-        _ => Ok(connection.query(sql, ()).await?),
     }
+    .await;
+    if matches!(outcome, Err(crate::commands::Error::QueryTimeout { .. })) {
+        connection.mark_dirty();
+    }
+    outcome
 }
 
 /// Loop condition for commands.
@@ -382,6 +612,7 @@ mod tests {
     #[test]
     fn test_get_formatter_found_and_unknown() {
         let manager = FormatterManager::default();
+        #[cfg(feature = "format-psql")]
         assert!(get_formatter(&manager, "psql").is_ok());
 
         let err = get_formatter(&manager, "no_such_format").expect_err("expected unknown format");
@@ -390,30 +621,77 @@ mod tests {
 
     #[tokio::test]
     async fn test_query_with_timeout_success_and_elapsed() -> Result<()> {
+        #[derive(Debug)]
+        struct PendingConnection {
+            url: String,
+            dirty: bool,
+        }
+
+        impl Connection for PendingConnection {
+            fn url(&self) -> &str {
+                &self.url
+            }
+
+            fn is_dirty(&self) -> bool {
+                self.dirty
+            }
+
+            fn mark_dirty(&mut self) {
+                self.dirty = true;
+            }
+
+            fn execute_refs<'c, 'p>(
+                &'c mut self,
+                _sql: &'p str,
+                _params: &'p [rsql_drivers::ValueRef<'p>],
+            ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<u64>>
+            where
+                'c: 'p,
+            {
+                Box::pin(std::future::pending())
+            }
+
+            fn query_refs<'c, 'p>(
+                &'c mut self,
+                _sql: &'p str,
+                _params: &'p [rsql_drivers::ValueRef<'p>],
+            ) -> rsql_drivers::BoxFuture<'p, rsql_drivers::Result<BoxQueryResult<'c>>>
+            where
+                'c: 'p,
+            {
+                Box::pin(std::future::pending())
+            }
+        }
         let mut mock = MockConnection::new();
         mock.expect_query()
             .returning(|_, _| Ok(Box::pin(rsql_drivers::MemoryQueryResult::default())));
-        let _ = query_with_timeout(&mut mock, "SELECT 1", None, "Sample").await?;
-        let _ = query_with_timeout(
+        run_query_with_timeout(&mut mock, "SELECT 1", None, "Sample", async |_| Ok(())).await?;
+        run_query_with_timeout(
             &mut mock,
             "SELECT 1",
             Some(Duration::from_secs(1)),
             "Sample",
+            async |_| Ok(()),
         )
         .await?;
 
-        let mut pending = crate::test_utils::PendingConnection;
+        let mut pending = PendingConnection {
+            url: "pending://".to_string(),
+            dirty: false,
+        };
         assert_eq!(pending.url(), "pending://");
         drop(pending.execute_refs("SELECT 1", &[]));
-        let err = query_with_timeout(
+        let err = run_query_with_timeout(
             &mut pending,
             "SELECT 1",
             Some(Duration::from_millis(1)),
             "Profile",
+            async |_| Ok(()),
         )
         .await
         .expect_err("expected query timeout");
         assert!(err.to_string().contains("Profile query timed out after"));
+        assert!(pending.is_dirty());
         Ok(())
     }
 }

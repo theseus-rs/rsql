@@ -485,6 +485,44 @@ impl ReplCompleter {
     }
 }
 
+fn byte_offset_to_location(input: &str, byte_pos: usize) -> (u64, u64) {
+    let clamped = byte_pos.min(input.len());
+    let mut line_num = 1u64;
+    let mut col_num = 1u64;
+    for (idx, ch) in input.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line_num += 1;
+            col_num = 1;
+        } else {
+            col_num += 1;
+        }
+    }
+    (line_num, col_num)
+}
+
+fn location_to_byte_offset(input: &str, target_line: u64, target_col: u64) -> usize {
+    let mut line_num = 1u64;
+    let mut col_num = 1u64;
+    for (idx, ch) in input.char_indices() {
+        if line_num == target_line && col_num == target_col {
+            return idx;
+        }
+        if ch == '\n' {
+            if line_num == target_line {
+                return idx;
+            }
+            line_num += 1;
+            col_num = 1;
+        } else {
+            col_num += 1;
+        }
+    }
+    input.len()
+}
+
 impl Completer for ReplCompleter {
     type Candidate = Pair;
 
@@ -494,12 +532,18 @@ impl Completer for ReplCompleter {
         pos: usize,
         _ctx: &Context,
     ) -> Result<(usize, Vec<Self::Candidate>), rustyline::error::ReadlineError> {
+        let mut clamped_pos = pos.min(line.len());
+        while clamped_pos > 0 && !line.is_char_boundary(clamped_pos) {
+            clamped_pos -= 1;
+        }
+
         if !self.smart_completions {
-            let line_before_cursor = line.get(..pos).unwrap_or(line);
+            let line_before_cursor = line.get(..clamped_pos).unwrap_or(line);
             let start = line_before_cursor
-                .rfind(|c: char| c.is_whitespace())
-                .map_or(0, |p| p + 1);
-            let word = line.get(start..pos).unwrap_or_default();
+                .char_indices()
+                .rfind(|&(_, c)| c.is_whitespace())
+                .map_or(0, |(p, ch)| p + ch.len_utf8());
+            let word = line.get(start..clamped_pos).unwrap_or_default();
             let candidates = CANDIDATES
                 .iter()
                 .filter(|c| c.replacement().starts_with(word))
@@ -508,30 +552,58 @@ impl Completer for ReplCompleter {
             return Ok((start, candidates));
         }
 
-        let cursor_location = u64::try_from(pos).unwrap_or(0);
-        debug!("looking for completions line: {line}, pos: {cursor_location}");
+        let (cursor_line, cursor_col) = byte_offset_to_location(line, clamped_pos);
+        debug!("looking for completions line: {line}, pos: ({cursor_line}, {cursor_col})");
         let metadata = self.current_metadata();
         let dialect = metadata.dialect();
-        let tokens: Vec<_> = Tokenizer::new(dialect.as_ref(), line)
-            .tokenize_with_location()
-            .unwrap_or_default();
+        let Ok(tokens) = Tokenizer::new(dialect.as_ref(), line).tokenize_with_location() else {
+            return Ok((clamped_pos, Vec::new()));
+        };
 
         let Some(token_at_cursor) = tokens
             .iter()
-            .enumerate()
-            .rfind(|(_, token)| token.span.start.column <= cursor_location)
-            .map(|token| token.1.to_owned())
+            .rfind(|token| {
+                (token.span.start.line, token.span.start.column) < (cursor_line, cursor_col)
+            })
+            .cloned()
         else {
-            return Ok((0, CANDIDATES.clone()));
+            return Ok((clamped_pos, CANDIDATES.clone()));
         };
 
-        let start = usize::try_from(token_at_cursor.span.start.column.saturating_sub(
-            match token_at_cursor.token {
-                Token::Period | Token::Whitespace(_) => 0,
-                _ => 1,
-            },
-        ))
-        .unwrap_or(pos);
+        let token_end = location_to_byte_offset(
+            line,
+            token_at_cursor.span.end.line,
+            token_at_cursor.span.end.column,
+        );
+        match &token_at_cursor.token {
+            Token::Whitespace(sqlparser::tokenizer::Whitespace::MultiLineComment(_))
+                if clamped_pos < token_end =>
+            {
+                return Ok((clamped_pos, Vec::new()));
+            }
+            Token::Whitespace(sqlparser::tokenizer::Whitespace::SingleLineComment {
+                comment,
+                ..
+            }) if clamped_pos < token_end
+                || (!comment.ends_with('\n') && clamped_pos <= token_end) =>
+            {
+                return Ok((clamped_pos, Vec::new()));
+            }
+            _ => {}
+        }
+
+        let mut start = match token_at_cursor.token {
+            Token::Period | Token::Whitespace(_) => token_end,
+            _ => location_to_byte_offset(
+                line,
+                token_at_cursor.span.start.line,
+                token_at_cursor.span.start.column,
+            ),
+        }
+        .min(clamped_pos);
+        while start > 0 && !line.is_char_boundary(start) {
+            start -= 1;
+        }
         let candidates = Self::get_completions(&metadata, &token_at_cursor, &tokens);
 
         Ok((start, candidates))
@@ -588,16 +660,61 @@ mod test {
     }
 
     #[test]
+    fn test_completion_inside_sql_comments_never_exceeds_cursor() {
+        let metadata = create_mock_metadata();
+        let completer = ReplCompleter::new(metadata);
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        for (line, pos) in [
+            ("INSERT /* note */", 12),
+            ("DELETE -- note", 10),
+            ("DELETE -- note", 14),
+            ("USE /* note */", 10),
+            ("INSERT \r\n", 8),
+        ] {
+            let (start, candidates) = completer.complete(line, pos, &ctx).expect("valid");
+            assert!(
+                start <= pos,
+                "start ({start}) must be <= pos ({pos}) for {line:?}"
+            );
+            assert!(line.is_char_boundary(start));
+            if line.contains("/*") || line.contains("--") {
+                assert!(
+                    candidates.is_empty(),
+                    "expected no completions inside comment for {line:?} at {pos}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_basic_completion_past_end_of_line() {
         let metadata = create_mock_metadata();
         let mut completer = ReplCompleter::new(metadata);
         completer.smart_completions = false;
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
         let (start, candidates) = completer
-            .complete("SEL", 10, &Context::new(&DefaultHistory::new()))
+            .complete("SEL", 10, &ctx)
             .expect("completion should tolerate a cursor past the end of the line");
 
         assert_eq!(start, 0);
-        assert_eq!(candidates.len(), CANDIDATES.len());
+        assert!(candidates.iter().any(|c| c.replacement() == "SELECT"));
+
+        // Non-char-boundary pos must clamp cleanly and never return start > pos
+        let (start_utf8, _) = completer
+            .complete("é foo", 1, &ctx)
+            .expect("completion should tolerate non-char-boundary cursor");
+        assert!(start_utf8 <= 1);
+
+        // Smart completion inside unterminated string literal must not wipe the line
+        completer.smart_completions = true;
+        let (start_unterm, unterm_candidates) = completer
+            .complete("SELECT 'hello", 13, &ctx)
+            .expect("completion should tolerate unterminated string literal");
+        assert_eq!(start_unterm, 13);
+        assert!(unterm_candidates.is_empty());
     }
 
     #[test]

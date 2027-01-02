@@ -3,7 +3,6 @@ use crate::error::Result;
 use crate::formatter::with_integer_formatter;
 use crate::writers::Output;
 use crate::{FormatterOptions, Results};
-use colored::Colorize;
 use jiff::SignedDuration;
 use std::io::Write;
 
@@ -18,6 +17,7 @@ pub fn write_footer(
     output: &mut Output,
 ) -> Result<()> {
     if !options.footer {
+        output.flush()?;
         return Ok(());
     }
 
@@ -50,25 +50,26 @@ pub fn write_footer(
         String::new()
     };
 
-    if options.color {
-        let footer = t!(
-            "footer_format",
-            locale = locale,
-            rows = rows_label,
-            elapsed = elapsed_display.dimmed()
-        )
-        .trim()
-        .to_string();
-        writeln!(output, "{footer}")?;
+    if rows_label.is_empty() && elapsed_display.is_empty() {
+        output.flush()?;
+        return Ok(());
+    }
+
+    let styled_elapsed = if options.color && output.supports_color() && !elapsed_display.is_empty()
+    {
+        format!("\x1b[2m{elapsed_display}\x1b[0m")
     } else {
-        let footer = t!(
-            "footer_format",
-            locale = locale,
-            rows = rows_label,
-            elapsed = elapsed_display
-        )
-        .trim()
-        .to_string();
+        elapsed_display
+    };
+    let footer = t!(
+        "footer_format",
+        locale = locale,
+        rows = rows_label,
+        elapsed = styled_elapsed
+    )
+    .trim()
+    .to_string();
+    if !footer.is_empty() {
         writeln!(output, "{footer}")?;
     }
 
@@ -112,6 +113,49 @@ mod tests {
         };
         let output = test_write_footer(&mut options, &query_result(0), 0)?;
         assert!(!output.contains("row"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_footer_disabled_flushes_output() -> Result<()> {
+        use crate::writers::Writer;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FlushCounterWriter {
+            flushes: Arc<AtomicUsize>,
+        }
+
+        impl Write for FlushCounterWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        impl std::fmt::Display for FlushCounterWriter {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "flush-counter")
+            }
+        }
+
+        impl Writer for FlushCounterWriter {}
+
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let mut output = Output::new(Box::new(FlushCounterWriter {
+            flushes: Arc::clone(&flushes),
+        }));
+        let options = FormatterOptions {
+            footer: false,
+            ..Default::default()
+        };
+        write_footer(&options, &query_result(0), 0, &mut output)?;
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -200,6 +244,89 @@ mod tests {
         let results = Query(Box::pin(limited));
         let output = test_write_footer(&mut options, &results, 1)?;
         assert!(output.contains("1 row (truncated)"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_footer_color_respects_output_supports_color_and_timer() -> Result<()> {
+        use crate::writers::Writer;
+
+        #[derive(Debug, Default)]
+        struct ColorCapableWriter {
+            buf: Vec<u8>,
+            color: bool,
+        }
+        impl Write for ColorCapableWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl std::fmt::Display for ColorCapableWriter {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&String::from_utf8_lossy(&self.buf))
+            }
+        }
+        impl Writer for ColorCapableWriter {
+            fn supports_color(&self) -> bool {
+                self.color
+            }
+        }
+
+        // Non-color sink must NEVER receive ANSI escapes even when options.color == true
+        let mut plain_out = Output::new(Box::new(ColorCapableWriter {
+            buf: Vec::new(),
+            color: false,
+        }));
+        let opts_color_timer = FormatterOptions {
+            color: true,
+            timer: true,
+            elapsed: Duration::from_nanos(9),
+            ..Default::default()
+        };
+        write_footer(&opts_color_timer, &query_result(1), 1, &mut plain_out)?;
+        assert_eq!(plain_out.to_string().replace("\r\n", "\n"), "1 row (9ns)\n");
+
+        // Color-capable sink receives dimmed elapsed when timer == true
+        let mut ansi_out = Output::new(Box::new(ColorCapableWriter {
+            buf: Vec::new(),
+            color: true,
+        }));
+        write_footer(&opts_color_timer, &query_result(1), 1, &mut ansi_out)?;
+        assert_eq!(
+            ansi_out.to_string().replace("\r\n", "\n"),
+            "1 row \x1b[2m(9ns)\x1b[0m\n"
+        );
+
+        // Color-capable sink with timer == false must NOT emit empty ANSI escapes
+        let mut no_timer_out = Output::new(Box::new(ColorCapableWriter {
+            buf: Vec::new(),
+            color: true,
+        }));
+        let opts_no_timer = FormatterOptions {
+            color: true,
+            timer: false,
+            ..Default::default()
+        };
+        write_footer(&opts_no_timer, &query_result(1), 1, &mut no_timer_out)?;
+        assert_eq!(no_timer_out.to_string().replace("\r\n", "\n"), "1 row\n");
+
+        // Both rows and timer disabled produces empty output (no blank or escape-only line)
+        let mut empty_out = Output::new(Box::new(ColorCapableWriter {
+            buf: Vec::new(),
+            color: true,
+        }));
+        let opts_neither = FormatterOptions {
+            color: true,
+            rows: false,
+            timer: false,
+            ..Default::default()
+        };
+        write_footer(&opts_neither, &query_result(1), 1, &mut empty_out)?;
+        assert_eq!(empty_out.to_string(), "");
         Ok(())
     }
 }

@@ -4,6 +4,7 @@ use crate::metadata;
 use crate::results::AthenaQueryResult;
 use aws_config::AppName;
 use aws_sdk_athena::Client;
+use aws_sdk_athena::config::timeout::TimeoutConfig;
 use aws_sdk_athena::types::{
     ColumnInfo as SdkColumnInfo, ColumnNullable, QueryExecutionContext, QueryExecutionState,
     ResultConfiguration, Row as AthenaSdkRow, StatementType,
@@ -11,13 +12,21 @@ use aws_sdk_athena::types::{
 use file_type::FileType;
 use rsql_driver::{
     ColumnInfo, Error, Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef,
+    redact_url,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect};
+use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const OPERATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Driver for Amazon Athena using the `aws-sdk-athena` crate.
 #[derive(Debug)]
@@ -32,16 +41,24 @@ impl TypedDriver for Driver {
 
     async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let config = Config::from_url(url)?;
-        let sdk_config = aws_config::from_env().load().await;
-        let mut builder = aws_sdk_athena::config::Builder::from(&sdk_config);
-
-        builder.set_app_name(AppName::new(PACKAGE_NAME).ok());
+        let mut config_loader = aws_config::from_env();
         if let Some(credentials) = config.credentials {
-            builder = builder.credentials_provider(credentials);
+            config_loader = config_loader.credentials_provider(credentials);
         }
         if let Some(region) = config.region {
-            builder = builder.region(region);
+            config_loader = config_loader.region(region);
         }
+        let sdk_config = config_loader.load().await;
+        let timeout_config = TimeoutConfig::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .operation_attempt_timeout(OPERATION_ATTEMPT_TIMEOUT)
+            .operation_timeout(OPERATION_TIMEOUT)
+            .build();
+        let mut builder =
+            aws_sdk_athena::config::Builder::from(&sdk_config).timeout_config(timeout_config);
+
+        builder.set_app_name(AppName::new(PACKAGE_NAME).ok());
         if let Some(endpoint_url) = config.endpoint_url {
             builder = builder.endpoint_url(endpoint_url);
         }
@@ -65,7 +82,6 @@ impl TypedDriver for Driver {
 rsql_driver::impl_dyn_driver!(Driver);
 
 /// Active Amazon Athena client connection.
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     client: Client,
@@ -73,6 +89,45 @@ pub struct Connection {
     database: Option<String>,
     workgroup: Option<String>,
     output_location: Option<String>,
+    poll_timeout: Duration,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("catalog", &self.catalog)
+            .field("database", &self.database)
+            .field("workgroup", &self.workgroup)
+            .field("output_location", &self.output_location)
+            .finish_non_exhaustive()
+    }
+}
+
+struct QueryCancelGuard {
+    client: Client,
+    execution_id: String,
+    active: bool,
+}
+
+impl Drop for QueryCancelGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let client = self.client.clone();
+            let execution_id = self.execution_id.clone();
+            handle.spawn(async move {
+                drop(
+                    client
+                        .stop_query_execution()
+                        .query_execution_id(execution_id)
+                        .send()
+                        .await,
+                );
+            });
+        }
+    }
 }
 
 impl Connection {
@@ -91,7 +146,18 @@ impl Connection {
             database,
             workgroup,
             output_location,
+            poll_timeout: DEFAULT_POLL_TIMEOUT,
         }
+    }
+
+    async fn stop_execution_best_effort(&self, execution_id: &str) {
+        drop(
+            self.client
+                .stop_query_execution()
+                .query_execution_id(execution_id)
+                .send()
+                .await,
+        );
     }
 
     async fn start_and_wait(
@@ -121,7 +187,7 @@ impl Connection {
             );
         }
         if !params.is_empty() {
-            request = request.set_execution_parameters(Some(to_execution_parameters(params)));
+            request = request.set_execution_parameters(Some(to_execution_parameters(params)?));
         }
 
         let start_out = request
@@ -134,6 +200,21 @@ impl Connection {
                 Error::io("Athena StartQueryExecution returned no QueryExecutionId".to_string())
             })?
             .to_string();
+
+        self.wait_for_execution(execution_id).await
+    }
+
+    async fn wait_for_execution(
+        &self,
+        execution_id: String,
+    ) -> Result<(String, Option<StatementType>)> {
+        let mut cancel_guard = QueryCancelGuard {
+            client: self.client.clone(),
+            execution_id: execution_id.clone(),
+            active: true,
+        };
+        let started = Instant::now();
+        let mut poll_interval = INITIAL_POLL_INTERVAL;
 
         loop {
             let status_out = self
@@ -151,17 +232,41 @@ impl Connection {
             let state = execution.status().and_then(|s| s.state());
             match state {
                 Some(QueryExecutionState::Succeeded) => {
+                    cancel_guard.active = false;
                     return Ok((execution_id, execution.statement_type().cloned()));
                 }
                 Some(QueryExecutionState::Failed | QueryExecutionState::Cancelled) => {
+                    cancel_guard.active = false;
                     let reason = execution
                         .status()
                         .and_then(|s| s.state_change_reason())
                         .unwrap_or("Athena query failed");
                     return Err(Error::io(reason.to_string()));
                 }
-                _ => {
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                Some(QueryExecutionState::Queued | QueryExecutionState::Running) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= self.poll_timeout {
+                        cancel_guard.active = false;
+                        self.stop_execution_best_effort(&execution_id).await;
+                        return Err(Error::cancelled("Athena query polling timed out"));
+                    }
+                    let remaining = self.poll_timeout.saturating_sub(elapsed);
+                    tokio::time::sleep(poll_interval.min(remaining)).await;
+                    poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
+                }
+                None => {
+                    cancel_guard.active = false;
+                    self.stop_execution_best_effort(&execution_id).await;
+                    return Err(Error::io(
+                        "Athena GetQueryExecution returned no execution state".to_string(),
+                    ));
+                }
+                Some(other) => {
+                    cancel_guard.active = false;
+                    self.stop_execution_best_effort(&execution_id).await;
+                    return Err(Error::io(format!(
+                        "Athena query entered unexpected state: {other:?}"
+                    )));
                 }
             }
         }
@@ -184,18 +289,20 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let (execution_id, statement_type) = self.start_and_wait(sql, params).await?;
-        if statement_type == Some(StatementType::Dml)
-            && let Ok(results) = self
+        if statement_type == Some(StatementType::Dml) {
+            let results = self
                 .client
                 .get_query_results()
                 .query_execution_id(&execution_id)
                 .max_results(1)
                 .send()
                 .await
-            && let Some(update_count) = results.update_count()
-            && let Ok(count) = u64::try_from(update_count)
-        {
-            return Ok(count);
+                .map_err(|error| Error::io(format!("{error:?}")))?;
+            if let Some(update_count) = results.update_count()
+                && let Ok(count) = u64::try_from(update_count)
+            {
+                return Ok(count);
+            }
         }
         Ok(0)
     }
@@ -337,6 +444,32 @@ mod tests {
 
         assert!(TypedDriver::connect(&driver, "invalid").await.is_err());
         assert!(DynDriver::connect(&driver, "invalid").await.is_err());
+        assert!(
+            TypedDriver::connect(
+                &driver,
+                "athena:///default?region=us-east-1&use_ambient_credentials=false"
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            TypedDriver::connect(
+                &driver,
+                "athena://127.0.0.1:5000/default?region=us-east-1&scheme=http&use_ambient_credentials=false"
+            )
+            .await
+            .is_err()
+        );
+        let explicit_no_ambient = TypedDriver::connect(
+            &driver,
+            "athena://ak:sk@127.0.0.1:5000/default?region=us-east-1&scheme=http&use_ambient_credentials=false",
+        )
+        .await?;
+        assert!(
+            explicit_no_ambient
+                .url()
+                .contains("use_ambient_credentials=false")
+        );
         Ok(())
     }
 
@@ -922,6 +1055,119 @@ mod tests {
         );
         let mut db_err_conn = TypedDriver::connect(&Driver, &db_err_url).await?;
         assert!(db_err_conn.metadata().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_athena_missing_state_timeout_and_debug_redaction() -> Result<()> {
+        let mock = MockServer::start().await;
+        let addr = mock.address();
+
+        // Missing state returns Err instead of looping forever
+        Mock::given(method("POST"))
+            .and(path("/query-executions"))
+            .and(body_string_contains("MISSING_STATE"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"QueryExecutionId": "exec_none"})),
+            )
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/query-executions/exec_none"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "QueryExecution": {
+                    "QueryExecutionId": "exec_none",
+                    "Status": {}
+                }
+            })))
+            .mount(&mock)
+            .await;
+
+        // Permanently RUNNING query times out and issues StopQueryExecution
+        Mock::given(method("POST"))
+            .and(path("/query-executions"))
+            .and(body_string_contains("HANG_FOREVER"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"QueryExecutionId": "exec_hang"})),
+            )
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/query-executions/exec_hang"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "QueryExecution": {
+                    "QueryExecutionId": "exec_hang",
+                    "Status": {"State": "RUNNING"}
+                }
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/query-executions/exec_hang/stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&mock)
+            .await;
+
+        // Empty NextToken terminates pagination cleanly
+        Mock::given(method("POST"))
+            .and(path("/query-executions"))
+            .and(body_string_contains("EMPTY_TOKEN"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"QueryExecutionId": "exec_empty_tok"})),
+            )
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/query-executions/exec_empty_tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "QueryExecution": {
+                    "QueryExecutionId": "exec_empty_tok",
+                    "StatementType": "DML",
+                    "Status": {"State": "SUCCEEDED"}
+                }
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/query-executions/exec_empty_tok/results"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "NextToken": "",
+                "ResultSet": {
+                    "ResultSetMetadata": {"ColumnInfo": [{"Name": "x", "Type": "integer"}]},
+                    "Rows": [
+                        {"Data": [{"VarCharValue": "x"}]},
+                        {"Data": [{"VarCharValue": "42"}]}
+                    ]
+                }
+            })))
+            .mount(&mock)
+            .await;
+
+        let url = format!(
+            "athena://my_ak:super_secret_key@{}:{}/analytics?region=us-east-1&scheme=http&session_token=secret_sess",
+            addr.ip(),
+            addr.port()
+        );
+        let mut conn = TypedDriver::connect(&Driver, &url).await?;
+        let debug_str = format!("{conn:?}");
+        assert!(!debug_str.contains("super_secret_key"));
+        assert!(!debug_str.contains("secret_sess"));
+
+        assert!(conn.execute("MISSING_STATE", ()).await.is_err());
+
+        conn.poll_timeout = Duration::from_millis(60);
+        let err = conn
+            .execute("HANG_FOREVER", ())
+            .await
+            .expect_err("expected polling timeout");
+        assert!(err.to_string().contains("timed out"));
+
+        conn.poll_timeout = DEFAULT_POLL_TIMEOUT;
+        let mut qr = conn.query("EMPTY_TOKEN", ()).await?;
+        let row = qr.next().await?.expect("expected 1 row");
+        assert_eq!(row.get::<i32>(0)?, 42);
+        assert!(qr.next().await?.is_none());
         Ok(())
     }
 }

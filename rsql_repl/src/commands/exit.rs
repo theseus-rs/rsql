@@ -28,7 +28,6 @@ impl ShellCommand for Command {
             options.input.get(1).map_or("", String::as_str).parse()?
         };
 
-        options.connection.close().await?;
         info!("Exiting with code {exit_code}");
         Ok(LoopCondition::Exit(exit_code))
     }
@@ -66,7 +65,6 @@ mod tests {
     #[tokio::test]
     async fn test_execute_no_argument() -> Result<()> {
         let mock_connection = &mut MockConnection::new();
-        mock_connection.expect_close().returning(|| Ok(()));
 
         let options = CommandOptions {
             configuration: &mut Configuration::default(),
@@ -87,7 +85,6 @@ mod tests {
     #[tokio::test]
     async fn test_execute_argument() -> Result<()> {
         let mock_connection = &mut MockConnection::new();
-        mock_connection.expect_close().returning(|| Ok(()));
 
         let options = CommandOptions {
             configuration: &mut Configuration::default(),

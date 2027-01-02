@@ -22,7 +22,10 @@ impl ShellCommand for Command {
     }
 
     async fn execute<'a>(&self, options: CommandOptions<'a>) -> Result<LoopCondition> {
-        if options.configuration.sql_only || options.configuration.agent_mode {
+        if options.configuration.sql_only
+            || options.configuration.agent_mode
+            || options.configuration.read_only
+        {
             return Err(CommandDisabled {
                 command_name: self.name(options.configuration.locale.as_str()),
             });
@@ -99,19 +102,29 @@ mod tests {
     #[tokio::test]
     async fn test_command_no_args() -> Result<()> {
         let mut output = Output::default();
+        #[cfg(windows)]
+        let input = vec![
+            ".system".to_string(),
+            "cmd".to_string(),
+            "/C".to_string(),
+            "echo.".to_string(),
+        ];
+        #[cfg(not(windows))]
+        let input = vec![".system".to_string(), "echo".to_string()];
+
         let options = CommandOptions {
             configuration: &mut Configuration::default(),
             command_manager: &CommandManager::default(),
             formatter_manager: &FormatterManager::default(),
             connection: &mut MockConnection::new(),
             history: &DefaultHistory::new(),
-            input: vec![".system".to_string(), "echo".to_string()],
+            input,
             output: &mut output,
         };
 
         let result = Command.execute(options).await?;
         assert_eq!(result, LoopCondition::Continue);
-        let command_output = output.to_string();
+        let command_output = output.to_string().replace("\r\n", "\n");
         assert_eq!(command_output, "\n");
         Ok(())
     }
@@ -119,19 +132,30 @@ mod tests {
     #[tokio::test]
     async fn test_command_with_args() -> Result<()> {
         let mut output = Output::default();
+        #[cfg(windows)]
+        let input = vec![
+            ".system".to_string(),
+            "cmd".to_string(),
+            "/C".to_string(),
+            "echo".to_string(),
+            "foo".to_string(),
+        ];
+        #[cfg(not(windows))]
+        let input = vec![".system".to_string(), "echo".to_string(), "foo".to_string()];
+
         let options = CommandOptions {
             configuration: &mut Configuration::default(),
             command_manager: &CommandManager::default(),
             formatter_manager: &FormatterManager::default(),
             connection: &mut MockConnection::new(),
             history: &DefaultHistory::new(),
-            input: vec![".system".to_string(), "echo".to_string(), "foo".to_string()],
+            input,
             output: &mut output,
         };
 
         let result = Command.execute(options).await?;
         assert_eq!(result, LoopCondition::Continue);
-        let command_output = output.to_string();
+        let command_output = output.to_string().replace("\r\n", "\n");
         assert_eq!(command_output, "foo\n");
         Ok(())
     }
@@ -162,6 +186,23 @@ mod tests {
         let result = Command
             .execute(CommandOptions {
                 configuration: &mut sql_only_config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut MockConnection::new(),
+                history: &DefaultHistory::new(),
+                input: vec![".system".to_string(), "echo".to_string(), "hi".to_string()],
+                output: &mut Output::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(CommandDisabled { .. })));
+
+        let mut read_only_config = Configuration {
+            read_only: true,
+            ..Default::default()
+        };
+        let result = Command
+            .execute(CommandOptions {
+                configuration: &mut read_only_config,
                 command_manager: &CommandManager::default(),
                 formatter_manager: &FormatterManager::default(),
                 connection: &mut MockConnection::new(),

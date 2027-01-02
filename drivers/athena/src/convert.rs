@@ -198,34 +198,50 @@ fn parse_f64(text: &str) -> Result<f64> {
 }
 
 /// Converts [`ValueRef`] parameters to Athena `ExecutionParameters` literal strings.
-pub(crate) fn to_execution_parameters(params: &[ValueRef<'_>]) -> Vec<String> {
+///
+/// # Errors
+/// Returns [`rsql_driver::ErrorKind::ConversionError`] if a parameter (such as non-finite `NaN` or
+/// `Infinity`) cannot be represented as a constant SQL literal in Athena `ExecutionParameters`.
+pub(crate) fn to_execution_parameters(params: &[ValueRef<'_>]) -> Result<Vec<String>> {
     params.iter().map(format_execution_parameter).collect()
 }
 
-fn format_execution_parameter(value: &ValueRef<'_>) -> String {
+fn format_execution_parameter(value: &ValueRef<'_>) -> Result<String> {
     match value {
-        ValueRef::Null => "NULL".to_string(),
-        ValueRef::Bool(b) => {
-            if *b {
-                "TRUE".to_string()
-            } else {
-                "FALSE".to_string()
+        ValueRef::Null => Ok("NULL".to_string()),
+        ValueRef::Bool(b) => Ok(if *b {
+            "TRUE".to_string()
+        } else {
+            "FALSE".to_string()
+        }),
+        ValueRef::I8(v) => Ok(v.to_string()),
+        ValueRef::I16(v) => Ok(v.to_string()),
+        ValueRef::I32(v) => Ok(v.to_string()),
+        ValueRef::I64(v) => Ok(v.to_string()),
+        ValueRef::I128(v) => Ok(v.to_string()),
+        ValueRef::U8(v) => Ok(v.to_string()),
+        ValueRef::U16(v) => Ok(v.to_string()),
+        ValueRef::U32(v) => Ok(v.to_string()),
+        ValueRef::U64(v) => Ok(v.to_string()),
+        ValueRef::U128(v) => Ok(v.to_string()),
+        ValueRef::F32(v) => {
+            if !v.is_finite() {
+                return Err(Error::conversion(format!(
+                    "Athena ExecutionParameters cannot bind non-finite float value: {v}"
+                )));
             }
+            Ok(v.to_string())
         }
-        ValueRef::I8(v) => v.to_string(),
-        ValueRef::I16(v) => v.to_string(),
-        ValueRef::I32(v) => v.to_string(),
-        ValueRef::I64(v) => v.to_string(),
-        ValueRef::I128(v) => v.to_string(),
-        ValueRef::U8(v) => v.to_string(),
-        ValueRef::U16(v) => v.to_string(),
-        ValueRef::U32(v) => v.to_string(),
-        ValueRef::U64(v) => v.to_string(),
-        ValueRef::U128(v) => v.to_string(),
-        ValueRef::F32(v) => v.to_string(),
-        ValueRef::F64(v) => v.to_string(),
-        ValueRef::Decimal(v) => v.to_string(),
-        ValueRef::Str(v) | ValueRef::Json(v) => format!("'{}'", v.replace('\'', "''")),
+        ValueRef::F64(v) => {
+            if !v.is_finite() {
+                return Err(Error::conversion(format!(
+                    "Athena ExecutionParameters cannot bind non-finite double value: {v}"
+                )));
+            }
+            Ok(v.to_string())
+        }
+        ValueRef::Decimal(v) => Ok(v.to_string()),
+        ValueRef::Str(v) | ValueRef::Json(v) => Ok(format!("'{}'", v.replace('\'', "''"))),
         ValueRef::Bytes(bytes) => {
             let mut hex = String::with_capacity(bytes.len() * 2 + 3);
             hex.push_str("X'");
@@ -234,18 +250,22 @@ fn format_execution_parameter(value: &ValueRef<'_>) -> String {
                 hex.push(hex_nibble(byte & 0x0f));
             }
             hex.push('\'');
-            hex
+            Ok(hex)
         }
-        ValueRef::Date(d) => format!("DATE '{d}'"),
-        ValueRef::Time(t) => format!("TIME '{t}'"),
+        ValueRef::Date(d) => Ok(format!("DATE '{d}'")),
+        ValueRef::Time(t) => Ok(format!("TIME '{t}'")),
         ValueRef::DateTime(dt) => {
             let formatted = dt.to_string().replacen('T', " ", 1);
-            format!("TIMESTAMP '{formatted}'")
+            Ok(format!("TIMESTAMP '{formatted}'"))
         }
-        ValueRef::Timestamp(ts) => format!("from_iso8601_timestamp('{ts}')"),
-        ValueRef::Uuid(u) => format!("'{u}'"),
+        ValueRef::Timestamp(ts) => {
+            let utc = jiff::tz::Offset::UTC.to_datetime(*ts);
+            let formatted = utc.to_string().replacen('T', " ", 1);
+            Ok(format!("TIMESTAMP '{formatted} UTC'"))
+        }
+        ValueRef::Uuid(u) => Ok(format!("'{u}'")),
         ValueRef::Array(_) | ValueRef::Map(_) => {
-            format!("'{}'", value.to_string().replace('\'', "''"))
+            Ok(format!("'{}'", value.to_string().replace('\'', "''")))
         }
     }
 }
@@ -437,7 +457,7 @@ mod tests {
             ValueRef::Timestamp(Timestamp::UNIX_EPOCH),
             ValueRef::Uuid(Uuid::nil()),
             ValueRef::Array(&arr),
-        ]);
+        ])?;
         assert_eq!(params.first().map(String::as_str), Some("NULL"));
         assert_eq!(params.get(16).map(String::as_str), Some("'a''b'"));
         assert_eq!(params.get(17).map(String::as_str), Some("X'dead09'"));
@@ -445,6 +465,13 @@ mod tests {
             params.get(18).map(String::as_str),
             Some("DATE '2026-01-02'")
         );
+        assert_eq!(
+            params.get(21).map(String::as_str),
+            Some("TIMESTAMP '1970-01-01 00:00:00 UTC'")
+        );
+        assert!(to_execution_parameters(&[ValueRef::F32(f32::NAN)]).is_err());
+        assert!(to_execution_parameters(&[ValueRef::F64(f64::INFINITY)]).is_err());
+        assert!(to_execution_parameters(&[ValueRef::F64(f64::NEG_INFINITY)]).is_err());
         Ok(())
     }
 }

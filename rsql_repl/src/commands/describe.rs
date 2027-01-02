@@ -1,9 +1,146 @@
 use crate::commands::Error::{InvalidOption, MissingArguments};
+use crate::commands::schema::is_json_format;
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
 use rsql_drivers::{MemoryQueryResult, Table, Value, View};
-use rsql_formatters::Results;
+use rsql_formatters::{Highlighter, Results};
 use rust_i18n::t;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct DescribeColumn<'a> {
+    name: &'a str,
+    data_type: &'a str,
+    not_null: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct DescribeIndex<'a> {
+    name: &'a str,
+    columns: &'a [String],
+    unique: bool,
+}
+
+#[derive(Serialize)]
+struct DescribePrimaryKey<'a> {
+    name: &'a str,
+    columns: &'a [String],
+    inferred: bool,
+}
+
+#[derive(Serialize)]
+struct DescribeForeignKey<'a> {
+    name: &'a str,
+    columns: &'a [String],
+    referenced_table: &'a str,
+    referenced_columns: &'a [String],
+    inferred: bool,
+}
+
+#[derive(Serialize)]
+struct DescribeExport<'a> {
+    name: &'a str,
+    kind: &'static str,
+    columns: Vec<DescribeColumn<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    indexes: Vec<DescribeIndex<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_key: Option<DescribePrimaryKey<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    foreign_keys: Vec<DescribeForeignKey<'a>>,
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}' => {
+                out.push(ch);
+            }
+            _ => out.push('\u{FFFD}'),
+        }
+    }
+    out
+}
+
+fn write_describe_xml(xml: &mut String, export: &DescribeExport<'_>) -> std::fmt::Result {
+    use std::fmt::Write;
+    writeln!(
+        xml,
+        "<describe name=\"{}\" kind=\"{}\">",
+        escape_xml(export.name),
+        export.kind
+    )?;
+    xml.push_str("  <columns>\n");
+    for col in &export.columns {
+        let default_attr = col
+            .default
+            .map_or_else(String::new, |d| format!(" default=\"{}\"", escape_xml(d)));
+        writeln!(
+            xml,
+            "    <column name=\"{}\" type=\"{}\" not_null=\"{}\"{default_attr}/>",
+            escape_xml(col.name),
+            escape_xml(col.data_type),
+            col.not_null,
+        )?;
+    }
+    xml.push_str("  </columns>\n");
+    if !export.indexes.is_empty() {
+        xml.push_str("  <indexes>\n");
+        for idx in &export.indexes {
+            writeln!(
+                xml,
+                "    <index name=\"{}\" columns=\"{}\" unique=\"{}\"/>",
+                escape_xml(idx.name),
+                escape_xml(&idx.columns.join(", ")),
+                idx.unique
+            )?;
+        }
+        xml.push_str("  </indexes>\n");
+    }
+    if let Some(pk) = &export.primary_key {
+        writeln!(
+            xml,
+            "  <primary_key name=\"{}\" columns=\"{}\" inferred=\"{}\"/>",
+            escape_xml(pk.name),
+            escape_xml(&pk.columns.join(", ")),
+            pk.inferred
+        )?;
+    }
+    if !export.foreign_keys.is_empty() {
+        xml.push_str("  <foreign_keys>\n");
+        for fk in &export.foreign_keys {
+            writeln!(
+                xml,
+                "    <foreign_key name=\"{}\" columns=\"{}\" referenced_table=\"{}\" referenced_columns=\"{}\" inferred=\"{}\"/>",
+                escape_xml(fk.name),
+                escape_xml(&fk.columns.join(", ")),
+                escape_xml(fk.referenced_table),
+                escape_xml(&fk.referenced_columns.join(", ")),
+                fk.inferred
+            )?;
+        }
+        xml.push_str("  </foreign_keys>\n");
+    }
+    xml.push_str("</describe>");
+    Ok(())
+}
+
+fn render_describe_xml(export: &DescribeExport<'_>) -> String {
+    let mut xml = String::new();
+    let _write_result = write_describe_xml(&mut xml, export);
+    xml
+}
 
 /// Describe the specified database object.
 #[derive(Debug, Default)]
@@ -164,11 +301,82 @@ impl ShellCommand for Command {
             }
         }
 
-        let query_result = MemoryQueryResult::new(table_column_labels, table_column_rows);
-        let mut table_results = Results::Query(Box::pin(query_result));
-
         let formatter_options = &mut configuration.get_formatter_options();
         let result_format = &configuration.results_format;
+
+        if is_json_format(result_format.as_str()) || result_format == "xml" {
+            let export = DescribeExport {
+                name: object_name,
+                kind: if is_view { "view" } else { "table" },
+                columns: if let Some(table) = table {
+                    table
+                        .columns()
+                        .map(|c| DescribeColumn {
+                            name: c.name(),
+                            data_type: c.data_type(),
+                            not_null: c.not_null(),
+                            default: c.default(),
+                        })
+                        .collect()
+                } else if let Some(view) = view {
+                    view.columns()
+                        .map(|c| DescribeColumn {
+                            name: c.name(),
+                            data_type: c.data_type(),
+                            not_null: c.not_null(),
+                            default: c.default(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                indexes: table.map_or_else(Vec::new, |t| {
+                    t.indexes()
+                        .map(|i| DescribeIndex {
+                            name: i.name(),
+                            columns: i.columns(),
+                            unique: i.unique(),
+                        })
+                        .collect()
+                }),
+                primary_key: table
+                    .and_then(Table::primary_key)
+                    .map(|pk| DescribePrimaryKey {
+                        name: pk.name(),
+                        columns: pk.columns(),
+                        inferred: pk.inferred(),
+                    }),
+                foreign_keys: table.map_or_else(Vec::new, |t| {
+                    t.foreign_keys()
+                        .map(|fk| DescribeForeignKey {
+                            name: fk.name(),
+                            columns: fk.columns(),
+                            referenced_table: fk.referenced_table(),
+                            referenced_columns: fk.referenced_columns(),
+                            inferred: fk.inferred(),
+                        })
+                        .collect()
+                }),
+            };
+
+            if is_json_format(result_format.as_str()) {
+                let json = if matches!(result_format.as_str(), "columnar" | "jsonl") {
+                    serde_json::to_string(&export)?
+                } else {
+                    serde_json::to_string_pretty(&export)?
+                };
+                let highlighter = Highlighter::for_output(formatter_options, "json", output);
+                writeln!(output, "{}", highlighter.highlight(&json)?)?;
+            } else {
+                let xml = render_describe_xml(&export);
+                let highlighter = Highlighter::for_output(formatter_options, "xml", output);
+                writeln!(output, "{}", highlighter.highlight(&xml)?)?;
+            }
+            return Ok(LoopCondition::Continue);
+        }
+
+        let query_result = MemoryQueryResult::new(table_column_labels, table_column_rows);
+        let mut table_results = Results::Query(Box::pin(query_result));
         let formatter =
             crate::commands::command::get_formatter(options.formatter_manager, result_format)?;
 
@@ -222,15 +430,15 @@ impl ShellCommand for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::LoopCondition;
     use crate::commands::{CommandManager, CommandOptions};
     use crate::writers::Output;
+    #[cfg(feature = "format-psql")]
     use indoc::indoc;
     use rsql_core::Configuration;
     use rsql_driver::Catalog;
-    use rsql_drivers::{
-        Column, ForeignKey, Index, Metadata, MockConnection, PrimaryKey, Schema, Table, View,
-    };
+    #[cfg(feature = "format-psql")]
+    use rsql_drivers::{Column, ForeignKey, Index, PrimaryKey};
+    use rsql_drivers::{Metadata, MockConnection, Schema};
     use rsql_formatters::FormatterManager;
     use rustyline::history::DefaultHistory;
 
@@ -298,6 +506,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "format-psql")]
     #[tokio::test]
     async fn test_execute() -> Result<()> {
         let configuration = &mut Configuration {

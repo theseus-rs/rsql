@@ -20,6 +20,7 @@ dark-light = { workspace = true }
 dirs = { workspace = true }
 indicatif = { workspace = true }
 percent-encoding = { workspace = true }
+rsql_driver = { path = "../rsql_driver", version = "0.21.0" }
 rsql_formatters = { path = "../rsql_formatters", version = "0.21.0" }
 serde = { workspace = true, features = ["derive"] }
 sys-locale = { workspace = true }

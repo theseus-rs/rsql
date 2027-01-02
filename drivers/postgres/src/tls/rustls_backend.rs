@@ -183,23 +183,27 @@ pub(crate) fn build_rustls_config(tls_config: &TlsConfig) -> Result<ClientConfig
         .with_safe_default_protocol_versions()
         .map_err(|error| Error::connection(error.to_string()))?;
 
-    let wants_client_auth = match tls_config.sslmode {
-        SslMode::Disable | SslMode::Allow | SslMode::Prefer | SslMode::Require => builder
+    let verify_ca = matches!(tls_config.sslmode, SslMode::VerifyCa)
+        || (matches!(
+            tls_config.sslmode,
+            SslMode::Allow | SslMode::Prefer | SslMode::Require
+        ) && tls_config.root_cert.is_some());
+
+    let wants_client_auth = if tls_config.sslmode == SslMode::VerifyFull {
+        let roots = load_root_store(tls_config.root_cert.as_deref())?;
+        builder.with_root_certificates(roots)
+    } else if verify_ca {
+        let roots = Arc::new(load_root_store(tls_config.root_cert.as_deref())?);
+        let inner = WebPkiServerVerifier::builder_with_provider(roots, provider)
+            .build()
+            .map_err(|error| Error::connection(error.to_string()))?;
+        builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification { provider })),
-        SslMode::VerifyCa => {
-            let roots = Arc::new(load_root_store(tls_config.root_cert.as_deref())?);
-            let inner = WebPkiServerVerifier::builder_with_provider(roots, provider)
-                .build()
-                .map_err(|error| Error::connection(error.to_string()))?;
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(VerifyCaWithoutHostname { inner }))
-        }
-        SslMode::VerifyFull => {
-            let roots = load_root_store(tls_config.root_cert.as_deref())?;
-            builder.with_root_certificates(roots)
-        }
+            .with_custom_certificate_verifier(Arc::new(VerifyCaWithoutHostname { inner }))
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification { provider }))
     };
 
     let client_config = if let (Some(cert_path), Some(key_path)) =
@@ -223,7 +227,10 @@ pub(crate) fn build_rustls_config(tls_config: &TlsConfig) -> Result<ClientConfig
 }
 
 pub(crate) async fn connect_rustls(conn_url: &str, tls_config: &TlsConfig) -> Result<Client> {
-    let config = build_rustls_config(tls_config)?;
+    let tls_cfg = tls_config.clone();
+    let config = tokio::task::spawn_blocking(move || build_rustls_config(&tls_cfg))
+        .await
+        .map_err(|error| Error::connection(format!("TLS configuration task failed: {error}")))??;
     let connector = MakeRustlsConnect::new(config);
     let (client, connection) = tokio_postgres::connect(conn_url, connector)
         .await

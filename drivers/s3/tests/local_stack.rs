@@ -149,7 +149,7 @@ async fn upload_test_file(container: &ContainerAsync<LocalStackPro>) -> Result<S
         .map_err(|error| Error::io(format!("{error:?}")))?;
 
     let database_url = format!(
-        "s3://{ACCESS_KEY_ID}:{SECRET_ACCESS_KEY}@{HOST}:{port}/{BUCKET}/{file_name}?region={REGION}&scheme=http",
+        "s3://{ACCESS_KEY_ID}:{SECRET_ACCESS_KEY}@{HOST}:{port}/{BUCKET}/{file_name}?region={REGION}&scheme=http&allow_private_ips=true",
     );
     Ok(database_url)
 }

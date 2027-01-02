@@ -1,6 +1,8 @@
 //! High-throughput buffered JSON serialization helpers shared by `json`, `jsonl`, and `columnar`.
 
 use crate::error::Result;
+#[cfg(any(feature = "json", feature = "jsonl"))]
+use crate::truncate::deduplicate_column_names;
 use crate::truncate::{TruncatedValueRef, truncate_str};
 use rsql_drivers::{
     BoolColumn, BytesColumn, ColumnData, Error as DriverError, StrColumn, ValueRef, format_date,
@@ -59,13 +61,14 @@ pub(crate) fn push_json_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 /// Pre-escapes object key prefixes (`"col":` or `,"col":` for compact, `    "col": ` or
-/// `,\n    "col": ` for pretty array elements) once per query.
+/// `,\n    "col": ` for pretty array elements) once per query, deterministically deduplicating
+/// duplicate column names.
 #[cfg(any(feature = "json", feature = "jsonl"))]
 pub(crate) fn precompute_key_prefixes<'a>(
     column_names: impl IntoIterator<Item = &'a str>,
     pretty: bool,
 ) -> Vec<Vec<u8>> {
-    column_names
+    deduplicate_column_names(column_names)
         .into_iter()
         .enumerate()
         .map(|(idx, name)| {
@@ -75,13 +78,13 @@ pub(crate) fn precompute_key_prefixes<'a>(
                     prefix.extend_from_slice(b",\n");
                 }
                 prefix.extend_from_slice(b"    ");
-                push_json_str(&mut prefix, name);
+                push_json_str(&mut prefix, &name);
                 prefix.extend_from_slice(b": ");
             } else {
                 if idx > 0 {
                     prefix.push(b',');
                 }
-                push_json_str(&mut prefix, name);
+                push_json_str(&mut prefix, &name);
                 prefix.push(b':');
             }
             prefix
@@ -147,6 +150,249 @@ fn push_base64_json(buf: &mut Vec<u8>, bytes: &[u8], max_cell_bytes: usize) {
     }
 }
 
+const MAX_RAW_JSON_DEPTH: usize = 128;
+
+struct RawJsonFormatter<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    out: Vec<u8>,
+    pretty_indent: Option<&'a [u8]>,
+}
+
+impl<'a> RawJsonFormatter<'a> {
+    fn new(raw: &'a str, pretty_indent: Option<&'a [u8]>) -> Self {
+        Self {
+            bytes: raw.as_bytes(),
+            pos: 0,
+            out: Vec::with_capacity(raw.len()),
+            pretty_indent,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn push_newline_indent(&mut self, level: usize) {
+        if let Some(base) = self.pretty_indent {
+            self.out.push(b'\n');
+            self.out.extend_from_slice(base);
+            for _ in 0..level {
+                self.out.extend_from_slice(b"  ");
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> bool {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return false;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    if let Some(slice) = self.bytes.get(start..self.pos) {
+                        self.out.extend_from_slice(slice);
+                        return true;
+                    }
+                    return false;
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    match self.bytes.get(self.pos) {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                            self.pos += 1;
+                        }
+                        Some(&b'u') => {
+                            self.pos += 1;
+                            let hex = self.bytes.get(self.pos..self.pos + 4);
+                            if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
+                                return false;
+                            }
+                            self.pos += 4;
+                        }
+                        _ => return false,
+                    }
+                }
+                0x00..=0x1F => return false,
+                _ => self.pos += 1,
+            }
+        }
+        false
+    }
+
+    fn parse_number(&mut self) -> bool {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(&b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return false,
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+        }
+        if let Some(slice) = self.bytes.get(start..self.pos) {
+            self.out.extend_from_slice(slice);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> bool {
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.out.extend_from_slice(b"[]");
+            return true;
+        }
+        self.out.push(b'[');
+        self.push_newline_indent(depth + 1);
+        loop {
+            if !self.parse_value(depth + 1) {
+                return false;
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => {
+                    self.pos += 1;
+                    self.out.push(b',');
+                    self.push_newline_indent(depth + 1);
+                    self.skip_ws();
+                }
+                Some(&b']') => {
+                    self.pos += 1;
+                    self.push_newline_indent(depth);
+                    self.out.push(b']');
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> bool {
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.out.extend_from_slice(b"{}");
+            return true;
+        }
+        self.out.push(b'{');
+        self.push_newline_indent(depth + 1);
+        loop {
+            if !self.parse_string() {
+                return false;
+            }
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return false;
+            }
+            self.pos += 1;
+            self.out.push(b':');
+            if self.pretty_indent.is_some() {
+                self.out.push(b' ');
+            }
+            self.skip_ws();
+            if !self.parse_value(depth + 1) {
+                return false;
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => {
+                    self.pos += 1;
+                    self.out.push(b',');
+                    self.push_newline_indent(depth + 1);
+                    self.skip_ws();
+                }
+                Some(&b'}') => {
+                    self.pos += 1;
+                    self.push_newline_indent(depth);
+                    self.out.push(b'}');
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> bool {
+        if depth > MAX_RAW_JSON_DEPTH {
+            return false;
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos) {
+            Some(&b'"') => self.parse_string(),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(&b'[') => self.parse_array(depth),
+            Some(&b'{') => self.parse_object(depth),
+            Some(&b't') if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") => {
+                self.pos += 4;
+                self.out.extend_from_slice(b"true");
+                true
+            }
+            Some(&b'f') if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") => {
+                self.pos += 5;
+                self.out.extend_from_slice(b"false");
+                true
+            }
+            Some(&b'n') if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") => {
+                self.pos += 4;
+                self.out.extend_from_slice(b"null");
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Validates RFC 8259 JSON and formats it compactly or pretty-printed while preserving all JSON
+/// number tokens byte-for-byte (no `f64` rounding on >64-bit integers or exponents like `1e400`).
+fn format_raw_json(raw: &str, pretty_indent: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut parser = RawJsonFormatter::new(raw, pretty_indent);
+    if !parser.parse_value(0) {
+        return None;
+    }
+    parser.skip_ws();
+    (parser.pos == parser.bytes.len()).then_some(parser.out)
+}
+
 fn push_nested_json(
     buf: &mut Vec<u8>,
     value: ValueRef<'_>,
@@ -154,6 +400,20 @@ fn push_nested_json(
     pretty_indent: Option<&[u8]>,
 ) -> Result<()> {
     let wrapped = TruncatedValueRef::new(value, max_cell_bytes);
+    if max_cell_bytes > 0 {
+        let mut compact = Vec::with_capacity(128);
+        serde_json::to_writer(&mut compact, &wrapped)?;
+        if compact.len() > max_cell_bytes {
+            let text =
+                std::str::from_utf8(&compact).map_err(|e| crate::Error::IoError(e.to_string()))?;
+            push_truncated_str(buf, text, max_cell_bytes);
+            return Ok(());
+        }
+        if pretty_indent.is_none() {
+            buf.extend_from_slice(&compact);
+            return Ok(());
+        }
+    }
     if let Some(indent) = pretty_indent {
         let mut nested = Vec::with_capacity(128);
         serde_json::to_writer_pretty(&mut nested, &wrapped)?;
@@ -170,15 +430,31 @@ fn push_nested_json(
     Ok(())
 }
 
-/// Validates with zero heap allocation that `raw` is a syntactically valid RFC 8259 JSON value
-/// containing no raw line breaks (`\n` / `\r`), so compact/JSONL output can copy it verbatim
-/// safely without breaking JSONL framing or allowing malformed JSON injection.
-#[inline]
-fn is_valid_single_line_json(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    !trimmed.is_empty()
-        && !trimmed.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
-        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+fn push_raw_json_value(
+    buf: &mut Vec<u8>,
+    raw: &str,
+    max_cell_bytes: usize,
+    pretty_indent: Option<&[u8]>,
+) {
+    let Some(compact) = format_raw_json(raw, None) else {
+        push_truncated_str(buf, raw, max_cell_bytes);
+        return;
+    };
+    if max_cell_bytes > 0 && compact.len() > max_cell_bytes {
+        if let Ok(text) = std::str::from_utf8(&compact) {
+            push_truncated_str(buf, text, max_cell_bytes);
+        } else {
+            push_truncated_str(buf, raw, max_cell_bytes);
+        }
+        return;
+    }
+    if let Some(indent) = pretty_indent
+        && let Some(pretty) = format_raw_json(raw, Some(indent))
+    {
+        buf.extend_from_slice(&pretty);
+    } else {
+        buf.extend_from_slice(&compact);
+    }
 }
 
 /// Writes a [`ValueRef`] as compact or pretty JSON directly into `buf`.
@@ -205,13 +481,7 @@ pub(crate) fn write_json_value_ref(
         ValueRef::F32(v) => push_f32(buf, v),
         ValueRef::F64(v) => push_f64(buf, v),
         ValueRef::Str(text) => push_truncated_str(buf, text, max_cell_bytes),
-        ValueRef::Json(raw) => {
-            if max_cell_bytes == 0 && pretty_indent.is_none() && is_valid_single_line_json(raw) {
-                buf.extend_from_slice(raw.trim().as_bytes());
-            } else {
-                push_nested_json(buf, ValueRef::Json(raw), max_cell_bytes, pretty_indent)?;
-            }
-        }
+        ValueRef::Json(raw) => push_raw_json_value(buf, raw, max_cell_bytes, pretty_indent),
         ValueRef::Decimal(v) => {
             let mut dbuf = [0u8; 40];
             buf.push(b'"');
@@ -624,6 +894,55 @@ mod test {
             nulls: None,
         };
         assert_eq!(render_json_cell(&fallback, 0)?, "7");
+        Ok(())
+    }
+
+    #[test]
+    fn test_raw_json_precision_truncation_and_non_string_map_keys()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // >64-bit integer and 1e400 preserved verbatim with max_cell_bytes > 0 & pretty indent
+        let raw = r#"{"big": 123456789012345678901234567890, "huge": 1e400}"#;
+        let mut buf = Vec::new();
+        write_json_value_ref(&mut buf, ValueRef::Json(raw), 4096, None)?;
+        assert_eq!(
+            String::from_utf8(buf)?,
+            r#"{"big":123456789012345678901234567890,"huge":1e400}"#
+        );
+
+        let mut pretty_buf = Vec::new();
+        write_json_value_ref(&mut pretty_buf, ValueRef::Json(raw), 4096, Some(b"  "))?;
+        let pretty = String::from_utf8(pretty_buf)?;
+        assert!(
+            pretty.contains("123456789012345678901234567890"),
+            "{pretty}"
+        );
+        assert!(pretty.contains("1e400"), "{pretty}");
+
+        // Huge numeric JSON array is capped by max_cell_bytes
+        let huge_arr = format!("[{}]", vec!["12345"; 200].join(","));
+        let mut trunc_buf = Vec::new();
+        write_json_value_ref(&mut trunc_buf, ValueRef::Json(&huge_arr), 32, None)?;
+        let trunc_str = String::from_utf8(trunc_buf)?;
+        let parsed: serde_json::Value = serde_json::from_str(&trunc_str)?;
+        assert!(parsed.as_str().is_some_and(|s| s.contains("truncated")));
+
+        // Map with Null, NaN, float, and Array keys serializes cleanly to valid JSON
+        let exotic_map = Value::map(
+            [
+                (Value::Null, Value::I64(1)),
+                (Value::F64(f64::NAN), Value::I64(2)),
+                (Value::F64(1.5), Value::I64(3)),
+                (Value::Array(vec![Value::I64(9)]), Value::I64(4)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut map_buf = Vec::new();
+        write_json_value_ref(&mut map_buf, exotic_map.as_ref(), 0, None)?;
+        let map_json: serde_json::Value = serde_json::from_slice(&map_buf)?;
+        assert_eq!(map_json["null"], json!(1));
+        assert_eq!(map_json["NaN"], json!(2));
+        assert_eq!(map_json["1.5"], json!(3));
         Ok(())
     }
 }

@@ -1,6 +1,5 @@
 use crate::commands::{CommandManager, CommandOptions, LoopCondition};
 use crate::executors::{Error, Result};
-use regex::Regex;
 use rsql_core::Configuration;
 use rsql_drivers::Connection;
 use rsql_formatters::FormatterManager;
@@ -8,12 +7,6 @@ use rsql_formatters::writers::Output;
 use rustyline::history::DefaultHistory;
 use std::fmt;
 use std::fmt::Debug;
-use std::sync::LazyLock;
-
-static SPLIT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    #[expect(clippy::expect_used, reason = "static regex pattern is valid")]
-    Regex::new(r#"'[^']*'|"[^"]*"|\S+"#).expect("valid split regex")
-});
 
 /// A command executor.
 pub(crate) struct CommandExecutor<'a> {
@@ -94,18 +87,83 @@ impl Debug for CommandExecutor<'_> {
     }
 }
 
+fn find_closing_quote(chars: &[char], start: usize, quote: char) -> Option<usize> {
+    let mut i = start + 1;
+    while let Some(&ch) = chars.get(i) {
+        if quote == '"' && ch == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if ch == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn split_string(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
     let mut result = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut i = 0;
 
-    for capture in SPLIT_REGEX.find_iter(input) {
-        let mut segment = capture.as_str().to_string();
-
-        if segment.starts_with('"') || segment.starts_with('\'') {
-            segment.pop();
-            segment.remove(0);
+    while let Some(&ch) = chars.get(i) {
+        if ch.is_whitespace() {
+            if in_token {
+                result.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+            i += 1;
+            continue;
         }
 
-        result.push(segment.replace("\\ ", " "));
+        if matches!(ch, '"' | '\'') {
+            if let Some(close_idx) = find_closing_quote(&chars, i, ch) {
+                in_token = true;
+                let mut j = i + 1;
+                while j < close_idx {
+                    let inner = chars.get(j).copied().unwrap_or_default();
+                    if ch == '"'
+                        && inner == '\\'
+                        && let Some(&next) = chars.get(j + 1)
+                        && matches!(next, '"' | '\\')
+                    {
+                        current.push(next);
+                        j += 2;
+                        continue;
+                    }
+                    current.push(inner);
+                    j += 1;
+                }
+                i = close_idx + 1;
+                continue;
+            }
+            // Unclosed quote: keep it literally as part of the token.
+            in_token = true;
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == '\\'
+            && let Some(&next) = chars.get(i + 1)
+            && (next.is_whitespace() || matches!(next, '"' | '\''))
+        {
+            in_token = true;
+            current.push(next);
+            i += 2;
+            continue;
+        }
+
+        in_token = true;
+        current.push(ch);
+        i += 1;
+    }
+
+    if in_token {
+        result.push(current);
     }
 
     result
@@ -225,5 +283,12 @@ mod tests {
 
         assert_split(r#".print "hello, world!""#, &[".print", "hello, world!"]);
         assert_split(r#"\print "hello, world!""#, &["\\print", "hello, world!"]);
+
+        // Standalone and unclosed quote tokens must not panic or truncate
+        assert_split(r#".print ""#, &[".print", "\""]);
+        assert_split(".sample '", &[".sample", "'"]);
+        assert_split(r#".print """#, &[".print", ""]);
+        assert_split(r#".print "abc"#, &[".print", "\"abc"]);
+        assert_split(r#".print 'abc""#, &[".print", "'abc\""]);
     }
 }

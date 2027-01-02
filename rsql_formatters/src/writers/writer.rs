@@ -16,9 +16,34 @@ impl Output {
         Self { writer }
     }
 
-    /// Replaces the underlying [`Writer`].
+    /// Replaces the underlying [`Writer`], flushing the previous writer first.
     pub fn set(&mut self, writer: Box<dyn Writer + Send + Sync>) {
+        drop(self.try_set(writer));
+    }
+
+    /// Replaces the underlying [`Writer`], flushing the previous writer first and returning any
+    /// flush error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if flushing the previous writer fails. The new writer is still installed
+    /// so subsequent writes do not target a broken sink.
+    pub fn try_set(&mut self, writer: Box<dyn Writer + Send + Sync>) -> io::Result<()> {
+        let flush_result = self.writer.flush();
         self.writer = writer;
+        flush_result
+    }
+
+    /// Returns `true` if the active output writer is attached to an interactive terminal.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.writer.is_terminal()
+    }
+
+    /// Returns `true` if the active output writer supports ANSI color escape sequences.
+    #[must_use]
+    pub fn supports_color(&self) -> bool {
+        self.writer.supports_color()
     }
 
     /// Write a formatted string to the output.
@@ -58,7 +83,17 @@ impl Write for Output {
 }
 
 /// A writable output destination that supports [`Debug`], [`Display`], and [`Write`].
-pub trait Writer: Debug + Display + Write {}
+pub trait Writer: Debug + Display + Write {
+    /// Returns `true` if this writer is connected to an interactive terminal.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if this writer accepts ANSI color escape sequences when color is enabled.
+    fn supports_color(&self) -> bool {
+        self.is_terminal()
+    }
+}
 
 #[cfg(test)]
 mod tests {

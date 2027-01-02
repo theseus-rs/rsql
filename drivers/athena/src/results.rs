@@ -88,6 +88,9 @@ impl Row for AthenaRow {
 
 type PageFuture = Pin<Box<dyn Future<Output = Result<(Vec<AthenaSdkRow>, Option<String>)>> + Send>>;
 
+const MAX_RESULT_PAGES: usize = 100_000;
+const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 16;
+
 /// Streaming Amazon Athena query result fetching subsequent `GetQueryResults` pages lazily via
 /// `next_token`.
 pub struct AthenaQueryResult {
@@ -97,6 +100,9 @@ pub struct AthenaQueryResult {
     query_execution_id: String,
     pending_rows: VecDeque<AthenaSdkRow>,
     next_token: Option<String>,
+    seen_tokens: std::collections::HashSet<String>,
+    pages_fetched: usize,
+    consecutive_empty_pages: usize,
     in_flight: Option<PageFuture>,
     current: Option<AthenaRow>,
     done: bool,
@@ -122,13 +128,21 @@ impl AthenaQueryResult {
         initial_rows: Vec<AthenaSdkRow>,
         next_token: Option<String>,
     ) -> Self {
+        let initial_token = next_token.filter(|token| !token.is_empty());
+        let mut seen_tokens = std::collections::HashSet::new();
+        if let Some(token) = &initial_token {
+            seen_tokens.insert(token.clone());
+        }
         Self {
             schema,
             column_kinds: Arc::from(column_kinds),
             client,
             query_execution_id,
             pending_rows: VecDeque::from(initial_rows),
-            next_token,
+            next_token: initial_token,
+            seen_tokens,
+            pages_fetched: 0,
+            consecutive_empty_pages: 0,
             in_flight: None,
             current: None,
             done: false,
@@ -164,11 +178,19 @@ impl QueryResult for AthenaQueryResult {
             let fut = if let Some(fut) = this.in_flight.as_mut() {
                 fut
             } else {
-                let Some(token) = this.next_token.take() else {
+                let Some(token) = this.next_token.take().filter(|token| !token.is_empty()) else {
                     this.current = None;
                     this.done = true;
                     return Poll::Ready(Ok(false));
                 };
+                this.pages_fetched += 1;
+                if this.pages_fetched > MAX_RESULT_PAGES {
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(format!(
+                        "Athena result pagination exceeded maximum page limit ({MAX_RESULT_PAGES})"
+                    ))));
+                }
                 let client = this.client.clone();
                 let exec_id = this.query_execution_id.clone();
                 this.in_flight.insert(Box::pin(async move {
@@ -194,7 +216,30 @@ impl QueryResult for AthenaQueryResult {
                 }
                 Poll::Ready(Ok((rows, next_token))) => {
                     this.in_flight = None;
-                    this.next_token = next_token;
+                    if rows.is_empty() {
+                        this.consecutive_empty_pages += 1;
+                        if this.consecutive_empty_pages > MAX_CONSECUTIVE_EMPTY_PAGES {
+                            this.current = None;
+                            this.done = true;
+                            return Poll::Ready(Err(Error::io(
+                                "Athena result pagination exceeded maximum consecutive empty pages"
+                                    .to_string(),
+                            )));
+                        }
+                    } else {
+                        this.consecutive_empty_pages = 0;
+                    }
+                    let next = next_token.filter(|token| !token.is_empty());
+                    if let Some(token) = &next
+                        && !this.seen_tokens.insert(token.clone())
+                    {
+                        this.current = None;
+                        this.done = true;
+                        return Poll::Ready(Err(Error::io(
+                            "Athena result pagination returned a repeated next_token".to_string(),
+                        )));
+                    }
+                    this.next_token = next;
                     this.pending_rows = VecDeque::from(rows);
                 }
             }

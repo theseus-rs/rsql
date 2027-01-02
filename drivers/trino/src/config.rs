@@ -8,11 +8,21 @@ const DEFAULT_HTTP_PORT: u16 = 8080;
 const DEFAULT_USER: &str = "rsql";
 const DEFAULT_SOURCE: &str = "rsql";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) enum Auth {
     None,
     Basic(String),
     Bearer(String),
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Basic(_) => f.write_str("Basic(***)"),
+            Self::Bearer(_) => f.write_str("Bearer(***)"),
+        }
+    }
 }
 
 impl Auth {
@@ -202,6 +212,13 @@ mod tests {
         assert_eq!(bearer.auth.header_value().as_deref(), Some("Bearer tok123"));
         assert_eq!(bearer.catalog.as_deref(), Some("iceberg"));
         assert_eq!(bearer.schema, None);
+
+        // Debug output must not expose Basic credentials or Bearer tokens
+        let http_debug = format!("{http:?}");
+        assert!(!http_debug.contains("YWxpY2U6c0BjcmV0"));
+        assert!(!http_debug.contains("s@cret"));
+        let bearer_debug = format!("{bearer:?}");
+        assert!(!bearer_debug.contains("tok123"));
         Ok(())
     }
 

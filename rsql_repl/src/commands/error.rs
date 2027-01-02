@@ -1,4 +1,5 @@
 use crate::commands::LoopCondition;
+use std::time::Duration;
 
 /// Result type alias for command execution using [`Error`].
 pub type Result<T = LoopCondition, E = Error> = core::result::Result<T, E>;
@@ -36,6 +37,14 @@ pub enum Error {
         command_name: String,
         /// The expected argument syntax.
         arguments: String,
+    },
+    /// A command query exceeded the configured timeout.
+    #[error("{label} query timed out after {timeout:?}")]
+    QueryTimeout {
+        /// Human-readable command label (e.g. `Profile` or `Sample`).
+        label: String,
+        /// The timeout duration that was exceeded.
+        timeout: Duration,
     },
 }
 

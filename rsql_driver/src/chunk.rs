@@ -2005,6 +2005,10 @@ mod tests {
     }
 
     #[cfg(not(feature = "json"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches json-feature test helper signature"
+    )]
     fn verify_mixed_json_decoding(_chunk: &ColumnChunk) -> Result<()> {
         Ok(())
     }

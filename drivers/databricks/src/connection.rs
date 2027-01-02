@@ -3,17 +3,124 @@ use crate::convert::{ColumnKind, convert_to_named_placeholders, to_statement_par
 use crate::metadata;
 use crate::results::{ChunkClient, DatabricksQueryResult, StatementResponse};
 use file_type::FileType;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rsql_driver::{
     ColumnInfo, Error, Metadata, Result, ResultSchema, TypedConnection, TypedDriver, ValueRef,
+    redact_url,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as JsonValue};
 use sqlparser::dialect::{DatabricksDialect, Dialect};
+use std::fmt;
 use std::future::{Future, ready};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_POLL_BACKOFF: Duration = Duration::from_secs(2);
+const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+pub(crate) fn encode_path_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+pub(crate) fn format_reqwest_error(error: reqwest::Error) -> String {
+    let redacted = error.url().map(|url| redact_url(url.as_str()));
+    let base = error.without_url();
+    match redacted {
+        Some(url) => format!("{base} for url ({url})"),
+        None => base.to_string(),
+    }
+}
+
+pub(crate) fn sensitive_bearer_header(token: &str) -> Result<HeaderValue> {
+    let mut val = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|error| Error::conversion(error.to_string()))?;
+    val.set_sensitive(true);
+    Ok(val)
+}
+
+#[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+#[expect(
+    deprecated,
+    reason = "tls-rustls-ring explicitly selects the ring crypto provider"
+)]
+pub(crate) fn install_rustls_ring_provider() {
+    let _install_result = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(test)]
+pub(crate) fn test_http_client() -> reqwest::Client {
+    #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+    install_rustls_ring_provider();
+    reqwest::Client::new()
+}
+
+pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+pub(crate) async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
+    {
+        return Err(Error::io(format!(
+            "Databricks HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| Error::io(format_reqwest_error(error)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::io(format!(
+                "Databricks HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_error_text(mut response: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        if let Some(slice) = chunk.get(..take) {
+            buf.extend_from_slice(slice);
+        }
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<T> {
+    let bytes = read_bounded_bytes(response, MAX_RESPONSE_BODY_BYTES).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| Error::io(format!("failed to parse {context}: {error}")))
+}
 
 /// Driver for Databricks SQL warehouses using the Statement Execution REST API v2.0.
 #[derive(Debug)]
@@ -38,11 +145,40 @@ impl TypedDriver for Driver {
 rsql_driver::impl_dyn_driver!(Driver);
 
 /// Active Databricks SQL REST connection.
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     config: Config,
     client: reqwest::Client,
+    poll_timeout: Duration,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+struct StatementCancelGuard {
+    chunk_client: ChunkClient,
+    statement_id: String,
+    active: bool,
+}
+
+impl Drop for StatementCancelGuard {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let chunk_client = self.chunk_client.clone();
+            let statement_id = self.statement_id.clone();
+            handle.spawn(async move {
+                chunk_client.cancel_statement(statement_id).await;
+            });
+        }
+    }
 }
 
 impl Connection {
@@ -52,11 +188,29 @@ impl Connection {
     /// Returns an error if the URL or HTTP client configuration is invalid.
     pub fn new(url: &str) -> Result<Self> {
         let config = Config::from_url(url)?;
-        let client = reqwest::Client::builder().build().map_err(Error::io_from)?;
+        #[cfg(not(any(
+            feature = "tls-native-tls",
+            feature = "tls-rustls-aws-lc-rs",
+            feature = "tls-rustls-ring"
+        )))]
+        if config.base_url.starts_with("https://") {
+            return Err(Error::connection(
+                "TLS requested (scheme=https) but rsql_driver_databricks was compiled without a TLS feature; enable tls-native-tls, tls-rustls-aws-lc-rs, or tls-rustls-ring",
+            ));
+        }
+        #[cfg(all(feature = "tls-rustls-ring", not(target_family = "wasm")))]
+        install_rustls_ring_provider();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         Ok(Self {
             url: url.to_string(),
             config,
             client,
+            poll_timeout: DEFAULT_POLL_TIMEOUT,
         })
     }
 
@@ -90,18 +244,18 @@ impl Connection {
             request = request.query(query);
         }
         if let Some(token) = &self.config.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+            request = request.header(AUTHORIZATION, sensitive_bearer_header(token)?);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(response).await;
             return Err(Error::io(format!("Databricks HTTP {status}: {body}")));
         }
-        response
-            .json::<T>()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse Databricks response: {error}")))
+        read_bounded_json(response, "Databricks response").await
     }
 
     async fn run_statement(&self, sql: &str, params: &[ValueRef<'_>]) -> Result<StatementResponse> {
@@ -143,36 +297,64 @@ impl Connection {
         if !params.is_empty() {
             body.insert(
                 "parameters".to_string(),
-                JsonValue::Array(to_statement_parameters(params)),
+                JsonValue::Array(to_statement_parameters(params)?),
             );
         }
 
         let mut request = self.client.post(&url).json(&body);
         if let Some(token) = &self.config.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+            request = request.header(AUTHORIZATION, sensitive_bearer_header(token)?);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(format_reqwest_error(error)))?;
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = read_bounded_error_text(response).await;
             return Err(Error::io(format!("Databricks HTTP {status}: {text}")));
         }
-        let mut parsed: StatementResponse = response
-            .json()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse Databricks response: {error}")))?;
+        let mut parsed: StatementResponse =
+            read_bounded_json(response, "Databricks response").await?;
         parsed.check_status_error()?;
 
-        while matches!(parsed.status.state.as_str(), "PENDING" | "RUNNING") {
-            let Some(statement_id) = parsed.statement_id.as_deref() else {
+        if matches!(parsed.status.state.as_str(), "PENDING" | "RUNNING") {
+            let Some(statement_id) = parsed.statement_id.clone() else {
                 return Err(Error::io(
                     "pending Databricks statement missing statement_id".to_string(),
                 ));
             };
-            tokio::time::sleep(POLL_INTERVAL).await;
-            let poll_url = format!("{url}/{statement_id}");
-            parsed = self.get_json(&poll_url, &[]).await?;
-            parsed.check_status_error()?;
+            let encoded_id = encode_path_segment(&statement_id);
+            let poll_url = format!("{url}/{encoded_id}");
+            let mut cancel_guard = StatementCancelGuard {
+                chunk_client: self.chunk_client(),
+                statement_id: statement_id.clone(),
+                active: true,
+            };
+            let started = Instant::now();
+            let mut backoff = INITIAL_POLL_BACKOFF;
+
+            while matches!(parsed.status.state.as_str(), "PENDING" | "RUNNING") {
+                let elapsed = started.elapsed();
+                if elapsed >= self.poll_timeout {
+                    cancel_guard.active = false;
+                    self.chunk_client().cancel_statement(statement_id).await;
+                    return Err(Error::cancelled("Databricks statement polling timed out"));
+                }
+                let remaining = self.poll_timeout.saturating_sub(elapsed);
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = (backoff * 2).min(MAX_POLL_BACKOFF);
+                parsed = self.get_json(&poll_url, &[]).await?;
+                parsed.check_status_error()?;
+            }
+            cancel_guard.active = false;
+        }
+
+        if parsed.status.state != "SUCCEEDED" {
+            return Err(Error::io(format!(
+                "Databricks statement ended in unexpected state '{}'",
+                parsed.status.state
+            )));
         }
 
         Ok(parsed)
@@ -195,21 +377,38 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let response = self.run_statement(sql, params).await?;
-        // Databricks DML statements (INSERT/UPDATE/DELETE) often return a single-row, single-col
-        // affected-row count in `data_array` (e.g. `num_affected_rows` or `Count`).
+        // Databricks DML statements (INSERT/UPDATE/DELETE/MERGE) return affected-row counts in
+        // `data_array` (either single-column or multi-column MERGE summaries with a
+        // `num_affected_rows` column).
         if let Some(result) = &response.result
             && result.data_array.len() == 1
             && let Some(first_row) = result.data_array.first()
-            && first_row.len() == 1
-            && let Some(cell) = first_row.first()
         {
-            if let Some(count) = cell.as_u64() {
-                return Ok(count);
-            }
-            if let Some(text) = cell.as_str()
-                && let Ok(count) = text.parse::<u64>()
+            let target_col = if first_row.len() == 1 {
+                Some(0)
+            } else {
+                response
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.schema.as_ref())
+                    .map(|s| s.columns.as_slice())
+                    .or_else(|| (!result.columns.is_empty()).then_some(result.columns.as_slice()))
+                    .and_then(|cols| {
+                        cols.iter()
+                            .position(|c| c.name.eq_ignore_ascii_case("num_affected_rows"))
+                    })
+            };
+            if let Some(col_idx) = target_col
+                && let Some(cell) = first_row.get(col_idx)
             {
-                return Ok(count);
+                if let Some(count) = cell.as_u64() {
+                    return Ok(count);
+                }
+                if let Some(text) = cell.as_str()
+                    && let Ok(count) = text.parse::<u64>()
+                {
+                    return Ok(count);
+                }
             }
         }
         Ok(response
@@ -227,11 +426,18 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         let response = self.run_statement(sql, params).await?;
-        let total_chunk_count = response
+        if response
             .manifest
             .as_ref()
-            .and_then(|m| m.total_chunk_count)
-            .unwrap_or(1);
+            .and_then(|m| m.truncated)
+            .unwrap_or(false)
+        {
+            return Err(Error::io(
+                "Databricks query result was truncated because it exceeded the server's inline result size limit"
+                    .to_string(),
+            ));
+        }
+        let total_chunk_count = response.manifest.as_ref().and_then(|m| m.total_chunk_count);
 
         let columns = response
             .manifest
@@ -261,9 +467,15 @@ impl TypedConnection for Connection {
         let schema = ResultSchema::new(column_infos);
         let (initial_rows, next_chunk_index) = match response.result {
             Some(data) => {
+                if data.next_chunk_index == Some(0) {
+                    return Err(Error::io(
+                        "Databricks query result returned invalid initial next_chunk_index 0"
+                            .to_string(),
+                    ));
+                }
                 let next = data
                     .next_chunk_index
-                    .or_else(|| (total_chunk_count > 1).then_some(1));
+                    .or_else(|| total_chunk_count.is_some_and(|t| t > 1).then_some(1));
                 (data.data_array, next)
             }
             None => (Vec::new(), None),

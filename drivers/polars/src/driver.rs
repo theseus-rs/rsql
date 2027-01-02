@@ -3,15 +3,58 @@ use crate::results::PolarsQueryResult;
 use polars::frame::DataFrame;
 use polars_sql::SQLContext;
 use rsql_driver::{
-    BoxFuture, BoxQueryResult, Error, Metadata, Result, TypedConnection, ValueRef, write_date,
-    write_datetime, write_decimal, write_time,
+    BoxFuture, BoxQueryResult, Error, Metadata, Result, TypedConnection, ValueRef, redact_url,
+    write_date, write_datetime, write_decimal, write_time,
 };
+use sqlparser::ast::{TableFactor, Visit, Visitor};
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::{Parser, ParserOptions};
 use std::borrow::Cow;
 use std::fmt::{Debug, Formatter, Write};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+struct DisallowTableFunctions;
+
+impl Visitor for DisallowTableFunctions {
+    type Break = String;
+
+    fn pre_visit_table_factor(&mut self, table_factor: &TableFactor) -> ControlFlow<Self::Break> {
+        match table_factor {
+            TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            }
+            | TableFactor::Function { name, .. } => ControlFlow::Break(name.to_string()),
+            TableFactor::TableFunction { expr, .. } => ControlFlow::Break(expr.to_string()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
+/// Validates SQL before handing it to Polars `SQLContext::execute`, blocking file-reading table
+/// functions (`read_csv`, `read_parquet`, `read_ipc`, `read_json`, etc.) that would bypass
+/// rsql's path validation, prevalidation, and SSRF controls.
+fn validate_polars_sql(sql: &str) -> Result<()> {
+    let parser = Parser::new(&GenericDialect).with_options(ParserOptions {
+        trailing_commas: true,
+        ..ParserOptions::default()
+    });
+    let statements = parser
+        .try_with_sql(sql)
+        .and_then(|mut p| p.parse_statements())
+        .map_err(|error| Error::query(error.to_string()))?;
+    if let ControlFlow::Break(fn_name) = statements.visit(&mut DisallowTableFunctions) {
+        return Err(Error::query(format!(
+            "Polars SQL table function '{fn_name}' is disabled; connect to external files or URLs via rsql drivers instead"
+        )));
+    }
+    Ok(())
+}
 
 /// Connection for drivers based on Polars `SQLContext`.
 pub struct Connection {
@@ -40,6 +83,8 @@ impl Connection {
     }
 
     async fn collect_query(&self, sql: Cow<'_, str>) -> Result<DataFrame> {
+        validate_polars_sql(sql.as_ref())?;
+
         #[cfg(not(target_family = "wasm"))]
         {
             let context = Arc::clone(&self.context);
@@ -76,7 +121,11 @@ pub fn get_table_name<S: AsRef<str>>(file_name: S) -> Result<String> {
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .ok_or_else(|| Error::invalid_url("Invalid file name"))?;
-    let table_name = file_name.split('.').next().unwrap_or(file_name);
+    let trimmed = file_name.trim_start_matches('.');
+    let table_name = trimmed.split('.').next().unwrap_or(trimmed);
+    if table_name.is_empty() {
+        return Err(Error::invalid_url("Invalid file name"));
+    }
     Ok(table_name.to_string())
 }
 
@@ -176,6 +225,61 @@ fn skip_quoted(sql: &str, start: usize, quote: char) -> usize {
     sql.len()
 }
 
+/// Skip a PostgreSQL / `GenericDialect` escape string literal (`E'...'` / `e'...'`)
+/// supporting both `\'` backslash escapes and `''` doubled-quote escapes.
+fn skip_escaped_single_quoted(sql: &str, quote_start: usize) -> usize {
+    let mut i = quote_start + 1;
+    while let Some(rest) = sql.get(i..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            i += 1;
+            if let Some(escaped) = sql.get(i..).and_then(|s| s.chars().next()) {
+                i += escaped.len_utf8();
+            }
+        } else if ch == '\'' {
+            i += 1;
+            if sql.get(i..).is_some_and(|after| after.starts_with('\'')) {
+                i += 1;
+            } else {
+                return i;
+            }
+        } else {
+            i += ch.len_utf8();
+        }
+    }
+    sql.len()
+}
+
+/// Skip an Oracle / `GenericDialect` quote-delimited string literal (`q'[...]'`, `q'(...)'`,
+/// `q'{...}'`, `q'<...>'`, `q'|...|'`). `quote_start` points to the opening `'`.
+fn skip_q_quoted(sql: &str, quote_start: usize) -> Option<usize> {
+    let delim_start = quote_start + 1;
+    let delim = sql.get(delim_start..)?.chars().next()?;
+    if delim.is_whitespace() {
+        return None;
+    }
+    let closing = match delim {
+        '[' => ']',
+        '(' => ')',
+        '{' => '}',
+        '<' => '>',
+        other => other,
+    };
+    let mut i = delim_start + delim.len_utf8();
+    while let Some(rest) = sql.get(i..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+        if ch == closing && sql.get(i..).is_some_and(|after| after.starts_with('\'')) {
+            return Some(i + 1);
+        }
+    }
+    Some(sql.len())
+}
+
 fn skip_block_comment(sql: &str, start: usize) -> usize {
     let mut i = start + 2;
     let mut depth = 1usize;
@@ -273,9 +377,24 @@ fn substitute_params<'a>(sql: &'a str, params: &[ValueRef<'_>]) -> Result<Cow<'a
                 }
             }
             c if is_ident_start(c) => {
-                i += c.len_utf8();
-                for next in rest.chars().skip(1).take_while(|&next| is_ident_part(next)) {
-                    i += next.len_utf8();
+                if matches!(c, 'e' | 'E')
+                    && sql
+                        .get(i + 1..)
+                        .is_some_and(|after| after.starts_with('\''))
+                {
+                    i = skip_escaped_single_quoted(sql, i + 1);
+                } else if matches!(c, 'q' | 'Q')
+                    && sql
+                        .get(i + 1..)
+                        .is_some_and(|after| after.starts_with('\''))
+                    && let Some(end) = skip_q_quoted(sql, i + 1)
+                {
+                    i = end;
+                } else {
+                    i += c.len_utf8();
+                    for next in rest.chars().skip(1).take_while(|&next| is_ident_part(next)) {
+                        i += next.len_utf8();
+                    }
                 }
             }
             c => {
@@ -609,7 +728,7 @@ fn write_value_inline(value: &ValueRef<'_>, out: &mut String) -> Result<()> {
 impl Debug for Connection {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
-            .field("url", &self.url)
+            .field("url", &redact_url(&self.url))
             .finish()
     }
 }
@@ -1607,5 +1726,36 @@ mod test {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_rejects_polars_file_reading_table_functions() -> Result<()> {
+        let context = SQLContext::new();
+        let ids = Series::new("id".into(), &[1i64]);
+        let df = DataFrame::new_infer_height(vec![Column::from(ids)]).map_err(Error::io_from)?;
+        context.register("t", df.lazy());
+        let mut connection = Connection::new("polars://test", context).await?;
+
+        for sql in [
+            "SELECT * FROM read_csv('/etc/passwd')",
+            "SELECT * FROM READ_PARQUET('http://169.254.169.254/latest/meta-data/')",
+            "SELECT * FROM read_ipc('\\\\attacker\\share\\f')",
+            "SELECT * FROM read_json('secret.json')",
+            "WITH x AS (SELECT * FROM read_csv('a.csv')) SELECT * FROM x",
+            "SELECT * FROM t JOIN read_parquet('b.parquet') ON true",
+        ] {
+            assert!(
+                TypedConnection::query_refs(&mut connection, sql, &[])
+                    .await
+                    .is_err(),
+                "expected table function SQL to be rejected: {sql}"
+            );
+        }
+        // Normal SQL against registered tables still works
+        let mut qr = TypedConnection::query_refs(&mut connection, "SELECT id FROM t", &[]).await?;
+        assert_eq!(qr.next().await?.expect("row").get::<i64>(0)?, 1);
+        drop(qr);
+        TypedConnection::close(&mut connection).await?;
+        Ok(())
     }
 }

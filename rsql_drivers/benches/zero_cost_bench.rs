@@ -16,11 +16,11 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use futures_util::TryStreamExt;
 use rsql_driver::{
     ColumnChunk, ColumnData, ColumnInfo, DataType, Error, FromBatch, FromRow, LimitQueryResult,
-    MemoryQueryResult, OwnedRow, ParamRefs, Params, Result, ResultSchema, Row, RowExt,
-    SingleChunkQueryResult, ToSql, Value, ValueRef, collect_params,
+    MemoryQueryResult, OwnedRow, ParamRefs, Params, QueryResultExt, Result, ResultSchema, Row,
+    RowExt, SingleChunkQueryResult, ToSql, Value, ValueRef, collect_params,
 };
 #[cfg(any(feature = "driver-rusqlite", feature = "driver-sqlite"))]
-use rsql_driver::{Connection, DynConnection, QueryResultExt, TypedConnection, TypedDriver};
+use rsql_driver::{Connection, DynConnection, TypedConnection, TypedDriver};
 #[cfg(feature = "driver-rusqlite")]
 use rsql_driver::{ConnectionExt, TypedConnectionExt};
 use serde::ser::SerializeSeq;

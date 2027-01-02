@@ -1,10 +1,13 @@
 use rsql_driver::{
-    BoxFuture, Error, Metadata, Result, Statement, Transaction, TypedConnection, TypedDriver,
-    ValueRef,
+    BoxFuture, Error, Metadata, Result, Statement, StatementMetadata, Transaction, TypedConnection,
+    TypedDriver, ValueRef, percent_decode, redact_url,
 };
 use rsql_driver_postgresql::{
     Connection as PgConnection, PostgreSqlQueryResult, PostgreSqlTransaction,
 };
+use sqlparser::ast::Statement as SqlStatement;
+use sqlparser::dialect::Dialect;
+use std::fmt;
 use std::sync::Arc;
 use url::Url;
 
@@ -20,17 +23,27 @@ impl TypedDriver for Driver {
 
     async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
-        let password = parsed_url.password().map(ToString::to_string);
+        let password = parsed_url
+            .password()
+            .map(|pw| percent_decode(pw).into_owned());
         Connection::new(url, password).await
     }
 }
 
 rsql_driver::impl_dyn_driver!(Driver);
 
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     inner: PgConnection,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("inner", &self.inner)
+            .finish()
+    }
 }
 
 impl Connection {
@@ -146,6 +159,14 @@ impl TypedConnection for Connection {
     async fn metadata(&mut self) -> Result<Arc<Metadata>> {
         self.inner.metadata().await
     }
+
+    fn dialect(&self) -> Box<dyn Dialect> {
+        self.inner.dialect()
+    }
+
+    fn match_statement(&self, statement: &SqlStatement) -> StatementMetadata {
+        self.inner.match_statement(statement)
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +281,13 @@ mod tests {
         assert!(conn.is_dirty());
         conn.reset().await?;
         assert!(!conn.is_dirty());
+
+        // Debug output must redact embedded passwords and sensitive query parameters
+        conn.url = "cratedb://admin:SuperSecretPw@host:5432/app?access_token=Tok999".to_string();
+        let debug_str = format!("{conn:?}");
+        assert!(!debug_str.contains("SuperSecretPw"));
+        assert!(!debug_str.contains("Tok999"));
+        assert!(debug_str.contains("admin:***@host:5432/app?access_token=***"));
 
         conn.close().await?;
         assert!(!conn.is_healthy().await);

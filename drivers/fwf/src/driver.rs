@@ -3,12 +3,20 @@ use polars::datatypes::PlSmallStr;
 use polars::frame::DataFrame;
 use polars::prelude::{Column, IntoLazy, IntoSeries, StringChunkedBuilder};
 use polars_sql::SQLContext;
-use rsql_driver::{Error, Result, TypedDriver, UrlExtension};
+use rsql_driver::{Error, Result, TypedDriver, UrlExtension, open_regular_file};
 use rsql_driver_polars::Connection;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 use url::Url;
+
+const MAX_PREALLOCATED_ROWS: usize = 65_536;
+const MAX_PREALLOCATED_CELLS: usize = 262_144;
+const MAX_FWF_COLUMNS: usize = 4_096;
+const MAX_FWF_ROWS: usize = 5_000_000;
+const MAX_FWF_CELLS: usize = 5_000_000;
+const MAX_FWF_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_FWF_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Driver;
@@ -31,10 +39,21 @@ impl TypedDriver for Driver {
             .ok_or_else(|| Error::io("widths parameter is required".to_string()))?
             .split(',')
             .map(|s| {
-                s.parse::<u16>()
-                    .map_err(|err| Error::conversion(err.to_string()))
+                let width = s
+                    .parse::<u16>()
+                    .map_err(|err| Error::conversion(err.to_string()))?;
+                if width == 0 {
+                    return Err(Error::invalid_url("widths values must be greater than 0"));
+                }
+                Ok(width)
             })
             .collect::<Result<Vec<u16>>>()?;
+        if widths.len() > MAX_FWF_COLUMNS {
+            return Err(Error::invalid_url(format!(
+                "widths column count ({}) exceeds maximum of {MAX_FWF_COLUMNS}",
+                widths.len()
+            )));
+        }
         let headers = if let Some(headers) = query_parameters.get("headers") {
             headers
                 .split(',')
@@ -73,9 +92,29 @@ impl TypedDriver for Driver {
 
 rsql_driver::impl_dyn_driver!(Driver);
 
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    line: &mut String,
+    max_line_bytes: usize,
+) -> Result<usize> {
+    line.clear();
+    let limit = u64::try_from(max_line_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let bytes_read = reader.by_ref().take(limit).read_line(line)?;
+    if bytes_read > max_line_bytes {
+        return Err(Error::io(format!(
+            "Fixed-width row exceeds maximum allowed line length of {max_line_bytes} bytes"
+        )));
+    }
+    Ok(bytes_read)
+}
+
 fn read_fwf(file_name: &str, widths: &[u16], headers: Vec<String>) -> Result<DataFrame> {
-    let file = File::open(file_name)?;
-    let row_width: usize = widths.iter().map(|&w| usize::from(w)).sum();
+    let file = open_regular_file(Path::new(file_name))?;
+    let row_width: usize = widths
+        .iter()
+        .fold(0usize, |acc, &w| acc.saturating_add(usize::from(w)));
+    let max_rows_prealloc =
+        (MAX_PREALLOCATED_CELLS / widths.len().max(1)).min(MAX_PREALLOCATED_ROWS);
     let estimated_rows = file
         .metadata()
         .ok()
@@ -83,35 +122,71 @@ fn read_fwf(file_name: &str, widths: &[u16], headers: Vec<String>) -> Result<Dat
             let stride = u64::try_from(row_width.saturating_add(1)).ok()?;
             usize::try_from(meta.len() / stride.max(1)).ok()
         })
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .min(max_rows_prealloc);
 
     let mut builders: Vec<StringChunkedBuilder> = headers
         .into_iter()
         .map(|header| StringChunkedBuilder::new(PlSmallStr::from(header), estimated_rows))
         .collect();
 
+    let max_line_bytes = row_width
+        .saturating_mul(4)
+        .saturating_add(4096)
+        .min(MAX_FWF_LINE_BYTES);
     let mut reader = BufReader::new(file);
-    let mut line = String::with_capacity(row_width + 2);
+    let mut line = String::with_capacity(row_width.min(4096) + 2);
+    let mut total_rows: usize = 0;
+    let mut total_bytes: usize = 0;
 
     loop {
-        line.clear();
-        let bytes_read = reader.read_line(&mut line)?;
+        let bytes_read = read_line_bounded(&mut reader, &mut line, max_line_bytes)?;
         if bytes_read == 0 {
             break;
+        }
+        total_rows = total_rows.saturating_add(1);
+        if total_rows > MAX_FWF_ROWS {
+            return Err(Error::io(format!(
+                "Fixed-width file exceeds maximum allowed row count of {MAX_FWF_ROWS}"
+            )));
+        }
+        if total_rows.saturating_mul(widths.len()) > MAX_FWF_CELLS {
+            return Err(Error::io(format!(
+                "Fixed-width file exceeds maximum allowed cell count of {MAX_FWF_CELLS}"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(bytes_read);
+        if total_bytes > MAX_FWF_TOTAL_BYTES {
+            return Err(Error::io(format!(
+                "Fixed-width file exceeds maximum allowed size of {MAX_FWF_TOTAL_BYTES} bytes"
+            )));
         }
         let trimmed_eol = line.strip_suffix('\n').unwrap_or(&line);
         let trimmed_eol = trimmed_eol.strip_suffix('\r').unwrap_or(trimmed_eol);
 
-        let mut start = 0;
+        let mut chars = trimmed_eol.char_indices();
+        let mut byte_start = 0usize;
         for (builder, &width) in builders.iter_mut().zip(widths) {
-            let end = start + usize::from(width);
-            let value = trimmed_eol.get(start..end).ok_or_else(|| {
+            let width_usize = usize::from(width);
+            let mut count = 0usize;
+            let mut byte_end = byte_start;
+            while count < width_usize {
+                if let Some((idx, ch)) = chars.next() {
+                    byte_end = idx + ch.len_utf8();
+                    count += 1;
+                } else {
+                    return Err(Error::io(format!(
+                        "Fixed-width row {total_rows} is shorter than the configured widths"
+                    )));
+                }
+            }
+            let value = trimmed_eol.get(byte_start..byte_end).ok_or_else(|| {
                 Error::io(format!(
-                    "Fixed-width row is shorter than the configured widths: {trimmed_eol}"
+                    "Fixed-width row {total_rows} is shorter than the configured widths"
                 ))
             })?;
             builder.append_value(value.trim());
-            start = end;
+            byte_start = byte_end;
         }
     }
 
@@ -186,6 +261,15 @@ mod tests {
                 .is_err()
         );
 
+        // Zero width rejected
+        let mut zero_widths = base.clone();
+        zero_widths.set_query(Some("widths=0,2"));
+        assert!(
+            rsql_driver::Driver::connect(&Driver, zero_widths.as_str())
+                .await
+                .is_err()
+        );
+
         // Mismatched headers count
         let mut bad_headers = base.clone();
         bad_headers.set_query(Some("widths=2,2&headers=only_one"));
@@ -194,5 +278,34 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test assertions intentionally panic when verification fails"
+    )]
+    async fn test_utf8_character_width_slicing() -> Result<()> {
+        use rsql_driver::{ConnectionExt, QueryResultExt, RowExt};
+        let mut file = tempfile::NamedTempFile::new()?;
+        // "éa" (2 chars, 3 bytes) + "日本" (2 chars, 6 bytes)
+        file.write_all("éa日本\n".as_bytes())?;
+        let mut url = Url::from_file_path(file.path())
+            .map_err(|()| Error::io("failed to create file URL".to_string()))?;
+        url.set_query(Some("widths=2,2&headers=first,second"));
+        let table = rsql_driver_polars::get_table_name(file.path().to_string_lossy().as_ref())?;
+        let mut conn = rsql_driver::Driver::connect(&Driver, url.as_str()).await?;
+        let mut qr = conn
+            .query(&format!("SELECT first, second FROM \"{table}\""), ())
+            .await?;
+        let row = qr
+            .next()
+            .await?
+            .ok_or_else(|| Error::io("expected row".to_string()))?;
+        assert_eq!(row.get::<&str>(0)?, "éa");
+        assert_eq!(row.get::<&str>(1)?, "日本");
+        drop(qr);
+        conn.close().await?;
+        Ok(())
     }
 }

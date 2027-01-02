@@ -1,7 +1,7 @@
 use crate::driver::{build_schema, map_rusqlite_error, schema_matches_stmt};
 use rsql_driver::{
-    Error, FromRow, FromSql, Params, Result, ResultSchema, Row, UrlExtension, ValueRef,
-    may_invalidate_schema,
+    Error, FromRow, FromSql, Params, Result, ResultSchema, Row, ValueRef, may_invalidate_schema,
+    redact_url,
 };
 use rusqlite::types::{ToSqlOutput, Value as RusqliteValue, ValueRef as RusqliteValueRef};
 use std::collections::HashMap;
@@ -355,7 +355,7 @@ pub struct LocalConnection {
 impl fmt::Debug for LocalConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalConnection")
-            .field("url", &self.url)
+            .field("url", &redact_url(&self.url))
             .finish_non_exhaustive()
     }
 }
@@ -368,11 +368,7 @@ impl LocalConnection {
     /// Returns an error if `url` is invalid or `SQLite` fails to open the database.
     pub fn open(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
-        let conn = match parsed_url.to_file().ok() {
-            Some(path) => rusqlite::Connection::open(path),
-            None => rusqlite::Connection::open_in_memory(),
-        }
-        .map_err(Error::connection_from)?;
+        let conn = crate::driver::open_rusqlite_connection(&parsed_url)?;
 
         Ok(Self {
             url: url.to_string(),

@@ -3,21 +3,21 @@ use crate::results::{SqliteDeclaredKind, SqliteQueryResult, build_schema_and_dec
 use file_type::FileType;
 use futures_util::TryStreamExt;
 use rsql_driver::{
-    BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
-    StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver, TypedTransaction,
-    UrlExtension, ValueRef, default_match_statement, may_invalidate_schema,
+    BoxFuture, DynConnectionRef, DynTransaction, Error, ErrorKind, Metadata, Result, ResultSchema,
+    Statement, StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver,
+    TypedTransaction, UrlExtension, ValueRef, default_match_statement, may_invalidate_schema,
+    redact_url,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, SQLiteDialect};
 use sqlx::sqlite::{SqliteArguments, SqliteAutoVacuum, SqliteConnectOptions};
 use sqlx::{
     Arguments, AssertSqlSafe, Connection as SqlxConnection, Executor, Row as SqlxRow, SqlSafeStr,
-    SqlStr, SqliteConnection,
+    SqlStr, Sqlite, SqliteConnection, Statement as SqlxStatement,
 };
-use std::collections::HashMap;
-use std::str::FromStr;
+use std::fmt;
 use std::sync::Arc;
-use url::{Url, form_urlencoded};
+use url::Url;
 
 #[derive(Clone, Debug)]
 struct CachedSqliteStatement {
@@ -49,12 +49,21 @@ impl TypedDriver for Driver {
 
 rsql_driver::impl_dyn_driver!(Driver);
 
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     inner: Option<SqliteConnection>,
     statement_cache: StatementCache<String, CachedSqliteStatement>,
     dirty: bool,
+    tx_desync: bool,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Driver-native `SQLite` transaction wrapping `sqlx::Transaction<'c, sqlx::Sqlite>`.
@@ -65,9 +74,10 @@ pub struct Connection {
 /// [`PooledConnection`](rsql_driver::PooledConnection) completes cleanup or evicts it on return.
 #[derive(Debug)]
 pub struct SqliteTransaction<'c> {
-    tx: Option<sqlx::Transaction<'c, sqlx::Sqlite>>,
+    tx: Option<sqlx::Transaction<'c, Sqlite>>,
     statement_cache: &'c mut StatementCache<String, CachedSqliteStatement>,
     dirty: &'c mut bool,
+    tx_desync: &'c mut bool,
     finished: bool,
 }
 
@@ -75,6 +85,9 @@ impl Drop for SqliteTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             *self.dirty = true;
+            if self.tx.is_none() {
+                *self.tx_desync = true;
+            }
             self.statement_cache.clear();
         }
     }
@@ -100,7 +113,7 @@ impl<'c> SqliteTransaction<'c> {
         Ok((conn, self.statement_cache))
     }
 
-    fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, sqlx::Sqlite>> {
+    fn take_tx(&mut self) -> Result<sqlx::Transaction<'c, Sqlite>> {
         self.tx
             .take()
             .ok_or_else(|| Error::connection("SQLite transaction is already finished"))
@@ -255,23 +268,39 @@ impl TypedTransaction for SqliteTransaction<'_> {
     }
 
     async fn commit(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
-        let mut tx = self.take_tx()?;
-        *self.dirty |= tx.clear_cached_statements().await.is_err();
-        let result = tx.commit().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_sqlx_error)
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.commit().await {
+            *self.dirty = true;
+            *self.tx_desync = true;
+            self.finished = true;
+            return Err(map_sqlx_error(error));
+        }
+        self.finished = true;
+        Ok(())
     }
 
     async fn rollback(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
-        let mut tx = self.take_tx()?;
-        *self.dirty |= tx.clear_cached_statements().await.is_err();
-        let result = tx.rollback().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_sqlx_error)
+        if let Some(conn) = self.tx.as_deref_mut()
+            && conn.clear_cached_statements().await.is_err()
+        {
+            *self.dirty = true;
+        }
+        let tx = self.take_tx()?;
+        if let Err(error) = tx.rollback().await {
+            *self.dirty = true;
+            *self.tx_desync = true;
+            self.finished = true;
+            return Err(map_sqlx_error(error));
+        }
+        self.finished = true;
+        Ok(())
     }
 }
 
@@ -290,6 +319,19 @@ async fn query_on_conn<'c>(
             .await
             .map_err(map_sqlx_error)?;
     }
+    let prepared_meta = if cached.is_none() {
+        if let Ok(stmt) = conn.prepare(sql.clone()).await {
+            let meta = build_schema_and_declared(stmt.columns(), None);
+            if !persistent {
+                drop(conn.clear_cached_statements().await);
+            }
+            Some(meta)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut stream = sqlx::query_with(sql.clone(), args)
         .persistent(persistent)
         .fetch(conn);
@@ -323,30 +365,321 @@ async fn query_on_conn<'c>(
             Some(stream),
         ))
     } else {
-        let (schema, declared) = cached.unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+        let (schema, declared) = cached
+            .or(prepared_meta)
+            .unwrap_or_else(|| (ResultSchema::empty(), Arc::from([])));
+        if persistent
+            && !declared.is_empty()
+            && let Some(key) = cache_key
+        {
+            cache.insert(
+                key.to_string(),
+                CachedSqliteStatement {
+                    sql,
+                    schema: Arc::clone(&schema),
+                    declared: Arc::clone(&declared),
+                },
+            );
+        }
         Ok(SqliteQueryResult::new(schema, declared, None, None))
     }
 }
 
+fn apply_sqlite_pragma_param(
+    options: SqliteConnectOptions,
+    key: &str,
+    value: &str,
+) -> Result<SqliteConnectOptions> {
+    match key {
+        "busy_timeout" => {
+            let millis = value.parse::<u64>().map_err(|error| {
+                Error::invalid_url(format!("invalid SQLite busy_timeout '{value}': {error}"))
+            })?;
+            let max_millis = u64::try_from(i32::MAX).unwrap_or(u64::MAX);
+            if millis > max_millis {
+                return Err(Error::invalid_url(format!(
+                    "invalid SQLite busy_timeout '{value}': exceeds maximum of {max_millis} ms"
+                )));
+            }
+            Ok(options.busy_timeout(std::time::Duration::from_millis(millis)))
+        }
+        "foreign_keys" | "recursive_triggers" | "query_only" => {
+            let normalized = match value.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => "ON",
+                "off" | "false" | "0" => "OFF",
+                other => {
+                    return Err(Error::invalid_url(format!(
+                        "invalid SQLite {key} value '{other}'; expected on, off, true, false, 1, or 0"
+                    )));
+                }
+            };
+            Ok(options.pragma(key.to_string(), normalized))
+        }
+        "journal_mode" => {
+            let normalized = match value.to_ascii_lowercase().as_str() {
+                "delete" => "DELETE",
+                "truncate" => "TRUNCATE",
+                "persist" => "PERSIST",
+                "memory" => "MEMORY",
+                "wal" => "WAL",
+                "off" => "OFF",
+                other => {
+                    return Err(Error::invalid_url(format!(
+                        "invalid SQLite journal_mode '{other}'; expected delete, truncate, persist, memory, wal, or off"
+                    )));
+                }
+            };
+            Ok(options.pragma("journal_mode", normalized))
+        }
+        "synchronous" => {
+            let normalized = match value.to_ascii_lowercase().as_str() {
+                "off" | "0" => "OFF",
+                "normal" | "1" => "NORMAL",
+                "full" | "2" => "FULL",
+                "extra" | "3" => "EXTRA",
+                other => {
+                    return Err(Error::invalid_url(format!(
+                        "invalid SQLite synchronous value '{other}'; expected off, normal, full, extra, or 0..=3"
+                    )));
+                }
+            };
+            Ok(options.pragma("synchronous", normalized))
+        }
+        "temp_store" => {
+            let normalized = match value.to_ascii_lowercase().as_str() {
+                "default" | "0" => "DEFAULT",
+                "file" | "1" => "FILE",
+                "memory" | "2" => "MEMORY",
+                other => {
+                    return Err(Error::invalid_url(format!(
+                        "invalid SQLite temp_store value '{other}'; expected default, file, memory, or 0..=2"
+                    )));
+                }
+            };
+            Ok(options.pragma("temp_store", normalized))
+        }
+        "locking_mode" => {
+            let normalized = match value.to_ascii_lowercase().as_str() {
+                "normal" => "NORMAL",
+                "exclusive" => "EXCLUSIVE",
+                other => {
+                    return Err(Error::invalid_url(format!(
+                        "invalid SQLite locking_mode '{other}'; expected normal or exclusive"
+                    )));
+                }
+            };
+            Ok(options.pragma("locking_mode", normalized))
+        }
+        "cache_size" | "mmap_size" => {
+            let parsed = value.parse::<i64>().map_err(|error| {
+                Error::invalid_url(format!("invalid SQLite {key} value '{value}': {error}"))
+            })?;
+            Ok(options.pragma(key.to_string(), parsed.to_string()))
+        }
+        other => Err(Error::invalid_url(format!(
+            "unsupported SQLite query parameter '{other}'"
+        ))),
+    }
+}
+
+fn apply_sqlite_query_param(
+    options: SqliteConnectOptions,
+    key: &str,
+    value: &str,
+    explicit_mode: &mut bool,
+    force_in_memory: &mut bool,
+    read_only: &mut bool,
+) -> Result<SqliteConnectOptions> {
+    match key {
+        "allow_unc" | "max_decompressed_bytes" => {
+            // Handled by URL path validation / compressed-wrapper delegation; not a SQLite option.
+            Ok(options)
+        }
+        "mode" => {
+            *explicit_mode = true;
+            match value {
+                "ro" => {
+                    *force_in_memory = false;
+                    *read_only = true;
+                    Ok(options.read_only(true).create_if_missing(false))
+                }
+                "rw" => {
+                    *force_in_memory = false;
+                    *read_only = false;
+                    Ok(options.read_only(false).create_if_missing(false))
+                }
+                "rwc" => {
+                    *force_in_memory = false;
+                    *read_only = false;
+                    Ok(options.read_only(false).create_if_missing(true))
+                }
+                "memory" => {
+                    *force_in_memory = true;
+                    *read_only = false;
+                    Ok(options.read_only(false))
+                }
+                other => Err(Error::invalid_url(format!(
+                    "invalid SQLite mode '{other}'; expected ro, rw, rwc, or memory"
+                ))),
+            }
+        }
+        "cache" => match value {
+            "shared" => Ok(options.shared_cache(true)),
+            "private" => Ok(options.shared_cache(false)),
+            other => Err(Error::invalid_url(format!(
+                "invalid SQLite cache '{other}'; expected shared or private"
+            ))),
+        },
+        "immutable" => match value {
+            "1" | "true" => Ok(options.immutable(true)),
+            "0" | "false" => Ok(options.immutable(false)),
+            other => Err(Error::invalid_url(format!(
+                "invalid SQLite immutable value '{other}'; expected 0, 1, true, or false"
+            ))),
+        },
+        "vfs" => {
+            if value.is_empty() {
+                return Err(Error::invalid_url("SQLite vfs parameter cannot be empty"));
+            }
+            Ok(options.vfs(value.to_string()))
+        }
+        other => apply_sqlite_pragma_param(options, other, value),
+    }
+}
+
+fn encode_sqlite_uri_path(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '&' => encoded.push_str("%26"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
 impl Connection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "URL option parsing, URI normalization, and connection establishment stay cohesive in one constructor"
+    )]
     pub(crate) async fn new(url: &str) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
-        let database_url = if let Ok(file_name) = parsed_url.to_file() {
-            let file_name = file_name.to_string_lossy();
-            let params: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
-            let query: String = form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(params.iter())
-                .finish();
-            format!("sqlite://{file_name}?{query}")
-        } else {
-            "sqlite::memory:".to_string()
+        let mut options = SqliteConnectOptions::new()
+            .auto_vacuum(SqliteAutoVacuum::None)
+            .row_buffer_size(1024);
+
+        let mut explicit_mode = false;
+        let mut force_in_memory = false;
+        let mut read_only = false;
+        let mut shared_cache = false;
+        let mut immutable = false;
+        let mut vfs: Option<String> = None;
+        for (key, value) in parsed_url.query_pairs() {
+            if key == "cache" && value == "shared" {
+                shared_cache = true;
+            } else if key == "cache" && value == "private" {
+                shared_cache = false;
+            } else if key == "immutable" {
+                immutable = matches!(value.as_ref(), "1" | "true");
+            } else if key == "vfs" {
+                vfs = Some(value.to_string());
+            }
+            options = apply_sqlite_query_param(
+                options,
+                key.as_ref(),
+                value.as_ref(),
+                &mut explicit_mode,
+                &mut force_in_memory,
+                &mut read_only,
+            )?;
+        }
+
+        let resolved_file = match parsed_url.to_file() {
+            Ok(path) => Some(path),
+            Err(err) if matches!(err.kind(), ErrorKind::InvalidUrl(_)) => return Err(err),
+            Err(_) => None,
         };
 
-        let options = SqliteConnectOptions::from_str(database_url.as_str())
-            .map_err(Error::connection_from)?
-            .auto_vacuum(SqliteAutoVacuum::None)
-            .create_if_missing(true)
-            .row_buffer_size(1024);
+        if force_in_memory {
+            let db_name = resolved_file
+                .map(|path| path.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty());
+            if let Some(name) = db_name {
+                // SQLite requires a `file:` URI for named shared-cache in-memory databases; pass
+                // all URI query params inline and clear `immutable`/`vfs` on `options` so sqlx's
+                // `EstablishParams` does not double-wrap the `file:` URI.
+                let cache_param = if shared_cache { "shared" } else { "private" };
+                let mut uri = format!(
+                    "file:{}?mode=memory&cache={cache_param}",
+                    encode_sqlite_uri_path(&name)
+                );
+                if immutable {
+                    uri.push_str("&immutable=1");
+                }
+                if let Some(vfs_name) = &vfs {
+                    uri.push_str("&vfs=");
+                    uri.push_str(&encode_sqlite_uri_path(vfs_name));
+                }
+                options = options.filename(uri).in_memory(true).immutable(false);
+                if vfs.is_some() {
+                    // Rebuild options without `vfs` field so sqlx preserves our raw `file:` URI.
+                    let mut clean = SqliteConnectOptions::new()
+                        .auto_vacuum(SqliteAutoVacuum::None)
+                        .row_buffer_size(1024)
+                        .in_memory(true)
+                        .read_only(read_only)
+                        .shared_cache(shared_cache);
+                    for (key, value) in parsed_url.query_pairs() {
+                        if !matches!(
+                            key.as_ref(),
+                            "allow_unc"
+                                | "max_decompressed_bytes"
+                                | "mode"
+                                | "cache"
+                                | "immutable"
+                                | "vfs"
+                        ) {
+                            clean = apply_sqlite_pragma_param(clean, key.as_ref(), value.as_ref())?;
+                        }
+                    }
+                    let mut final_uri = format!(
+                        "file:{}?mode=memory&cache={cache_param}",
+                        encode_sqlite_uri_path(&name)
+                    );
+                    if immutable {
+                        final_uri.push_str("&immutable=1");
+                    }
+                    if let Some(vfs_name) = vfs {
+                        final_uri.push_str("&vfs=");
+                        final_uri.push_str(&encode_sqlite_uri_path(&vfs_name));
+                    }
+                    options = clean.filename(final_uri);
+                }
+            } else {
+                options = options.in_memory(true);
+            }
+        } else if let Some(file_name) = resolved_file {
+            let file_str = file_name.to_string_lossy();
+            if file_str
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+                || file_str.contains(['?', '#'])
+            {
+                return Err(Error::invalid_url(
+                    "SQLite file path cannot start with 'file:' or contain '?' or '#'",
+                ));
+            }
+            options = options.filename(file_name);
+            if !explicit_mode {
+                options = options.create_if_missing(true);
+            }
+        } else {
+            options = options.in_memory(true);
+        }
         let connection = SqliteConnection::connect_with(&options)
             .await
             .map_err(Error::connection_from)?;
@@ -356,6 +689,7 @@ impl Connection {
             inner: Some(connection),
             statement_cache: StatementCache::default(),
             dirty: false,
+            tx_desync: false,
         })
     }
 
@@ -373,6 +707,7 @@ impl Connection {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
             dirty: &mut self.dirty,
+            tx_desync: &mut self.tx_desync,
             finished: false,
         })
     }
@@ -574,7 +909,7 @@ impl TypedConnection for Connection {
     }
 
     fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.tx_desync || self.inner.is_none()
     }
 
     fn mark_dirty(&mut self) {
@@ -583,10 +918,22 @@ impl TypedConnection for Connection {
 
     async fn reset(&mut self) -> Result<()> {
         self.statement_cache.clear();
+        if self.tx_desync {
+            return Err(Error::connection(
+                "SQLite transaction state is desynchronized; evicting connection",
+            ));
+        }
         let conn = self.conn_mut()?;
+        conn.flush().await.map_err(map_sqlx_error)?;
         conn.clear_cached_statements()
             .await
             .map_err(map_sqlx_error)?;
+        if let Err(error) = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await {
+            let msg = error.to_string().to_ascii_lowercase();
+            if !msg.contains("no transaction is active") {
+                return Err(map_sqlx_error(error));
+            }
+        }
         conn.ping().await.map_err(map_sqlx_error)?;
         self.dirty = false;
         Ok(())
@@ -823,10 +1170,10 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_data_type_f32() -> Result<()> {
+    async fn test_data_type_f64() -> Result<()> {
         assert_eq!(
             test_data_type("SELECT 12345.678").await?,
-            Some(Value::F32(12_345.678))
+            Some(Value::F64(12_345.678))
         );
         Ok(())
     }
@@ -1110,7 +1457,8 @@ mod test {
                 StatementMetadata::DDL,
             ),
             ("ATTACH DATABASE ':memory:' AS aux", StatementMetadata::DDL),
-            ("PRAGMA table_list", StatementMetadata::Unknown),
+            ("PRAGMA table_list", StatementMetadata::Query),
+            ("PRAGMA foreign_keys = 1", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
             let stmt = stmts.first().expect("expected stmt");
@@ -1433,8 +1781,40 @@ mod test {
         pool.close_idle().await;
 
         let mut closed_conn = TypedDriver::connect(&Driver, DATABASE_URL).await?;
+        assert!(!closed_conn.is_dirty());
         closed_conn.close().await?;
+        assert!(closed_conn.is_dirty());
+        assert!(closed_conn.reset().await.is_err());
         assert!(closed_conn.begin_transaction().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_closed_pooled_connection_is_evicted_not_reused() -> Result<()> {
+        use rsql_driver::{Pool, PoolConfig, TypedConnection, TypedConnectionExt};
+
+        let pool = Pool::new(
+            Driver,
+            DATABASE_URL,
+            PoolConfig {
+                max_connections: 1,
+                test_before_acquire: false,
+                ..Default::default()
+            },
+        );
+
+        let mut conn = pool.get().await?;
+        assert!(!conn.is_dirty());
+        conn.close().await?;
+        assert!(conn.is_dirty());
+        drop(conn);
+
+        let mut conn2 = pool.get().await?;
+        assert!(!conn2.is_dirty());
+        let one: (i64,) = conn2.query_one_as("SELECT 1", ()).await?;
+        assert_eq!(one, (1,));
+        drop(conn2);
+        pool.close_idle().await;
         Ok(())
     }
 
@@ -1518,9 +1898,13 @@ mod test {
         assert_eq!(row.to_owned_values()?, vec![Value::I64(1)]);
         drop(qr);
 
-        // Empty table must not retain the rolled-back 2-column schema either.
+        // Empty table must not retain the rolled-back 2-column schema either, and should
+        // expose the post-rollback 1-column schema via prepared metadata.
         let mut empty_qr = conn.query_refs("SELECT * FROM rb_empty", &[]).await?;
-        assert!(empty_qr.schema().is_empty());
+        assert_eq!(
+            empty_qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["a"]
+        );
         assert!(empty_qr.next().await?.is_none());
         drop(empty_qr);
         assert_eq!(
@@ -1761,12 +2145,21 @@ mod test {
             .expect("conn2 cache populated on miss");
         assert_eq!(c2_cached.declared.len(), 1);
 
-        // 3. Zero-row miss does NOT populate empty decoders; DDL via query invalidates cache.
+        // 3. Zero-row miss populates non-empty schema/decoders from prepared metadata;
+        //    DDL via query invalidates cache.
         let empty_sql = "SELECT id FROM cache_t WHERE id = 999";
         let mut empty_qr = conn1.query(empty_sql, ()).await?;
+        assert_eq!(
+            empty_qr.schema().column_names().collect::<Vec<_>>(),
+            vec!["id"]
+        );
         assert!(empty_qr.next().await?.is_none());
         drop(empty_qr);
-        assert!(conn1.statement_cache.get(empty_sql).is_none());
+        let empty_cached = conn1
+            .statement_cache
+            .get(empty_sql)
+            .expect("zero-row SELECT populates prepared column cache");
+        assert_eq!(empty_cached.declared.len(), 1);
 
         let mut ddl_qr = conn1
             .query("CREATE TABLE qddl_tbl (id INTEGER)", ())
@@ -1784,11 +2177,13 @@ mod test {
     #[test]
     fn test_finished_transaction_rejects_reuse() {
         let mut dirty = false;
+        let mut tx_desync = false;
         let mut cache = super::StatementCache::new(1);
         let mut tx = super::SqliteTransaction {
             tx: None,
             statement_cache: &mut cache,
             dirty: &mut dirty,
+            tx_desync: &mut tx_desync,
             finished: true,
         };
         assert!(tx.conn_mut().is_err());
@@ -1796,6 +2191,7 @@ mod test {
         assert!(tx.take_tx().is_err());
         drop(tx);
         assert!(!dirty);
+        assert!(!tx_desync);
     }
 
     #[tokio::test]
@@ -1824,5 +2220,118 @@ mod test {
         drop(rows);
         assert!(tx.statement_cache.is_empty());
         tx.rollback().await
+    }
+
+    #[tokio::test]
+    async fn test_reset_rolls_back_manual_begin_and_evicts_tx_desync() -> Result<()> {
+        use rsql_driver::{RowExt, TypedConnection, TypedConnectionExt, TypedTransaction};
+
+        let mut conn = super::Connection::new("sqlite://").await?;
+        conn.execute("CREATE TABLE reset_t (id INTEGER PRIMARY KEY)", ())
+            .await?;
+
+        // Manual BEGIN + INSERT + mark_dirty() -> reset() must roll back the open transaction
+        conn.execute("BEGIN", ()).await?;
+        conn.execute("INSERT INTO reset_t VALUES (1)", ()).await?;
+        conn.mark_dirty();
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        let mut qr = conn.query("SELECT COUNT(*) FROM reset_t", ()).await?;
+        let count: i64 = qr.next().await?.expect("count row").get(0)?;
+        assert_eq!(count, 0);
+        drop(qr);
+
+        // Reset when no transaction is active succeeds cleanly
+        conn.mark_dirty();
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        // Dropped transaction rolls back cleanly on reset()
+        let mut tx = conn.begin_transaction().await?;
+        tx.execute_refs("INSERT INTO reset_t VALUES (2)", &[])
+            .await?;
+        drop(tx);
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        let mut qr = conn.query("SELECT COUNT(*) FROM reset_t", ()).await?;
+        let count: i64 = qr.next().await?.expect("count row").get(0)?;
+        assert_eq!(count, 0);
+        drop(qr);
+
+        // Desynchronized transaction state causes reset() to fail so the pool evicts it
+        conn.tx_desync = true;
+        assert!(conn.is_dirty());
+        assert!(conn.reset().await.is_err());
+
+        conn.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_rejects_unknown_params_and_isolates_named_memory_dbs() -> Result<()> {
+        use rsql_driver::{RowExt, TypedConnection, TypedConnectionExt};
+
+        // Unknown / SQL-injection query parameters must be rejected
+        for bad in [
+            "sqlite://?x=1;ATTACH+DATABASE+'/tmp/pwn.db'+AS+pwn",
+            "sqlite://?writable_schema=ON",
+            "sqlite://?journal_mode=WAL;SELECT+1",
+            "sqlite://?busy_timeout=not_a_number",
+            "sqlite://?busy_timeout=2147483648",
+            "sqlite://?vfs=",
+            "sqlite:///tmp/bad%00.db",
+            "sqlite:////attacker/share/evil.db",
+        ] {
+            assert!(
+                super::Connection::new(bad).await.is_err(),
+                "expected invalid URL: {bad}"
+            );
+        }
+        // mode=memory&mode=ro must clear force_in_memory (last-wins) and fail on missing file.
+        assert!(
+            super::Connection::new(
+                "sqlite:///definitely_nonexistent_rsql_test_xyz.db?mode=memory&mode=ro"
+            )
+            .await
+            .is_err()
+        );
+
+        // Safe allowlisted pragmas work
+        let mut safe_conn =
+            super::Connection::new("sqlite://?foreign_keys=on&busy_timeout=1000").await?;
+        let mut qr = safe_conn.query("PRAGMA foreign_keys", ()).await?;
+        assert_eq!(qr.next().await?.expect("row").get::<i64>(0)?, 1);
+        drop(qr);
+        safe_conn.close().await?;
+
+        // Named shared-cache in-memory databases must not collide across distinct names
+        let mut db1_a =
+            super::Connection::new("sqlite:///named_mem_db1?mode=memory&cache=shared").await?;
+        let mut db1_b =
+            super::Connection::new("sqlite:///named_mem_db1?mode=memory&cache=shared").await?;
+        let mut db2 =
+            super::Connection::new("sqlite:///named_mem_db2?mode=memory&cache=shared").await?;
+
+        db1_a
+            .execute("CREATE TABLE only_in_db1 (id INT)", ())
+            .await?;
+        db1_a
+            .execute("INSERT INTO only_in_db1 VALUES (42)", ())
+            .await?;
+
+        let mut qr_b = db1_b.query("SELECT id FROM only_in_db1", ()).await?;
+        assert_eq!(qr_b.next().await?.expect("shared row").get::<i64>(0)?, 42);
+        drop(qr_b);
+
+        assert!(db2.query("SELECT id FROM only_in_db1", ()).await.is_err());
+
+        db1_a.close().await?;
+        db1_b.close().await?;
+        db2.close().await?;
+        Ok(())
     }
 }

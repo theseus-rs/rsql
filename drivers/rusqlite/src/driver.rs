@@ -3,13 +3,12 @@ use rsql_driver::{
     BoxFuture, ColumnBatch, ColumnChunk, ColumnInfo, DataType, DynConnectionRef, DynTransaction,
     Error, Metadata, Result, ResultSchema, Statement, StatementMetadata, Transaction,
     TypedConnection, TypedDriver, TypedTransaction, UrlExtension, ValueRef,
-    default_match_statement, may_invalidate_schema,
+    default_match_statement, may_invalidate_schema, redact_url,
 };
 use smallvec::SmallVec;
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, SQLiteDialect};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
@@ -113,8 +112,8 @@ impl TypedDriver for Driver {
         "rusqlite"
     }
 
-    fn connect(&self, url: &str) -> impl Future<Output = Result<Self::Connection>> + Send {
-        std::future::ready(Connection::new(url))
+    async fn connect(&self, url: &str) -> Result<Self::Connection> {
+        Connection::new(url).await
     }
 }
 
@@ -122,7 +121,7 @@ rsql_driver::impl_dyn_driver!(Driver);
 
 pub struct Connection {
     url: String,
-    cmd_tx: Option<std_mpsc::SyncSender<WorkerCommand>>,
+    cmd_tx: Option<std_mpsc::Sender<WorkerCommand>>,
     worker: Option<JoinHandle<()>>,
     dirty: bool,
 }
@@ -144,7 +143,7 @@ impl Drop for RusqliteTransaction<'_> {
         if !self.finished {
             self.connection.dirty = true;
             if let Some(tx) = &self.connection.cmd_tx {
-                drop(tx.try_send(WorkerCommand::RollbackNoReply));
+                drop(tx.send(WorkerCommand::RollbackNoReply));
             }
         }
     }
@@ -208,46 +207,32 @@ impl TypedTransaction for RusqliteTransaction<'_> {
     }
 
     async fn commit(mut self) -> Result<()> {
-        self.finished = true;
         let (reply_tx, reply_rx) = oneshot::channel();
-        if let Err(err) = self
-            .connection
-            .send_cmd(WorkerCommand::Commit { reply: reply_tx })
-        {
-            self.connection.dirty = true;
-            return Err(err);
-        }
-        let res = reply_rx
+        self.connection
+            .send_cmd(WorkerCommand::Commit { reply: reply_tx })?;
+        reply_rx
             .await
-            .map_err(|_err| Error::connection("rusqlite worker dropped commit response"))
-            .and_then(std::convert::identity);
-        self.connection.dirty |= res.is_err();
-        res
+            .map_err(|_err| Error::connection("rusqlite worker dropped commit response"))??;
+        self.finished = true;
+        Ok(())
     }
 
     async fn rollback(mut self) -> Result<()> {
-        self.finished = true;
         let (reply_tx, reply_rx) = oneshot::channel();
-        if let Err(err) = self
-            .connection
-            .send_cmd(WorkerCommand::Rollback { reply: reply_tx })
-        {
-            self.connection.dirty = true;
-            return Err(err);
-        }
-        let res = reply_rx
+        self.connection
+            .send_cmd(WorkerCommand::Rollback { reply: reply_tx })?;
+        reply_rx
             .await
-            .map_err(|_err| Error::connection("rusqlite worker dropped rollback response"))
-            .and_then(std::convert::identity);
-        self.connection.dirty |= res.is_err();
-        res
+            .map_err(|_err| Error::connection("rusqlite worker dropped rollback response"))??;
+        self.finished = true;
+        Ok(())
     }
 }
 
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Connection")
-            .field("url", &self.url)
+            .field("url", &redact_url(&self.url))
             .field("open", &self.cmd_tx.is_some())
             .finish_non_exhaustive()
     }
@@ -255,36 +240,190 @@ impl std::fmt::Debug for Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // Dropping `cmd_tx` closes the worker channel so the background thread exits cleanly
+        // without blocking an async runtime thread on `JoinHandle::join()`.
         drop(self.cmd_tx.take());
-        if let Some(handle) = self.worker.take() {
-            drop(handle.join());
-        }
+        drop(self.worker.take());
     }
 }
 
-impl Connection {
-    pub(crate) fn new(url: &str) -> Result<Self> {
-        let parsed_url = Url::parse(url)?;
-        let file_path = parsed_url.to_file().ok();
+fn encode_sqlite_uri_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    let raw = raw.replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded
+}
 
-        let (cmd_tx, cmd_rx) = std_mpsc::sync_channel::<WorkerCommand>(4);
-        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+/// Opens a [`rusqlite::Connection`] honoring `SQLite` URL query parameters (`mode`, `cache`,
+/// `immutable`, `vfs`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "URL option parsing and SQLite URI/open-flag dispatch stay cohesive in one helper"
+)]
+pub(crate) fn open_rusqlite_connection(parsed_url: &Url) -> Result<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+
+    let file_path = match parsed_url.to_file() {
+        Ok(path) => Some(path),
+        Err(err) if matches!(err.kind(), rsql_driver::ErrorKind::InvalidUrl(_)) => {
+            return Err(err);
+        }
+        Err(_) => None,
+    };
+    let mut mode: Option<String> = None;
+    let mut cache: Option<String> = None;
+    let mut immutable = false;
+    let mut vfs: Option<String> = None;
+
+    for (key, value) in parsed_url.query_pairs() {
+        match key.as_ref() {
+            "allow_unc" | "max_decompressed_bytes" => {
+                // Handled by URL path validation / compressed-wrapper delegation; not a SQLite option.
+            }
+            "mode" => mode = Some(value.into_owned()),
+            "cache" => cache = Some(value.into_owned()),
+            "immutable" => {
+                immutable = match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    other => {
+                        return Err(Error::invalid_url(format!(
+                            "Invalid SQLite immutable value '{other}'; expected true, false, 1, or 0"
+                        )));
+                    }
+                };
+            }
+            "vfs" => {
+                if value.is_empty() {
+                    return Err(Error::invalid_url("SQLite vfs parameter cannot be empty"));
+                }
+                vfs = Some(value.into_owned());
+            }
+            other => {
+                return Err(Error::invalid_url(format!(
+                    "Unsupported SQLite query parameter '{other}'"
+                )));
+            }
+        }
+    }
+
+    let mut is_memory = file_path.is_none();
+    let mut flags = match mode.as_deref() {
+        Some("ro") => OpenFlags::SQLITE_OPEN_READ_ONLY,
+        Some("rw") => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        Some("rwc") | None => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        Some("memory") => {
+            is_memory = true;
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_MEMORY
+        }
+        Some(other) => {
+            return Err(Error::invalid_url(format!(
+                "Unsupported SQLite mode '{other}'; expected ro, rw, rwc, or memory"
+            )));
+        }
+    };
+    flags |= OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    let cache_mode = match cache.as_deref() {
+        Some("shared") => {
+            flags |= OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            Some("shared")
+        }
+        Some("private") => {
+            flags |= OpenFlags::SQLITE_OPEN_PRIVATE_CACHE;
+            Some("private")
+        }
+        None => None,
+        Some(other) => {
+            return Err(Error::invalid_url(format!(
+                "Unsupported SQLite cache '{other}'; expected shared or private"
+            )));
+        }
+    };
+
+    let conn = if is_memory {
+        if let Some(name_path) = file_path {
+            flags |= OpenFlags::SQLITE_OPEN_URI;
+            let mut uri = format!("file:{}?mode=memory", encode_sqlite_uri_path(&name_path));
+            if let Some(cache_str) = cache_mode {
+                uri.push_str("&cache=");
+                uri.push_str(cache_str);
+            }
+            match vfs.as_deref() {
+                Some(vfs_name) => {
+                    rusqlite::Connection::open_with_flags_and_vfs(uri, flags, vfs_name)
+                }
+                None => rusqlite::Connection::open_with_flags(uri, flags),
+            }
+        } else {
+            match vfs.as_deref() {
+                Some(vfs_name) => {
+                    rusqlite::Connection::open_in_memory_with_flags_and_vfs(flags, vfs_name)
+                }
+                None => rusqlite::Connection::open_in_memory_with_flags(flags),
+            }
+        }
+    } else if let Some(path) = file_path {
+        if immutable {
+            flags |= OpenFlags::SQLITE_OPEN_URI;
+            let mut uri = Url::from_file_path(&path).map_or_else(
+                |()| format!("file:{}", encode_sqlite_uri_path(&path)),
+                String::from,
+            );
+            uri.push_str("?immutable=1");
+            match vfs.as_deref() {
+                Some(vfs_name) => {
+                    rusqlite::Connection::open_with_flags_and_vfs(uri, flags, vfs_name)
+                }
+                None => rusqlite::Connection::open_with_flags(uri, flags),
+            }
+        } else {
+            match vfs.as_deref() {
+                Some(vfs_name) => {
+                    rusqlite::Connection::open_with_flags_and_vfs(&path, flags, vfs_name)
+                }
+                None => rusqlite::Connection::open_with_flags(&path, flags),
+            }
+        }
+    } else {
+        rusqlite::Connection::open_in_memory_with_flags(flags)
+    };
+    conn.map_err(|err| Error::connection(err.to_string()))
+}
+
+impl Connection {
+    pub(crate) async fn new(url: &str) -> Result<Self> {
+        let parsed_url = Url::parse(url)?;
+
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+        let (init_tx, init_rx) = oneshot::channel::<Result<()>>();
 
         let worker = std::thread::Builder::new()
             .name("rsql-rusqlite".to_string())
-            .spawn(move || run_worker(file_path, &init_tx, &cmd_rx))
+            .spawn(move || run_worker(&parsed_url, init_tx, &cmd_rx))
             .map_err(Error::connection_from)?;
 
-        Self::finish_startup(url, cmd_tx, worker, &init_rx)
+        Self::finish_startup(url, cmd_tx, worker, init_rx).await
     }
 
-    fn finish_startup(
+    async fn finish_startup(
         url: &str,
-        cmd_tx: std_mpsc::SyncSender<WorkerCommand>,
+        cmd_tx: std_mpsc::Sender<WorkerCommand>,
         worker: JoinHandle<()>,
-        init_rx: &std_mpsc::Receiver<Result<()>>,
+        init_rx: oneshot::Receiver<Result<()>>,
     ) -> Result<Self> {
-        match init_rx.recv() {
+        match init_rx.await {
             Ok(Ok(())) => Ok(Self {
                 url: url.to_string(),
                 cmd_tx: Some(cmd_tx),
@@ -292,11 +431,11 @@ impl Connection {
                 dirty: false,
             }),
             Ok(Err(err)) => {
-                drop(worker.join());
+                drop(tokio::task::spawn_blocking(move || drop(worker.join())).await);
                 Err(err)
             }
             Err(_) => {
-                drop(worker.join());
+                drop(tokio::task::spawn_blocking(move || drop(worker.join())).await);
                 Err(Error::connection(
                     "rusqlite worker thread terminated during startup",
                 ))
@@ -483,7 +622,7 @@ impl TypedConnection for Connection {
     }
 
     fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || self.cmd_tx.is_none()
     }
 
     fn mark_dirty(&mut self) {
@@ -515,7 +654,7 @@ impl TypedConnection for Connection {
         }
         .await;
         if let Some(handle) = self.worker.take() {
-            drop(handle.join());
+            drop(tokio::task::spawn_blocking(move || drop(handle.join())).await);
         }
         result
     }
@@ -589,15 +728,11 @@ fn handle_prepare(
 }
 
 fn run_worker(
-    file_path: Option<PathBuf>,
-    init_tx: &std_mpsc::SyncSender<Result<()>>,
+    parsed_url: &Url,
+    init_tx: oneshot::Sender<Result<()>>,
     cmd_rx: &std_mpsc::Receiver<WorkerCommand>,
 ) {
-    let conn = match file_path {
-        Some(path) => rusqlite::Connection::open(path),
-        None => rusqlite::Connection::open_in_memory(),
-    };
-    let conn = match conn {
+    let conn = match open_rusqlite_connection(parsed_url) {
         Ok(conn) => {
             if init_tx.send(Ok(())).is_err() {
                 return;
@@ -605,7 +740,7 @@ fn run_worker(
             conn
         }
         Err(err) => {
-            drop(init_tx.send(Err(Error::connection(err.to_string()))));
+            drop(init_tx.send(Err(err)));
             return;
         }
     };
@@ -999,7 +1134,7 @@ mod test {
         use rsql_driver::TypedConnection;
 
         // Simulate a worker that accepts requests but loses the response channel.
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = super::std_mpsc::channel();
         let mut conn = super::Connection {
             url: DATABASE_URL.to_owned(),
             cmd_tx: Some(tx),
@@ -1029,7 +1164,7 @@ mod test {
         conn.close().await.expect("idempotent close");
         assert!(conn.worker.is_none());
 
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = super::std_mpsc::channel();
         drop(rx);
         conn.cmd_tx = Some(tx);
         assert!(!conn.is_healthy().await);
@@ -1042,7 +1177,7 @@ mod test {
         use rsql_driver::{TypedConnection, TypedTransaction};
 
         for commit in [true, false] {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let (tx, rx) = super::std_mpsc::channel();
             drop(rx);
             let mut conn = super::Connection {
                 url: DATABASE_URL.to_owned(),
@@ -1406,7 +1541,8 @@ mod test {
                 StatementMetadata::DDL,
             ),
             ("ATTACH DATABASE ':memory:' AS aux", StatementMetadata::DDL),
-            ("PRAGMA table_list", StatementMetadata::Unknown),
+            ("PRAGMA table_list", StatementMetadata::Query),
+            ("PRAGMA foreign_keys = 1", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
             let stmt = stmts.first().expect("expected stmt");
@@ -1710,26 +1846,28 @@ mod test {
         Ok(())
     }
 
-    #[test]
-    fn test_interrupted_worker_startup() {
-        use super::{Connection, run_worker, std_mpsc};
-        let (commands, receiver) = std_mpsc::sync_channel(1);
-        let (ready, startup) = std_mpsc::sync_channel(1);
+    #[tokio::test]
+    async fn test_interrupted_worker_startup() {
+        use super::{Connection, Url, oneshot, run_worker, std_mpsc};
+        let (commands, receiver) = std_mpsc::channel();
+        let (ready, startup) = oneshot::channel();
         let worker = std::thread::spawn(move || drop(ready));
-        let err = Connection::finish_startup(DATABASE_URL, commands, worker, &startup)
+        let err = Connection::finish_startup(DATABASE_URL, commands, worker, startup)
+            .await
             .expect_err("missing startup response");
         assert!(matches!(err.kind(), ErrorKind::Connection(_)));
 
-        let (ready, startup) = std_mpsc::sync_channel(1);
+        let (ready, startup) = oneshot::channel();
         drop(startup);
-        run_worker(None, &ready, &receiver);
+        let parsed = Url::parse(DATABASE_URL).expect("valid rusqlite URL");
+        run_worker(&parsed, ready, &receiver);
     }
 
     #[tokio::test]
     async fn test_lost_transaction_response_marks_connection_dirty() {
         use rsql_driver::{TypedConnection, TypedTransaction};
         for commit in [true, false] {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let (tx, rx) = super::std_mpsc::channel();
             let mut conn = super::Connection {
                 url: DATABASE_URL.to_owned(),
                 cmd_tx: Some(tx),
@@ -1798,5 +1936,241 @@ mod test {
         );
         assert!(cache.contains_key(sql));
         assert!(db.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn test_rusqlite_transaction_cancellation_and_channel_drop_mark_dirty() -> Result<()> {
+        use super::*;
+
+        fn poll_once_pending<F: Future>(fut: F) {
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+
+        // 1. Mid-await cancellation of commit() and rollback() leaves connection dirty and queues RollbackNoReply
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
+        let mut conn = Connection {
+            url: "rusqlite://user:supersecret@memory?password=hidden".to_string(),
+            cmd_tx: Some(cmd_tx),
+            worker: None,
+            dirty: false,
+        };
+        let debug_str = format!("{conn:?}");
+        assert!(!debug_str.contains("supersecret"));
+        assert!(!debug_str.contains("hidden"));
+
+        let tx = RusqliteTransaction {
+            connection: &mut conn,
+            finished: false,
+        };
+        poll_once_pending(tx.commit());
+        assert!(conn.is_dirty());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::Commit { .. })
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::RollbackNoReply)
+        ));
+
+        conn.dirty = false;
+        let tx = RusqliteTransaction {
+            connection: &mut conn,
+            finished: false,
+        };
+        poll_once_pending(tx.rollback());
+        assert!(conn.is_dirty());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::Rollback { .. })
+        ));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(WorkerCommand::RollbackNoReply)
+        ));
+
+        // 2. Worker dropping reply sender during commit() and rollback() marks connection dirty
+        conn.dirty = false;
+        let tx = RusqliteTransaction {
+            connection: &mut conn,
+            finished: false,
+        };
+        let commit_err = {
+            let mut fut = std::pin::pin!(tx.commit());
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let cmd = cmd_rx.try_recv().expect("commit cmd");
+            drop(cmd);
+            fut.await
+        };
+        assert!(commit_err.is_err());
+        assert!(conn.is_dirty());
+        drop(cmd_rx.try_recv());
+
+        conn.dirty = false;
+        let tx = RusqliteTransaction {
+            connection: &mut conn,
+            finished: false,
+        };
+        let rollback_err = {
+            let mut fut = std::pin::pin!(tx.rollback());
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            let cmd = cmd_rx.try_recv().expect("rollback cmd");
+            drop(cmd);
+            fut.await
+        };
+        assert!(rollback_err.is_err());
+        assert!(conn.is_dirty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rusqlite_url_open_options() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "rsql_rusqlite_opts_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("test.sqlite");
+        let base_url = rsql_driver::file_path_to_url("rusqlite", &db_path, "");
+
+        // mode=rw on missing file fails
+        assert!(
+            Driver
+                .connect(&format!("{base_url}?mode=rw"))
+                .await
+                .is_err()
+        );
+
+        // Create database with default rwc mode
+        let mut writer_conn = Driver.connect(&base_url).await?;
+        let _ = writer_conn
+            .execute("CREATE TABLE items (id INTEGER)", ())
+            .await?;
+        let _ = writer_conn
+            .execute("INSERT INTO items VALUES (1)", ())
+            .await?;
+        writer_conn.close().await?;
+
+        // mode=ro allows reading and rejects writes
+        let mut readonly_conn = Driver.connect(&format!("{base_url}?mode=ro")).await?;
+        let count: (i64,) = readonly_conn
+            .query_one_as("SELECT COUNT(*) FROM items", ())
+            .await?;
+        assert_eq!(count, (1,));
+        assert!(
+            readonly_conn
+                .execute("INSERT INTO items VALUES (2)", ())
+                .await
+                .is_err()
+        );
+        readonly_conn.close().await?;
+
+        // mode=memory opens in-memory even when path is present
+        let mut mem_conn = Driver.connect(&format!("{base_url}?mode=memory")).await?;
+        assert!(mem_conn.query("SELECT * FROM items", ()).await.is_err());
+        mem_conn.close().await?;
+
+        // Invalid mode/cache/immutable rejected
+        assert!(
+            Driver
+                .connect(&format!("{base_url}?mode=invalid"))
+                .await
+                .is_err()
+        );
+        assert!(
+            Driver
+                .connect(&format!("{base_url}?cache=invalid"))
+                .await
+                .is_err()
+        );
+        assert!(
+            Driver
+                .connect(&format!("{base_url}?immutable=maybe"))
+                .await
+                .is_err()
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rusqlite_rejects_unknown_params_immutable_uri_and_named_memory_dbs() -> Result<()>
+    {
+        // Unknown query parameter must be rejected (MEDIUM-14)
+        assert!(Driver.connect("rusqlite://?read_only=true").await.is_err());
+        assert!(Driver.connect("rusqlite://?unknown_opt=1").await.is_err());
+
+        // Relative path with encoded '?' and '#' must not inject SQLite URI parameters (HIGH-2)
+        let encoded = super::encode_sqlite_uri_path(std::path::Path::new("db?mode=rwc#x.sqlite"));
+        assert_eq!(encoded, "db%3Fmode=rwc%23x.sqlite");
+        assert!(
+            Driver
+                .connect("rusqlite://db%3Fmode=rwc%23nonexistent.sqlite?immutable=true")
+                .await
+                .is_err()
+        );
+
+        // Named shared-cache in-memory databases must not collide (MEDIUM-13)
+        let mut db1_a = Driver
+            .connect("rusqlite:///rusqlite_named_db1?mode=memory&cache=shared")
+            .await?;
+        let mut db1_b = Driver
+            .connect("rusqlite:///rusqlite_named_db1?mode=memory&cache=shared")
+            .await?;
+        let mut db2 = Driver
+            .connect("rusqlite:///rusqlite_named_db2?mode=memory&cache=shared")
+            .await?;
+
+        let _ = db1_a.execute("CREATE TABLE t (v INT)", ()).await?;
+        let _ = db1_a.execute("INSERT INTO t VALUES (7)", ()).await?;
+        let val: (i64,) = db1_b.query_one_as("SELECT v FROM t", ()).await?;
+        assert_eq!(val, (7,));
+        assert!(db2.query("SELECT v FROM t", ()).await.is_err());
+
+        db1_a.close().await?;
+        db1_b.close().await?;
+        db2.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_closed_pooled_connection_is_evicted_not_reused() -> Result<()> {
+        use rsql_driver::{Pool, PoolConfig, TypedConnection, TypedConnectionExt};
+
+        let pool = Pool::new(
+            Driver,
+            DATABASE_URL,
+            PoolConfig {
+                max_connections: 1,
+                test_before_acquire: false,
+                ..Default::default()
+            },
+        );
+
+        let mut conn = pool.get().await?;
+        assert!(!conn.is_dirty());
+        conn.close().await?;
+        assert!(conn.is_dirty());
+        assert!(conn.reset().await.is_err());
+        drop(conn);
+
+        let mut conn2 = pool.get().await?;
+        assert!(!conn2.is_dirty());
+        let one: (i64,) = conn2.query_one_as("SELECT 1", ()).await?;
+        assert_eq!(one, (1,));
+        drop(conn2);
+        pool.close_idle().await;
+        Ok(())
     }
 }

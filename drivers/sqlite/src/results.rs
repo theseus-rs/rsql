@@ -225,16 +225,7 @@ impl SqliteRowView {
             }
             "REAL" => {
                 let value = <f64 as Decode<'_, Sqlite>>::decode(raw).map_err(Error::decode_from)?;
-                if declared_kind == SqliteDeclaredKind::Real || value.abs() > f64::from(f32::MAX) {
-                    Ok(ValueRef::F64(value))
-                } else {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "matches SQLite dynamic expression float narrowing when column is undeclared"
-                    )]
-                    let narrowed = value as f32;
-                    Ok(ValueRef::F32(narrowed))
-                }
+                Ok(ValueRef::F64(value))
             }
             "BOOLEAN" => {
                 let value =

@@ -6,14 +6,15 @@ use rsql_driver::{
 
 pub(crate) async fn get_metadata(connection: &mut Connection) -> Result<Metadata> {
     let mut metadata = Metadata::with_dialect(connection.dialect());
-    let current_catalog = connection.current_catalog().map(str::to_string);
-    let current_schema = connection.current_schema().map(str::to_string);
+    let current_catalog = connection.current_catalog();
+    let current_schema = connection.current_schema();
 
     let catalog_names = fetch_catalogs(connection).await?;
+    let populate_all_non_system = current_catalog.is_none();
     for name in catalog_names {
         let is_current = current_catalog.as_deref() == Some(name.as_str());
         let mut catalog = Catalog::new(&name, is_current);
-        if is_current {
+        if is_current || (populate_all_non_system && !name.eq_ignore_ascii_case("system")) {
             populate_catalog(connection, &mut catalog, current_schema.as_deref()).await?;
         }
         metadata.add(catalog);

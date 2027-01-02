@@ -1,5 +1,5 @@
 use crate::Connection;
-use rsql_driver::{Catalog, Column, Metadata, Result, Schema, Table, TypedConnection, View};
+use rsql_driver::{Catalog, Column, Error, Metadata, Result, Schema, Table, TypedConnection, View};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -69,21 +69,49 @@ pub(crate) async fn get_metadata(connection: &Connection) -> Result<Metadata> {
     Ok(metadata)
 }
 
+const MAX_METADATA_PAGES: usize = 10_000;
+const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 16;
+
 async fn list_catalogs(connection: &Connection) -> Result<Vec<String>> {
     let url = format!("{}/api/2.1/unity-catalog/catalogs", connection.base_url());
     let mut names = Vec::new();
     let mut page_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    let mut consecutive_empty = 0usize;
 
     loop {
+        pages += 1;
+        if pages > MAX_METADATA_PAGES {
+            return Err(Error::io(format!(
+                "Databricks catalog listing exceeded maximum page limit ({MAX_METADATA_PAGES})"
+            )));
+        }
         let mut query = Vec::new();
         if let Some(token) = &page_token {
             query.push(("page_token", token.as_str()));
         }
         let response: CatalogListResponse = connection.get_json(&url, &query).await?;
+        if response.catalogs.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_PAGES {
+                return Err(Error::io(
+                    "Databricks catalog listing exceeded maximum consecutive empty pages"
+                        .to_string(),
+                ));
+            }
+        } else {
+            consecutive_empty = 0;
+        }
         names.extend(response.catalogs.into_iter().map(|c| c.name));
         if let Some(next) = response.next_page_token
             && !next.is_empty()
         {
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::io(
+                    "Databricks catalog listing returned a repeated pagination token".to_string(),
+                ));
+            }
             page_token = Some(next);
         } else {
             break;
@@ -101,17 +129,42 @@ async fn populate_catalog(
     let schema_url = format!("{}/api/2.1/unity-catalog/schemas", connection.base_url());
     let mut schema_names = Vec::new();
     let mut page_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    let mut consecutive_empty = 0usize;
 
     loop {
+        pages += 1;
+        if pages > MAX_METADATA_PAGES {
+            return Err(Error::io(format!(
+                "Databricks schema listing exceeded maximum page limit ({MAX_METADATA_PAGES})"
+            )));
+        }
         let mut query = vec![("catalog_name", catalog.name())];
         if let Some(token) = &page_token {
             query.push(("page_token", token.as_str()));
         }
         let response: SchemaListResponse = connection.get_json(&schema_url, &query).await?;
+        if response.schemas.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_PAGES {
+                return Err(Error::io(
+                    "Databricks schema listing exceeded maximum consecutive empty pages"
+                        .to_string(),
+                ));
+            }
+        } else {
+            consecutive_empty = 0;
+        }
         schema_names.extend(response.schemas.into_iter().map(|s| s.name));
         if let Some(next) = response.next_page_token
             && !next.is_empty()
         {
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::io(
+                    "Databricks schema listing returned a repeated pagination token".to_string(),
+                ));
+            }
             page_token = Some(next);
         } else {
             break;
@@ -139,8 +192,17 @@ async fn populate_schema(
     let table_url = format!("{}/api/2.1/unity-catalog/tables", connection.base_url());
     let mut tables = Vec::new();
     let mut page_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    let mut consecutive_empty = 0usize;
 
     loop {
+        pages += 1;
+        if pages > MAX_METADATA_PAGES {
+            return Err(Error::io(format!(
+                "Databricks table listing exceeded maximum page limit ({MAX_METADATA_PAGES})"
+            )));
+        }
         let mut query = vec![
             ("catalog_name", catalog_name),
             ("schema_name", schema.name()),
@@ -149,10 +211,25 @@ async fn populate_schema(
             query.push(("page_token", token.as_str()));
         }
         let response: TableListResponse = connection.get_json(&table_url, &query).await?;
+        if response.tables.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_CONSECUTIVE_EMPTY_PAGES {
+                return Err(Error::io(
+                    "Databricks table listing exceeded maximum consecutive empty pages".to_string(),
+                ));
+            }
+        } else {
+            consecutive_empty = 0;
+        }
         tables.extend(response.tables);
         if let Some(next) = response.next_page_token
             && !next.is_empty()
         {
+            if !seen_tokens.insert(next.clone()) {
+                return Err(Error::io(
+                    "Databricks table listing returned a repeated pagination token".to_string(),
+                ));
+            }
             page_token = Some(next);
         } else {
             break;

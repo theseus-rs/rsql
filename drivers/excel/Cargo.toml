@@ -18,9 +18,11 @@ calamine = { workspace = true }
 file_type = { workspace = true }
 polars = { workspace = true, features = ["lazy"] }
 polars-sql = { workspace = true }
+quick-xml = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["file-type"] }
 rsql_driver_polars = { path = "../polars", version = "0.21.0" }
 url = { workspace = true }
+zip = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, features = ["rt"] }

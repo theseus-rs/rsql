@@ -1,15 +1,24 @@
 use crate::config::Auth;
+use crate::connection::SessionState;
 use crate::convert::{ColumnKind, json_to_owned_value, json_to_value_ref};
-use reqwest::header::HeaderMap;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use rsql_driver::{
     Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
 use serde::Deserialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use url::{Origin, Url};
+
+pub(crate) const INITIAL_POLL_BACKOFF: Duration = Duration::from_millis(50);
+pub(crate) const MAX_POLL_BACKOFF: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const MAX_RESULT_PAGES: usize = 100_000;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TrinoColumn {
@@ -128,38 +137,88 @@ impl Row for TrinoRow {
 type PageFuture =
     Pin<Box<dyn Future<Output = Result<(Vec<Vec<serde_json::Value>>, Option<String>)>> + Send>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PageClient {
     pub(crate) client: reqwest::Client,
+    pub(crate) base_origin: Origin,
     pub(crate) user: String,
     pub(crate) auth: Auth,
+    pub(crate) session: Option<Arc<Mutex<SessionState>>>,
+}
+
+impl fmt::Debug for PageClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageClient")
+            .field("base_origin", &self.base_origin)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PageClient {
+    pub(crate) fn validate_next_uri(&self, next_uri: &str) -> Result<Url> {
+        let parsed = Url::parse(next_uri)
+            .map_err(|error| Error::io(format!("invalid Trino nextUri: {error}")))?;
+        if parsed.origin() != self.base_origin {
+            return Err(Error::io(format!(
+                "refusing Trino nextUri with mismatched origin: {next_uri}"
+            )));
+        }
+        Ok(parsed)
+    }
+
     pub(crate) async fn fetch_page(
         self,
         next_uri: String,
     ) -> Result<(StatementResponse, HeaderMap)> {
+        let parsed_uri = self.validate_next_uri(&next_uri)?;
         let mut request = self
             .client
-            .get(&next_uri)
+            .get(parsed_uri.as_str())
             .header("X-Trino-User", &self.user);
         if let Some(header) = self.auth.header_value() {
-            request = request.header("Authorization", header);
+            let mut val = HeaderValue::from_str(&header)
+                .map_err(|error| Error::conversion(error.to_string()))?;
+            val.set_sensitive(true);
+            request = request.header(AUTHORIZATION, val);
         }
-        let response = request.send().await.map_err(Error::io_from)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::io(crate::connection::format_reqwest_error(error)))?;
         let status = response.status();
         let headers = response.headers().clone();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = crate::connection::read_bounded_error_text(response).await;
             return Err(Error::io(format!("Trino HTTP {status}: {body}")));
         }
-        let parsed: StatementResponse = response
-            .json()
-            .await
-            .map_err(|error| Error::io(format!("failed to parse Trino response: {error}")))?;
+        if let Some(session) = &self.session {
+            session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .apply_headers(&headers);
+        }
+        let parsed: StatementResponse = crate::connection::read_bounded_json(response).await?;
         parsed.check_error()?;
         Ok((parsed, headers))
+    }
+
+    pub(crate) async fn cancel_query(self, next_uri: String) {
+        let Ok(parsed_uri) = self.validate_next_uri(&next_uri) else {
+            return;
+        };
+        let mut request = self
+            .client
+            .delete(parsed_uri.as_str())
+            .header("X-Trino-User", &self.user);
+        if let Some(header) = self.auth.header_value()
+            && let Ok(mut val) = HeaderValue::from_str(&header)
+        {
+            val.set_sensitive(true);
+            request = request.header(AUTHORIZATION, val);
+        }
+        drop(request.send().await);
     }
 }
 
@@ -170,19 +229,41 @@ pub struct TrinoQueryResult {
     page_client: PageClient,
     pending_rows: VecDeque<Vec<serde_json::Value>>,
     next_uri: Option<String>,
+    active_uri: Option<String>,
     in_flight: Option<PageFuture>,
     current: Option<TrinoRow>,
+    poll_timeout: Duration,
+    poll_backoff: Duration,
+    empty_poll_started: Option<Instant>,
+    consecutive_empty: usize,
+    seen_uris: HashSet<String>,
+    pages_fetched: usize,
     done: bool,
 }
 
-impl std::fmt::Debug for TrinoQueryResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for TrinoQueryResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrinoQueryResult")
             .field("schema", &self.schema)
             .field("pending_rows", &self.pending_rows.len())
             .field("has_next_uri", &self.next_uri.is_some())
             .field("done", &self.done)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TrinoQueryResult {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let cancel_uri = self.next_uri.take().or_else(|| self.active_uri.take());
+        if let Some(uri) = cancel_uri
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let page_client = self.page_client.clone();
+            handle.spawn(page_client.cancel_query(uri));
+        }
     }
 }
 
@@ -193,6 +274,7 @@ impl TrinoQueryResult {
         page_client: PageClient,
         initial_rows: Vec<Vec<serde_json::Value>>,
         next_uri: Option<String>,
+        poll_timeout: Duration,
     ) -> Self {
         Self {
             schema,
@@ -200,8 +282,15 @@ impl TrinoQueryResult {
             page_client,
             pending_rows: VecDeque::from(initial_rows),
             next_uri,
+            active_uri: None,
             in_flight: None,
             current: None,
+            poll_timeout,
+            poll_backoff: INITIAL_POLL_BACKOFF,
+            empty_poll_started: None,
+            consecutive_empty: 0,
+            seen_uris: HashSet::new(),
+            pages_fetched: 0,
             done: false,
         }
     }
@@ -236,12 +325,51 @@ impl QueryResult for TrinoQueryResult {
                 fut
             } else {
                 let Some(next_uri) = this.next_uri.take() else {
+                    this.active_uri = None;
                     this.current = None;
                     this.done = true;
                     return Poll::Ready(Ok(false));
                 };
+                if this.seen_uris.contains(&next_uri) {
+                    this.active_uri = None;
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(
+                        "Trino pagination returned duplicate nextUri",
+                    )));
+                }
+                this.pages_fetched = this.pages_fetched.saturating_add(1);
+                if this.pages_fetched > MAX_RESULT_PAGES {
+                    this.active_uri = None;
+                    this.current = None;
+                    this.done = true;
+                    return Poll::Ready(Err(Error::io(format!(
+                        "Trino result exceeded maximum page count ({MAX_RESULT_PAGES})"
+                    ))));
+                }
+                if let Some(started) = this.empty_poll_started
+                    && started.elapsed() >= this.poll_timeout
+                {
+                    this.active_uri = None;
+                    this.current = None;
+                    this.done = true;
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(this.page_client.clone().cancel_query(next_uri));
+                    }
+                    return Poll::Ready(Err(Error::cancelled("Trino result polling timed out")));
+                }
+
+                let delay = (this.consecutive_empty > 0).then(|| {
+                    let current_delay = this.poll_backoff;
+                    this.poll_backoff = (this.poll_backoff * 2).min(MAX_POLL_BACKOFF);
+                    current_delay
+                });
+                this.active_uri = Some(next_uri.clone());
                 let page_client = this.page_client.clone();
                 this.in_flight.insert(Box::pin(async move {
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
                     let (resp, _) = page_client.fetch_page(next_uri).await?;
                     Ok((resp.data.unwrap_or_default(), resp.next_uri))
                 }))
@@ -251,13 +379,28 @@ impl QueryResult for TrinoQueryResult {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     this.in_flight = None;
+                    this.active_uri = None;
                     this.current = None;
                     this.done = true;
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok((rows, next_uri))) => {
                     this.in_flight = None;
+                    let fetched_uri = this.active_uri.take();
                     this.next_uri = next_uri;
+                    if !rows.is_empty()
+                        && let Some(uri) = fetched_uri
+                    {
+                        this.seen_uris.insert(uri);
+                    }
+                    if rows.is_empty() && this.next_uri.is_some() {
+                        this.empty_poll_started.get_or_insert_with(Instant::now);
+                        this.consecutive_empty += 1;
+                    } else {
+                        this.empty_poll_started = None;
+                        this.consecutive_empty = 0;
+                        this.poll_backoff = INITIAL_POLL_BACKOFF;
+                    }
                     this.pending_rows = VecDeque::from(rows);
                 }
             }
@@ -365,10 +508,13 @@ mod tests {
             .await;
 
         let schema = ResultSchema::from_names(["n"]);
+        let base_origin = Url::parse(&uri)?.origin();
         let page_client = PageClient {
-            client: reqwest::Client::new(),
+            client: crate::connection::test_http_client(),
+            base_origin: base_origin.clone(),
             user: "test".to_string(),
             auth: Auth::None,
+            session: None,
         };
         let mut res = TrinoQueryResult::new(
             Arc::clone(&schema),
@@ -376,6 +522,7 @@ mod tests {
             page_client.clone(),
             vec![vec![json!(1)]],
             Some(format!("{uri}/page/1")),
+            DEFAULT_POLL_TIMEOUT,
         );
         assert!(format!("{res:?}").contains("TrinoQueryResult"));
         assert!(res.current_row().is_none());
@@ -393,6 +540,7 @@ mod tests {
             page_client,
             Vec::new(),
             Some(format!("{uri}/page/err")),
+            DEFAULT_POLL_TIMEOUT,
         );
         assert!(failing.next().await.is_err());
         assert!(failing.next().await?.is_none());
@@ -427,16 +575,133 @@ mod tests {
             .mount(&mock)
             .await;
         let auth_client = PageClient {
-            client: reqwest::Client::new(),
+            client: crate::connection::test_http_client(),
+            base_origin,
             user: "test".to_string(),
             auth: Auth::Bearer("secret-tok".to_string()),
+            session: None,
         };
+        let debug_str = format!("{auth_client:?}");
+        assert!(!debug_str.contains("secret-tok"));
         assert!(
             auth_client
                 .fetch_page(format!("{uri}/page/bad_json"))
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_page_client_rejects_cross_origin_and_scheme_downgrade() -> Result<()> {
+        let https_origin = Url::parse("https://trino.example.com:8443")?.origin();
+        let client = PageClient {
+            client: crate::connection::test_http_client(),
+            base_origin: https_origin,
+            user: "alice".to_string(),
+            auth: Auth::Bearer("top-secret-token".to_string()),
+            session: None,
+        };
+
+        assert!(
+            client
+                .validate_next_uri("https://trino.example.com:8443/v1/statement/1")
+                .is_ok()
+        );
+        assert!(
+            client
+                .validate_next_uri("http://trino.example.com:8443/v1/statement/1")
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_next_uri("https://evil.example.com:8443/v1/statement/1")
+                .is_err()
+        );
+        assert!(
+            client
+                .validate_next_uri("https://trino.example.com:9443/v1/statement/1")
+                .is_err()
+        );
+        assert!(
+            client
+                .fetch_page("http://169.254.169.254/latest/meta-data/".to_string())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_trino_query_result_poll_timeout() -> Result<()> {
+        let mock = MockServer::start().await;
+        let uri = mock.uri();
+
+        Mock::given(method("GET"))
+            .and(path("/page/spin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "nextUri": format!("{uri}/page/spin"),
+                "data": []
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/page/spin"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&mock)
+            .await;
+
+        let page_client = PageClient {
+            client: crate::connection::test_http_client(),
+            base_origin: Url::parse(&uri)?.origin(),
+            user: "test".to_string(),
+            auth: Auth::None,
+            session: None,
+        };
+        let mut res = TrinoQueryResult::new(
+            ResultSchema::from_names(["n"]),
+            vec![ColumnKind::Integer],
+            page_client,
+            Vec::new(),
+            Some(format!("{uri}/page/spin")),
+            Duration::from_millis(80),
+        );
+        let err = res
+            .next()
+            .await
+            .expect_err("expected polling timeout error");
+        assert!(err.to_string().contains("timed out"));
+
+        // HIGH-21: Repeated nextUri on non-empty pages must error instead of looping forever.
+        Mock::given(method("GET"))
+            .and(path("/page/cycle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "nextUri": format!("{uri}/page/cycle"),
+                "data": [[1]]
+            })))
+            .mount(&mock)
+            .await;
+        let cycle_client = PageClient {
+            client: crate::connection::test_http_client(),
+            base_origin: Url::parse(&uri)?.origin(),
+            user: "test".to_string(),
+            auth: Auth::None,
+            session: None,
+        };
+        let mut cycle_res = TrinoQueryResult::new(
+            ResultSchema::from_names(["n"]),
+            vec![ColumnKind::Integer],
+            cycle_client,
+            Vec::new(),
+            Some(format!("{uri}/page/cycle")),
+            Duration::from_secs(5),
+        );
+        assert!(cycle_res.next().await?.is_some());
+        let cycle_err = cycle_res
+            .next()
+            .await
+            .expect_err("expected duplicate nextUri cycle error");
+        assert!(cycle_err.to_string().contains("duplicate nextUri"));
         Ok(())
     }
 }

@@ -1,25 +1,168 @@
 use crate::SnowflakeError;
+use crate::driver::KeyPairAuth;
+use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use rsql_driver::{
-    DataType, Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, ValueRef,
+    DataType, Error, QueryResult, Result, ResultSchema, Row, TypedQueryResult, Value, ValueRef,
 };
+use rust_decimal::Decimal;
 use std::collections::VecDeque;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+pub(crate) fn encode_path_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+}
+
+pub(crate) enum SnowflakeAuth {
+    OAuth(String),
+    KeyPair(Arc<KeyPairAuth>),
+}
+
+impl fmt::Debug for SnowflakeAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OAuth(_) => f.write_str("OAuth(***)"),
+            Self::KeyPair(_) => f.write_str("KeyPair(***)"),
+        }
+    }
+}
+
+impl SnowflakeAuth {
+    pub(crate) fn apply_headers(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder> {
+        let (token, token_type) = match self {
+            Self::OAuth(tok) => (tok.clone(), "OAUTH"),
+            Self::KeyPair(kp) => (kp.current_token()?, "KEYPAIR_JWT"),
+        };
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "SnowflakeError maps header conversion failures to a unit variant"
+        )]
+        let mut auth_value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| SnowflakeError::MalformedHeaders)
+            .map_err(|error| Error::io(error.to_string()))?;
+        auth_value.set_sensitive(true);
+        Ok(builder.header(AUTHORIZATION, auth_value).header(
+            HeaderName::from_static("x-snowflake-authorization-token-type"),
+            HeaderValue::from_static(token_type),
+        ))
+    }
+}
+
+pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+pub(crate) async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && usize::try_from(len).is_ok_and(|n| n > max_bytes)
+    {
+        return Err(Error::io(format!(
+            "Snowflake HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| SnowflakeError::Request(error.without_url()))
+        .map_err(|error| Error::io(error.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(Error::io(format!(
+                "Snowflake HTTP response exceeds maximum allowed size of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_json(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<serde_json::Value> {
+    let bytes = read_bounded_bytes(response, MAX_RESPONSE_BODY_BYTES).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| {
+            SnowflakeError::ResponseContent(format!("Error parsing {context}: {error}"))
+        })
+        .map_err(|error| Error::io(error.to_string()))
+}
+
+async fn read_bounded_error_text(mut response: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        if let Some(slice) = chunk.get(..take) {
+            buf.extend_from_slice(slice);
+        }
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) async fn parse_http_error(status: StatusCode, response: reqwest::Response) -> Error {
+    let body = read_bounded_error_text(response).await;
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+        let message = json
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Snowflake request failed");
+        let code = json.get("code").and_then(serde_json::Value::as_str);
+        let sql_state = json.get("sqlState").and_then(serde_json::Value::as_str);
+        let formatted = match code {
+            Some(c) => format!("Snowflake HTTP {status} ({c}): {message}"),
+            None => format!("Snowflake HTTP {status}: {message}"),
+        };
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            return Error::query_with_state(formatted, sql_state.map(str::to_string), false);
+        }
+        return Error::io(formatted);
+    }
+    if body.is_empty() {
+        Error::io(format!("Snowflake HTTP {status}"))
+    } else {
+        Error::io(format!("Snowflake HTTP {status}: {body}"))
+    }
+}
 
 /// Pre-parsed Snowflake column type avoiding per-cell string lowercasing and comparisons.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ColumnKind {
     FixedInt,
-    FixedFloat,
+    FixedDecimal,
+    Real,
+    Binary,
     Boolean,
     Date,
     Time,
     Timestamp,
+    TimestampTz,
     Text,
 }
 
@@ -27,10 +170,14 @@ impl ColumnKind {
     fn from_snowflake_type(snowflake_type: &str, scale: Option<u64>) -> Self {
         if snowflake_type.eq_ignore_ascii_case("fixed") {
             if scale.unwrap_or(0) > 0 {
-                Self::FixedFloat
+                Self::FixedDecimal
             } else {
                 Self::FixedInt
             }
+        } else if snowflake_type.eq_ignore_ascii_case("real") {
+            Self::Real
+        } else if snowflake_type.eq_ignore_ascii_case("binary") {
+            Self::Binary
         } else if snowflake_type.eq_ignore_ascii_case("boolean") {
             Self::Boolean
         } else if snowflake_type.eq_ignore_ascii_case("date") {
@@ -39,9 +186,10 @@ impl ColumnKind {
             Self::Time
         } else if snowflake_type.eq_ignore_ascii_case("timestamp_ntz")
             || snowflake_type.eq_ignore_ascii_case("timestamp_ltz")
-            || snowflake_type.eq_ignore_ascii_case("timestamp_tz")
         {
             Self::Timestamp
+        } else if snowflake_type.eq_ignore_ascii_case("timestamp_tz") {
+            Self::TimestampTz
         } else {
             Self::Text
         }
@@ -50,13 +198,19 @@ impl ColumnKind {
     pub(crate) const fn data_type(self) -> DataType {
         match self {
             Self::FixedInt => DataType::I64,
-            Self::FixedFloat => DataType::F64,
+            Self::FixedDecimal => DataType::Decimal,
+            Self::Real => DataType::F64,
+            Self::Binary => DataType::Bytes,
             Self::Boolean => DataType::Bool,
             Self::Date => DataType::Date,
             Self::Time => DataType::Time,
-            Self::Timestamp => DataType::DateTime,
+            Self::Timestamp | Self::TimestampTz => DataType::DateTime,
             Self::Text => DataType::Str,
         }
+    }
+
+    pub(crate) const fn needs_owned_cache(self) -> bool {
+        matches!(self, Self::Binary)
     }
 }
 
@@ -110,20 +264,50 @@ impl ColumnDefinition {
             .map_err(|error| Error::io(error.to_string()))?;
 
         match self.kind {
-            ColumnKind::FixedFloat => {
-                let parsed: f64 = value
-                    .parse()
-                    .map_err(|error| Self::translate_error(value, error))
-                    .map_err(|error| Error::io(error.to_string()))?;
-                Ok(ValueRef::F64(parsed))
+            ColumnKind::FixedDecimal => {
+                if let Ok(decimal) =
+                    Decimal::from_str_exact(value).or_else(|_| Decimal::from_scientific(value))
+                {
+                    return Ok(ValueRef::Decimal(decimal));
+                }
+                // Validate numeric syntax before falling back to Str for >28-digit DECIMALs
+                if is_valid_decimal_literal(value) {
+                    Ok(ValueRef::Str(value))
+                } else {
+                    Err(Error::io(
+                        Self::translate_error(value, "invalid decimal").to_string(),
+                    ))
+                }
             }
             ColumnKind::FixedInt => {
-                let parsed: i64 = value
-                    .parse()
-                    .map_err(|error| Self::translate_error(value, error))
-                    .map_err(|error| Error::io(error.to_string()))?;
-                Ok(ValueRef::I64(parsed))
+                if let Ok(parsed) = value.parse::<i64>() {
+                    return Ok(ValueRef::I64(parsed));
+                }
+                if let Ok(parsed) = value.parse::<i128>() {
+                    return Ok(ValueRef::I128(parsed));
+                }
+                if is_valid_integer_literal(value) {
+                    return Ok(ValueRef::Str(value));
+                }
+                Err(Error::io(
+                    Self::translate_error(value, "invalid integer").to_string(),
+                ))
             }
+            ColumnKind::Real => {
+                let parsed = match value {
+                    "NaN" | "nan" => f64::NAN,
+                    "inf" | "Inf" | "Infinity" => f64::INFINITY,
+                    "-inf" | "-Inf" | "-Infinity" => f64::NEG_INFINITY,
+                    _ => value
+                        .parse::<f64>()
+                        .map_err(|error| Self::translate_error(value, error))
+                        .map_err(|error| Error::io(error.to_string()))?,
+                };
+                Ok(ValueRef::F64(parsed))
+            }
+            ColumnKind::Binary => Err(Error::decode(
+                "Snowflake binary cell must be decoded via owned cache",
+            )),
             ColumnKind::Boolean => {
                 let parsed: bool = value
                     .parse()
@@ -134,13 +318,32 @@ impl ColumnDefinition {
             ColumnKind::Date => Ok(ValueRef::Date(Date::from_str(value)?)),
             ColumnKind::Time => Ok(ValueRef::Time(Time::from_str(value)?)),
             ColumnKind::Timestamp => Ok(ValueRef::DateTime(DateTime::from_str(value)?)),
+            ColumnKind::TimestampTz => Ok(ValueRef::Timestamp(Timestamp::from_str(value)?)),
             ColumnKind::Text => Ok(ValueRef::Str(value)),
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn convert_to_value(&self, value: &serde_json::Value) -> Result<rsql_driver::Value> {
+    pub(crate) fn convert_to_owned(&self, value: &serde_json::Value) -> Result<Value> {
+        if matches!(value, serde_json::Value::Null) {
+            return Ok(Value::Null);
+        }
+        if self.kind == ColumnKind::Binary {
+            let hex = value
+                .as_str()
+                .ok_or_else(|| {
+                    SnowflakeError::ResponseContent(format!(
+                        "row data contained non-string value before parsing {value}"
+                    ))
+                })
+                .map_err(|error| Error::io(error.to_string()))?;
+            return Ok(Value::Bytes(decode_hex(hex)?));
+        }
         self.convert_to_value_ref(value).map(ValueRef::into_owned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn convert_to_value(&self, value: &serde_json::Value) -> Result<Value> {
+        self.convert_to_owned(value)
     }
 
     pub(crate) fn try_from_value(value: &serde_json::Value) -> Result<Self> {
@@ -166,12 +369,14 @@ impl ColumnDefinition {
     }
 }
 
-/// Active Snowflake row supporting zero-copy string borrowing from JSON row values.
+/// Active Snowflake row supporting zero-copy string borrowing from JSON row values and lazy
+/// owned caching for `BINARY` hex cells.
 #[derive(Debug)]
 pub struct SnowflakeRow {
     schema: Arc<ResultSchema>,
     column_definitions: Arc<[ColumnDefinition]>,
     values: Vec<serde_json::Value>,
+    extras: OnceLock<Vec<OnceLock<Option<Value>>>>,
 }
 
 impl Row for SnowflakeRow {
@@ -188,31 +393,125 @@ impl Row for SnowflakeRow {
             .column_definitions
             .get(index)
             .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
+        if let Some(slots) = self.extras.get()
+            && let Some(slot) = slots.get(index)
+            && let Some(cached) = slot.get()
+        {
+            return Ok(cached.as_ref().map_or(ValueRef::Null, Value::as_ref));
+        }
         let Some(value) = self.values.get(index) else {
             return Ok(ValueRef::Null);
         };
+        if value.is_null() {
+            return Ok(ValueRef::Null);
+        }
+        if column_def.kind.needs_owned_cache() {
+            let owned = column_def.convert_to_owned(value)?;
+            let slots = self.extras.get_or_init(|| {
+                let mut vec = Vec::with_capacity(self.column_definitions.len());
+                vec.resize_with(self.column_definitions.len(), OnceLock::new);
+                vec
+            });
+            let slot = slots
+                .get(index)
+                .ok_or_else(|| Error::decode(format!("column index {index} out of bounds")))?;
+            let stored = slot.get_or_init(|| Some(owned));
+            return Ok(stored.as_ref().map_or(ValueRef::Null, Value::as_ref));
+        }
         column_def.convert_to_value_ref(value)
     }
 }
 
-#[derive(Debug)]
+fn is_valid_integer_literal(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_decimal_literal(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exp) = match unsigned.find(['e', 'E']) {
+        Some(idx) => {
+            let Some(m) = unsigned.get(..idx) else {
+                return false;
+            };
+            let Some(e) = unsigned.get(idx + 1..) else {
+                return false;
+            };
+            let e_digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            if e_digits.is_empty() || !e_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            (m, true)
+        }
+        None => (unsigned, false),
+    };
+    let _ = exp;
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    (!int_part.is_empty() || !frac_part.is_empty())
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err(Error::decode(format!(
+            "invalid Snowflake hex binary value (odd length): {trimmed}"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for &[hi, lo] in pairs {
+        let high = hex_nibble(hi)
+            .ok_or_else(|| Error::decode(format!("invalid Snowflake hex binary: {trimmed}")))?;
+        let low = hex_nibble(lo)
+            .ok_or_else(|| Error::decode(format!("invalid Snowflake hex binary: {trimmed}")))?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub(crate) struct PartitionFetcher {
     client: reqwest::Client,
+    auth: Arc<SnowflakeAuth>,
     base_url: String,
     handle: String,
     next_partition: usize,
     total_partitions: usize,
 }
 
+impl fmt::Debug for PartitionFetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartitionFetcher")
+            .field("base_url", &self.base_url)
+            .field("handle", &self.handle)
+            .field("next_partition", &self.next_partition)
+            .field("total_partitions", &self.total_partitions)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PartitionFetcher {
     pub(crate) const fn new(
         client: reqwest::Client,
+        auth: Arc<SnowflakeAuth>,
         base_url: String,
         handle: String,
         total_partitions: usize,
     ) -> Self {
         Self {
             client,
+            auth,
             base_url,
             handle,
             next_partition: 1,
@@ -227,27 +526,25 @@ impl PartitionFetcher {
         let partition = self.next_partition;
         self.next_partition += 1;
         let client = self.client.clone();
-        let url = format!("{}/{}", self.base_url, self.handle);
+        let auth = Arc::clone(&self.auth);
+        let encoded_handle = encode_path_segment(&self.handle);
+        let url = format!("{}/{encoded_handle}", self.base_url);
         Some(Box::pin(async move {
-            let response = client
-                .get(&url)
-                .query(&[("partition", partition.to_string())])
+            let request = auth.apply_headers(
+                client
+                    .get(&url)
+                    .query(&[("partition", partition.to_string())]),
+            )?;
+            let response = request
                 .send()
                 .await
-                .map_err(SnowflakeError::Request)
-                .map_err(|error| Error::io(error.to_string()))?
-                .error_for_status()
-                .map_err(SnowflakeError::Response)
+                .map_err(|error| SnowflakeError::Request(error.without_url()))
                 .map_err(|error| Error::io(error.to_string()))?;
-            let mut response_json: serde_json::Value = response
-                .json()
-                .await
-                .map_err(|error| {
-                    SnowflakeError::ResponseContent(format!(
-                        "Error parsing partition response: {error}"
-                    ))
-                })
-                .map_err(|error| Error::io(error.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(parse_http_error(status, response).await);
+            }
+            let mut response_json = read_bounded_json(response, "partition response").await?;
             take_data_rows(&mut response_json)
         }))
     }
@@ -268,6 +565,9 @@ pub(crate) fn take_data_rows(
         })
 }
 
+pub(crate) const MAX_PARTITIONS: usize = 100_000;
+const MAX_CONSECUTIVE_EMPTY_PARTITIONS: usize = 16;
+
 type PartitionFuture = Pin<Box<dyn Future<Output = Result<Vec<serde_json::Value>>> + Send>>;
 
 /// Streaming Snowflake query result holding only one partition in memory at a time and fetching
@@ -279,11 +579,12 @@ pub struct SnowflakeQueryResult {
     current: Option<SnowflakeRow>,
     fetcher: Option<PartitionFetcher>,
     in_flight: Option<PartitionFuture>,
+    consecutive_empty_partitions: usize,
     done: bool,
 }
 
-impl std::fmt::Debug for SnowflakeQueryResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for SnowflakeQueryResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnowflakeQueryResult")
             .field("schema", &self.schema)
             .field("pending_rows", &self.pending_rows.len())
@@ -307,6 +608,7 @@ impl SnowflakeQueryResult {
             current: None,
             fetcher,
             in_flight: None,
+            consecutive_empty_partitions: 0,
             done: false,
         }
     }
@@ -339,6 +641,7 @@ impl QueryResult for SnowflakeQueryResult {
                     schema: Arc::clone(&this.schema),
                     column_definitions: Arc::clone(&this.column_definitions),
                     values,
+                    extras: OnceLock::new(),
                 });
                 return Poll::Ready(Ok(true));
             }
@@ -369,6 +672,19 @@ impl QueryResult for SnowflakeQueryResult {
                 }
                 Poll::Ready(Ok(rows)) => {
                     this.in_flight = None;
+                    if rows.is_empty() {
+                        this.consecutive_empty_partitions =
+                            this.consecutive_empty_partitions.saturating_add(1);
+                        if this.consecutive_empty_partitions > MAX_CONSECUTIVE_EMPTY_PARTITIONS {
+                            this.current = None;
+                            this.done = true;
+                            return Poll::Ready(Err(Error::io(format!(
+                                "Snowflake result exceeded maximum consecutive empty partitions ({MAX_CONSECUTIVE_EMPTY_PARTITIONS})"
+                            ))));
+                        }
+                    } else {
+                        this.consecutive_empty_partitions = 0;
+                    }
                     this.pending_rows = VecDeque::from(rows);
                 }
             }
@@ -405,7 +721,14 @@ mod tests {
         let cases = [
             ("fixed", None, ColumnKind::FixedInt, DataType::I64),
             ("FIXED", Some(0), ColumnKind::FixedInt, DataType::I64),
-            ("fixed", Some(2), ColumnKind::FixedFloat, DataType::F64),
+            (
+                "fixed",
+                Some(2),
+                ColumnKind::FixedDecimal,
+                DataType::Decimal,
+            ),
+            ("real", None, ColumnKind::Real, DataType::F64),
+            ("binary", None, ColumnKind::Binary, DataType::Bytes),
             ("boolean", None, ColumnKind::Boolean, DataType::Bool),
             ("BOOLEAN", None, ColumnKind::Boolean, DataType::Bool),
             ("date", None, ColumnKind::Date, DataType::Date),
@@ -425,12 +748,10 @@ mod tests {
             (
                 "timestamp_tz",
                 None,
-                ColumnKind::Timestamp,
+                ColumnKind::TimestampTz,
                 DataType::DateTime,
             ),
             ("text", None, ColumnKind::Text, DataType::Str),
-            ("real", None, ColumnKind::Text, DataType::Str),
-            ("binary", None, ColumnKind::Text, DataType::Str),
             ("variant", None, ColumnKind::Text, DataType::Str),
             ("object", None, ColumnKind::Text, DataType::Str),
             ("array", None, ColumnKind::Text, DataType::Str),
@@ -444,7 +765,24 @@ mod tests {
             assert_eq!(def.data_type(), expected_dt);
         }
 
-        // Text / variant / binary / real / object / array pass through as strings
+        // Verify real, binary hex, fixed decimal, and >i64::MAX fixed integer decoding
+        let real_col = ColumnDefinition::new("r".to_string(), "real".to_string(), None);
+        assert_eq!(
+            real_col.convert_to_value_ref(&json!("2.5"))?,
+            ValueRef::F64(2.5)
+        );
+        let bin_col = ColumnDefinition::new("b".to_string(), "binary".to_string(), None);
+        assert_eq!(
+            bin_col.convert_to_value(&json!("deadBEEF"))?,
+            Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        let big_int_col = ColumnDefinition::new("n".to_string(), "fixed".to_string(), Some(0));
+        assert_eq!(
+            big_int_col.convert_to_value_ref(&json!("99999999999999999999999999999"))?,
+            ValueRef::I128(99_999_999_999_999_999_999_999_999_999)
+        );
+
+        // Text / variant / object / array pass through as strings
         let text_col = ColumnDefinition::new("payload".to_string(), "variant".to_string(), None);
         assert_eq!(
             text_col.convert_to_value_ref(&json!("{\"k\":1}"))?,
@@ -460,10 +798,40 @@ mod tests {
             "scale": 3
         }))?;
         assert_eq!(parsed.name(), "amount");
-        assert_eq!(parsed.data_type(), DataType::F64);
+        assert_eq!(parsed.data_type(), DataType::Decimal);
 
         assert!(ColumnDefinition::try_from_value(&json!({"type": "text"})).is_err());
         assert!(ColumnDefinition::try_from_value(&json!({"name": "a"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_timestamp_tz_decoding_preserves_utc_instant() -> Result<()> {
+        let col = ColumnDefinition::new("ts_tz".to_string(), "timestamp_tz".to_string(), None);
+        assert_eq!(col.data_type(), DataType::DateTime);
+
+        let cases = [
+            ("2025-03-15T09:08:07.123-0700", "2025-03-15T16:08:07.123Z"),
+            ("2025-03-15T09:08:07.123+05:30", "2025-03-15T03:38:07.123Z"),
+            ("2025-03-15T09:08:07.123+0000", "2025-03-15T09:08:07.123Z"),
+            ("2025-03-15T09:08:07.123-0000", "2025-03-15T09:08:07.123Z"),
+            ("2025-03-15T09:08:07.123Z", "2025-03-15T09:08:07.123Z"),
+        ];
+        for (input, expected_utc) in cases {
+            let expected = Timestamp::from_str(expected_utc)?;
+            assert_eq!(
+                col.convert_to_value_ref(&json!(input))?,
+                ValueRef::Timestamp(expected),
+                "input: {input}"
+            );
+        }
+
+        // Naive datetime without offset must fail for TIMESTAMP_TZ
+        assert!(
+            col.convert_to_value_ref(&json!("2025-03-15T09:08:07.123"))
+                .is_err()
+        );
+        assert!(col.convert_to_value_ref(&json!("not_a_timestamp")).is_err());
         Ok(())
     }
 
@@ -484,6 +852,7 @@ mod tests {
             schema,
             column_definitions: defs,
             values: vec![json!("7"), json!("hello")],
+            extras: OnceLock::new(),
         };
         assert_eq!(row.schema().len(), 3);
         assert_eq!(row.len(), 3);
@@ -499,10 +868,14 @@ mod tests {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "integration mock test covers streaming partitions and error paths"
+    )]
     #[tokio::test]
     async fn test_snowflake_query_result_streaming_and_errors() -> Result<()> {
         let mock = MockServer::start().await;
-        let client = reqwest::Client::new();
+        let client = crate::driver::test_http_client();
         let base_url = format!("{}/api/v2/statements", mock.uri());
 
         // Partition 1 succeeds with 1 row
@@ -530,8 +903,14 @@ mod tests {
         };
 
         // 3-partition streaming + Debug + current_row before advance + re-poll after done
-        let fetcher =
-            PartitionFetcher::new(client.clone(), base_url.clone(), "h_ok".to_string(), 3);
+        let auth = Arc::new(SnowflakeAuth::OAuth("tok".to_string()));
+        let fetcher = PartitionFetcher::new(
+            client.clone(),
+            Arc::clone(&auth),
+            base_url.clone(),
+            "h_ok".to_string(),
+            3,
+        );
         let mut res = SnowflakeQueryResult::new(
             Arc::clone(&schema),
             make_defs(),
@@ -571,6 +950,7 @@ mod tests {
             Vec::new(),
             Some(PartitionFetcher::new(
                 client.clone(),
+                Arc::clone(&auth),
                 base_url.clone(),
                 "h_500".to_string(),
                 2,
@@ -590,6 +970,7 @@ mod tests {
             Vec::new(),
             Some(PartitionFetcher::new(
                 client.clone(),
+                Arc::clone(&auth),
                 base_url,
                 "h_badjson".to_string(),
                 2,
@@ -604,6 +985,7 @@ mod tests {
             Vec::new(),
             Some(PartitionFetcher::new(
                 client,
+                auth,
                 "http://127.0.0.1:1/api/v2/statements".to_string(),
                 "h_net".to_string(),
                 2,

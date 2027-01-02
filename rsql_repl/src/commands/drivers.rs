@@ -147,7 +147,7 @@ mod tests {
             "orc",
             #[cfg(feature = "driver-parquet")]
             "parquet",
-            #[cfg(feature = "driver-postgresql")]
+            #[cfg(feature = "driver-postgres")]
             "postgres",
             #[cfg(feature = "driver-postgresql")]
             "postgresql",

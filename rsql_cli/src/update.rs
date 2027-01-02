@@ -4,20 +4,68 @@ use chrono::{DateTime, Duration, Utc};
 use inquire::Confirm;
 use inquire::ui::RenderConfig;
 use rsql_core::Configuration;
-use std::fs::{create_dir_all, read_to_string, write};
+use std::fs::{OpenOptions, create_dir_all, read_to_string, rename, symlink_metadata};
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+use tracing::warn;
 
 const UPDATE_CHECK_FILE: &str = "last_update_check";
+const UPDATE_CHECK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+fn write_timestamp_atomically(config_dir: &Path, file_path: &Path, contents: &[u8]) -> Result<()> {
+    if let Ok(meta) = symlink_metadata(config_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(crate::error::Error::Message(format!(
+            "Refusing to write update check file inside symlinked directory '{}'",
+            config_dir.display()
+        )));
+    }
+    if let Ok(meta) = symlink_metadata(file_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(crate::error::Error::Message(format!(
+            "Refusing to write update check symlink '{}'",
+            file_path.display()
+        )));
+    }
+
+    create_dir_all(config_dir)?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_path = config_dir.join(format!("{UPDATE_CHECK_FILE}.tmp.{pid}.{nanos}"));
+    let mut temp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    if let Err(error) = temp_file
+        .write_all(contents)
+        .and_then(|()| temp_file.flush())
+    {
+        drop(temp_file);
+        drop(std::fs::remove_file(&temp_path));
+        return Err(error.into());
+    }
+    drop(temp_file);
+    if let Err(error) = rename(&temp_path, file_path) {
+        drop(std::fs::remove_file(&temp_path));
+        return Err(error.into());
+    }
+    Ok(())
+}
 
 /// Determines whether at least one week has elapsed since the last update check, recording the
 /// current timestamp in `last_update_check` when a check should run.
 ///
 /// Returns `Ok(false)` if no configuration directory is configured or if a check ran less than one
-/// week ago.
+/// week ago. Corrupt timestamp files are treated as stale and healed.
 ///
 /// # Errors
 ///
-/// Returns an error if the timestamp file cannot be parsed or updated on disk.
+/// Returns an error if the target path is a symlink or cannot be written to disk.
 pub fn should_run_update_check(configuration: &Configuration) -> Result<bool> {
     let Some(config_dir) = &configuration.config_dir else {
         return Ok(false);
@@ -25,21 +73,38 @@ pub fn should_run_update_check(configuration: &Configuration) -> Result<bool> {
 
     let file_path = config_dir.join(UPDATE_CHECK_FILE);
 
+    if let Ok(meta) = symlink_metadata(&file_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(crate::error::Error::Message(format!(
+            "Refusing to read or write update check symlink '{}'",
+            file_path.display()
+        )));
+    }
+
     if let Ok(contents) = read_to_string(&file_path)
         && !contents.is_empty()
     {
-        let last_check_time = DateTime::parse_from_rfc3339(contents.trim())?;
-        let now = Utc::now();
-        let last_check_time_utc = last_check_time.with_timezone(&Utc);
-        if (now - last_check_time_utc) < Duration::weeks(1) {
-            return Ok(false);
+        match DateTime::parse_from_rfc3339(contents.trim()) {
+            Ok(last_check_time) => {
+                let now = Utc::now();
+                let last_check_time_utc = last_check_time.with_timezone(&Utc);
+                if (now - last_check_time_utc) < Duration::weeks(1) {
+                    return Ok(false);
+                }
+            }
+            Err(error) => {
+                warn!(
+                    "Ignoring corrupt update check timestamp in '{}': {error}",
+                    file_path.display()
+                );
+            }
         }
     }
 
-    // Update the last check time
-    create_dir_all(config_dir)?;
+    // Update the last check time atomically
     let now = Utc::now().to_rfc3339();
-    write(&file_path, now.as_bytes())?;
+    write_timestamp_atomically(config_dir, &file_path, now.as_bytes())?;
 
     Ok(true)
 }
@@ -65,7 +130,18 @@ pub(crate) async fn fetch_available_update() -> Result<Option<AxoUpdater>> {
             let _ = updater.load_receipt()?;
             Ok(updater)
         },
-        async |updater| Ok(updater.is_update_needed().await?),
+        async |updater| match tokio::time::timeout(UPDATE_CHECK_TIMEOUT, updater.is_update_needed())
+            .await
+        {
+            Ok(result) => Ok(result?),
+            Err(_elapsed) => {
+                warn!(
+                    "Update check timed out after {}s",
+                    UPDATE_CHECK_TIMEOUT.as_secs()
+                );
+                Ok(false)
+            }
+        },
     )
     .await
 }
@@ -102,6 +178,36 @@ pub async fn check_update_available(configuration: &Configuration) -> Result<Opt
     }
 
     fetch_available_update().await
+}
+
+fn parse_confirm_answer(answer: &str, yes: &str, no: &str) -> std::result::Result<bool, ()> {
+    let trimmed = answer.trim().to_lowercase();
+    let yes_lower = yes.to_lowercase();
+    let no_lower = no.to_lowercase();
+
+    if trimmed == yes_lower {
+        return Ok(true);
+    }
+    if trimmed == no_lower {
+        return Ok(false);
+    }
+    let yes_initial = yes_lower.chars().next();
+    let no_initial = no_lower.chars().next();
+    if yes_initial != no_initial {
+        if let Some(y) = yes_initial
+            && trimmed.chars().count() == 1
+            && trimmed.starts_with(y)
+        {
+            return Ok(true);
+        }
+        if let Some(n) = no_initial
+            && trimmed.chars().count() == 1
+            && trimmed.starts_with(n)
+        {
+            return Ok(false);
+        }
+    }
+    Err(())
 }
 
 struct UpdatePromptText {
@@ -149,7 +255,7 @@ impl UpdatePromptText {
     }
 
     fn parse_answer(&self, answer: &str) -> bool {
-        answer == self.yes
+        parse_confirm_answer(answer, &self.yes, &self.no).unwrap_or(false)
     }
 }
 
@@ -202,7 +308,7 @@ fn prompt_confirm(text: &UpdatePromptText) -> Result<bool> {
         return Ok(false);
     }
     let formatter = |answer| text.format_answer(answer);
-    let parser = |answer: &str| Ok(text.parse_answer(answer));
+    let parser = |answer: &str| parse_confirm_answer(answer, &text.yes, &text.no);
     Ok(build_confirm(text, &formatter, &parser).prompt()?)
 }
 
@@ -258,6 +364,7 @@ pub async fn check_for_newer_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::write;
     use tempfile::TempDir;
 
     #[test]
@@ -273,7 +380,8 @@ mod tests {
 
     #[test]
     fn test_should_run_update_check_more_than_check_duration() -> Result<()> {
-        let config_dir = TempDir::new()?.path().to_owned();
+        let dir = TempDir::new()?;
+        let config_dir = dir.path().to_owned();
         let file_path = config_dir.join(UPDATE_CHECK_FILE);
 
         create_dir_all(&config_dir)?;
@@ -285,6 +393,23 @@ mod tests {
             ..Default::default()
         };
         assert!(should_run_update_check(&configuration)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_run_update_check_heals_corrupt_timestamp() -> Result<()> {
+        let dir = TempDir::new()?;
+        let config_dir = dir.path().to_owned();
+        let file_path = config_dir.join(UPDATE_CHECK_FILE);
+
+        write(&file_path, b"not-a-valid-rfc3339-timestamp")?;
+        let configuration = Configuration {
+            config_dir: Some(config_dir),
+            ..Default::default()
+        };
+        assert!(should_run_update_check(&configuration)?);
+        // Healed file now parses cleanly and suppresses immediate re-check
+        assert!(!should_run_update_check(&configuration)?);
         Ok(())
     }
 

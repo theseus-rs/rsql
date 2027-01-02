@@ -1,24 +1,27 @@
 use crate::results::{PgColKind, PostgresQueryResult, build_schema_and_decoders};
 use crate::tls::{TlsConfig, connect_with_tls};
-use postgresql_embedded::{PostgreSQL, Settings, Status, VersionReq};
+use postgresql_embedded::{PostgreSQL, Status};
 use rsql_driver::{
     BoxFuture, DynConnectionRef, DynTransaction, Error, Metadata, Result, ResultSchema, Statement,
     StatementCache, StatementMetadata, Transaction, TypedConnection, TypedDriver, TypedTransaction,
     ValueRef, convert_to_numbered_placeholders, default_match_statement, may_invalidate_schema,
-    validate_savepoint_name,
+    percent_decode, redact_url, validate_savepoint_name,
+};
+use rsql_driver_postgresql::{
+    build_embedded_bootstrap_url, build_embedded_database_url, build_embedded_settings,
+    sanitize_embedded_error, sanitize_embedded_error_with_secrets, stop_and_drop_embedded,
 };
 use sqlparser::ast::Statement as SqlStatement;
 use sqlparser::dialect::{Dialect, PostgreSqlDialect};
-use std::collections::HashMap;
-use std::str::FromStr;
+use std::fmt;
 use std::sync::Arc;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{IsNull, Kind, ToSql as PgToSql, Type};
 use tokio_postgres::{Client, Statement as PgStatement};
 use tracing::debug;
 use url::Url;
 
-const POSTGRESQL_EMBEDDED_VERSION: &str = "=18.6.1";
 static POSTGRESQL_SETUP_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug)]
@@ -179,20 +182,30 @@ impl TypedDriver for Driver {
 
     async fn connect(&self, url: &str) -> Result<Self::Connection> {
         let parsed_url = Url::parse(url).map_err(|error| Error::invalid_url(error.to_string()))?;
-        let password = parsed_url.password().map(ToString::to_string);
+        let password = parsed_url
+            .password()
+            .map(|pw| percent_decode(pw).into_owned());
         Connection::new(url, password).await
     }
 }
 
 rsql_driver::impl_dyn_driver!(Driver);
 
-#[derive(Debug)]
 pub struct Connection {
     url: String,
     postgresql: Option<PostgreSQL>,
-    client: Client,
+    client: Option<Client>,
     statement_cache: StatementCache<String, Arc<CachedPgStatement>>,
     dirty: bool,
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("url", &redact_url(&self.url))
+            .field("dirty", &self.dirty)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Driver-native `PostgreSQL` transaction wrapping `tokio_postgres::Transaction<'c>`.
@@ -208,8 +221,8 @@ pub struct PgTransaction<'c> {
     finished: bool,
 }
 
-impl std::fmt::Debug for PgTransaction<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for PgTransaction<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PgTransaction")
             .field("active", &self.tx.is_some())
             .field("finished", &self.finished)
@@ -464,86 +477,186 @@ impl TypedTransaction for PgTransaction<'_> {
     }
 
     async fn commit(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
         let tx = self.take_tx()?;
-        let result = tx.commit().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_pg_error)
+        tx.commit().await.map_err(map_pg_error)?;
+        self.finished = true;
+        Ok(())
     }
 
     async fn rollback(mut self) -> Result<()> {
-        self.finished = true;
         self.statement_cache.clear();
         let tx = self.take_tx()?;
-        let result = tx.rollback().await;
-        *self.dirty |= result.is_err();
-        result.map_err(map_pg_error)
+        tx.rollback().await.map_err(map_pg_error)?;
+        self.finished = true;
+        Ok(())
     }
 }
 
-fn embedded_settings(
-    url: &str,
-    parameters: &HashMap<String, String>,
-    password: Option<String>,
-) -> Result<Settings> {
-    let mut settings = Settings::from_url(url).map_err(Error::io_from)?;
-    if !parameters.contains_key("version") {
-        settings.version =
-            VersionReq::from_str(POSTGRESQL_EMBEDDED_VERSION).map_err(Error::io_from)?;
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Some(postgresql) = self.postgresql.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || drop(postgresql)));
+            } else {
+                drop(postgresql);
+            }
+        }
     }
-    if let Some(password) = password {
-        settings.password = password;
-    }
-    Ok(settings)
 }
 
 impl Connection {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "embedded PostgreSQL bootstrap, error sanitization, and non-blocking teardown stay cohesive in one constructor"
+    )]
     pub(crate) async fn new(url: &str, password: Option<String>) -> Result<Self> {
         let parsed_url = Url::parse(url)?;
-        let query_parameters: HashMap<String, String> =
-            parsed_url.query_pairs().into_owned().collect();
-        let embedded = query_parameters
-            .get("embedded")
-            .is_some_and(|value| value == "true");
+        let embedded = parsed_url
+            .query_pairs()
+            .any(|(key, value)| key == "embedded" && value == "true");
         let tls_config = if embedded {
             TlsConfig::disabled()
         } else {
             TlsConfig::from_url(&parsed_url)?
         };
         let mut database_url = url.to_string();
+        let mut embedded_password: Option<String> = None;
 
         let postgresql = if embedded {
-            let settings = embedded_settings(url, &query_parameters, password)?;
+            let settings = build_embedded_settings(&parsed_url, password)?;
+            let settings_pw = settings.password.clone();
+            embedded_password = Some(settings_pw.clone());
+
             let mut postgresql = PostgreSQL::new(settings);
             let setup_guard = POSTGRESQL_SETUP_MUTEX.lock().await;
-            postgresql.setup().await.map_err(Error::io_from)?;
+            if let Err(error) = postgresql.setup().await {
+                drop(setup_guard);
+                drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+                return Err(Error::io(sanitize_embedded_error_with_secrets(
+                    url,
+                    None,
+                    Some(&settings_pw),
+                    &error,
+                )));
+            }
             drop(setup_guard);
             let version = postgresql.settings().version.clone();
             debug!("Starting embedded PostgreSQL {version} server");
-            postgresql.start().await.map_err(Error::io_from)?;
+            if let Err(error) = postgresql.start().await {
+                drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+                return Err(Error::io(sanitize_embedded_error_with_secrets(
+                    url,
+                    None,
+                    Some(&settings_pw),
+                    &error,
+                )));
+            }
 
-            let database_name = "embedded";
-            postgresql
-                .create_database(database_name)
-                .await
-                .map_err(Error::io_from)?;
-            let settings = postgresql.settings();
-            database_url = settings.url(database_name);
+            let embedded_settings = postgresql.settings().clone();
+            let bootstrap_res: Result<()> = async {
+                let bootstrap_url = build_embedded_bootstrap_url(&embedded_settings)?;
+                let bootstrap_client = connect_with_tls(&bootstrap_url, &TlsConfig::disabled())
+                    .await
+                    .map_err(|error| {
+                        Error::connection(sanitize_embedded_error_with_secrets(
+                            url,
+                            Some(&bootstrap_url),
+                            Some(&settings_pw),
+                            &error,
+                        ))
+                    })?;
+                if embedded_settings.username != "postgres" {
+                    let quoted_role =
+                        format!("\"{}\"", embedded_settings.username.replace('"', "\"\""));
+                    let quoted_pw = format!("'{}'", embedded_settings.password.replace('\'', "''"));
+                    let create_role_sql = format!(
+                        "CREATE ROLE {quoted_role} WITH LOGIN SUPERUSER PASSWORD {quoted_pw}"
+                    );
+                    if let Err(err) = bootstrap_client.batch_execute(&create_role_sql).await
+                        && err.code() != Some(&SqlState::DUPLICATE_OBJECT)
+                    {
+                        return Err(Error::io(sanitize_embedded_error_with_secrets(
+                            url,
+                            Some(&bootstrap_url),
+                            Some(&settings_pw),
+                            &err,
+                        )));
+                    }
+                }
+                let owner_clause = if embedded_settings.username == "postgres" {
+                    String::new()
+                } else {
+                    format!(
+                        " OWNER \"{}\"",
+                        embedded_settings.username.replace('"', "\"\"")
+                    )
+                };
+                let create_db_sql = format!("CREATE DATABASE \"embedded\"{owner_clause}");
+                if let Err(err) = bootstrap_client.batch_execute(&create_db_sql).await
+                    && err.code() != Some(&SqlState::DUPLICATE_DATABASE)
+                {
+                    return Err(Error::io(sanitize_embedded_error_with_secrets(
+                        url,
+                        Some(&bootstrap_url),
+                        Some(&settings_pw),
+                        &err,
+                    )));
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(err) = bootstrap_res {
+                stop_and_drop_embedded(postgresql).await;
+                return Err(err);
+            }
+            match build_embedded_database_url(&embedded_settings, "embedded") {
+                Ok(db_url) => database_url = db_url,
+                Err(err) => {
+                    stop_and_drop_embedded(postgresql).await;
+                    return Err(err);
+                }
+            }
             Some(postgresql)
         } else {
             None
         };
 
-        let client = connect_with_tls(&database_url, &tls_config).await?;
+        let client = match connect_with_tls(&database_url, &tls_config).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Some(pg) = postgresql {
+                    stop_and_drop_embedded(pg).await;
+                }
+                return Err(Error::connection(sanitize_embedded_error_with_secrets(
+                    url,
+                    Some(&database_url),
+                    embedded_password.as_deref(),
+                    &error,
+                )));
+            }
+        };
 
         Ok(Self {
             url: url.to_string(),
             postgresql,
-            client,
+            client: Some(client),
             statement_cache: StatementCache::default(),
             dirty: false,
         })
+    }
+
+    fn client_ref(&self) -> Result<&Client> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| Error::connection("PostgreSQL connection is closed"))
+    }
+
+    #[cfg(test)]
+    fn client_mut(&mut self) -> Result<&mut Client> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| Error::connection("PostgreSQL connection is closed"))
     }
 
     /// Starts a zero-boxing driver-native [`PgTransaction`] backed by `tokio_postgres::Transaction`.
@@ -551,7 +664,11 @@ impl Connection {
     /// # Errors
     /// Returns an error if starting the transaction fails.
     pub async fn begin_transaction(&mut self) -> Result<PgTransaction<'_>> {
-        let tx = self.client.transaction().await.map_err(map_pg_error)?;
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| Error::connection("PostgreSQL connection is closed"))?;
+        let tx = client.transaction().await.map_err(map_pg_error)?;
         Ok(PgTransaction {
             tx: Some(tx),
             statement_cache: &mut self.statement_cache,
@@ -565,7 +682,11 @@ impl Connection {
     /// Callers must only invoke this for statements where `may_invalidate_schema(sql)` is `false`,
     /// preserving the invariant that cache hits never require re-scanning for schema invalidation.
     async fn prepare_and_cache(&mut self, sql: &str) -> Result<Arc<CachedPgStatement>> {
-        let statement = self.client.prepare(sql).await.map_err(map_pg_error)?;
+        let statement = self
+            .client_ref()?
+            .prepare(sql)
+            .await
+            .map_err(map_pg_error)?;
         let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
         let cached = Arc::new(CachedPgStatement {
             statement,
@@ -581,7 +702,7 @@ impl Connection {
     async fn execute_sql(&mut self, sql: &str, params: &[ValueRef<'_>]) -> Result<u64> {
         if let Some(cached) = self.statement_cache.get(sql).cloned() {
             return match self
-                .client
+                .client_ref()?
                 .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
                 .await
             {
@@ -589,7 +710,7 @@ impl Connection {
                 Err(error) if is_cached_plan_invalid(&error) => {
                     let _ = self.statement_cache.remove(sql);
                     let fresh = self.prepare_and_cache(sql).await?;
-                    self.client
+                    self.client_ref()?
                         .execute_raw(&fresh.statement, params.iter().copied().map(PgParam))
                         .await
                         .map_err(map_pg_error)
@@ -600,16 +721,20 @@ impl Connection {
 
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
-            let statement = self.client.prepare(sql).await.map_err(map_pg_error)?;
+            let statement = self
+                .client_ref()?
+                .prepare(sql)
+                .await
+                .map_err(map_pg_error)?;
             return self
-                .client
+                .client_ref()?
                 .execute_raw(&statement, params.iter().copied().map(PgParam))
                 .await
                 .map_err(map_pg_error);
         }
 
         let cached = self.prepare_and_cache(sql).await?;
-        self.client
+        self.client_ref()?
             .execute_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
             .map_err(map_pg_error)
@@ -622,7 +747,7 @@ impl Connection {
     ) -> Result<PostgresQueryResult<'c>> {
         if let Some(cached) = self.statement_cache.get(sql).cloned() {
             let (active_cached, row_stream) = match self
-                .client
+                .client_ref()?
                 .query_raw(&cached.statement, params.iter().copied().map(PgParam))
                 .await
             {
@@ -631,7 +756,7 @@ impl Connection {
                     let _ = self.statement_cache.remove(sql);
                     let fresh = self.prepare_and_cache(sql).await?;
                     let stream = self
-                        .client
+                        .client_ref()?
                         .query_raw(&fresh.statement, params.iter().copied().map(PgParam))
                         .await
                         .map_err(map_pg_error)?;
@@ -649,10 +774,14 @@ impl Connection {
 
         if may_invalidate_schema(sql) {
             self.statement_cache.clear();
-            let statement = self.client.prepare(sql).await.map_err(map_pg_error)?;
+            let statement = self
+                .client_ref()?
+                .prepare(sql)
+                .await
+                .map_err(map_pg_error)?;
             let (schema, decoders, has_extras) = build_schema_and_decoders(statement.columns());
             let row_stream = self
-                .client
+                .client_ref()?
                 .query_raw(&statement, params.iter().copied().map(PgParam))
                 .await
                 .map_err(map_pg_error)?;
@@ -663,7 +792,7 @@ impl Connection {
 
         let cached = self.prepare_and_cache(sql).await?;
         let row_stream = self
-            .client
+            .client_ref()?
             .query_raw(&cached.statement, params.iter().copied().map(PgParam))
             .await
             .map_err(map_pg_error)?;
@@ -722,7 +851,7 @@ impl TypedConnection for Connection {
         if may_invalidate_schema(rewritten.as_ref()) {
             self.statement_cache.clear();
             let statement = self
-                .client
+                .client_ref()?
                 .prepare(rewritten.as_ref())
                 .await
                 .map_err(map_pg_error)?;
@@ -768,7 +897,10 @@ impl TypedConnection for Connection {
         'c: 'p,
     {
         self.statement_cache.clear();
-        self.client.batch_execute(sql).await.map_err(map_pg_error)?;
+        self.client_ref()?
+            .batch_execute(sql)
+            .await
+            .map_err(map_pg_error)?;
         Ok(0)
     }
 
@@ -780,7 +912,7 @@ impl TypedConnection for Connection {
     }
 
     fn is_dirty(&self) -> bool {
-        self.dirty || self.client.is_closed()
+        self.dirty || self.client.as_ref().is_none_or(Client::is_closed)
     }
 
     fn mark_dirty(&mut self) {
@@ -789,26 +921,43 @@ impl TypedConnection for Connection {
 
     async fn reset(&mut self) -> Result<()> {
         self.statement_cache.clear();
-        if self.client.is_closed() {
+        let client = self.client_ref()?;
+        if client.is_closed() {
             return Err(Error::connection("PostgreSQL connection is closed"));
         }
-        self.client.check_connection().await.map_err(map_pg_error)?;
+        if let Err(error) = client.batch_execute("ROLLBACK").await
+            && error.code() != Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION)
+        {
+            return Err(map_pg_error(error));
+        }
+        client.check_connection().await.map_err(map_pg_error)?;
         self.dirty = false;
         Ok(())
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(postgresql) = &self.postgresql
-            && postgresql.status() == Status::Started
-        {
-            postgresql.stop().await.map_err(Error::io_from)?;
+        self.statement_cache.clear();
+        drop(self.client.take());
+        if let Some(postgresql) = self.postgresql.take() {
+            let stop_res = if postgresql.status() == Status::Started {
+                postgresql.stop().await
+            } else {
+                Ok(())
+            };
+            drop(tokio::task::spawn_blocking(move || drop(postgresql)).await);
+            if let Err(error) = stop_res {
+                return Err(Error::io(sanitize_embedded_error(&self.url, &error)));
+            }
         }
 
         Ok(())
     }
 
     async fn is_healthy(&mut self) -> bool {
-        self.client.check_connection().await.is_ok()
+        let Some(client) = &self.client else {
+            return false;
+        };
+        client.check_connection().await.is_ok()
     }
 
     async fn metadata(&mut self) -> Result<Arc<Metadata>> {
@@ -835,9 +984,12 @@ impl TypedConnection for Connection {
 }
 
 fn is_cached_plan_invalid(error: &tokio_postgres::Error) -> bool {
-    error
-        .as_db_error()
-        .is_some_and(|db_err| db_err.code().code() == "0A000")
+    error.as_db_error().is_some_and(|db_err| {
+        db_err.code().code() == "0A000"
+            && db_err
+                .message()
+                .contains("cached plan must not change result type")
+    })
 }
 
 #[expect(
@@ -1510,7 +1662,8 @@ mod test {
                 "CREATE FUNCTION f() RETURNS INT LANGUAGE SQL AS 'SELECT 1'",
                 StatementMetadata::DDL,
             ),
-            ("SHOW ALL", StatementMetadata::Unknown),
+            ("SHOW ALL", StatementMetadata::Query),
+            ("SET search_path TO public", StatementMetadata::Unknown),
         ] {
             let stmts = Parser::parse_sql(dialect.as_ref(), sql).unwrap_or_default();
             let stmt = stmts.first().expect("expected stmt");
@@ -1649,10 +1802,10 @@ mod test {
         let jrow = jqr.next().await?.expect("json row");
         assert!(!jrow.is_null(0)?);
         assert!(jrow.is_null(4)?);
-        assert_eq!(jrow.get_ref(2)?, ValueRef::Time(Time::constant(1, 2, 3, 0)));
+        assert_eq!(jrow.get_ref(2)?, ValueRef::Str("01:02:03+02:00"));
         assert_eq!(
             jrow.get_ref(3)?.into_owned(),
-            Value::Array(vec![Value::Time(Time::constant(4, 5, 6, 0))])
+            Value::Array(vec![Value::String("04:05:06-05:00".to_string())])
         );
         drop(jqr);
 
@@ -1768,13 +1921,12 @@ mod test {
     )]
     async fn assert_pg_replace_row_extras(conn: &super::Connection) {
         use super::*;
-        let first_raw = conn
-            .client
+        let client = conn.client.as_ref().expect("connected client");
+        let first_raw = client
             .query_one("SELECT 1::int4", &[])
             .await
             .expect("first raw");
-        let second_raw = conn
-            .client
+        let second_raw = client
             .query_one("SELECT B'10'::bit(2)", &[])
             .await
             .expect("second raw");
@@ -2080,9 +2232,29 @@ mod test {
             .await?;
         assert_eq!(rows, vec![(1, "committed".to_string())]);
 
+        // Cancelling commit() or rollback() mid-await marks the connection dirty so reset() runs
+        let tx = conn.begin_transaction().await?;
+        poll_once_pending(tx.commit());
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
+        let tx = conn.begin_transaction().await?;
+        poll_once_pending(tx.rollback());
+        assert!(conn.is_dirty());
+        conn.reset().await?;
+        assert!(!conn.is_dirty());
+
         conn.close().await?;
         assert!(conn.reset().await.is_err());
         Ok(())
+    }
+
+    fn poll_once_pending<F: Future>(fut: F) {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
     }
 
     async fn exercise_pg_tx_plan_retry_and_savepoint_errors(
@@ -2133,7 +2305,7 @@ mod test {
         let _ = conn
             .prepare("UPDATE pg_tx_plan SET label = ? WHERE id = ? RETURNING *")
             .await?;
-        conn.client
+        conn.client_mut()?
             .batch_execute("ALTER TABLE pg_tx_plan ADD COLUMN extra INT4 DEFAULT 0")
             .await
             .map_err(map_pg_error)?;
@@ -2152,7 +2324,7 @@ mod test {
         let _ = conn
             .prepare("UPDATE pg_tx_plan SET label = ? WHERE id = ? RETURNING *")
             .await?;
-        conn.client
+        conn.client_mut()?
             .batch_execute("ALTER TABLE pg_tx_plan ADD COLUMN extra2 INT4 DEFAULT 0")
             .await
             .map_err(map_pg_error)?;
@@ -2482,12 +2654,15 @@ mod test {
     #[test]
     fn embedded_settings_preserve_user_options() -> Result<()> {
         use super::*;
-        let url = format!("{DATABASE_URL}&version=15&installation_dir=pg-test");
-        let parameters = Url::parse(&url)?.query_pairs().into_owned().collect();
-        let settings = embedded_settings(&url, &parameters, Some("override".to_string()))?;
+        let url = format!("{DATABASE_URL}&version=15&port=5439");
+        let parsed = Url::parse(&url)?;
+        let settings = build_embedded_settings(&parsed, Some("override".to_string()))?;
         assert_eq!(settings.version.to_string(), "^15");
-        assert_eq!(settings.installation_dir, std::path::Path::new("pg-test"));
+        assert_eq!(settings.port, 5439);
         assert_eq!(settings.password, "override");
+
+        let dangerous = Url::parse(&format!("{DATABASE_URL}&installation_dir=pg-test"))?;
+        assert!(build_embedded_settings(&dangerous, None).is_err());
         Ok(())
     }
 

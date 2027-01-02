@@ -342,9 +342,17 @@ fn convert_f32(value: &ValueRef<'_>) -> Result<f32> {
         ValueRef::F32(v) => Ok(*v),
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "explicit narrowing to CQL float column"
+            reason = "explicit narrowing to CQL float column with finite overflow check"
         )]
-        ValueRef::F64(v) => Ok(*v as f32),
+        ValueRef::F64(v) => {
+            let narrowed = *v as f32;
+            if v.is_finite() && !narrowed.is_finite() {
+                return Err(Error::conversion(format!(
+                    "f64 parameter {v} overflows CQL float range"
+                )));
+            }
+            Ok(narrowed)
+        }
         ValueRef::I8(v) => Ok(f32::from(*v)),
         ValueRef::I16(v) => Ok(f32::from(*v)),
         ValueRef::U8(v) => Ok(f32::from(*v)),

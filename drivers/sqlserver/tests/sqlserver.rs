@@ -276,11 +276,17 @@ async fn exercise_sqlserver_stream_and_ddl(
     }
     assert!(saw_stream_err);
 
-    // Server error during sp_describe_first_result_set falls back to an empty schema.
-    let missing_stmt = typed_conn
-        .prepare("SELECT * FROM nonexistent_sqlserver_tbl")
-        .await?;
-    assert!(missing_stmt.schema().is_empty());
+    // Invalid object name error during sp_describe_first_result_set is propagated as Err.
+    assert!(
+        typed_conn
+            .prepare("SELECT * FROM nonexistent_sqlserver_tbl")
+            .await
+            .is_err()
+    );
+
+    // Non-describable dynamic SQL falls back to an empty schema.
+    let dynamic_stmt = typed_conn.prepare("EXEC('SELECT 1')").await?;
+    assert!(dynamic_stmt.schema().is_empty());
 
     // DDL via query_refs clears statement_cache and produces an empty schema.
     let mut ddl_qr = typed_conn

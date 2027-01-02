@@ -1,14 +1,18 @@
 use duckdb::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
-    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray, Time32MillisecondArray, Time32SecondArray,
+    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use duckdb::arrow::datatypes::{
-    DataType as ArrowDataType, SchemaRef as ArrowSchemaRef, TimeUnit as ArrowTimeUnit,
+    DataType as ArrowDataType, Field as ArrowField, SchemaRef as ArrowSchemaRef,
+    TimeUnit as ArrowTimeUnit,
 };
+use duckdb::arrow::util::display::array_value_to_string;
+#[cfg(test)]
 use duckdb::types::{TimeUnit, ValueRef as DuckValueRef};
 use jiff::civil::{Date, DateTime, Time};
 use jiff::{SignedDuration, ToSpan};
@@ -28,13 +32,31 @@ const EPOCH_DATE: Date = jiff::civil::date(1970, 1, 1);
 const EPOCH_TIME: Time = jiff::civil::time(0, 0, 0, 0);
 const EPOCH_DATETIME: DateTime = jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0);
 
+/// Returns the first field in `schema` whose Arrow data type is unsupported, if any.
+pub(crate) fn first_unsupported_arrow_field(
+    schema: &ArrowSchemaRef,
+) -> Option<(&str, &ArrowDataType)> {
+    schema.fields().iter().find_map(|field| {
+        (!is_arrow_type_supported(field.data_type()))
+            .then(|| (field.name().as_str(), field.data_type()))
+    })
+}
+
 /// Returns `true` if every field in `schema` is supported by the zero-copy Arrow streaming fast
 /// path.
+#[cfg(test)]
 pub(crate) fn is_arrow_schema_supported(schema: &ArrowSchemaRef) -> bool {
-    schema
-        .fields()
-        .iter()
-        .all(|field| is_arrow_type_supported(field.data_type()))
+    first_unsupported_arrow_field(schema).is_none()
+}
+
+fn is_uuid_field(field: &ArrowField) -> bool {
+    matches!(field.data_type(), ArrowDataType::FixedSizeBinary(16))
+        && field
+            .metadata()
+            .get("ARROW:extension:name")
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("arrow.uuid") || name.eq_ignore_ascii_case("duckdb.uuid")
+            })
 }
 
 const fn is_arrow_type_supported(data_type: &ArrowDataType) -> bool {
@@ -58,12 +80,23 @@ const fn is_arrow_type_supported(data_type: &ArrowDataType) -> bool {
             | ArrowDataType::Binary
             | ArrowDataType::LargeBinary
             | ArrowDataType::BinaryView
+            | ArrowDataType::FixedSizeBinary(_)
             | ArrowDataType::Date32
             | ArrowDataType::Date64
             | ArrowDataType::Time32(ArrowTimeUnit::Second | ArrowTimeUnit::Millisecond)
             | ArrowDataType::Time64(ArrowTimeUnit::Microsecond | ArrowTimeUnit::Nanosecond)
             | ArrowDataType::Timestamp(_, _)
             | ArrowDataType::Decimal128(_, _)
+            | ArrowDataType::Decimal256(_, _)
+            | ArrowDataType::List(_)
+            | ArrowDataType::LargeList(_)
+            | ArrowDataType::FixedSizeList(_, _)
+            | ArrowDataType::Struct(_)
+            | ArrowDataType::Map(_, _)
+            | ArrowDataType::Interval(_)
+            | ArrowDataType::Duration(_)
+            | ArrowDataType::Dictionary(_, _)
+            | ArrowDataType::Union(_, _)
     )
 }
 
@@ -84,10 +117,21 @@ const fn arrow_to_rsql_data_type(data_type: &ArrowDataType) -> DataType {
         ArrowDataType::Utf8
         | ArrowDataType::LargeUtf8
         | ArrowDataType::Utf8View
-        | ArrowDataType::Decimal128(_, _) => DataType::Str,
-        ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView => {
-            DataType::Bytes
-        }
+        | ArrowDataType::Decimal128(_, _)
+        | ArrowDataType::Decimal256(_, _)
+        | ArrowDataType::List(_)
+        | ArrowDataType::LargeList(_)
+        | ArrowDataType::FixedSizeList(_, _)
+        | ArrowDataType::Struct(_)
+        | ArrowDataType::Map(_, _)
+        | ArrowDataType::Interval(_)
+        | ArrowDataType::Duration(_)
+        | ArrowDataType::Dictionary(_, _)
+        | ArrowDataType::Union(_, _) => DataType::Str,
+        ArrowDataType::Binary
+        | ArrowDataType::LargeBinary
+        | ArrowDataType::BinaryView
+        | ArrowDataType::FixedSizeBinary(_) => DataType::Bytes,
         ArrowDataType::Date32 | ArrowDataType::Date64 => DataType::Date,
         ArrowDataType::Time32(_) | ArrowDataType::Time64(_) => DataType::Time,
         ArrowDataType::Timestamp(_, _) => DataType::DateTime,
@@ -100,9 +144,14 @@ pub(crate) fn build_arrow_result_schema(schema: &ArrowSchemaRef) -> Arc<ResultSc
         .fields()
         .iter()
         .map(|field| {
+            let data_type = if is_uuid_field(field) {
+                DataType::Str
+            } else {
+                arrow_to_rsql_data_type(field.data_type())
+            };
             ColumnInfo::with_type(
                 field.name().as_str(),
-                arrow_to_rsql_data_type(field.data_type()),
+                data_type,
                 field.data_type().to_string(),
                 Some(field.is_nullable()),
             )
@@ -128,6 +177,19 @@ impl DynamicStrColumn for ArrowStrViewCol {
 struct ArrowBinViewCol(BinaryViewArray);
 
 impl DynamicBytesColumn for ArrowBinViewCol {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&[u8]> {
+        (index < self.0.len() && !self.0.is_null(index)).then(|| self.0.value(index))
+    }
+}
+
+#[derive(Debug)]
+struct ArrowFixedBinCol(FixedSizeBinaryArray);
+
+impl DynamicBytesColumn for ArrowFixedBinCol {
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -170,16 +232,17 @@ enum DuckArrowColumn {
     Binary(BinaryArray),
     LargeBinary(LargeBinaryArray),
     BinaryView(ArrowBinViewCol),
+    FixedBinary(ArrowFixedBinCol),
     Date32(Date32Array),
     Date64(Date64Array),
     Time32Sec(Time32SecondArray),
     Time32Ms(Time32MillisecondArray),
     Time64Us(Time64MicrosecondArray),
     Time64Ns(Time64NanosecondArray),
-    TsSec(TimestampSecondArray),
-    TsMs(TimestampMillisecondArray),
-    TsUs(TimestampMicrosecondArray),
-    TsNs(TimestampNanosecondArray),
+    TsSec(TimestampSecondArray, bool),
+    TsMs(TimestampMillisecondArray, bool),
+    TsUs(TimestampMicrosecondArray, bool),
+    TsNs(TimestampNanosecondArray, bool),
     DecimalStrings(FormattedStringsCol),
 }
 
@@ -193,6 +256,36 @@ fn downcast_clone<T: Array + Clone + 'static>(column: &ArrayRef) -> Result<T> {
 }
 
 impl DuckArrowColumn {
+    fn from_field_and_array(field: Option<&ArrowField>, column: &ArrayRef) -> Result<Self> {
+        if let Some(field) = field
+            && is_uuid_field(field)
+        {
+            let arr: FixedSizeBinaryArray = downcast_clone(column)?;
+            let mut formatted = Vec::with_capacity(arr.len());
+            for idx in 0..arr.len() {
+                if arr.is_null(idx) {
+                    formatted.push(None);
+                } else {
+                    let bytes = arr.value(idx);
+                    if bytes.len() == 16 {
+                        let mut out = String::with_capacity(36);
+                        for (i, byte) in bytes.iter().enumerate() {
+                            if matches!(i, 4 | 6 | 8 | 10) {
+                                out.push('-');
+                            }
+                            write!(&mut out, "{byte:02x}").unwrap_or_default();
+                        }
+                        formatted.push(Some(out));
+                    } else {
+                        formatted.push(None);
+                    }
+                }
+            }
+            return Ok(Self::DecimalStrings(FormattedStringsCol(formatted)));
+        }
+        Self::from_array(column)
+    }
+
     fn from_array(column: &ArrayRef) -> Result<Self> {
         let data_type = column.data_type();
         match data_type {
@@ -216,6 +309,9 @@ impl DuckArrowColumn {
             ArrowDataType::BinaryView => {
                 Ok(Self::BinaryView(ArrowBinViewCol(downcast_clone(column)?)))
             }
+            ArrowDataType::FixedSizeBinary(_) => {
+                Ok(Self::FixedBinary(ArrowFixedBinCol(downcast_clone(column)?)))
+            }
             ArrowDataType::Date32 => Ok(Self::Date32(downcast_clone(column)?)),
             ArrowDataType::Date64 => Ok(Self::Date64(downcast_clone(column)?)),
             ArrowDataType::Time32(ArrowTimeUnit::Second) => {
@@ -230,17 +326,17 @@ impl DuckArrowColumn {
             ArrowDataType::Time64(ArrowTimeUnit::Nanosecond) => {
                 Ok(Self::Time64Ns(downcast_clone(column)?))
             }
-            ArrowDataType::Timestamp(ArrowTimeUnit::Second, _) => {
-                Ok(Self::TsSec(downcast_clone(column)?))
+            ArrowDataType::Timestamp(ArrowTimeUnit::Second, tz) => {
+                Ok(Self::TsSec(downcast_clone(column)?, tz.is_some()))
             }
-            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, _) => {
-                Ok(Self::TsMs(downcast_clone(column)?))
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, tz) => {
+                Ok(Self::TsMs(downcast_clone(column)?, tz.is_some()))
             }
-            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, _) => {
-                Ok(Self::TsUs(downcast_clone(column)?))
+            ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, tz) => {
+                Ok(Self::TsUs(downcast_clone(column)?, tz.is_some()))
             }
-            ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, _) => {
-                Ok(Self::TsNs(downcast_clone(column)?))
+            ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, tz) => {
+                Ok(Self::TsNs(downcast_clone(column)?, tz.is_some()))
             }
             ArrowDataType::Decimal128(_, _) => {
                 let arr: Decimal128Array = downcast_clone(column)?;
@@ -250,6 +346,39 @@ impl DuckArrowColumn {
                         formatted.push(None);
                     } else {
                         formatted.push(Some(arr.value_as_string(idx)));
+                    }
+                }
+                Ok(Self::DecimalStrings(FormattedStringsCol(formatted)))
+            }
+            ArrowDataType::Decimal256(_, _) => {
+                let arr: Decimal256Array = downcast_clone(column)?;
+                let mut formatted = Vec::with_capacity(arr.len());
+                for idx in 0..arr.len() {
+                    if arr.is_null(idx) {
+                        formatted.push(None);
+                    } else {
+                        formatted.push(Some(arr.value_as_string(idx)));
+                    }
+                }
+                Ok(Self::DecimalStrings(FormattedStringsCol(formatted)))
+            }
+            ArrowDataType::List(_)
+            | ArrowDataType::LargeList(_)
+            | ArrowDataType::FixedSizeList(_, _)
+            | ArrowDataType::Struct(_)
+            | ArrowDataType::Map(_, _)
+            | ArrowDataType::Interval(_)
+            | ArrowDataType::Duration(_)
+            | ArrowDataType::Dictionary(_, _)
+            | ArrowDataType::Union(_, _) => {
+                let mut formatted = Vec::with_capacity(column.len());
+                for idx in 0..column.len() {
+                    if column.is_null(idx) {
+                        formatted.push(None);
+                    } else {
+                        let rendered = array_value_to_string(column.as_ref(), idx)
+                            .map_err(|err| Error::decode(err.to_string()))?;
+                        formatted.push(Some(rendered));
                     }
                 }
                 Ok(Self::DecimalStrings(FormattedStringsCol(formatted)))
@@ -286,16 +415,17 @@ impl DuckArrowColumn {
             Self::Binary(arr) => arr.len(),
             Self::LargeBinary(arr) => arr.len(),
             Self::BinaryView(col) => col.len(),
+            Self::FixedBinary(col) => col.len(),
             Self::Date32(arr) => arr.len(),
             Self::Date64(arr) => arr.len(),
             Self::Time32Sec(arr) => arr.len(),
             Self::Time32Ms(arr) => arr.len(),
             Self::Time64Us(arr) => arr.len(),
             Self::Time64Ns(arr) => arr.len(),
-            Self::TsSec(arr) => arr.len(),
-            Self::TsMs(arr) => arr.len(),
-            Self::TsUs(arr) => arr.len(),
-            Self::TsNs(arr) => arr.len(),
+            Self::TsSec(arr, _) => arr.len(),
+            Self::TsMs(arr, _) => arr.len(),
+            Self::TsUs(arr, _) => arr.len(),
+            Self::TsNs(arr, _) => arr.len(),
             Self::DecimalStrings(col) => col.len(),
         }
     }
@@ -372,16 +502,17 @@ impl DuckArrowColumn {
                 nulls: Self::project_nulls(arr),
             }),
             Self::BinaryView(col) => ColumnData::Bytes(BytesColumn::Dynamic(col)),
+            Self::FixedBinary(col) => ColumnData::Bytes(BytesColumn::Dynamic(col)),
             Self::Date32(_)
             | Self::Date64(_)
             | Self::Time32Sec(_)
             | Self::Time32Ms(_)
             | Self::Time64Us(_)
             | Self::Time64Ns(_)
-            | Self::TsSec(_)
-            | Self::TsMs(_)
-            | Self::TsUs(_)
-            | Self::TsNs(_) => ColumnData::Dynamic(self),
+            | Self::TsSec(_, _)
+            | Self::TsMs(_, _)
+            | Self::TsUs(_, _)
+            | Self::TsNs(_, _) => ColumnData::Dynamic(self),
         }
     }
 
@@ -424,6 +555,9 @@ impl DuckArrowColumn {
             Self::Binary(arr) => read_arr!(arr, Bytes),
             Self::LargeBinary(arr) => read_arr!(arr, Bytes),
             Self::BinaryView(col) => Ok(col.get(row_index).map_or(ValueRef::Null, ValueRef::Bytes)),
+            Self::FixedBinary(col) => {
+                Ok(col.get(row_index).map_or(ValueRef::Null, ValueRef::Bytes))
+            }
             _ => self.get_temporal_ref(row_index),
         }
     }
@@ -477,37 +611,65 @@ impl DuckArrowColumn {
                     EPOCH_TIME.checked_add(SignedDuration::from_nanos(arr.value(row_index)))?;
                 Ok(ValueRef::Time(time))
             }
-            Self::TsSec(arr) => {
+            _ => self.get_timestamp_ref(row_index),
+        }
+    }
+
+    fn get_timestamp_ref(&self, row_index: usize) -> Result<ValueRef<'_>> {
+        match self {
+            Self::TsSec(arr, with_tz) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let dt =
-                    EPOCH_DATETIME.checked_add(SignedDuration::from_secs(arr.value(row_index)))?;
-                Ok(ValueRef::DateTime(dt))
+                let v = arr.value(row_index);
+                if *with_tz {
+                    Ok(ValueRef::Timestamp(jiff::Timestamp::from_second(v)?))
+                } else {
+                    Ok(ValueRef::DateTime(
+                        EPOCH_DATETIME.checked_add(SignedDuration::from_secs(v))?,
+                    ))
+                }
             }
-            Self::TsMs(arr) => {
+            Self::TsMs(arr, with_tz) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let dt = EPOCH_DATETIME
-                    .checked_add(SignedDuration::from_millis(arr.value(row_index)))?;
-                Ok(ValueRef::DateTime(dt))
+                let v = arr.value(row_index);
+                if *with_tz {
+                    Ok(ValueRef::Timestamp(jiff::Timestamp::from_millisecond(v)?))
+                } else {
+                    Ok(ValueRef::DateTime(
+                        EPOCH_DATETIME.checked_add(SignedDuration::from_millis(v))?,
+                    ))
+                }
             }
-            Self::TsUs(arr) => {
+            Self::TsUs(arr, with_tz) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let dt = EPOCH_DATETIME
-                    .checked_add(SignedDuration::from_micros(arr.value(row_index)))?;
-                Ok(ValueRef::DateTime(dt))
+                let v = arr.value(row_index);
+                if *with_tz {
+                    Ok(ValueRef::Timestamp(jiff::Timestamp::from_microsecond(v)?))
+                } else {
+                    Ok(ValueRef::DateTime(
+                        EPOCH_DATETIME.checked_add(SignedDuration::from_micros(v))?,
+                    ))
+                }
             }
-            Self::TsNs(arr) => {
+            Self::TsNs(arr, with_tz) => {
                 if arr.is_null(row_index) {
                     return Ok(ValueRef::Null);
                 }
-                let dt =
-                    EPOCH_DATETIME.checked_add(SignedDuration::from_nanos(arr.value(row_index)))?;
-                Ok(ValueRef::DateTime(dt))
+                let v = arr.value(row_index);
+                if *with_tz {
+                    Ok(ValueRef::Timestamp(jiff::Timestamp::from_nanosecond(
+                        i128::from(v),
+                    )?))
+                } else {
+                    Ok(ValueRef::DateTime(
+                        EPOCH_DATETIME.checked_add(SignedDuration::from_nanos(v))?,
+                    ))
+                }
             }
             _ => Ok(ValueRef::Null),
         }
@@ -631,6 +793,7 @@ impl DuckArrowColumn {
             Self::Binary(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
             Self::LargeBinary(arr) => Ok((!arr.is_null(row_index)).then(|| arr.value(row_index))),
             Self::BinaryView(col) => Ok(col.get(row_index)),
+            Self::FixedBinary(col) => Ok(col.get(row_index)),
             _ => match self.get_value_ref(row_index)? {
                 ValueRef::Null => Ok(None),
                 value => <&[u8]>::from_value_ref(value).map(Some),
@@ -662,9 +825,11 @@ impl DuckDbArrowBatch {
         schema: Arc<ResultSchema>,
         batch: &RecordBatch,
     ) -> Result<Self> {
+        let arrow_schema = batch.schema();
         let mut columns = Vec::with_capacity(batch.num_columns());
-        for col in batch.columns() {
-            columns.push(DuckArrowColumn::from_array(col)?);
+        for (idx, col) in batch.columns().iter().enumerate() {
+            let field = arrow_schema.fields().get(idx).map(Arc::as_ref);
+            columns.push(DuckArrowColumn::from_field_and_array(field, col)?);
         }
         Ok(Self {
             schema,
@@ -1146,6 +1311,7 @@ impl TypedQueryResult for DuckDbQueryResult<'_> {
 
 /// Decodes a `duckdb::Row` directly into `chunk`'s packed column buffers without per-cell
 /// `String` or `Vec<u8>` allocations (fallback path for utility/exotic queries).
+#[cfg(test)]
 pub(crate) fn push_duckdb_row(
     row: &duckdb::Row<'_>,
     schema: &ResultSchema,
@@ -1212,6 +1378,7 @@ pub(crate) fn push_duckdb_row(
     Ok(())
 }
 
+#[cfg(test)]
 const fn time_unit_to_signed_duration(unit: TimeUnit, value: i64) -> SignedDuration {
     match unit {
         TimeUnit::Second => SignedDuration::from_secs(value),
@@ -1426,18 +1593,23 @@ mod tests {
         assert_eq!(rsql_schema.len(), 29);
 
         let unsupported = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "dur",
-            ArrowDataType::Duration(ArrowTimeUnit::Second),
+            "ree",
+            ArrowDataType::RunEndEncoded(
+                Arc::new(ArrowField::new("run_ends", ArrowDataType::Int32, false)),
+                Arc::new(ArrowField::new("values", ArrowDataType::Int32, true)),
+            ),
             true,
         )]));
         assert!(!is_arrow_schema_supported(&unsupported));
         assert_eq!(
-            arrow_to_rsql_data_type(&ArrowDataType::Duration(ArrowTimeUnit::Second)),
+            arrow_to_rsql_data_type(unsupported.field(0).data_type()),
             DataType::Unknown
         );
 
-        let dur_arr: ArrayRef = Arc::new(DurationSecondArray::from(vec![Some(1)]));
-        assert!(DuckArrowColumn::from_array(&dur_arr).is_err());
+        let dur_arr: ArrayRef = Arc::new(DurationSecondArray::from(vec![Some(1), None]));
+        let dur_col = DuckArrowColumn::from_array(&dur_arr).expect("duration supported");
+        assert!(dur_col.get_str_at(0).expect("str").is_some());
+        assert_eq!(dur_col.get_str_at(1).expect("null"), None);
         assert!(downcast_clone::<Int64Array>(&dur_arr).is_err());
 
         let null_col = DuckArrowColumn::Null(1);

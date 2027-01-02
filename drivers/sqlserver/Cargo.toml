@@ -19,22 +19,19 @@ file_type = { workspace = true }
 futures-util = { workspace = true }
 indoc = { workspace = true }
 jiff = { workspace = true }
-rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["chrono", "file-type", "sql-parse"] }
+rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["chrono", "file-type", "json", "sql-parse"] }
 rust_decimal = { workspace = true }
+rustls = { workspace = true, optional = true }
+serde_json = { workspace = true }
 sqlparser = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["compat"] }
 url = { workspace = true }
 uuid = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies.tiberius]
+[target.'cfg(not(windows))'.dependencies.tiberius]
 default-features = false
 features = ["bigdecimal", "chrono", "rust_decimal", "tds73", "time"]
-workspace = true
-
-[target.'cfg(all(not(target_os = "macos"), not(windows)))'.dependencies.tiberius]
-default-features = false
-features = ["bigdecimal", "chrono", "rust_decimal", "tds73", "time", "vendored-openssl"]
 workspace = true
 
 [target.'cfg(windows)'.dependencies.tiberius]
@@ -45,10 +42,20 @@ features = [
     "rust_decimal",
     "tds73",
     "time",
-    "vendored-openssl",
     "winauth",
 ]
 workspace = true
+
+[features]
+default = ["tls-rustls-aws-lc-rs"]
+# tiberius 0.13.0 rejects enabling multiple TLS backends simultaneously (which breaks
+# `--all-features` compilation), and its `vendored-openssl` backend pulls `openssl-sys` (which
+# requires Perl on Windows). All three workspace TLS features therefore map to `tiberius/rustls`,
+# and `drivers/sqlserver` installs an explicit process-default rustls `CryptoProvider` before
+# connecting so unified builds never panic when both `ring` and `aws-lc-rs` are enabled.
+tls-native-tls = ["dep:rustls", "rustls/aws_lc_rs", "tiberius/rustls"]
+tls-rustls-aws-lc-rs = ["dep:rustls", "rustls/aws_lc_rs", "tiberius/rustls"]
+tls-rustls-ring = ["dep:rustls", "rustls/ring", "tiberius/rustls"]
 
 [dev-dependencies]
 testcontainers = { workspace = true }

@@ -1,8 +1,11 @@
+use crate::commands::Error::CommandDisabled;
+use crate::commands::command::create_command_output_file;
 use crate::commands::{CommandOptions, LoopCondition, Result, ShellCommand};
 use async_trait::async_trait;
-use rsql_formatters::writers::{ClipboardWriter, FanoutWriter, FileWriter, StdoutWriter};
+#[cfg(not(target_family = "wasm"))]
+use rsql_formatters::writers::ClipboardWriter;
+use rsql_formatters::writers::{FanoutWriter, FileWriter, StdoutWriter};
 use rust_i18n::t;
-use std::fs::File;
 
 /// Command to output results to a file and the console.
 #[derive(Debug, Default)]
@@ -32,25 +35,43 @@ impl ShellCommand for Command {
 
     async fn execute<'a>(&self, options: CommandOptions<'a>) -> Result<LoopCondition> {
         let locale = options.configuration.locale.as_str();
+        if options.configuration.sql_only {
+            return Err(CommandDisabled {
+                command_name: self.name(locale),
+            });
+        }
         let clipboard = t!("tee_clipboard", locale = locale).to_string();
         let option = options.input.get(1).cloned().unwrap_or_default();
 
         if option.is_empty() {
-            options.output.set(Box::new(StdoutWriter));
-        } else if option == clipboard {
-            let writer = FanoutWriter::new(vec![
-                Box::new(StdoutWriter),
-                Box::<ClipboardWriter>::default(),
-            ]);
-            options.output.set(Box::new(writer));
-        } else {
-            let file = File::create(option)?;
-            let writer = FanoutWriter::new(vec![
-                Box::new(StdoutWriter),
-                Box::new(FileWriter::new(file)),
-            ]);
-            options.output.set(Box::new(writer));
+            options.output.try_set(Box::new(StdoutWriter))?;
+            return Ok(LoopCondition::Continue);
         }
+
+        if options.configuration.agent_mode || options.configuration.read_only {
+            return Err(CommandDisabled {
+                command_name: self.name(locale),
+            });
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if option == clipboard {
+            let clipboard_writer = ClipboardWriter::try_new()?;
+            let writer =
+                FanoutWriter::new(vec![Box::new(StdoutWriter), Box::new(clipboard_writer)]);
+            options.output.try_set(Box::new(writer))?;
+            return Ok(LoopCondition::Continue);
+        }
+
+        #[cfg(target_family = "wasm")]
+        let _ = clipboard;
+
+        let file = create_command_output_file(option.as_str()).await?;
+        let writer = FanoutWriter::new(vec![
+            Box::new(StdoutWriter),
+            Box::new(FileWriter::new(file)),
+        ]);
+        options.output.try_set(Box::new(writer))?;
 
         Ok(LoopCondition::Continue)
     }
@@ -152,6 +173,47 @@ mod tests {
         assert!(output.to_string().contains("stdout"));
         assert!(output.to_string().contains("File"));
         assert_eq!(result, LoopCondition::Continue);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_file_tee_disabled_in_agent_and_read_only_modes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("blocked.txt").to_string_lossy().to_string();
+
+        let mut agent_config = Configuration {
+            agent_mode: true,
+            ..Default::default()
+        };
+        let result = Command
+            .execute(CommandOptions {
+                configuration: &mut agent_config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut MockConnection::new(),
+                history: &DefaultHistory::new(),
+                input: vec![".tee".to_string(), path.clone()],
+                output: &mut Output::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(CommandDisabled { .. })));
+
+        let mut read_only_config = Configuration {
+            read_only: true,
+            ..Default::default()
+        };
+        let result = Command
+            .execute(CommandOptions {
+                configuration: &mut read_only_config,
+                command_manager: &CommandManager::default(),
+                formatter_manager: &FormatterManager::default(),
+                connection: &mut MockConnection::new(),
+                history: &DefaultHistory::new(),
+                input: vec![".tee".to_string(), path],
+                output: &mut Output::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(CommandDisabled { .. })));
         Ok(())
     }
 }

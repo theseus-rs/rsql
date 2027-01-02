@@ -20,6 +20,7 @@ indoc = { workspace = true }
 jiff = { workspace = true }
 rsql_driver = { path = "../../rsql_driver", version = "0.21.0", features = ["chrono", "file-type", "json", "sql-parse"] }
 rust_decimal = { workspace = true }
+rustls = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sqlparser = { workspace = true }
 sqlx = { workspace = true, features = ["bit-vec", "chrono", "json", "macros", "mysql", "runtime-tokio", "rust_decimal", "time", "uuid"] }
@@ -33,5 +34,13 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 [features]
 default = ["tls-native-tls"]
 tls-native-tls = ["sqlx/tls-native-tls"]
-tls-rustls-aws-lc-rs = ["sqlx/tls-rustls-aws-lc-rs"]
-tls-rustls-ring = ["sqlx/tls-rustls-ring"]
+tls-rustls-aws-lc-rs = [
+    "dep:rustls",
+    "rustls/aws_lc_rs",
+    "sqlx/tls-rustls-aws-lc-rs-native-roots",
+]
+tls-rustls-ring = [
+    "dep:rustls",
+    "rustls/ring",
+    "sqlx/tls-rustls-ring-native-roots",
+]

@@ -6,7 +6,7 @@ use rsql_driver::{
     Catalog, Column, ForeignKey, Index, Metadata, PrimaryKey, QueryResult, QueryResultExt, Result,
     Row, Schema, Table, ValueRef, View,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 enum TableKind {
@@ -57,6 +57,7 @@ async fn open_metadata_result<'c>(
         result_set.clone(),
         result_set,
         Some(Arc::clone(&connection.pending_close)),
+        false,
     )
     .await
 }
@@ -164,7 +165,8 @@ pub(crate) async fn metadata(connection: &Connection) -> Result<Metadata> {
         "getSchema()Ljava/lang/String;",
         &[],
     )
-    .await?;
+    .await
+    .unwrap_or(JavaValue::Object(None));
     let catalog_name = if current_catalog.is_null() {
         String::new()
     } else {
@@ -220,16 +222,19 @@ async fn tables(
 ) -> Result<()> {
     let vm = &connection.vm;
     let cache = &connection.method_cache;
-    let escape = invoke_cached(
+    let raw_escape = invoke_cached(
         vm,
         cache,
         jdbc,
         "getSearchStringEscape()Ljava/lang/String;",
         &[],
     )
-    .await?
-    .as_string()
-    .map_err(jdbc_error)?;
+    .await?;
+    let escape = if raw_escape.is_null() {
+        String::new()
+    } else {
+        raw_escape.as_string().map_err(jdbc_error)?
+    };
     let schema_pattern = if current_schema.is_null() {
         current_schema.clone()
     } else {
@@ -424,6 +429,86 @@ async fn collect_indexes(rows: &mut impl QueryResultExt, table: &mut Table) -> R
     Ok(())
 }
 
+fn build_fk_parts(
+    mut entries: Vec<(i32, String, String, String)>,
+) -> (Vec<String>, String, Vec<String>) {
+    entries.sort_by_key(|(seq, _, _, _)| *seq);
+    let referenced_table = entries
+        .first()
+        .map_or_default(|(_, _, pk_table, _)| pk_table.clone());
+    let mut local_cols = Vec::with_capacity(entries.len());
+    let mut ref_cols = Vec::with_capacity(entries.len());
+    for (_, fk_col_name, _, pk_col_name) in entries {
+        local_cols.push(fk_col_name);
+        ref_cols.push(pk_col_name);
+    }
+    (local_cols, referenced_table, ref_cols)
+}
+
+fn group_foreign_keys(
+    table_name: &str,
+    rows: Vec<(String, i32, String, String, String)>,
+) -> Vec<ForeignKey> {
+    let mut named_groups: BTreeMap<String, Vec<(i32, String, String, String)>> = BTreeMap::new();
+    let mut unnamed_groups: Vec<Vec<(i32, String, String, String)>> = Vec::new();
+
+    for (name, seq, fk_col_name, pk_table, pk_col_name) in rows {
+        if name.is_empty() {
+            let start_new = unnamed_groups.last().is_none_or(|group| {
+                seq <= 1 || group.first().is_some_and(|(_, _, tbl, _)| tbl != &pk_table)
+            });
+            if start_new {
+                unnamed_groups.push(Vec::new());
+            }
+            if let Some(group) = unnamed_groups.last_mut() {
+                group.push((seq, fk_col_name, pk_table, pk_col_name));
+            }
+        } else {
+            named_groups
+                .entry(name)
+                .or_default()
+                .push((seq, fk_col_name, pk_table, pk_col_name));
+        }
+    }
+
+    let mut result = Vec::with_capacity(named_groups.len() + unnamed_groups.len());
+    let mut used_names: HashSet<String> = named_groups.keys().cloned().collect();
+
+    for (name, entries) in named_groups {
+        if !entries.is_empty() {
+            let (local_cols, referenced_table, ref_cols) = build_fk_parts(entries);
+            result.push(ForeignKey::new(
+                name,
+                local_cols,
+                referenced_table,
+                ref_cols,
+                false,
+            ));
+        }
+    }
+    for (idx, entries) in unnamed_groups.into_iter().enumerate() {
+        if !entries.is_empty() {
+            let (local_cols, referenced_table, ref_cols) = build_fk_parts(entries);
+            let mut suffix = idx;
+            let name = loop {
+                let candidate = format!("{table_name}_{}_fk_{suffix}", local_cols.join("_"));
+                if used_names.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            result.push(ForeignKey::new(
+                name,
+                local_cols,
+                referenced_table,
+                ref_cols,
+                false,
+            ));
+        }
+    }
+    result
+}
+
 async fn read_foreign_keys(
     connection: &Connection,
     jdbc: &JavaValue,
@@ -443,34 +528,18 @@ async fn read_foreign_keys(
     let pk_table_col = rows.schema().index_of_ignore_ascii_case("PKTABLE_NAME");
     let pk_col = rows.schema().index_of_ignore_ascii_case("PKCOLUMN_NAME");
 
-    let mut groups: BTreeMap<String, Vec<(i32, String, String, String)>> = BTreeMap::new();
+    let mut raw_rows = Vec::new();
     while let Some(row) = rows.next().await? {
-        let name = row_string(row, fk_name_col)?;
-        groups.entry(name).or_default().push((
+        raw_rows.push((
+            row_string(row, fk_name_col)?,
             row_ordinal(row, seq_col)?,
             row_string(row, fk_col)?,
             row_string(row, pk_table_col)?,
             row_string(row, pk_col)?,
         ));
     }
-    for (name, mut entries) in groups {
-        entries.sort_by_key(|(seq, _, _, _)| *seq);
-        let referenced_table = entries
-            .first()
-            .map_or_else(String::new, |(_, _, table, _)| table.clone());
-        let mut local_cols = Vec::with_capacity(entries.len());
-        let mut ref_cols = Vec::with_capacity(entries.len());
-        for (_, fk_col_name, _, pk_col_name) in entries {
-            local_cols.push(fk_col_name);
-            ref_cols.push(pk_col_name);
-        }
-        table.add_foreign_key(ForeignKey::new(
-            name,
-            local_cols,
-            referenced_table,
-            ref_cols,
-            false,
-        ));
+    for fk in group_foreign_keys(table.name(), raw_rows) {
+        table.add_foreign_key(fk);
     }
     Ok(())
 }
@@ -583,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn index_metadata_ignores_table_statistics() -> Result<()> {
-        use rsql_driver::{MemoryQueryResult, Value};
+        use rsql_driver::MemoryQueryResult;
         let mut rows = MemoryQueryResult::new(
             vec!["INDEX_NAME".to_string(), "COLUMN_NAME".to_string()],
             vec![
@@ -599,5 +668,125 @@ mod tests {
         assert_eq!(table.indexes().len(), 1);
         assert!(table.get_index("idx").is_some());
         Ok(())
+    }
+
+    #[test]
+    fn group_foreign_keys_keeps_unnamed_fks_separate() {
+        let rows = vec![
+            (
+                "fk_named".to_string(),
+                2,
+                "b".to_string(),
+                "parent1".to_string(),
+                "pb".to_string(),
+            ),
+            (
+                "fk_named".to_string(),
+                1,
+                "a".to_string(),
+                "parent1".to_string(),
+                "pa".to_string(),
+            ),
+            // First unnamed composite FK referencing parent2
+            (
+                String::new(),
+                1,
+                "c1".to_string(),
+                "parent2".to_string(),
+                "p1".to_string(),
+            ),
+            (
+                String::new(),
+                2,
+                "c2".to_string(),
+                "parent2".to_string(),
+                "p2".to_string(),
+            ),
+            // Second unnamed FK ALSO referencing parent2 (KEY_SEQ resets to 1)
+            (
+                String::new(),
+                1,
+                "d1".to_string(),
+                "parent2".to_string(),
+                "p1".to_string(),
+            ),
+            // Third unnamed FK referencing parent3
+            (
+                String::new(),
+                1,
+                "e1".to_string(),
+                "parent3".to_string(),
+                "id".to_string(),
+            ),
+        ];
+
+        let fks = group_foreign_keys("child", rows);
+        assert_eq!(fks.len(), 4);
+        assert_eq!(fks[0].name(), "fk_named");
+        assert_eq!(fks[0].columns(), &["a", "b"]);
+        assert_eq!(fks[0].referenced_columns(), &["pa", "pb"]);
+
+        assert_eq!(fks[1].name(), "child_c1_c2_fk_0");
+        assert_eq!(fks[1].referenced_table(), "parent2");
+        assert_eq!(fks[1].columns(), &["c1", "c2"]);
+        assert_eq!(fks[1].referenced_columns(), &["p1", "p2"]);
+
+        assert_eq!(fks[2].name(), "child_d1_fk_1");
+        assert_eq!(fks[2].referenced_table(), "parent2");
+        assert_eq!(fks[2].columns(), &["d1"]);
+        assert_eq!(fks[2].referenced_columns(), &["p1"]);
+
+        assert_eq!(fks[3].name(), "child_e1_fk_2");
+        assert_eq!(fks[3].referenced_table(), "parent3");
+        assert_eq!(fks[3].columns(), &["e1"]);
+
+        let names: HashSet<&str> = fks.iter().map(ForeignKey::name).collect();
+        assert_eq!(names.len(), 4);
+        assert!(names.iter().all(|name| !name.is_empty()));
+
+        let mut table = Table::new("child");
+        for fk in fks {
+            table.add_foreign_key(fk);
+        }
+        assert_eq!(table.foreign_keys().count(), 4);
+    }
+
+    #[test]
+    fn group_foreign_keys_avoids_named_fk_collisions() {
+        let rows = vec![
+            (
+                "child_c1_fk_0".to_string(),
+                1,
+                "c1".to_string(),
+                "parent1".to_string(),
+                "id".to_string(),
+            ),
+            (
+                String::new(),
+                1,
+                "c1".to_string(),
+                "parent2".to_string(),
+                "id".to_string(),
+            ),
+            (
+                String::new(),
+                1,
+                "c1".to_string(),
+                "parent3".to_string(),
+                "id".to_string(),
+            ),
+        ];
+
+        let fks = group_foreign_keys("child", rows);
+        assert_eq!(fks.len(), 3);
+        assert_eq!(fks[0].name(), "child_c1_fk_0");
+        assert_eq!(fks[1].name(), "child_c1_fk_1");
+        assert_eq!(fks[2].name(), "child_c1_fk_2");
+
+        let mut table = Table::new("child");
+        for fk in fks {
+            table.add_foreign_key(fk);
+        }
+        assert_eq!(table.foreign_keys().count(), 3);
     }
 }

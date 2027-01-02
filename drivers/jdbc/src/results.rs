@@ -29,7 +29,9 @@ pub(crate) enum JdbcColDecoder {
     I8,
     I16,
     I32,
+    SqliteInteger,
     I64,
+    U64,
     F32,
     F64,
     Bytes,
@@ -41,6 +43,7 @@ pub(crate) enum JdbcColDecoder {
 }
 
 impl JdbcColDecoder {
+    #[cfg(test)]
     fn from_code(code: i32, type_name: &str) -> Result<Self> {
         let column_type = JdbcType::try_from(code)?;
         Ok(Self::from_jdbc(column_type, type_name))
@@ -88,12 +91,13 @@ impl JdbcColDecoder {
             Self::Array => "getArray(I)Ljava/sql/Array;",
             Self::Bool => "getBoolean(I)Z",
             Self::I8 | Self::I16 | Self::I32 => "getInt(I)I",
-            Self::I64 => "getLong(I)J",
+            Self::SqliteInteger | Self::I64 => "getLong(I)J",
             Self::F32 => "getFloat(I)F",
             Self::F64 => "getDouble(I)D",
             Self::Bytes => "getBytes(I)[B",
             Self::Uuid
             | Self::Json
+            | Self::U64
             | Self::Decimal
             | Self::Date
             | Self::Time
@@ -110,8 +114,9 @@ impl JdbcColDecoder {
             Self::Bool => DataType::Bool,
             Self::I8 => DataType::I8,
             Self::I16 => DataType::I16,
-            Self::I32 => DataType::I32,
+            Self::I32 | Self::SqliteInteger => DataType::I32,
             Self::I64 => DataType::I64,
+            Self::U64 => DataType::U64,
             Self::F32 => DataType::F32,
             Self::F64 => DataType::F64,
             Self::Bytes => DataType::Bytes,
@@ -202,6 +207,7 @@ impl ResultSetCursor {
             | JdbcColDecoder::I8
             | JdbcColDecoder::I16
             | JdbcColDecoder::I32
+            | JdbcColDecoder::SqliteInteger
             | JdbcColDecoder::I64
             | JdbcColDecoder::F32
             | JdbcColDecoder::F64 => {
@@ -220,6 +226,7 @@ impl ResultSetCursor {
             }
             JdbcColDecoder::Uuid
             | JdbcColDecoder::Json
+            | JdbcColDecoder::U64
             | JdbcColDecoder::Decimal
             | JdbcColDecoder::Date
             | JdbcColDecoder::Time
@@ -245,9 +252,19 @@ fn push_primitive_cell(
 ) -> Result<()> {
     let cell = match decoder {
         JdbcColDecoder::Bool => ValueRef::Bool(value.as_bool().map_err(jdbc_error)?),
-        JdbcColDecoder::I8 => ValueRef::I8(i8::try_from(value.as_i32().map_err(jdbc_error)?)?),
-        JdbcColDecoder::I16 => ValueRef::I16(i16::try_from(value.as_i32().map_err(jdbc_error)?)?),
+        JdbcColDecoder::I8 => {
+            let v = value.as_i32().map_err(jdbc_error)?;
+            i8::try_from(v).map_or(ValueRef::I32(v), ValueRef::I8)
+        }
+        JdbcColDecoder::I16 => {
+            let v = value.as_i32().map_err(jdbc_error)?;
+            i16::try_from(v).map_or(ValueRef::I32(v), ValueRef::I16)
+        }
         JdbcColDecoder::I32 => ValueRef::I32(value.as_i32().map_err(jdbc_error)?),
+        JdbcColDecoder::SqliteInteger => {
+            let v = value.as_i64().map_err(jdbc_error)?;
+            i32::try_from(v).map_or(ValueRef::I64(v), ValueRef::I32)
+        }
         JdbcColDecoder::I64 => ValueRef::I64(value.as_i64().map_err(jdbc_error)?),
         JdbcColDecoder::F32 => ValueRef::F32(value.as_f32().map_err(jdbc_error)?),
         JdbcColDecoder::F64 => ValueRef::F64(value.as_f64().map_err(jdbc_error)?),
@@ -298,7 +315,13 @@ fn push_string_cell(
             let json: serde_json::Value = serde_json::from_str(text).map_err(jdbc_error)?;
             chunk.push_owned_cell(col_idx, Value::from(json));
         }
-        JdbcColDecoder::Decimal => match rust_decimal::Decimal::from_str_exact(text) {
+        JdbcColDecoder::U64 => match text.parse::<u64>() {
+            Ok(v) => chunk.push_cell(col_idx, ValueRef::U64(v)),
+            Err(_) => chunk.push_cell(col_idx, ValueRef::Str(text)),
+        },
+        JdbcColDecoder::Decimal => match rust_decimal::Decimal::from_str_exact(text)
+            .or_else(|_| rust_decimal::Decimal::from_scientific(text))
+        {
             Ok(decimal) => chunk.push_cell(col_idx, ValueRef::Decimal(decimal)),
             Err(_) => chunk.push_cell(col_idx, ValueRef::Str(text)),
         },
@@ -427,6 +450,7 @@ impl JdbcQueryResult<'_> {
         result_set: JavaValue,
         close_target: JavaValue,
         pending_close: Option<Arc<Mutex<Vec<JavaValue>>>>,
+        is_sqlite: bool,
     ) -> Result<Self> {
         let result = Self::open_cursor(
             Arc::clone(&vm),
@@ -434,6 +458,7 @@ impl JdbcQueryResult<'_> {
             result_set,
             close_target.clone(),
             pending_close,
+            is_sqlite,
         )
         .await;
         if result.is_err() {
@@ -448,6 +473,7 @@ impl JdbcQueryResult<'_> {
         result_set: JavaValue,
         close_target: JavaValue,
         pending_close: Option<Arc<Mutex<Vec<JavaValue>>>>,
+        is_sqlite: bool,
     ) -> Result<Self> {
         let metadata = invoke_cached(
             &vm,
@@ -461,66 +487,9 @@ impl JdbcQueryResult<'_> {
             .await?
             .as_i32()
             .map_err(jdbc_error)?;
-        let col_count = usize::try_from(count)?;
-        let mut column_infos = Vec::with_capacity(col_count);
-        let mut columns = Vec::with_capacity(col_count);
-
-        if count > 0 {
-            let label_class =
-                method_cache.resolve(&metadata, "getColumnLabel(I)Ljava/lang/String;")?;
-            let type_class = method_cache.resolve(&metadata, "getColumnType(I)I")?;
-            let type_name_class =
-                method_cache.resolve(&metadata, "getColumnTypeName(I)Ljava/lang/String;")?;
-
-            for index in 1..=count {
-                let label = invoke_resolved1(
-                    &vm,
-                    &label_class,
-                    "getColumnLabel(I)Ljava/lang/String;",
-                    &metadata,
-                    JavaValue::Int(index),
-                )
-                .await?
-                .as_string()
-                .map_err(jdbc_error)?;
-                let jdbc_type = invoke_resolved1(
-                    &vm,
-                    &type_class,
-                    "getColumnType(I)I",
-                    &metadata,
-                    JavaValue::Int(index),
-                )
-                .await?
-                .as_i32()
-                .map_err(jdbc_error)?;
-                let type_name = invoke_resolved1(
-                    &vm,
-                    &type_name_class,
-                    "getColumnTypeName(I)Ljava/lang/String;",
-                    &metadata,
-                    JavaValue::Int(index),
-                )
-                .await?
-                .as_string()
-                .map_err(jdbc_error)?;
-
-                let decoder = JdbcColDecoder::from_code(jdbc_type, &type_name)?;
-                let getter_sig = decoder.getter_signature();
-                let getter_class = method_cache.resolve(&result_set, getter_sig)?;
-                column_infos.push(ColumnInfo::with_type(
-                    label,
-                    decoder.data_type(),
-                    type_name,
-                    None,
-                ));
-                columns.push(ColumnPlan {
-                    index,
-                    decoder,
-                    getter_class,
-                    getter_sig,
-                });
-            }
-        }
+        let (column_infos, columns) =
+            build_column_plans(&vm, &method_cache, &result_set, &metadata, count, is_sqlite)
+                .await?;
 
         let next_class = method_cache.resolve(&result_set, "next()Z")?;
         let was_null_class = method_cache.resolve(&result_set, "wasNull()Z")?;
@@ -684,6 +653,117 @@ impl TypedQueryResult for JdbcQueryResult<'_> {
     }
 }
 
+fn resolve_column_decoder(
+    jdbc_type: JdbcType,
+    type_name: &str,
+    is_sqlite: bool,
+    is_signed: bool,
+) -> JdbcColDecoder {
+    let mut decoder = if is_sqlite && jdbc_type == JdbcType::Integer {
+        // SQLite INTEGER columns can store signed 64-bit values even though sqlite-jdbc
+        // reports Types.INTEGER; read via getLong and emit I32 when the value fits in
+        // i32 (preserving JDBC INTEGER semantics) or I64 otherwise without truncation.
+        JdbcColDecoder::SqliteInteger
+    } else {
+        JdbcColDecoder::from_jdbc(jdbc_type, type_name)
+    };
+    if !is_signed {
+        decoder = match decoder {
+            JdbcColDecoder::I8 => JdbcColDecoder::I16,
+            JdbcColDecoder::I16 => JdbcColDecoder::I32,
+            JdbcColDecoder::I32 => JdbcColDecoder::I64,
+            // PostgreSQL `oid` reports Types.BIGINT with `isSigned == false` in pgjdbc
+            // but is conventionally returned as signed I64; widen other unsigned BIGINTs
+            // (e.g. MySQL/MariaDB BIGINT UNSIGNED) to U64.
+            JdbcColDecoder::I64 if !type_name.eq_ignore_ascii_case("oid") => JdbcColDecoder::U64,
+            other => other,
+        };
+    }
+    decoder
+}
+
+async fn build_column_plans(
+    vm: &Arc<VM>,
+    method_cache: &MethodCache,
+    result_set: &JavaValue,
+    metadata: &JavaValue,
+    count: i32,
+    is_sqlite: bool,
+) -> Result<(Vec<ColumnInfo>, Vec<ColumnPlan>)> {
+    let col_count = usize::try_from(count)?;
+    let mut column_infos = Vec::with_capacity(col_count);
+    let mut columns = Vec::with_capacity(col_count);
+
+    if count > 0 {
+        let label_class = method_cache.resolve(metadata, "getColumnLabel(I)Ljava/lang/String;")?;
+        let type_class = method_cache.resolve(metadata, "getColumnType(I)I")?;
+        let type_name_class =
+            method_cache.resolve(metadata, "getColumnTypeName(I)Ljava/lang/String;")?;
+        let signed_class = method_cache.resolve(metadata, "isSigned(I)Z").ok();
+
+        for index in 1..=count {
+            let label = invoke_resolved1(
+                vm,
+                &label_class,
+                "getColumnLabel(I)Ljava/lang/String;",
+                metadata,
+                JavaValue::Int(index),
+            )
+            .await?
+            .as_string()
+            .map_err(jdbc_error)?;
+            let jdbc_type_code = invoke_resolved1(
+                vm,
+                &type_class,
+                "getColumnType(I)I",
+                metadata,
+                JavaValue::Int(index),
+            )
+            .await?
+            .as_i32()
+            .map_err(jdbc_error)?;
+            let jdbc_type = JdbcType::try_from(jdbc_type_code).unwrap_or(JdbcType::Other);
+            let type_name = invoke_resolved1(
+                vm,
+                &type_name_class,
+                "getColumnTypeName(I)Ljava/lang/String;",
+                metadata,
+                JavaValue::Int(index),
+            )
+            .await?
+            .as_string()
+            .map_err(jdbc_error)?;
+            let is_signed = if let Some(sc) = &signed_class {
+                invoke_resolved1(vm, sc, "isSigned(I)Z", metadata, JavaValue::Int(index))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool().ok())
+                    .unwrap_or(true)
+            } else {
+                true
+            };
+
+            let decoder = resolve_column_decoder(jdbc_type, &type_name, is_sqlite, is_signed);
+            let getter_sig = decoder.getter_signature();
+            let getter_class = method_cache.resolve(result_set, getter_sig)?;
+            column_infos.push(ColumnInfo::with_type(
+                label,
+                decoder.data_type(),
+                type_name,
+                None,
+            ));
+            columns.push(ColumnPlan {
+                index,
+                decoder,
+                getter_class,
+                getter_sig,
+            });
+        }
+    }
+
+    Ok((column_infos, columns))
+}
+
 fn array_element(row: &dyn Row) -> Result<Value> {
     if row.len() < 2 {
         return Err(jdbc_error("JDBC array element is missing"));
@@ -712,6 +792,7 @@ async fn read_array(
             result_set.clone(),
             result_set,
             pending_close,
+            false,
         )
         .await?;
         let mut elements = Vec::new();
@@ -921,7 +1002,8 @@ mod tests {
                 MethodCache::default(),
                 null.clone(),
                 null.clone(),
-                None
+                None,
+                false,
             )
             .await
             .is_err()

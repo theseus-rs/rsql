@@ -165,19 +165,23 @@ async fn retrieve_views(connection: &mut dyn Connection, schema: &mut Schema) ->
 async fn retrieve_tables(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! { r"
             SELECT
-                table_name,
-                column_name,
-                data_type,
-                character_maximum_length,
-                is_nullable,
-                column_default
+                c.table_name,
+                c.column_name,
+                c.data_type,
+                c.character_maximum_length,
+                c.is_nullable,
+                c.column_default
             FROM
-                information_schema.columns
+                information_schema.columns c
+                JOIN information_schema.tables t
+                    ON c.table_schema = t.table_schema
+                    AND c.table_name = t.table_name
             WHERE
-                table_schema = schema()
+                t.table_type = 'BASE TABLE'
+                AND c.table_schema = schema()
             ORDER BY
-                table_name,
-                ordinal_position
+                c.table_name,
+                c.ordinal_position
         "};
     let mut query_result = connection.query(sql, ()).await?;
 
@@ -241,7 +245,11 @@ async fn retrieve_indexes(connection: &mut dyn Connection, schema: &mut Schema) 
     while let Some(row) = query_result.next().await? {
         let table_name_ref = row.get_ref(0)?;
         let index_name_ref = row.get_ref(1)?;
-        let column_name = row.get_ref(2)?.to_string();
+        let column_name_ref = row.get_ref(2)?;
+        if column_name_ref.is_null() {
+            continue;
+        }
+        let column_name = column_name_ref.to_string();
         let non_unique = row.get_ref(3)?;
         let unique = non_unique
             .as_i64()
@@ -294,31 +302,32 @@ async fn retrieve_primary_keys(connection: &mut dyn Connection, schema: &mut Sch
                 kcu.ORDINAL_POSITION
         "};
     let mut query_result = connection.query(sql, ()).await?;
+    let mut pks: std::collections::BTreeMap<String, (String, Vec<String>)> =
+        std::collections::BTreeMap::new();
 
     while let Some(row) = query_result.next().await? {
-        let table_name_ref = row.get_ref(0)?;
-        let table = if let Some(name) = table_name_ref.as_str() {
-            schema.get_mut(name)
-        } else {
-            let owned = table_name_ref.to_string();
-            schema.get_mut(&owned)
-        };
-        let Some(table) = table else {
-            continue;
-        };
-
-        if table.primary_key().is_some() {
-            continue;
-        }
-
+        let table_name = row.get_ref(0)?.to_string();
         let constraint_name = row.get_ref(1)?.to_string();
         let column_name = row.get_ref(2)?.to_string();
-        let pk = PrimaryKey::new(constraint_name, vec![column_name], false);
-        table.set_primary_key(pk);
+        let entry = pks
+            .entry(table_name)
+            .or_insert_with(|| (constraint_name.clone(), Vec::new()));
+        if entry.0 == constraint_name {
+            entry.1.push(column_name);
+        }
+    }
+    drop(query_result);
+
+    for (table_name, (constraint_name, columns)) in pks {
+        if let Some(table) = schema.get_mut(&table_name) {
+            table.set_primary_key(PrimaryKey::new(constraint_name, columns, false));
+        }
     }
 
     Ok(())
 }
+
+type FkMap = std::collections::BTreeMap<(String, String), (String, Vec<String>, Vec<String>)>;
 
 async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Schema) -> Result<()> {
     let sql = indoc! {r"
@@ -339,44 +348,34 @@ async fn retrieve_foreign_keys(connection: &mut dyn Connection, schema: &mut Sch
                 kcu.ORDINAL_POSITION
         "};
     let mut query_result = connection.query(sql, ()).await?;
+    let mut fks: FkMap = std::collections::BTreeMap::new();
 
     while let Some(row) = query_result.next().await? {
-        let table_name_ref = row.get_ref(0)?;
-        let table = if let Some(name) = table_name_ref.as_str() {
-            schema.get_mut(name)
-        } else {
-            let owned = table_name_ref.to_string();
-            schema.get_mut(&owned)
-        };
-        let Some(table) = table else {
-            continue;
-        };
-
-        let constraint_name_ref = row.get_ref(1)?;
-        let exists = if let Some(name) = constraint_name_ref.as_str() {
-            table.get_foreign_key(name).is_some()
-        } else {
-            table
-                .get_foreign_key(constraint_name_ref.to_string())
-                .is_some()
-        };
-        if exists {
-            continue;
-        }
-
-        let constraint_name = constraint_name_ref.to_string();
+        let table_name = row.get_ref(0)?.to_string();
+        let constraint_name = row.get_ref(1)?.to_string();
         let column_name = row.get_ref(2)?.to_string();
         let referenced_table = row.get_ref(3)?.to_string();
         let referenced_column = row.get_ref(4)?.to_string();
 
-        let fk = ForeignKey::new(
-            constraint_name,
-            vec![column_name],
-            referenced_table,
-            vec![referenced_column],
-            false,
-        );
-        table.add_foreign_key(fk);
+        let entry = fks
+            .entry((table_name, constraint_name))
+            .or_insert_with(|| (referenced_table, Vec::new(), Vec::new()));
+        entry.1.push(column_name);
+        entry.2.push(referenced_column);
+    }
+    drop(query_result);
+
+    for ((table_name, constraint_name), (referenced_table, columns, referenced_columns)) in fks {
+        if let Some(table) = schema.get_mut(&table_name) {
+            let fk = ForeignKey::new(
+                constraint_name,
+                columns,
+                referenced_table,
+                referenced_columns,
+                false,
+            );
+            table.add_foreign_key(fk);
+        }
     }
 
     Ok(())
@@ -714,9 +713,14 @@ mod tests {
                     );
                     assert_eq!(
                         users.primary_key().map(PrimaryKey::columns),
-                        Some(&["id".to_string()][..])
+                        Some(&["id".to_string(), "email".to_string()][..])
                     );
-                    assert!(users.get_foreign_key("fk_users_org").is_some());
+                    let fk = users.get_foreign_key("fk_users_org").expect("fk_users_org");
+                    assert_eq!(fk.columns(), &["id".to_string(), "email".to_string()]);
+                    assert_eq!(
+                        fk.referenced_columns(),
+                        &["id".to_string(), "email".to_string()]
+                    );
                 }
 
                 let num_table = schema.get("42");
